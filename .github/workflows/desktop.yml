@@ -99,6 +99,7 @@ jobs:
           python -m pip install -r scripts/requirements-test.txt
           export BINARY="$PWD/target/${{ matrix.target }}/release/rs-termix"
           python -B scripts/test-loopback.py "$BINARY"
+          python -B scripts/test-network.py "$BINARY"
           xvfb-run -a -s '-screen 0 1280x800x24 -dpi 96 -noreset' bash -c 'RS_TERMIX_TEST_DISPLAY="$DISPLAY" python -B scripts/test-native-ssh.py "$BINARY" "$RUNNER_TEMP/native-check"'
       - name: Verify CLI against an isolated database and package
         shell: bash

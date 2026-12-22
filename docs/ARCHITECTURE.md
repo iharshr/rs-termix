@@ -104,7 +104,8 @@ The target is one engine owner per data directory. A local MCP process will atta
 | --- | --- | --- |
 | Hosts, folders, tags, pins and remote directory bookmarks | SQLite with stable host IDs | Encrypted logical records |
 | Script definitions | Local SQLite with stable script IDs and per-edit revisions | Excluded. Execution inputs remain transient |
-| Tunnel definitions and workspace layouts | SQLite | Optional, disabled on receipt |
+| SSH tunnel and OpenConnect definitions | SQLite | Local only. Running jobs and credentials are excluded |
+| Workspace layouts | SQLite | Optional, disabled on receipt |
 | Device paths, local ports in use, window placement | Per-device settings | Excluded |
 | Passwords, private keys, passphrases, provider and OAuth tokens | OS credential manager or encrypted vault | Excluded |
 | Sessions, job state, transfer progress, audit events, AI chats | Owning runtime, with retention controls | Excluded |
@@ -156,7 +157,8 @@ Start with `list_hosts`. Add typed host details, file listing, bounded reads, pr
 - **Resolve collisions** — for files offer skip, replace and keep both. For directories distinguish merge from replacing the entire tree, with a removal preview and separate confirmation.
 - **Transport** — default to recursive SFTP. Use archive streaming when both ends support it. Show the selected mode, preserve relative layout, and fall back without silently changing overwrite policy. Add SCP compatibility where needed.
 - **Extract safely** — stage under the chosen root, reject absolute paths, traversal and escaping symlinks, bound expanded size, verify contents and recheck destination changes. Rename atomically where possible. Report partial results for merges and retain rollback information when available.
-- **Tunnels** — local, remote and dynamic SOCKS forwarding with explicit bind addresses, port collision checks, start/stop controls and lifetime ownership. Evaluate OpenConnect later through a separate privilege boundary.
+- **Tunnels** — the [Network manager](NETWORK.md) supervises one foreground system OpenSSH client per reviewed local, reverse or SOCKS forward. It checks the saved endpoint and revision, requests loopback binds, handles conflicts and reaps children on stop. API launches require terminal opt-in. Connections belong to the runtime independently of SSH terminal tabs.
+- **OpenConnect** — save validated gateway, protocol and optional account hint locally. The Linux adapter delegates temporary VPN connections, authentication, routing and DNS to NetworkManager. It tracks the generated UUID through activation, monitoring and removal. The local API requires a separate VPN opt-in. Other operating systems can edit definitions.
 
 ## 6. Delivery and performance
 

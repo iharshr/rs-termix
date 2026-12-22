@@ -3,6 +3,7 @@ mod ai;
 mod desktop;
 mod files;
 mod github_sync;
+mod network;
 mod scripts;
 mod terminal;
 mod terminal_gateway;
@@ -37,7 +38,7 @@ struct Cli {
         help = "SQLite database path (default: app-local rs-termix/hosts.sqlite3 under XDG_DATA_HOME, LOCALAPPDATA, or ~/.local/share)"
     )]
     db: Option<PathBuf>,
-    /// Use only this OpenSSH identity for terminal and SFTP sessions.
+    /// Use only this OpenSSH identity for terminal, tunnel and SFTP sessions.
     #[arg(long)]
     identity_file: Option<PathBuf>,
     /// Require a matching host key in this dedicated OpenSSH known_hosts file.
@@ -53,7 +54,7 @@ enum Command {
     Desktop,
     /// Serve the embedded UI and authenticated local API on 127.0.0.1 only.
     #[command(
-        after_help = "Open the printed URL including #token=... to authorize API access. SSH terminals require --enable-terminal. AI is disabled unless RS_TERMIX_AI_API_KEY is set; optional RS_TERMIX_AI_BASE_URL and RS_TERMIX_AI_MODEL configure the HTTPS provider."
+        after_help = "Open the printed URL including #token=... to authorize API access. SSH terminals and tunnels require --enable-terminal. Linux VPN activation requires --enable-vpn. Set RS_TERMIX_AI_API_KEY to enable AI and optionally configure RS_TERMIX_AI_BASE_URL and RS_TERMIX_AI_MODEL."
     )]
     Serve {
         #[arg(
@@ -64,9 +65,12 @@ enum Command {
         port: u16,
         #[arg(
             long,
-            help = "Explicitly allow interactive SSH terminals; requires startup bearer token and a one-use ticket"
+            help = "Allow SSH terminals and reviewed SSH tunnels on the runtime machine"
         )]
         enable_terminal: bool,
+        /// Allow reviewed OpenConnect activation through Linux NetworkManager.
+        #[arg(long)]
+        enable_vpn: bool,
     },
     /// Run the read-only MCP stdio server (list_hosts); stdout is protocol-only.
     Mcp,
@@ -100,6 +104,7 @@ struct App {
     started: std::time::Instant,
     ai: Arc<Option<Ai>>,
     terminal: Arc<terminal_gateway::TerminalState>,
+    network: network::Manager,
 }
 struct Ai {
     key: String,
@@ -189,26 +194,34 @@ async fn main() -> Result<()> {
         Command::Serve {
             port,
             enable_terminal,
+            enable_vpn,
         } => {
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
             let port = listener.local_addr()?.port();
+            let network = network::Manager::new(enable_terminal, enable_vpn);
             let app = App {
                 store,
                 authority: format!("127.0.0.1:{port}"),
                 started: std::time::Instant::now(),
                 ai: Arc::new(ai_config()?),
                 terminal: Arc::new(terminal_gateway::TerminalState::new(enable_terminal)),
+                network: network.clone(),
             };
             eprintln!(
                 "rs-termix listening at http://127.0.0.1:{port}{}",
                 app.terminal.fragment()
             );
-            axum::serve(listener, router(app))
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
+            let sessions = network.clone();
+            let result = axum::serve(listener, router(app))
+                .with_graceful_shutdown(async move {
+                    shutdown_signal().await;
+                    // Stop forwarding even if an HTTP request is still draining.
+                    sessions.shutdown().await;
                 })
-                .await?;
+                .await;
+            network.shutdown().await;
+            result?;
         }
         Command::Hosts => println!(
             "{}",
@@ -229,6 +242,19 @@ async fn main() -> Result<()> {
     }
     Ok(())
 }
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = term.recv() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 fn router(app: App) -> Router {
     let router = Router::new()
         .route("/api/runtime", get(runtime_info))
@@ -246,6 +272,10 @@ fn router(app: App) -> Router {
             post(scripts::handle).layer(DefaultBodyLimit::max(128 * 1024)),
         )
         .route("/api/terminal/{id}", get(terminal_gateway::upgrade))
+        .route(
+            "/api/network",
+            post(network::handle).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/import/termix", post(import))
         .route("/api/ai", post(chat))
         .route("/api/files", post(files::handle))
@@ -497,6 +527,7 @@ mod tests {
                 authority: "127.0.0.1:4317".into(),
                 started: std::time::Instant::now(),
                 ai: Arc::new(None),
+                network: network::Manager::new(enabled, false),
                 terminal,
             }),
             token,
@@ -528,6 +559,85 @@ mod tests {
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
     }
+    #[tokio::test]
+    async fn network_requires_authentication_and_separate_launch_permissions() {
+        let (app, token, path) = app().await;
+        let url = "/api/network";
+        let (status, _) = call(&app, "wrong", "POST", url, json!({"action":"list"})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, body) = call(&app,&token,"POST",url,json!({
+            "action":"save","spec":{"name":"test","kind":"openconnect","gateway":"vpn.example.invalid",
+                "password":"do-not-reflect","protocol":"gp"}
+        })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!body.to_string().contains("do-not-reflect"));
+        let (status, listing) = call(&app,&token,"POST",url,json!({
+            "action":"save","spec":{"name":"test","kind":"openconnect","gateway":"vpn.example.invalid","protocol":"gp"}
+        })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listing["vpnAvailable"], false);
+        assert_eq!(listing["tunnelsEnabled"], false);
+        let row = &listing["rows"][0];
+        assert_eq!(row["state"], "stopped");
+        assert_eq!(row["canStart"], false);
+        let (status, error)=call(&app,&token,"POST",url,json!({
+            "action":"start", "id":row["profile"]["id"],"revision":row["profile"]["revision"],"review":row["review"]
+        })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error["error"].as_str().unwrap().contains("--enable-vpn"));
+        drop(app);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn network_rejects_stale_review_and_retargeted_ssh_host() {
+        let (app, token, path) = app_enabled(true).await;
+        let url = "/api/network";
+        let mut host = json!({"name":"Test","username":"demo","address":"ssh.invalid","port":2222,"folder":"","tags":[],"pinned":false});
+        let (_, saved) = call(&app, &token, "POST", "/api/hosts", host.clone()).await;
+        let spec = json!({"kind":"remote","name":"Reverse","listenPort":9080,"target":"localhost","targetPort":8080,
+            "host":{"id":saved["id"],"address":saved["address"],"port":saved["port"],"username":saved["username"]}});
+        let (status, listing) = call(
+            &app,
+            &token,
+            "POST",
+            url,
+            json!({"action":"save","spec":spec}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listing["vpnAvailable"], false);
+        let row = &listing["rows"][0];
+        assert_eq!(row["canStart"], true);
+        assert!(row["review"].as_str().unwrap().contains("GatewayPorts"));
+        let mut request = json!({"action":"start","id":row["profile"]["id"],"revision":row["profile"]["revision"],"review":"wrong"});
+        let (status, _) = call(&app, &token, "POST", url, request.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        request["review"] = row["review"].clone();
+        host["address"] = json!("changed.invalid");
+        let (status, _) = call(
+            &app,
+            &token,
+            "PUT",
+            &format!("/api/hosts/{}", saved["id"].as_str().unwrap()),
+            host,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, error) = call(&app, &token, "POST", url, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("destination changed")
+        );
+        let (_, updated) = call(&app, &token, "POST", url, json!({"action":"list"})).await;
+        assert_eq!(updated["rows"][0]["canStart"], false);
+        drop(app);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[tokio::test]
     async fn runtime_information_is_authenticated_and_true() {
         let (app, token, path) = app().await;

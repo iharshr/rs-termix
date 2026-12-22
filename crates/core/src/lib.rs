@@ -1,4 +1,6 @@
 //! Local, credential-free SSH profiles and conservative Termix imports.
+mod network;
+pub use network::*;
 mod scripts;
 pub use scripts::*;
 
@@ -142,6 +144,7 @@ impl Store {
         .await
         .map_err(db_error)?;
         scripts::init(&pool).await?;
+        network::init(&pool).await?;
         Ok(Self { pool })
     }
     pub async fn list_hosts(&self) -> Result<Vec<Host>> {

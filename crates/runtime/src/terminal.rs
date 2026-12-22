@@ -53,11 +53,11 @@ pub(super) fn flags() -> &'static [String] {
 }
 
 #[cfg(unix)]
-fn ssh_binary() -> &'static str {
+pub(super) fn ssh_binary() -> &'static str {
     "/usr/bin/ssh"
 }
 #[cfg(windows)]
-fn ssh_binary() -> &'static str {
+pub(super) fn ssh_binary() -> &'static str {
     r"C:\Windows\System32\OpenSSH\ssh.exe"
 }
 

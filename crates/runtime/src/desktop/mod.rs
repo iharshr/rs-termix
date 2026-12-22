@@ -2,6 +2,7 @@
 //! Launching this mode never starts the HTTP server.
 mod catalog;
 mod manager;
+mod network;
 mod screen;
 mod scripts;
 mod sessions;
@@ -44,6 +45,8 @@ struct Client {
     clipboard: Rc<RefCell<Option<arboard::Clipboard>>>,
     chat_epoch: Rc<Cell<u64>>,
     scripts: Rc<RefCell<scripts::Scripts>>,
+    network: crate::network::Manager,
+    network_state: Rc<RefCell<network::State>>,
 }
 
 fn rows<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -98,6 +101,7 @@ impl Client {
             | "split" | "split-direction" | "copy-terminal" | "paste-terminal" => {
                 self.session_action(ui, action, arg)
             }
+            a if a.starts_with("network-") => self.network_action(ui, action, arg),
             a if a.starts_with("script") => self.script_action(ui, action, arg),
             "copy-mcp" => self.copy(ui, ui.get_mcp_command().to_string()),
             "ai-send" => self.ask(ui),
@@ -189,6 +193,8 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         clipboard: Default::default(),
         chat_epoch: Default::default(),
         scripts: Default::default(),
+        network: crate::network::Manager::new(true, true),
+        network_state: Default::default(),
     };
     client.show_hosts(&ui, "", 0);
     ui.set_version_text(concat!("v", env!("CARGO_PKG_VERSION")).into());
@@ -236,7 +242,14 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         }
         EventResult::Propagate
     });
+    // Route normal process termination through the same cleanup as window close.
+    let shutdown = tokio::spawn(async {
+        super::shutdown_signal().await;
+        let _ = slint::quit_event_loop();
+    });
     let result = ui.run();
+    shutdown.abort();
+    client.network.shutdown().await;
     client.sessions.borrow_mut().clear();
     result.map_err(|e| anyhow::anyhow!("Desktop event loop failed: {e}"))
 }

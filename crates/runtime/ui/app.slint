@@ -1,8 +1,9 @@
 import "../fonts/JetBrainsMono-Regular.ttf";
 import {
-    Palette, ScrollView, LineEdit, TextEdit, CheckBox
+    Palette, ScrollView, LineEdit, TextEdit, CheckBox, ComboBox
 }
 from "std-widgets.slint";
+export struct NetworkRow { id:string, name:string, state:string, detail:string, active:bool, can-start:bool }
 export struct HostRow {
     id:string, name:string, address:string, username:string, port:string, folder:string, tags:string, pinned:bool, group:string
 }
@@ -233,6 +234,27 @@ export component MainWindow inherits Window {
     in-out property <string> ai-key;
     in-out property <bool> ai-busy;
     in-out property <string> mcp-command;
+    in-out property <[NetworkRow]> network-rows;
+    in-out property <[string]> network-hosts;
+    in-out property <int> network-host-index:0;
+    in-out property <string> network-name;
+    in-out property <int> network-kind:0;
+    in-out property <string> network-port:"8080";
+    in-out property <string> network-target;
+    in-out property <string> network-target-port:"80";
+    in-out property <string> network-gateway;
+    in-out property <int> network-protocol:0;
+    in-out property <string> network-user;
+    in-out property <string> network-notice;
+    in-out property <string> network-review;
+    in-out property <string> network-confirm;
+    in-out property <bool> network-editing:false;
+    in property <bool> network-active;
+    Timer {
+        interval:2s;
+        running:root.view=="network" && root.network-active;
+        triggered=>{root.action("network-refresh","");}
+    }
     HorizontalLayout {
         x:0px; y:0px; width:root.width; height:root.height;
         spacing:0px;
@@ -301,6 +323,10 @@ export component MainWindow inherits Window {
                     clicked=>{
                         root.view="mcp";
                     }
+                }
+                RailButton {
+                    icon:@image-url("network.svg"); label:"Network"; accent:root.view=="network";
+                    clicked=>{root.action("network-open","");}
                 }
                 Rectangle {
                 }
@@ -546,7 +572,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout{
                     padding:10px;
                     Label{
-                        text:root.view=="scripts" ? ">_  Scripts" : root.view=="dashboard" ? "▦  Dashboard" : root.view=="terminal" ? ">_  Terminal workspace" : (root.view=="files" || root.view=="destinations") ? "▱  File manager" : root.view=="ai" ? "◇  AI assistant" : "⌘  MCP integration";
+                        text:root.view=="network" ? "⇄  Network" : root.view=="scripts" ? ">_  Scripts" : root.view=="dashboard" ? "▦  Dashboard" : root.view=="terminal" ? ">_  Terminal workspace" : (root.view=="files" || root.view=="destinations") ? "▱  File manager" : root.view=="ai" ? "◇  AI assistant" : "⌘  MCP integration";
                         color:#ff9633;
                     }
                     Muted{
@@ -554,6 +580,75 @@ export component MainWindow inherits Window {
                         horizontal-alignment:right;
                     }
                 }
+            }
+            if root.view=="network": VerticalLayout {
+                padding:20px; spacing:10px;
+                HorizontalLayout { height:38px; spacing:8px;
+                    Label { text:"Tunnels & VPN"; font-size:21px; font-weight:700; horizontal-stretch:1; }
+                    Btn { text:"Refresh"; clicked=>{root.action("network-refresh","");} }
+                    Btn { text:"+ New profile"; accent:true; clicked=>{root.action("network-new","");} }
+                }
+                Muted { text:"SSH requires a trusted host key and a noninteractive key or agent. Connections stay active between tabs."; wrap:word-wrap; height:30px; }
+                Label { text:root.network-notice; wrap:word-wrap; height:38px; }
+                if root.network-confirm!="": Rectangle {
+                    height:165px; background:#251d14; border-color:#65401d; border-width:1px;
+                    VerticalLayout { padding:12px; spacing:8px;
+                        ScrollView {
+                            VerticalLayout {
+                                Label { text:root.network-review; wrap:word-wrap; }
+                            }
+                        }
+                        HorizontalLayout {
+                            Btn { text:"Cancel"; clicked=>{root.network-confirm="";} }
+                            Btn { text:root.network-confirm=="remove" ? "Remove profile" : "Approve and start"; accent:true; clicked=>{root.action("network-confirm","");} }
+                        }
+                    }
+                }
+                if root.network-editing && root.network-confirm=="": VerticalLayout {
+                    spacing:8px;
+                    HorizontalLayout { height:32px; spacing:8px;
+                        LineEdit { text<=>root.network-name; placeholder-text:"Profile name"; accessible-label:"Profile name"; }
+                        ComboBox { width:248px; model:["Local forwarding", "Remote forwarding", "Dynamic SOCKS", "OpenConnect VPN"]; current-index<=>root.network-kind; }
+                    }
+                    if root.network-kind!=3: HorizontalLayout { height:32px; spacing:8px;
+                        ComboBox { model:root.network-hosts; current-index<=>root.network-host-index; }
+                        Muted { width:131px; text:root.network-kind==1 ? "Server listen port" : "Local listen port"; }
+                        LineEdit { width:109px; text<=>root.network-port; accessible-label:"Listen port"; }
+                    }
+                    if root.network-kind<2: HorizontalLayout { height:32px; spacing:8px;
+                        LineEdit { text<=>root.network-target; placeholder-text:"Target hostname / IP"; }
+                        Muted { width:131px; text:"Target port"; }
+                        LineEdit { width:109px; text<=>root.network-target-port; accessible-label:"Target port"; }
+                    }
+                    if root.network-kind==3: VerticalLayout { spacing:8px;
+                        LineEdit { text<=>root.network-gateway; placeholder-text:"[https://]vpn.example.org[:port][/group]"; height:32px; }
+                        HorizontalLayout { height:32px;
+                            ComboBox { model:["anyconnect", "gp", "nc", "pulse", "fortinet", "f5", "array"]; current-index<=>root.network-protocol; }
+                            LineEdit { text<=>root.network-user; placeholder-text:"Username hint (optional)"; }
+                        }
+                    }
+                    HorizontalLayout { height:32px;
+                        Muted { horizontal-stretch:1; text:root.network-kind==3 ? "Use the OS sign-in dialog for credentials." : root.network-kind==1 ? "SSH server listens → this device reaches the target" : root.network-kind==2 ? "Connect your SOCKS client to 127.0.0.1 on this device." : "This device listens → the SSH host reaches the target"; wrap:word-wrap; }
+                        Btn { text:"Cancel edit"; clicked=>{root.network-editing=false;} }
+                        Btn { text:"Save profile"; accent:true; clicked=>{root.action("network-save","");} }
+                    }
+                }
+                ScrollView { VerticalLayout { spacing:7px;
+                    if root.network-rows.length==0: Muted { text:"No network profiles. Add an SSH tunnel or VPN above."; height:48px; }
+                    for n in root.network-rows: Rectangle {
+                        height:82px; background:#1b1c18; border-color:#34352e; border-width:1px;
+                        HorizontalLayout { padding:10px; spacing:8px;
+                            VerticalLayout { horizontal-stretch:1;
+                                Label { text:n.name+"  ·  "+n.state; font-weight:700; overflow:elide; color:n.state=="failed" ? #ff977b : n.active ? #94d9ab : #e4e5df; }
+                                Muted { text:n.detail; overflow:elide; }
+                            }
+                            if n.active: Btn { text:"Stop / cancel"; clicked=>{root.action("network-stop",n.id);} }
+                            if !n.active && n.can-start: Btn { text:"Review start"; accent:true; clicked=>{root.action("network-start",n.id);} }
+                            if !n.active: Btn { text:"Edit"; clicked=>{root.action("network-edit",n.id);} }
+                            if !n.active: Btn { text:"Remove"; clicked=>{root.action("network-remove",n.id);} }
+                        }
+                    }
+                } }
             }
             if root.view=="scripts": VerticalLayout {
                 padding:20px; spacing:14px;

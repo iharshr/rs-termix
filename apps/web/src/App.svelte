@@ -4,6 +4,7 @@
     Search,
     Server,
     Plug,
+    Network as NetworkIcon,
     Zap,
     Settings2,
     Import,
@@ -27,6 +28,7 @@
   import Terminal from './Terminal.svelte';
   import Files from './Files.svelte';
   import Scripts from './Scripts.svelte';
+  import Network from './Network.svelte';
   import type { ScriptRun } from './types';
   import type {
     Host,
@@ -45,7 +47,8 @@
       | 'ai'
       | 'terminal'
       | 'files'
-      | 'scripts';
+      | 'scripts'
+      | 'network';
     host?: Host;
     startingFolder?: string;
     title: string;
@@ -555,6 +558,10 @@
     { name: 'Quick Connect', run: () => chooseMode('quick') },
     { name: 'Import from Termix', run: () => open('import', 'Import') },
     { name: 'Ask assistant', run: () => open('ai', 'Assistant') },
+    {
+      name: 'Network · SSH tunnels & OpenConnect VPN',
+      run: () => open('network', 'Network'),
+    },
   ];
   const paletteActions = $derived(
     actions.filter((action) =>
@@ -706,6 +713,13 @@
     >
       <Bot /><span>Assistant</span>
     </button>
+    <button
+      aria-label="Network"
+      class={{ active: active === 'network' }}
+      onclick={() => open('network', 'Network')}
+    >
+      <NetworkIcon /><span>Network · Tunnels & VPN</span>
+    </button>
     <div class="rail-spacer"></div>
     <button
       aria-label="Command palette"
@@ -799,6 +813,7 @@
                 />{:else if tab.kind === 'terminal' || tab.kind === 'scripts'}<TerminalIcon
                 />{:else if tab.kind === 'manage'}<Settings2
                 />{:else if tab.kind === 'import'}<Import
+                />{:else if tab.kind === 'network'}<NetworkIcon
                 />{:else if tab.kind === 'files'}<FolderOpen />{:else}<Bot
                 />{/if}<span>{tab.title}</span>
             </button>{#if tab.id !== 'dashboard'}<button
@@ -884,6 +899,14 @@
           onhelp={() => (help = true)}
         />
       </div>
+      {#each tabs.filter((t) => t.kind === 'network') as tab (tab.id)}<div
+          id={`panel-${tab.id}`}
+          class={['workspace-panel', { hidden: active !== tab.id }]}
+          role="tabpanel"
+          aria-label="Network"
+        >
+          <Network {hosts} {request} visible={active === tab.id} />
+        </div>{/each}
       {#each tabs.filter((t) => t.kind === 'scripts') as tab (tab.id)}
         <div
           id={`panel-${tab.id}`}

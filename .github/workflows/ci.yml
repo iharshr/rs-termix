@@ -38,6 +38,16 @@ jobs:
       - run: cargo test --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo build --locked -p rs-termix
+      - name: Test authenticated SSH forwarding on loopback
+        run: |
+          python3 -m venv "$RUNNER_TEMP/forwarding"
+          source "$RUNNER_TEMP/forwarding/bin/activate"
+          python -m pip install -r scripts/requirements-test.txt
+          python -B scripts/test-network.py target/debug/rs-termix --browser
+      - run: npm run test:network
+        working-directory: apps/web
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
       - run: npm run test:files
         working-directory: apps/web
         env:

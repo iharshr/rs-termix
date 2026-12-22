@@ -5,6 +5,7 @@ resolver = "3"
 [profile.release]
 strip = true
 opt-level = "s"
+lto = "thin"
 
 [profile.dev]
 debug = 0

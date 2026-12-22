@@ -75,7 +75,8 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 - [ ] **M3.3c · Full preview** — check available space and preflight the entire tree. Add merge choices. Show a separate deletion list for full directory replacement. Reject stale destinations.
 - [ ] **M3.4 · Transfer engine** — implement recursive SFTP and streamed tar or ZIP where supported. Probe remote capability, stage safely, reject traversal and escaping links, bound extraction, verify results and fall back to SFTP. Test a host with no archive tools.
 - [ ] **M3.5 · Jobs** — queue transfers with progress, cancellation and bounded concurrency. Resume verified partial transfers, report unknown outcomes and offer cleanup after interruptions. Add SCP compatibility for hosts that require it.
-- [ ] **M3.6 · Tunnels** — implement local, remote and dynamic SOCKS forwarding with loopback defaults, explicit exposure approval, port collision detection and cleanup on exit. Show exactly which machine owns the listening port.
+- [x] **M3.6a · SSH tunnels** — save local, remote and dynamic SOCKS profiles, show the listening machine, require review, detect conflicts, supervise OpenSSH and release listeners on normal exit. Verify all three modes against an authenticated loopback echo fixture. See the [Network plan](NETWORK.md).
+- [ ] **M3.6b · Platform coverage** — verify client readiness messages, changed keys, denied forwarding and server bind policy on Windows, macOS and Linux. Test abnormal process termination and handle orphaned workers.
 - [x] **M3.7a · Terminal at destination** — open an interactive SSH session from the SFTP destination or a saved path. Fail closed if changing to the requested directory fails.
 - [x] **M3.7b · SFTP finish actions** — refresh the destination listing after upload. Open Scripts from Files and use the current folder for new scripts. Require a separate Run action and preserve existing script directories.
 
@@ -121,7 +122,9 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 
 - [ ] **M7.1 · Monitoring** — add opt-in host health and resource views with bounded polling. Measure idle CPU and traffic before enabling any default.
 - [ ] **M7.2 · Containers and automation** — add scoped Docker operations, scheduled jobs, notifications and audit controls. Treat access to the container socket as privileged.
-- [ ] **M7.3 · OpenConnect** — prototype a separate supervised VPN helper. Review platform entitlements, route changes, DNS rollback, credential handling and cleanup after a crash. Keep elevated privileges out of the UI and main gateway process.
+- [x] **M7.3a · OpenConnect profiles and Linux adapter** — edit metadata on desktop and web. Delegate Linux activation to NetworkManager using a temporary per-user connection. Verify argument construction offline and exercise success, failure, cancel and cleanup using a simulated helper.
+- [ ] **M7.3b · Live VPN qualification** — verify authentication agents and supported protocols with a dedicated gateway, test DNS and route restoration on disconnect, handle crash recovery and confirm OS permission denials.
+- [ ] **M7.3c · Other desktops** — design and test signed Windows and macOS helpers, OS consent and credential handling. Keep elevated privileges outside the UI and main gateway.
 - [ ] **M7.4 · Parity review** — compare the current Termix core and selected plugins against the user's actual workflows. Track gaps, demand and operating cost independently before accepting each extension.
 
 **Exit check** — disabled extensions add no listeners, active sessions, privileged helpers or recurring polling to the base application.

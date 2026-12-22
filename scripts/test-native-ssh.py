@@ -20,6 +20,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -191,7 +192,8 @@ async def verify(binary, output, x):
         db = root / "synthetic.sqlite3"
         GUI.database(binary, db, env, 1, port)
         with sqlite3.connect(db) as connection:
-            connection.execute("UPDATE hosts SET username='synthetic'")
+            # Match the generated catalog ID format required by tunnel definitions.
+            connection.execute("UPDATE hosts SET username='synthetic', id='67f86a2c-79be-4db3-a5e8-83b156030030'")
         plan = json.loads((HERE / "desktop-smoke.json").read_text())
         proc = None
         inputs = None
@@ -310,11 +312,79 @@ async def verify(binary, output, x):
                     x.click((1242, 254))  # Remove only the bookmark
                     await until(lambda: bookmarks() == [], proc)
                     assert (remote / directory / "native-sftp-proof.txt").is_file()
+
+                    # Exercise the network editor without starting a real VPN. This SSH
+                    # fixture denies every forwarding request to external destinations.
+                    x.click((20,302))  # Network
+                    await asyncio.sleep(.4)
+                    x.click((1180,123))  # New profile
+                    await asyncio.sleep(.35)
+                    with socket.socket() as probe:
+                        probe.bind(("127.0.0.1",0))
+                        local_port = probe.getsockname()[1]
+
+                    def local_busy():
+                        with socket.socket() as probe:
+                            try:
+                                probe.bind(("127.0.0.1",local_port))
+                                return False
+                            except OSError:
+                                return True
+
+                    def profiles():
+                        return [json.loads(spec) for spec, in check.execute("SELECT spec FROM network_profiles ORDER BY name")]
+
+                    await inputs.focus((428,259))
+                    await inputs.text("work")
+                    await inputs.focus((1194,298))
+                    inputs.key(ord("a"),(0xffe3,))
+                    await inputs.text(str(local_port))
+                    await inputs.focus((444,341))
+                    await inputs.text("localhost")
+                    x.click((1191,380))  # Save
+                    await until(lambda: len(profiles()) == 1, proc)
+                    assert profiles()[0]["listenPort"] == local_port
+                    await asyncio.sleep(.45)
+                    x.click((1064,270))  # Review
+                    await asyncio.sleep(.35)
+                    x.read().save(output / "network-review.png")
+                    assert not local_busy()
+                    x.click((500,380))  # Cancel
+                    await asyncio.sleep(.25)
+                    assert not local_busy()
+                    x.click((1064,270))
+                    await asyncio.sleep(.25)
+                    x.click((990,380))  # Approve
+                    await until(local_busy,proc)
+                    await asyncio.sleep(2.25)
+                    x.read().save(output / "network-active.png")
+                    x.click((1180,270))  # Stop
+                    await until(lambda: not local_busy(),proc)
+                    await asyncio.sleep(.45)
+                    x.click((1202,120))  # New VPN definition
+                    await asyncio.sleep(.3)
+                    x.click((1242,258))
+                    await asyncio.sleep(.3)
+                    x.click((1143,380))  # OpenConnect VPN
+                    await asyncio.sleep(.3)
+                    await inputs.focus((428,259))
+                    await inputs.text("office")
+                    await inputs.focus((440,300))
+                    await inputs.text("vpn")
+                    inputs.key(ord("."))
+                    await inputs.text("invalid")
+                    x.read().save(output / "network-vpn.png")
+                    x.click((1191,380))  # Save only
+                    await until(lambda: len(profiles()) == 2, proc)
+                    assert profiles()[0]["kind"] == "openconnect"
+                    assert profiles()[0]["gateway"] == "vpn.invalid"
+                    assert counts["shells"] == 5 and not local_busy()
                 result = {"result":"passed", "authenticated_shells":counts["shells"],
                           "sftp_listings":counts["listings"], "checks":["two encrypted authenticated native PTYs",
                           "per-pane printable input and Return", "application Up arrow", "Ctrl+L", "Alt+X",
                           "per-pane native VT output via actual clipboard action", "native SFTP list",
-                          "save, browse and remove directory bookmark", "create, cancel, review and run a script once", "current and saved folder SSH"],
+                          "save, browse and remove directory bookmark", "create, cancel, review and run a script once", "current and saved folder SSH",
+                          "review, cancel, start and stop local SSH forwarding", "save OpenConnect without activation"],
                           "scope":"private synthetic loopback only; no shell command execution"}
                 (output / "result.json").write_text(json.dumps(result,indent=2)+"\n")
                 print(json.dumps(result),flush=True)

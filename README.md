@@ -2,7 +2,7 @@
 
 A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix workflows to a fast desktop and browser app while keeping control of profiles, credentials and server access.
 
-**Desktop and web preview** · Launch the Slint desktop with no arguments, or run `rs-termix serve --enable-terminal` for the embedded browser workspace. Both use the same SQLite profiles and OpenSSH client. Keep your current Termix installation for tunnels, account management, plugins and scripts you have yet to migrate.
+**Desktop and web preview** · Launch the Slint desktop with no arguments, or run `rs-termix serve --enable-terminal` for the embedded browser workspace. Both use the same SQLite profiles and OpenSSH client. Keep your current Termix installation for account management, plugins and scripts you have yet to migrate.
 
 [Architecture](docs/ARCHITECTURE.md) · [Roadmap and Codex tasks](docs/ROADMAP.md) · [Termix migration](docs/TERMIX-IMPORT.md) · [GitHub sync](docs/GITHUB-SYNC.md) · [Contributor checks](AGENTS.md)
 
@@ -20,6 +20,8 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | Native workspace | Slint software rendering, profile editing and search, Quick Connect, OpenSSH tabs, adjustable horizontal and vertical splits, scrollback, clipboard, AI chat and MCP setup |
 | Folder shortcuts | Save SFTP directories per host in SQLite. Reopen them in Files or start a terminal there on desktop and web |
 | One-click scripts | Review a saved command, optionally fill in inputs and run once in a separate SSH tab. Start a new script from an SFTP folder |
+| SSH tunnels | Save, review, start and stop local, reverse and dynamic SOCKS forwarding in Network. The listening address requested is always 127.0.0.1 |
+| OpenConnect | Manage VPN profiles on desktop and web. Linux activation uses NetworkManager and its OpenConnect plugin. Credentials stay with the OS |
 | File manager | Browse folders, create directories, download files and stage uploads. Keep both copies of an SFTP file when names collide. Filter and page through large listings in the browser. Transfers allow up to 8 MiB per file |
 | Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Launch a saved host or a temporary Quick Connect destination, split two terminal tabs and disconnect individually |
 | MCP | Run a local stdio server exposing a single read-only `list_hosts` tool |
@@ -28,7 +30,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 
 Download published packages from [Releases](https://github.com/iharshr/rs-termix/releases) or use **Run workflow** in [Desktop packages and release](https://github.com/iharshr/rs-termix/actions/workflows/desktop.yml). Packaging and release creation are manual. The [package guide](packaging/README.md) covers build-only runs, drafts, prereleases and stable releases for Windows x64, Linux x64 and both Mac architectures.
 
-A remotely accessible gateway, archive transfers, port forwarding, subscription-backed AI runners, mobile apps and optional VPN integration are tracked in the [milestones](docs/ROADMAP.md). This preview has no multi-user or internet-facing deployment mode.
+A remotely accessible gateway, archive transfers, subscription-backed AI runners, mobile apps and Windows and macOS VPN activation are tracked in the [milestones](docs/ROADMAP.md). This preview has no multi-user or internet-facing deployment mode.
 
 ## Run the local preview
 
@@ -62,6 +64,14 @@ Click **+ Add Host**, **Import Termix** or **Quick Connect**. Search by host, us
 The split button in the top right reuses a second open tab, or opens a second SSH connection when only one tab exists. The adjacent button changes orientation. Drag the divider and click a pane to focus it. Use `Ctrl+Shift+C` for the visible screen and `Ctrl+Shift+V` to paste. A closed connection leaves a readable tab. Closing a tab ends its session. The native preview supports twelve tabs and two visible panes.
 
 Use **AI assistant** for a typed message and **MCP integration** to copy the stdio client configuration for this executable and database.
+
+## Manage tunnels and VPNs
+
+Choose **Network → New profile**. For SSH, select a saved host, choose the forwarding direction and fill in the ports. Local forwarding listens on this device. Remote forwarding listens on the SSH server. A dynamic tunnel provides a SOCKS proxy on this device. Review the listener, destination and server policy before starting. A trusted SSH host key and noninteractive key or agent are required.
+
+For OpenConnect, choose the VPN protocol, gateway and optional username hint. The Linux desktop uses NetworkManager for sign-in and route changes. The browser needs `--enable-terminal` for SSH tunnels and a separate `--enable-vpn` for VPN activation. Enable both with `rs-termix serve --enable-terminal --enable-vpn`.
+
+Closing a browser tab leaves connections active. Stop them from **Network** or exit the runtime normally. Network profiles are local to this SQLite database and excluded from GitHub sync. See the [setup guide and implementation plan](docs/NETWORK.md) for examples, server exposure risks and OS requirements.
 
 ## Save a working directory
 
