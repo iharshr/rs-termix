@@ -1,0 +1,112 @@
+# Roadmap and Codex task list
+
+The product target is an independent replacement for a personal Termix deployment. Keep Termix available during migration. Ship the first alpha only when the complete desktop and browser journey below passes. A local development preview is useful earlier.
+
+Use the task IDs in branches, commits and handoffs. Check an item only after its acceptance check passes. For cross-platform work, record the OS and architecture actually tested. The release gates are cumulative. An implementation in a later milestone can land early without advancing the release label.
+
+| Milestone | Outcome | Depends on |
+| --- | --- | --- |
+| M0 | Reproducible development preview and platform decisions | None |
+| M1 | One end-to-end workflow across local desktop and gateway | M0 contracts |
+| M2 | Daily SSH and a reversible Termix migration | M1 session and storage contracts |
+| M3 | Safe file transfers and port forwarding | M1 engine and approval model |
+| M4 | Integrated alpha with AI, MCP and encrypted sync | M1 through M3 |
+| M5 | Installable desktop and self-hosted web beta | M4 release gate |
+| M6 | iOS, iPadOS and Android | M5 gateway API and M0 mobile spike |
+| M7 | Optional server tools and VPN integration | M5 security boundary |
+
+## M0 · Foundation and feasibility
+
+- [x] **M0.1 · Workspace** — create separate Rust core, runtime and sync crates. Lock Rust and web dependencies. Build the Svelte UI before embedding it in the runtime.
+- [x] **M0.2 · Profiles** — add SQLite create, list, edit and delete operations. Reject malformed targets, preserve IDs on edit and verify persistence after reopening the database.
+- [x] **M0.3 · Migration spike** — inspect a pinned Termix revision, add synthetic host and plaintext user export tests, keep preview read-only, skip duplicates and reject encrypted input.
+- [x] **M0.4 · Session spike** — connect xterm.js to an opt-in loopback WebSocket and a bounded PTY. Check subprocess arguments and teardown without user machines.
+- [x] **M0.5 · Integrations** — include a read-only MCP server, prompt-only AI route and age-encrypted snapshot merge tests from the start.
+- [ ] **M0.6 · Platform spikes** — open one Tauri window on Windows, Debian, Fedora and both Mac architectures. On an iOS simulator and Android emulator, measure keyboard, paste, text selection, file picker, background suspension and WebSocket recovery. Document failures by platform.
+- [ ] **M0.7 · Transport decision** — compare the system OpenSSH adapter with russh and russh-sftp on a disposable test server. Test key auth, passphrase, agent, changed host key, keyboard-interactive, resize and disconnect. Write a decision record with unsupported cases.
+- [ ] **M0.8 · Baseline** — add release-build startup and memory probes. Record cold and warm p50/p95, process-tree memory, binary size and active sessions for 0, 100 and 1,000 synthetic hosts. Include the host OS, CPU and disk.
+
+**Exit check** — a clean clone builds with the documented commands. CI runs formatting, type checking, unit tests, lint and the embedded UI build. The platform and SSH decisions have reproducible evidence.
+
+## M1 · First working path through every integration
+
+- [ ] **M1.1 · Schema lifecycle** — add numbered SQLx migrations with a pre-upgrade backup, a restore test and exclusive ownership for each running data directory. Migrate a copy of the preview schema without losing IDs.
+- [ ] **M1.2 · Shared operations** — model actor, runtime, host, typed action, scope, decision, result and audit event. Route desktop IPC, web, MCP and AI through the same policy. Test denial, expiry, replay and a target that changes after approval.
+- [ ] **M1.3 · Desktop** — build the Tauri shell, narrow IPC adapter and OS credential-store abstraction. Show local hosts without a network connection. Open and resize a direct SSH session with verified host identity.
+- [ ] **M1.4 · Gateway** — implement self-hosted HTTPS/WSS, login, session expiry, logout and per-user ownership. Reject cross-origin requests and cross-user host IDs. Test reconnect after a browser refresh and distinguish a restarted gateway.
+- [ ] **M1.5 · Browser UI** — share one workspace component between desktop and web. Show the runtime name, whether keys are local or remote, connection progress, failure reason and a clear disconnect action.
+- [x] **M1.6 · MCP discovery** — ship local stdio `list_hosts` over the official Rust SDK. Other tools remain unavailable until scoped operations land.
+- [ ] **M1.7 · Assistant** — send one explicitly selected piece of context to a configured provider, propose a read-only operation, approve it and show the result. Prove the denied path sends no extra context and runs no tool.
+- [x] **M1.8a · Manual sync** — implement a preview-first CLI against a private repository. Verify conditional writes, stale local state, conflict rejection and a two-device round trip with a mock transport.
+- [ ] **M1.8b · GitHub verification** — sync one encrypted profile between two fresh installations through a dedicated private test repository. Verify metadata stays opaque and no keys, local paths or database files enter Git history. Exercise stale revision and offline retry.
+- [ ] **M1.9 · Interoperability** — run the same host discovery through Codex and Claude Code against a disposable catalog. Capture the negotiated MCP versions and test invalid client input.
+
+**Exit check** — save a host on desktop, reopen it offline, sync it, unlock it on a gateway, connect from a browser, request an explanation and discover that host through MCP. Demonstrate a denied operation with no side effect.
+
+## M2 · Daily SSH and migration
+
+- [x] **M2.1 · Catalog** — create, edit, filter, pin, search and delete profiles. Support folders, tags and copying a quoted SSH command.
+- [x] **M2.2a · Migration report** — document the [compatibility matrix](TERMIX-IMPORT.md) and show bounded row-specific reasons. Prove importing the same fixture twice creates no duplicates.
+- [ ] **M2.2b · Conflict choices** — add rename and update choices, a dry-run diff and undo by import batch. Recheck the original catalog revision before overwriting anything.
+- [ ] **M2.3 · Linked data** — resolve Termix credential aliases, parent links and jump chains after translating IDs. Flag cycles and missing links. Add opt-in vault migration from supported, unlocked exports only after the vault is tested. Preserve unsupported rows in a local report without raw secrets.
+- [ ] **M2.4 · Shortcuts** — add saved directories, one-click shell/file bookmarks and parameterized snippets. Handle spaces, quotes and Unicode. Keep imported scripts disabled until reviewed. Show the target and exact command before a side effect.
+- [ ] **M2.5 · Terminal workspace** — support resizable horizontal and vertical splits, keyboard navigation, tab reorder, pane search, per-host themes, saved layouts and reconnect without replaying input. Test 20 simultaneous sessions and a closed pane.
+- [ ] **M2.6 · Connection options** — add SSH agent, vault identities, MFA prompts, jump hosts, per-host keepalive and local shells. Parse a documented subset of OpenSSH config with an explicit report for unsupported directives. Never execute import-time shell directives.
+- [ ] **M2.7 · Migration drill** — compare a representative sanitized Termix export with the imported inventory, review all skipped records and reconnect to test hosts. Confirm restoring the previous catalog and continuing with Termix still works.
+
+**Exit check** — migrate a test catalog and use only rs-termix for a day of shell, shortcut and split-pane work. Verify the old installation is untouched and every missing feature is recorded.
+
+## M3 · File manager, transfers and tunnels
+
+- [ ] **M3.1 · SFTP** — implement paginated browsing, path breadcrumbs, bookmarks, create, rename, copy, chmod, download and delete with confirmation. Exercise permission errors, broken links and non-ASCII names.
+- [ ] **M3.2 · Drop planner** — accept files and folders via native picker or browser drop. Choose host, destination and transport. Preview paths, available space, byte counts and file or directory conflicts without writing anything.
+- [ ] **M3.3 · Conflict actions** — implement skip, replace, keep both and merge. Show a separate deletion list for full directory replacement. Reject a stale plan if the destination changed.
+- [ ] **M3.4 · Transfer engine** — implement recursive SFTP and streamed tar or ZIP where supported. Probe remote capability, stage safely, reject traversal and escaping links, bound extraction, verify results and fall back to SFTP. Test a host with no archive tools.
+- [ ] **M3.5 · Jobs** — queue transfers with progress, cancellation and bounded concurrency. Resume verified partial transfers, report unknown outcomes and offer cleanup after interruptions. Add SCP compatibility for hosts that require it.
+- [ ] **M3.6 · Tunnels** — implement local, remote and dynamic SOCKS forwarding with loopback defaults, explicit exposure approval, port collision detection and cleanup on exit. Show exactly which machine owns the listening port.
+- [ ] **M3.7 · Finish actions** — reveal transferred files or open a terminal at the destination. A post-transfer snippet requires a separate user decision.
+
+**Exit check** — drop a nested folder on desktop and in a browser, compare the remote tree after each conflict option, interrupt one transfer, safely recover it and close a tunnel without leaving an orphan listener.
+
+## M4 · Integrated alpha
+
+- [ ] **M4.1 · Vault and recovery** — implement device unlock, headless unlock, backup, restore, rotation, revocation and recovery prompts. Test missing keychains, a lost device and the wrong passphrase. Inspect logs, database and crash reports for secrets.
+- [ ] **M4.2 · GitHub UI** — add supported sign-in, a private repo chooser, selective categories, explicit second-device onboarding and a sync status panel. Keep gateway login and vault unlock separate.
+- [ ] **M4.3 · Sync durability** — persist an outbox, base and revision. Add field-level review, tombstones, atomic commits, race recovery and history-rewrite detection. Test two offline editors, delete versus edit, interruption after publication and rotation of the vault key.
+- [ ] **M4.4 · AI adapters** — support DeepSeek, OpenAI and Anthropic with streaming, cancellation, explicit context, error states and local retention settings. Run a provider matrix with mocks and separately authorized live accounts.
+- [ ] **M4.5 · Subscription runners** — launch official Codex app-server and Claude Code on demand. Exercise supported sign-in, sign-out, plan restrictions and unavailable binaries. Show effective tool permissions before launch.
+- [ ] **M4.6 · MCP server** — bridge stdio to the owning runtime and add authenticated Streamable HTTP. Add scoped host, file, job, snippet and tunnel tools. Test token audience, expiry, revocation, restricted paths, truncated responses and cancellation.
+- [ ] **M4.7 · MCP client** — allow the assistant to use explicitly selected external MCP servers. Separate tool descriptions from instructions. Require independent user approval for side effects and block escalation through tool output.
+- [ ] **M4.8 · Adversarial acceptance tests** — include malicious terminal output, prompt injection in a file, a changed target after approval, a denied command and a second user's job ID. Confirm all denials leave the target unchanged.
+
+**Alpha gate** — import a Termix test catalog, connect to a bookmarked path, split the view, approve an assistant diagnostic, inspect the same host through MCP, transfer a folder with a conflict and see the synced inventory in a browser on another device. Record exact builds and results.
+
+## M5 · Desktop and web beta
+
+- [ ] **M5.1 · Windows** — build x64 installer and portable artifacts. Test WebView2 bootstrap, key storage, PTY resize, install, upgrade and uninstall on a clean VM.
+- [ ] **M5.2 · Linux** — produce and install a Debian/Ubuntu x64 `.deb`, Fedora x64 `.rpm` and optional AppImage. Check WebKitGTK, secret service availability, Wayland, X11 and file pickers.
+- [ ] **M5.3 · macOS** — build and test Intel and Apple Silicon targets. Validate entitlements, keychain prompts, signing, notarization and updates on each architecture.
+- [ ] **M5.4 · Gateway** — publish Linux x64 and ARM64 binaries with embedded UI and a container. Verify TLS, proxy headers, WebSocket upgrades, backup and restore, session limits and deployment without Node.
+- [ ] **M5.5 · Web** — validate current Chrome, Firefox, Edge and Safari, including touch layouts, slow networks, paste, large downloads and fresh login after expiry. Keep credentials and session output out of service-worker caches.
+- [ ] **M5.6 · Releases** — generate checksums, dependency notices, an SBOM, signed updates and rollback instructions. Measure performance against the [budgets](ARCHITECTURE.md#6-delivery-and-performance). Document any misses.
+
+**Beta gate** — publish a tested platform matrix. A clean machine on each supported target must install, migrate, connect, transfer, update and restore successfully.
+
+## M6 · iOS, iPadOS and Android
+
+- [ ] **M6.1 · Gateway client** — ship mobile navigation, touch selection, terminal modifier keys, safe areas, hardware keyboards, file pickers and reattach on resume. Test a phone and tablet on each OS.
+- [ ] **M6.2 · Device security** — integrate platform secure storage and biometric unlock. Redact app-switcher previews, clear cached data on logout and test device revocation.
+- [ ] **M6.3 · Sharing and transfer** — add OS share targets, document-provider access, progress, interruption recovery and clear background limits.
+- [ ] **M6.4 · Direct SSH** — evaluate foreground Rust connections with native key access on both platforms. Test sleep, network changes, forced termination and reconnect. Offer gateway persistence where background operation is unavailable.
+- [ ] **M6.5 · Distribution** — test internal iOS and Android builds on physical devices. Review permissions, accessibility and privacy disclosures before store submission.
+
+**Exit check** — move between Wi-Fi and cellular during a gateway session, recover it on resume and send a file from another app without losing the original.
+
+## M7 · Optional extensions
+
+- [ ] **M7.1 · Monitoring** — add opt-in host health and resource views with bounded polling. Measure idle CPU and traffic before enabling any default.
+- [ ] **M7.2 · Containers and automation** — add scoped Docker operations, scheduled jobs, notifications and audit controls. Treat access to the container socket as privileged.
+- [ ] **M7.3 · OpenConnect** — prototype a separate supervised VPN helper. Review platform entitlements, route changes, DNS rollback, credential handling and cleanup after a crash. Keep elevated privileges out of the UI and main gateway process.
+- [ ] **M7.4 · Parity review** — compare the current Termix core and selected plugins against the user's actual workflows. Track gaps, demand and operating cost independently before accepting each extension.
+
+**Exit check** — disabled extensions add no listeners, active sessions, privileged helpers or recurring polling to the base application.
