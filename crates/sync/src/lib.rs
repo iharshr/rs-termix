@@ -1,0 +1,803 @@
+//! Portable configuration snapshots, standard age passphrase encryption, and merging.
+//!
+//! This crate performs no network, GitHub, filesystem, SSH, or credential-store operations.
+//! Callers supply bytes and a **full common ancestor**; they must persist that ancestor
+//! only after a successful sync and use remote revision checks to prevent lost updates.
+//! An empty ancestor is correct only when the histories really share an empty snapshot.
+//!
+//! Profiles contain connection metadata, folder, tags, and pin state, never
+//! private keys, passwords, tokens, or arbitrary SSH directives. These values are portable
+//! data, not shell arguments or ready-to-append SSH configuration. Consumers must
+//! authorize hosts and safely encode data for their destination. IDs are caller-assigned,
+//! case-sensitive ASCII identifiers; preserve them across edits and renames, never reuse a
+//! deleted ID for an unrelated profile. Missing records represent deletions relative to
+//! the supplied ancestor. No timestamps or field-level guesses influence a merge.
+//!
+//! JSON and ciphertext sizes, record counts, and fields are bounded. Unknown schema
+//! versions, unknown fields, duplicate IDs, and control characters are rejected. Encryption
+//! uses age's binary passphrase format and default scrypt settings. Decryption retains
+//! age's default work-factor cap; the byte bounds are not a wall-clock or memory quota
+//! for scrypt. Run these blocking functions on a worker and rate-limit untrusted imports.
+//! Encryption does not hide approximate size or prevent rollback to an older valid file.
+//! The caller owns passphrase acquisition, strength policy, storage, and rotation.
+//!
+//! There is no logging. Debug implementations redact profile contents, and errors contain
+//! static descriptions only. Temporary plaintext byte buffers are zeroized on drop, but
+//! the returned DTOs, caller buffers, allocator copies, and serialized JSON are not secure
+//! memory. Treat them as sensitive and do not log or persist plaintext inadvertently.
+//!
+//! ```
+//! use rs_termix_sync::{Snapshot, merge};
+//! let ancestor = Snapshot::new(vec![])?;
+//! let result = merge(&ancestor, &ancestor, &ancestor)?;
+//! assert!(result.conflicts().is_empty());
+//! let merged = result.into_snapshot()?;
+//! assert_eq!(Snapshot::from_json(&merged.to_json()?)?, merged);
+//! # Ok::<(), rs_termix_sync::Error>(())
+//! ```
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io::{Read, Write};
+
+use age::secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+/// Secret type accepted by age; redacted on debug and zeroized on drop.
+pub use age::secrecy::SecretString as Passphrase;
+
+/// The only supported snapshot schema version.
+pub const SNAPSHOT_VERSION: u32 = 1;
+/// Maximum number of profiles in a snapshot.
+pub const MAX_PROFILES: usize = 1024;
+/// Maximum serialized plaintext JSON size (1 MiB).
+pub const MAX_JSON_BYTES: usize = 1024 * 1024;
+/// Maximum accepted binary age file size, including framing overhead.
+pub const MAX_CIPHERTEXT_BYTES: usize = MAX_JSON_BYTES + 64 * 1024;
+/// Maximum stable ID length in bytes.
+pub const MAX_ID_BYTES: usize = 128;
+/// Maximum display name length in UTF-8 bytes.
+pub const MAX_NAME_BYTES: usize = 256;
+/// Maximum host length in bytes (IPv6 literals may include colons).
+pub const MAX_ADDRESS_BYTES: usize = 253;
+/// Maximum SSH username length in UTF-8 bytes.
+pub const MAX_USERNAME_BYTES: usize = 256;
+/// Maximum folder length in UTF-8 bytes.
+pub const MAX_FOLDER_BYTES: usize = 4096;
+/// Maximum passphrase length in UTF-8 bytes; empty passphrases are rejected.
+pub const MAX_PASSPHRASE_BYTES: usize = 4096;
+
+/// Errors deliberately omit input values and underlying parser/crypto diagnostics.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum Error {
+    /// A byte, record-count, or field-length bound was exceeded.
+    #[error("snapshot resource limit exceeded")]
+    LimitExceeded,
+    /// JSON is malformed or contains unknown/duplicate schema fields.
+    #[error("invalid snapshot JSON")]
+    InvalidJson,
+    /// The schema version cannot be interpreted by this crate.
+    #[error("unsupported snapshot version")]
+    UnsupportedVersion,
+    /// Two profiles have the same stable ID.
+    #[error("duplicate profile ID")]
+    DuplicateId,
+    /// A field violates the documented DTO constraints; the field name is static.
+    #[error("invalid profile field: {0}")]
+    InvalidField(&'static str),
+    /// A passphrase is empty or too long.
+    #[error("invalid passphrase length")]
+    InvalidPassphrase,
+    /// age could not create or finish an encrypted file.
+    #[error("encryption failed")]
+    Encryption,
+    /// Invalid age data, wrong passphrase, excessive work factor, or authentication failure.
+    #[error("decryption failed")]
+    Decryption,
+    /// A merge has unresolved conflicts and cannot become a snapshot.
+    #[error("merge has unresolved conflicts")]
+    UnresolvedConflicts,
+}
+
+/// A portable SSH profile; no sibling-crate types or local file access are required.
+///
+/// All text rejects Unicode control characters. Required scalar text rejects empty/whitespace-only values. Addresses
+/// additionally reject whitespace. IDs allow only ASCII letters, digits, `_`, `-`, `.`.
+/// Lengths are UTF-8 byte counts bounded by the corresponding `MAX_*` constants.
+/// Validation is performed by snapshot constructors and every serialization/merge API.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    /// Stable identifier independent of the display name or host.
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Hostname, IP address, or caller-interpreted host alias; no whitespace.
+    pub address: String,
+    /// SSH port; must be nonzero.
+    pub port: u16,
+    /// SSH username.
+    pub username: String,
+    /// Organizational folder; may be empty.
+    pub folder: String,
+    /// Organizational labels.
+    pub tags: Vec<String>,
+    /// Whether the profile is pinned.
+    pub pinned: bool,
+}
+
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Profile { <redacted> }")
+    }
+}
+
+impl Profile {
+    /// Validate a profile without including its values in any errors.
+    pub fn validate(&self) -> Result<(), Error> {
+        text(&self.id, MAX_ID_BYTES, "id")?;
+        if !self
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return Err(Error::InvalidField("id"));
+        }
+        text(&self.name, MAX_NAME_BYTES, "name")?;
+        text(&self.address, MAX_ADDRESS_BYTES, "address")?;
+        if self.address.chars().any(char::is_whitespace) {
+            return Err(Error::InvalidField("address"));
+        }
+        text(&self.username, MAX_USERNAME_BYTES, "username")?;
+        if self.port == 0 {
+            return Err(Error::InvalidField("port"));
+        }
+        if self.folder.len() > MAX_FOLDER_BYTES || self.tags.len() > 100 {
+            return Err(Error::LimitExceeded);
+        }
+        if self.folder.chars().any(char::is_control) {
+            return Err(Error::InvalidField("folder"));
+        }
+        for tag in &self.tags {
+            if tag.len() > 256 {
+                return Err(Error::LimitExceeded);
+            }
+            if tag.chars().any(char::is_control) {
+                return Err(Error::InvalidField("tags"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn text(value: &str, max: usize, field: &'static str) -> Result<(), Error> {
+    if value.len() > max {
+        return Err(Error::LimitExceeded);
+    }
+    if value.trim().is_empty() || value.chars().any(char::is_control) {
+        return Err(Error::InvalidField(field));
+    }
+    Ok(())
+}
+
+/// A validated version-one snapshot, sorted lexicographically by stable ID.
+///
+/// Construction is restricted to validated entry points. JSON is a strict object with
+/// required `version` and `profiles` fields. All profile fields are required.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    profiles: Vec<Profile>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireSnapshot {
+    version: u32,
+    profiles: Vec<Profile>,
+}
+
+#[derive(Serialize)]
+struct WireSnapshotRef<'a> {
+    version: u32,
+    profiles: &'a [Profile],
+}
+
+impl fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("version", &SNAPSHOT_VERSION)
+            .field("profile_count", &self.profiles.len())
+            .finish()
+    }
+}
+
+impl Snapshot {
+    /// Validate, bound, and sort profiles. Duplicate IDs are always rejected.
+    pub fn new(mut profiles: Vec<Profile>) -> Result<Self, Error> {
+        if profiles.len() > MAX_PROFILES {
+            return Err(Error::LimitExceeded);
+        }
+        for profile in &profiles {
+            profile.validate()?;
+        }
+        profiles.sort_by(|a, b| a.id.cmp(&b.id));
+        if profiles.windows(2).any(|p| p[0].id == p[1].id) {
+            return Err(Error::DuplicateId);
+        }
+        let snapshot = Self { profiles };
+        // Also bound the encoded representation (escaping can expand input strings).
+        let _encoded = Zeroizing::new(snapshot.to_json()?);
+        Ok(snapshot)
+    }
+
+    /// The current schema version.
+    pub fn version(&self) -> u32 {
+        SNAPSHOT_VERSION
+    }
+
+    /// Profiles in deterministic stable-ID order.
+    pub fn profiles(&self) -> &[Profile] {
+        &self.profiles
+    }
+
+    /// Parse bounded JSON, reject unsupported/unknown data, and validate every record.
+    pub fn from_json(json: &[u8]) -> Result<Self, Error> {
+        if json.len() > MAX_JSON_BYTES {
+            return Err(Error::LimitExceeded);
+        }
+        let wire: WireSnapshot = serde_json::from_slice(json).map_err(|_| Error::InvalidJson)?;
+        if wire.version != SNAPSHOT_VERSION {
+            return Err(Error::UnsupportedVersion);
+        }
+        Self::new(wire.profiles)
+    }
+
+    /// Encode compact JSON in stable record/field order; the caller owns plaintext bytes.
+    pub fn to_json(&self) -> Result<Vec<u8>, Error> {
+        let wire = WireSnapshotRef {
+            version: SNAPSHOT_VERSION,
+            profiles: &self.profiles,
+        };
+        let mut buffer = BoundedBuffer(Zeroizing::new(Vec::new()));
+        serde_json::to_writer(&mut buffer, &wire).map_err(|_| Error::LimitExceeded)?;
+        Ok(std::mem::take(&mut *buffer.0))
+    }
+}
+
+struct BoundedBuffer(Zeroizing<Vec<u8>>);
+
+impl Write for BoundedBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX_JSON_BYTES.saturating_sub(self.0.len()) {
+            return Err(std::io::Error::other("snapshot size limit"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn validate_passphrase(passphrase: &SecretString) -> Result<(), Error> {
+    let len = passphrase.expose_secret().len();
+    if len == 0 || len > MAX_PASSPHRASE_BYTES {
+        return Err(Error::InvalidPassphrase);
+    }
+    Ok(())
+}
+
+/// Encrypt validated snapshot JSON as a binary age passphrase file with fresh randomness.
+///
+/// Uses the established age library without custom cryptographic primitives. The consumed
+/// passphrase and temporary serialized buffer are zeroized when dropped. No I/O is done.
+pub fn encrypt(snapshot: &Snapshot, passphrase: Passphrase) -> Result<Vec<u8>, Error> {
+    validate_passphrase(&passphrase)?;
+    let plaintext = Zeroizing::new(snapshot.to_json()?);
+    let encryptor = age::Encryptor::with_user_passphrase(passphrase);
+    let mut ciphertext = Vec::new();
+    let mut writer = encryptor
+        .wrap_output(&mut ciphertext)
+        .map_err(|_| Error::Encryption)?;
+    writer
+        .write_all(&plaintext)
+        .map_err(|_| Error::Encryption)?;
+    writer.finish().map_err(|_| Error::Encryption)?;
+    if ciphertext.len() > MAX_CIPHERTEXT_BYTES {
+        return Err(Error::LimitExceeded);
+    }
+    Ok(ciphertext)
+}
+
+/// Authenticate/decrypt a bounded binary age passphrase file, then validate snapshot JSON.
+///
+/// Reads through EOF before returning a snapshot, so a truncated or altered final chunk
+/// never produces a successful result. Armor and recipient-key encryption are not accepted.
+/// Wrong passphrases and authentication failures share a value-free error.
+pub fn decrypt(ciphertext: &[u8], passphrase: Passphrase) -> Result<Snapshot, Error> {
+    validate_passphrase(&passphrase)?;
+    if ciphertext.len() > MAX_CIPHERTEXT_BYTES {
+        return Err(Error::LimitExceeded);
+    }
+    let decryptor = age::Decryptor::new(ciphertext).map_err(|_| Error::Decryption)?;
+    if !decryptor.is_scrypt() {
+        return Err(Error::Decryption);
+    }
+    let identity = age::scrypt::Identity::new(passphrase);
+    let reader = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .map_err(|_| Error::Decryption)?;
+    let mut plaintext = Zeroizing::new(Vec::new());
+    reader
+        .take(MAX_JSON_BYTES as u64 + 1)
+        .read_to_end(&mut plaintext)
+        .map_err(|_| Error::Decryption)?;
+    if plaintext.len() > MAX_JSON_BYTES {
+        return Err(Error::LimitExceeded);
+    }
+    Snapshot::from_json(&plaintext)
+}
+
+/// Why a record cannot be selected automatically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// Both sides added different records using the same new ID.
+    AddAdd,
+    /// Both sides modified the ancestor differently (even if different fields changed).
+    ModifyModify,
+    /// One side deleted a record that the other modified.
+    DeleteModify,
+}
+
+/// All three versions of a conflicting record; `None` means absence/deletion.
+///
+/// Contents are sensitive; the Debug implementation redacts all record values and IDs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Conflict {
+    /// Stable record ID shared by the available versions.
+    pub id: String,
+    /// Classification independent of which side is called local.
+    pub kind: ConflictKind,
+    /// Version in the full common ancestor (absent for an add/add conflict).
+    pub ancestor: Option<Profile>,
+    /// Local version (absent for a local deletion).
+    pub local: Option<Profile>,
+    /// Remote version (absent for a remote deletion).
+    pub remote: Option<Profile>,
+}
+
+impl fmt::Debug for Conflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Conflict")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A deterministic merge report, not a publishable snapshot until all conflicts are absent.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MergeOutcome {
+    accepted: Vec<Profile>,
+    conflicts: Vec<Conflict>,
+}
+
+impl fmt::Debug for MergeOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MergeOutcome")
+            .field("accepted_count", &self.accepted.len())
+            .field("conflict_count", &self.conflicts.len())
+            .finish()
+    }
+}
+
+impl MergeOutcome {
+    /// Nonconflicting surviving records in ID order. Deleted records are absent.
+    /// This is intentionally not a full snapshot if conflicts exist.
+    pub fn accepted(&self) -> &[Profile] {
+        &self.accepted
+    }
+
+    /// Explicit conflicts in ID order, each preserving all available input versions.
+    pub fn conflicts(&self) -> &[Conflict] {
+        &self.conflicts
+    }
+
+    /// Produce a validated snapshot only if there are no unresolved conflicts.
+    ///
+    /// Independently added records may exceed the combined snapshot bounds; those merges
+    /// return `LimitExceeded` here. To resolve conflicts explicitly, combine chosen versions
+    /// with `accepted()` and call `Snapshot::new` yourself; no default winner is provided.
+    pub fn into_snapshot(self) -> Result<Snapshot, Error> {
+        if !self.conflicts.is_empty() {
+            return Err(Error::UnresolvedConflicts);
+        }
+        Snapshot::new(self.accepted)
+    }
+}
+
+/// Merge three full snapshots at record granularity, including deletions.
+///
+/// If local equals remote, choose that value (including absence). Otherwise if one side
+/// equals the ancestor, choose the other side. All remaining cases are explicit conflicts.
+/// No clocks, side preferences, or field-level merges are used. Input order is irrelevant;
+/// the accepted records and conflicts are sorted by stable ID. The report may contain up
+/// to twice `MAX_PROFILES` surviving records, bounded by its inputs; final snapshot limits
+/// are enforced by `MergeOutcome::into_snapshot`.
+pub fn merge(
+    ancestor: &Snapshot,
+    local: &Snapshot,
+    remote: &Snapshot,
+) -> Result<MergeOutcome, Error> {
+    fn index(snapshot: &Snapshot) -> BTreeMap<&str, &Profile> {
+        snapshot
+            .profiles
+            .iter()
+            .map(|p| (p.id.as_str(), p))
+            .collect()
+    }
+    let base = index(ancestor);
+    let ours = index(local);
+    let theirs = index(remote);
+    let ids: BTreeSet<_> = base
+        .keys()
+        .chain(ours.keys())
+        .chain(theirs.keys())
+        .copied()
+        .collect();
+    let mut accepted = Vec::new();
+    let mut conflicts = Vec::new();
+    for id in ids {
+        let b = base.get(id).copied();
+        let l = ours.get(id).copied();
+        let r = theirs.get(id).copied();
+        let selected = if l == r {
+            l
+        } else if l == b {
+            r
+        } else if r == b {
+            l
+        } else {
+            conflicts.push(Conflict {
+                id: id.to_owned(),
+                kind: if b.is_none() {
+                    ConflictKind::AddAdd
+                } else if l.is_none() || r.is_none() {
+                    ConflictKind::DeleteModify
+                } else {
+                    ConflictKind::ModifyModify
+                },
+                ancestor: b.cloned(),
+                local: l.cloned(),
+                remote: r.cloned(),
+            });
+            continue;
+        };
+        if let Some(profile) = selected {
+            accepted.push(profile.clone());
+        }
+    }
+    Ok(MergeOutcome {
+        accepted,
+        conflicts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(id: &str) -> Profile {
+        Profile {
+            id: id.into(),
+            name: "Test connection".into(),
+            address: "example.invalid".into(),
+            port: 22,
+            username: "tester".into(),
+            folder: "test-folder".into(),
+            tags: vec!["lab".into()],
+            pinned: true,
+        }
+    }
+
+    fn snapshot(profiles: Vec<Profile>) -> Snapshot {
+        Snapshot::new(profiles).unwrap()
+    }
+
+    fn passphrase() -> Passphrase {
+        "test-only long example passphrase".to_owned().into()
+    }
+
+    #[test]
+    fn canonical_json_roundtrip_and_stable_ids() {
+        let a = profile("a");
+        let z = profile("z");
+        let s = snapshot(vec![z.clone(), a.clone()]);
+        assert_eq!(s.profiles()[0].id, "a");
+        assert_eq!(s.version(), SNAPSHOT_VERSION);
+        assert_eq!(Snapshot::from_json(&s.to_json().unwrap()).unwrap(), s);
+        assert_eq!(
+            s.to_json().unwrap(),
+            snapshot(vec![a, z]).to_json().unwrap()
+        );
+        let mut renamed = profile("a");
+        renamed.name = "Renamed".into();
+        assert_eq!(renamed.id, s.profiles()[0].id);
+    }
+
+    #[test]
+    fn strict_json_schema() {
+        assert_eq!(
+            Snapshot::from_json(br#"{"version":2,"profiles":[]}"#),
+            Err(Error::UnsupportedVersion)
+        );
+        for json in [
+            br#"{"version":1,"profiles":[],"extra":0}"#.as_slice(),
+            br#"{"version":1,"version":1,"profiles":[]}"#,
+            br#"{"profiles":[]}"#,
+            br#"{"version":1,"profiles":[]} trailing"#,
+            br#"{"version":1,"profiles":[{"id":"a","name":"A","address":"h","port":22,"username":"u","private_key":"forbidden"}]}"#,
+        ] {
+            assert_eq!(Snapshot::from_json(json), Err(Error::InvalidJson));
+        }
+        let minimal = br#"{"version":1,"profiles":[{"id":"a","name":"A","address":"::1","port":22,"username":"u","folder":"","tags":[],"pinned":false}]}"#;
+        assert!(
+            Snapshot::from_json(minimal).unwrap().profiles()[0]
+                .folder
+                .is_empty()
+        );
+        assert_eq!(
+            Snapshot::from_json(&vec![b' '; MAX_JSON_BYTES + 1]),
+            Err(Error::LimitExceeded)
+        );
+    }
+
+    #[test]
+    fn field_and_record_validation() {
+        assert_eq!(
+            Snapshot::new(vec![profile("a"), profile("a")]),
+            Err(Error::DuplicateId)
+        );
+        assert_eq!(
+            Snapshot::new(vec![profile("a"); MAX_PROFILES + 1]),
+            Err(Error::LimitExceeded)
+        );
+        for id in ["", "with space", "line\nbreak", "nonascii-λ", "slash/id"] {
+            assert!(profile(id).validate().is_err());
+        }
+        let mut p = profile("valid_ID-123.4");
+        p.validate().unwrap();
+        p.port = 0;
+        assert_eq!(p.validate(), Err(Error::InvalidField("port")));
+        p.port = 22;
+        p.address = "host name".into();
+        assert_eq!(p.validate(), Err(Error::InvalidField("address")));
+        p.address = "::1".into();
+        p.username = "\u{85}".into();
+        assert_eq!(p.validate(), Err(Error::InvalidField("username")));
+        p.username = "user".into();
+        p.folder = "key\nHost injected".into();
+        assert_eq!(p.validate(), Err(Error::InvalidField("folder")));
+        p.folder.clear();
+        p.name = "x".repeat(MAX_NAME_BYTES + 1);
+        assert_eq!(p.validate(), Err(Error::LimitExceeded));
+    }
+
+    #[test]
+    fn serialized_size_is_bounded_even_with_valid_individual_fields() {
+        let profiles = (0..MAX_PROFILES)
+            .map(|i| {
+                let mut p = profile(&format!("id-{i}"));
+                p.folder = "x".repeat(MAX_FOLDER_BYTES);
+                p
+            })
+            .collect();
+        assert_eq!(Snapshot::new(profiles), Err(Error::LimitExceeded));
+    }
+
+    #[test]
+    fn independent_changes_identical_changes_and_record_conflicts() {
+        let a = profile("a");
+        let b = profile("b");
+        let base = snapshot(vec![a.clone(), b.clone()]);
+        let mut changed_a = a.clone();
+        changed_a.name = "Renamed locally".into();
+        let mut changed_b = b;
+        changed_b.port = 2222;
+        let local = snapshot(vec![changed_a.clone(), profile("b")]);
+        let remote = snapshot(vec![a.clone(), changed_b.clone()]);
+        let outcome = merge(&base, &local, &remote).unwrap();
+        assert!(outcome.conflicts().is_empty());
+        assert_eq!(
+            outcome.into_snapshot().unwrap(),
+            snapshot(vec![changed_a.clone(), changed_b])
+        );
+        assert_eq!(
+            merge(&base, &local, &local)
+                .unwrap()
+                .into_snapshot()
+                .unwrap(),
+            local
+        );
+
+        // Different fields of the same record still require explicit resolution.
+        let mut other_a = a;
+        other_a.port = 2200;
+        let remote = snapshot(vec![other_a.clone(), profile("b")]);
+        let outcome = merge(&base, &local, &remote).unwrap();
+        assert_eq!(outcome.conflicts().len(), 1);
+        let conflict = &outcome.conflicts()[0];
+        assert_eq!(conflict.kind, ConflictKind::ModifyModify);
+        assert_eq!(conflict.ancestor.as_ref(), Some(&profile("a")));
+        assert_eq!(conflict.local.as_ref(), Some(&changed_a));
+        assert_eq!(conflict.remote.as_ref(), Some(&other_a));
+        assert_eq!(outcome.accepted(), &[profile("b")]);
+        assert_eq!(outcome.into_snapshot(), Err(Error::UnresolvedConflicts));
+    }
+
+    #[test]
+    fn deletions_are_symmetric_and_do_not_resurrect_records() {
+        let full = snapshot(vec![profile("a")]);
+        let empty = snapshot(vec![]);
+        for (local, remote) in [(&empty, &full), (&full, &empty), (&empty, &empty)] {
+            assert_eq!(
+                merge(&full, local, remote)
+                    .unwrap()
+                    .into_snapshot()
+                    .unwrap(),
+                empty
+            );
+        }
+        let mut edited = profile("a");
+        edited.port = 2222;
+        let changed = snapshot(vec![edited]);
+        for (local, remote) in [(&empty, &changed), (&changed, &empty)] {
+            let result = merge(&full, local, remote).unwrap();
+            assert_eq!(result.conflicts()[0].kind, ConflictKind::DeleteModify);
+            assert!(result.conflicts()[0].ancestor.is_some());
+            assert_eq!(result.conflicts()[0].local.is_none(), local == &empty);
+            assert_eq!(result.into_snapshot(), Err(Error::UnresolvedConflicts));
+        }
+    }
+
+    #[test]
+    fn additions_and_conflicts_are_deterministic() {
+        let empty = snapshot(vec![]);
+        let a = profile("a");
+        let mut differing_a = a.clone();
+        differing_a.port = 2222;
+        let local = snapshot(vec![profile("z"), a.clone()]);
+        let remote = snapshot(vec![differing_a, profile("b")]);
+        let result = merge(&empty, &local, &remote).unwrap();
+        assert_eq!(result, merge(&empty, &local, &remote).unwrap());
+        assert_eq!(result.conflicts()[0].kind, ConflictKind::AddAdd);
+        assert!(result.conflicts()[0].ancestor.is_none());
+        assert_eq!(
+            result
+                .accepted()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "z"]
+        );
+        let same = snapshot(vec![a]);
+        assert_eq!(
+            merge(&empty, &same, &same)
+                .unwrap()
+                .into_snapshot()
+                .unwrap(),
+            same
+        );
+        assert_eq!(
+            merge(&empty, &empty, &local)
+                .unwrap()
+                .into_snapshot()
+                .unwrap(),
+            local
+        );
+    }
+
+    #[test]
+    fn merged_union_must_still_fit_snapshot_limits() {
+        let base = snapshot(vec![]);
+        let local = snapshot(
+            (0..MAX_PROFILES)
+                .map(|i| profile(&format!("local-{i}")))
+                .collect(),
+        );
+        let remote = snapshot(vec![profile("remote")]);
+        let result = merge(&base, &local, &remote).unwrap();
+        assert!(result.conflicts().is_empty());
+        assert_eq!(result.into_snapshot(), Err(Error::LimitExceeded));
+    }
+
+    #[test]
+    fn debug_and_errors_redact_values() {
+        let p = profile("sensitive-id");
+        let s = snapshot(vec![p.clone()]);
+        let mut changed = p.clone();
+        changed.port = 2222;
+        let result = merge(&snapshot(vec![]), &s, &snapshot(vec![changed])).unwrap();
+        let debug = format!("{p:?} {s:?} {result:?} {:?}", result.conflicts());
+        for sensitive in [&p.id, &p.name, &p.address, &p.username, &p.folder] {
+            assert!(!debug.contains(sensitive));
+        }
+        let error = Snapshot::from_json(br#"private secret malformed input"#).unwrap_err();
+        assert!(!format!("{error:?} {error}").contains("secret"));
+    }
+
+    #[test]
+    fn decrypts_legacy_age_0_11_fixture() {
+        // Generated by the official age 0.11.5 library from an empty synthetic
+        // snapshot. The fixture passphrase is public test data, never a user key.
+        let ciphertext = include_bytes!("../tests/fixtures/age-0.11-passphrase.age");
+        assert_eq!(
+            decrypt(
+                ciphertext,
+                "synthetic-legacy-fixture-only".to_owned().into()
+            )
+            .unwrap(),
+            snapshot(vec![])
+        );
+    }
+
+    #[test]
+    fn age_roundtrip_wrong_passphrase_and_tampering() {
+        let original = snapshot(vec![profile("a")]);
+        let ciphertext = encrypt(&original, passphrase()).unwrap();
+        assert!(ciphertext.starts_with(b"age-encryption.org/v1\n"));
+        assert_eq!(decrypt(&ciphertext, passphrase()).unwrap(), original);
+        assert_eq!(
+            decrypt(&ciphertext, "incorrect test passphrase".to_owned().into()),
+            Err(Error::Decryption)
+        );
+        assert_eq!(
+            decrypt(&ciphertext[..ciphertext.len() - 1], passphrase()),
+            Err(Error::Decryption)
+        );
+        let mut tampered = ciphertext;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert_eq!(decrypt(&tampered, passphrase()), Err(Error::Decryption));
+    }
+
+    #[test]
+    fn invalid_crypto_inputs_fail_early() {
+        let empty = snapshot(vec![]);
+        assert_eq!(
+            encrypt(&empty, String::new().into()),
+            Err(Error::InvalidPassphrase)
+        );
+        assert_eq!(
+            decrypt(b"not an age file", passphrase()),
+            Err(Error::Decryption)
+        );
+        assert_eq!(
+            decrypt(&vec![0; MAX_CIPHERTEXT_BYTES + 1], passphrase()),
+            Err(Error::LimitExceeded)
+        );
+        assert_eq!(
+            encrypt(&empty, "x".repeat(MAX_PASSPHRASE_BYTES + 1).into()),
+            Err(Error::InvalidPassphrase)
+        );
+    }
+
+    #[test]
+    fn decrypt_valid_age_with_invalid_snapshot_is_rejected() {
+        // Use the upstream age writer to exercise post-decryption validation independently.
+        let mut ciphertext = Vec::new();
+        let mut writer = age::Encryptor::with_user_passphrase(passphrase())
+            .wrap_output(&mut ciphertext)
+            .unwrap();
+        writer.write_all(br#"{"version":9,"profiles":[]}"#).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(
+            decrypt(&ciphertext, passphrase()),
+            Err(Error::UnsupportedVersion)
+        );
+    }
+}

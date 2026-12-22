@@ -1,0 +1,602 @@
+mod ai;
+mod github_sync;
+mod terminal;
+mod terminal_gateway;
+mod assets {
+    include!(concat!(env!("OUT_DIR"), "/assets.rs"));
+}
+use anyhow::{Context, Result, bail};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Query, Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use clap::{Parser, Subcommand};
+use rs_termix_core::{NewHost, Store};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{path::PathBuf, sync::Arc};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Local-first SSH host catalog",
+    after_help = "AI (serve only): set RS_TERMIX_AI_API_KEY to opt in; optionally RS_TERMIX_AI_BASE_URL (HTTPS, default https://api.deepseek.com) and RS_TERMIX_AI_MODEL (default deepseek-flash). Only explicitly submitted messages are sent.\nSync: set RS_TERMIX_GITHUB_TOKEN and RS_TERMIX_SYNC_PASSPHRASE (at least 12 characters). Sync previews unless --apply is given."
+)]
+struct Cli {
+    #[arg(
+        long,
+        help = "SQLite database path (default: app-local rs-termix/hosts.sqlite3 under XDG_DATA_HOME, LOCALAPPDATA, or ~/.local/share)"
+    )]
+    db: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Serve the embedded UI and authenticated local API on 127.0.0.1 only.
+    #[command(
+        after_help = "Open the printed URL including #token=... to authorize API access. SSH terminals require --enable-terminal. AI is disabled unless RS_TERMIX_AI_API_KEY is set; optional RS_TERMIX_AI_BASE_URL and RS_TERMIX_AI_MODEL configure the HTTPS provider."
+    )]
+    Serve {
+        #[arg(
+            long,
+            default_value_t = 4317,
+            help = "Loopback TCP port (0 chooses an available port)"
+        )]
+        port: u16,
+        #[arg(
+            long,
+            help = "Explicitly allow interactive SSH terminals; requires startup bearer token and a one-use ticket"
+        )]
+        enable_terminal: bool,
+    },
+    /// Run the read-only MCP stdio server (list_hosts); stdout is protocol-only.
+    Mcp,
+    /// Preview a local unencrypted Termix JSON export; writes require --apply.
+    Import {
+        #[arg(help = "Local Termix JSON export, at most 16 MiB")]
+        file: PathBuf,
+        #[arg(long, help = "Commit the previewed changes to the local database")]
+        apply: bool,
+    },
+    /// Print saved host metadata as JSON without opening SSH connections.
+    Hosts,
+    /// Preview encrypted profile sync with an existing private GitHub config repository.
+    #[command(
+        after_help = "Requires RS_TERMIX_GITHUB_TOKEN and RS_TERMIX_SYNC_PASSPHRASE (at least 12 characters). Uses only rs-termix/profiles.age. No remote or local changes without --apply. Conflicts block publication; use a separate private configuration repo, never the rs-termix source repo."
+    )]
+    Sync {
+        #[arg(help = "Existing private config repository as OWNER/REPO")]
+        repo: String,
+        #[arg(
+            long,
+            help = "Publish encrypted merged profiles and atomically apply them locally; refuses conflicts"
+        )]
+        apply: bool,
+    },
+}
+#[derive(Clone)]
+struct App {
+    store: Store,
+    authority: String,
+    ai: Arc<Option<Ai>>,
+    terminal: Arc<terminal_gateway::TerminalState>,
+}
+struct Ai {
+    key: String,
+    base: String,
+    model: String,
+    client: reqwest::Client,
+}
+fn db_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("XDG_DATA_HOME") {
+        PathBuf::from(p).join("rs-termix/hosts.sqlite3")
+    } else if let Some(p) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(p).join("rs-termix/hosts.sqlite3")
+    } else {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()))
+            .join(".local/share/rs-termix/hosts.sqlite3")
+    }
+}
+fn ai_config() -> Result<Option<Ai>> {
+    let Ok(key) = std::env::var("RS_TERMIX_AI_API_KEY") else {
+        return Ok(None);
+    };
+    if key.trim().is_empty() {
+        return Ok(None);
+    }
+    let base = std::env::var("RS_TERMIX_AI_BASE_URL")
+        .unwrap_or_else(|_| "https://api.deepseek.com".into());
+    let url = reqwest::Url::parse(&base).context("AI base URL must be a valid HTTPS URL")?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("AI base URL must be HTTPS without credentials, query or fragment")
+    }
+    Ok(Some(Ai {
+        key,
+        base: base.trim_end_matches('/').into(),
+        model: std::env::var("RS_TERMIX_AI_MODEL").unwrap_or_else(|_| "deepseek-flash".into()),
+        client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(60))
+            .build()?,
+    }))
+}
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let path = cli.db.unwrap_or_else(db_path);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let store = Store::open(&path).await?;
+    match cli.command {
+        Command::Serve {
+            port,
+            enable_terminal,
+        } => {
+            let listener =
+                tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+            let port = listener.local_addr()?.port();
+            let app = App {
+                store,
+                authority: format!("127.0.0.1:{port}"),
+                ai: Arc::new(ai_config()?),
+                terminal: Arc::new(terminal_gateway::TerminalState::new(enable_terminal)),
+            };
+            eprintln!(
+                "rs-termix listening at http://127.0.0.1:{port}{}",
+                app.terminal.fragment()
+            );
+            axum::serve(listener, router(app))
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await?;
+        }
+        Command::Hosts => println!(
+            "{}",
+            serde_json::to_string_pretty(&store.list_hosts().await?)?
+        ),
+        Command::Import { file, apply } => {
+            let file = tokio::fs::File::open(file).await?;
+            let mut bytes = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(
+                &mut tokio::io::AsyncReadExt::take(file, 16 * 1024 * 1024 + 1),
+                &mut bytes,
+            )
+            .await?;
+            if bytes.len() > 16 * 1024 * 1024 {
+                bail!("Import exceeds 16 MiB")
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&store.import_termix(&bytes, apply).await?)?
+            );
+        }
+        Command::Mcp => mcp(store).await?,
+        Command::Sync { repo, apply } => {
+            let summary = github_sync::run(&store, &repo, apply).await?;
+            println!("{summary}");
+        }
+    }
+    Ok(())
+}
+fn router(app: App) -> Router {
+    let router = Router::new()
+        .route("/api/hosts", get(hosts).post(add_host))
+        .route(
+            "/api/hosts/{id}",
+            axum::routing::put(update_host).delete(delete_host),
+        )
+        .route("/api/terminal-ticket", post(terminal_gateway::ticket))
+        .route("/api/terminal/{id}", get(terminal_gateway::upgrade))
+        .route("/api/import/termix", post(import))
+        .route("/api/ai", post(chat))
+        .fallback(static_asset);
+    router
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
+        .with_state(app)
+}
+fn error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({"error":message.into()}))).into_response()
+}
+async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok());
+    if host != Some(app.authority.as_str()) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Use the exact 127.0.0.1 URL printed by rs-termix",
+        );
+    }
+    if let Some(origin) = req.headers().get(header::ORIGIN)
+        && origin.to_str().ok() != Some(format!("http://{}", app.authority).as_str())
+    {
+        return error(StatusCode::FORBIDDEN, "Cross-origin requests are forbidden");
+    }
+    if req
+        .headers()
+        .get("sec-fetch-site")
+        .is_some_and(|h| h == "cross-site")
+    {
+        return error(StatusCode::FORBIDDEN, "Cross-site requests are forbidden");
+    }
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) {
+        let json = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
+            });
+        if !json
+            && req
+                .headers()
+                .get("x-rs-termix-request")
+                .and_then(|h| h.to_str().ok())
+                != Some("1")
+        {
+            return error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Use application/json or X-Rs-Termix-Request: 1",
+            );
+        }
+    }
+    if req.uri().path().starts_with("/api/")
+        && !req.uri().path().starts_with("/api/terminal/")
+        && !app.terminal.authorized(req.headers())
+    {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "Open the startup URL containing the authorization fragment",
+        );
+    }
+    let mut response = next.run(req).await;
+    if (response.status().is_client_error() || response.status().is_server_error())
+        && response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .is_none_or(|h| !h.starts_with("application/json"))
+    {
+        response = error(
+            response.status(),
+            match response.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => "Request exceeds the 16 MiB limit",
+                StatusCode::BAD_REQUEST => "Invalid request parameters or body",
+                _ => "Request could not be completed",
+            },
+        );
+    }
+
+    response
+        .headers_mut()
+        .insert("x-content-type-options", "nosniff".parse().unwrap());
+    response.headers_mut().insert("content-security-policy","default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
+    response
+}
+async fn hosts(State(app): State<App>) -> Response {
+    match app.store.list_hosts().await {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load hosts"),
+    }
+}
+async fn add_host(State(app): State<App>, bytes: Bytes) -> Response {
+    let host: NewHost = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid host JSON"),
+    };
+    match app.store.add_host(host).await {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(_) => error(
+            StatusCode::BAD_REQUEST,
+            "Could not add host; check host fields",
+        ),
+    }
+}
+#[derive(Deserialize)]
+struct ImportQuery {
+    #[serde(default)]
+    apply: bool,
+}
+async fn import(
+    State(app): State<App>,
+    Query(query): Query<ImportQuery>,
+    bytes: Bytes,
+) -> Response {
+    match app.store.import_termix(&bytes, query.apply).await {
+        Ok(v) => Json(v).into_response(),
+        Err(reason) => {
+            let message = match reason.to_string().as_str() {
+                "Encrypted exports are unsupported; use a plaintext export" => {
+                    "Encrypted exports are unsupported. Export unencrypted Termix JSON locally, then preview it again."
+                }
+                "Unsupported import format" => {
+                    "Unsupported export format. Expected a Termix hosts array, hosts object, or userData.sshHosts array."
+                }
+                "Invalid import JSON" => "Invalid JSON. Select an unencrypted Termix JSON export.",
+                "Import exceeds size limit" => "Import exceeds the 16 MiB limit.",
+                _ => "Could not import this export. Check the JSON structure and profile fields.",
+            };
+            error(StatusCode::BAD_REQUEST, message)
+        }
+    }
+}
+#[derive(Deserialize)]
+struct Chat {
+    message: String,
+}
+async fn chat(State(app): State<App>, bytes: Bytes) -> Response {
+    let Some(ai) = app.ai.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "AI is disabled. Set RS_TERMIX_AI_API_KEY and restart; optionally set RS_TERMIX_AI_BASE_URL and RS_TERMIX_AI_MODEL. Only messages you explicitly submit are sent.",
+        );
+    };
+    let input: Chat = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "Expected JSON with a message"),
+    };
+    if input.message.trim().is_empty() || input.message.len() > 16000 {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Message must contain 1–16000 bytes",
+        );
+    }
+    let result = ai::request(ai, &input.message).send().await;
+    let Ok(mut response) = result else {
+        return error(StatusCode::BAD_GATEWAY, "AI provider request failed");
+    };
+    if !response.status().is_success() {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "AI provider rejected the request; check credentials and model",
+        );
+    }
+    let mut response_bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if response_bytes.len() + chunk.len() > 1024 * 1024 {
+                    return error(StatusCode::BAD_GATEWAY, "AI provider response too large");
+                }
+                response_bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return error(StatusCode::BAD_GATEWAY, "AI provider response failed"),
+        }
+    }
+    match ai::reply(response.status(), &response_bytes) {
+        Ok(reply) => Json(json!({"reply":reply})).into_response(),
+        Err(message) => error(StatusCode::BAD_GATEWAY, message),
+    }
+}
+async fn mcp(store: Store) -> Result<()> {
+    use rmcp::ServiceExt;
+    let service = mcp_server::Catalog(store)
+        .serve(rmcp::transport::stdio())
+        .await?;
+    service.waiting().await?;
+    Ok(())
+}
+mod mcp_server;
+async fn static_asset(uri: axum::http::Uri) -> Response {
+    let path = if uri.path() == "/" {
+        "/index.html"
+    } else {
+        uri.path()
+    };
+    if path.starts_with("/api/") {
+        return error(StatusCode::NOT_FOUND, "Unknown API route");
+    }
+    match assets::asset(path).or_else(|| if !path.contains('.') {assets::asset("/index.html")} else {None}) {
+ Some((bytes,mime))=>([(header::CONTENT_TYPE,mime)],bytes).into_response(),
+ None=>axum::response::Html("<!doctype html><title>rs-termix</title><h1>rs-termix is running</h1><p>Build apps/web, then rebuild rs-termix to embed the UI. API: /api/hosts.</p>").into_response()
+ }
+}
+async fn update_host(
+    State(app): State<App>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let value: NewHost = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid host JSON"),
+    };
+    match app.store.update_host(&id, value).await {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => error(StatusCode::BAD_REQUEST, "Could not update host"),
+    }
+}
+async fn delete_host(
+    State(app): State<App>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    match app.store.delete_host(&id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, "Host not found"),
+        Err(_) => error(StatusCode::BAD_REQUEST, "Could not delete host"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+    async fn app() -> (Router, String, PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("rs-termix-test-{}.sqlite", uuid::Uuid::new_v4()));
+        let terminal = Arc::new(terminal_gateway::TerminalState::new(false));
+        let token = terminal.fragment().trim_start_matches("#token=").to_owned();
+        (
+            router(App {
+                store: Store::open(&path).await.unwrap(),
+                authority: "127.0.0.1:4317".into(),
+                ai: Arc::new(None),
+                terminal,
+            }),
+            token,
+            path,
+        )
+    }
+    async fn call(
+        app: &Router,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:4317")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+    #[tokio::test]
+    async fn rest_lifecycle_and_authentication() {
+        let (app, token, path) = app().await;
+        assert_eq!(
+            call(&app, "wrong", "GET", "/api/hosts", Value::Null)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let host = json!({"name":"Example","address":"example.test","port":22,"username":"user","folder":"","tags":[],"pinned":false});
+        let (status, created) = call(&app, &token, "POST", "/api/hosts", host.clone()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_str().unwrap();
+        let route = format!("/api/hosts/{id}");
+        let mut updated = host;
+        updated["name"] = json!("Renamed");
+        assert_eq!(
+            call(&app, &token, "PUT", &route, updated).await.1["name"],
+            "Renamed"
+        );
+        assert_eq!(
+            call(&app, &token, "GET", "/api/hosts", Value::Null)
+                .await
+                .1
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            call(&app, &token, "DELETE", &route, Value::Null).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(&app, &token, "GET", "/api/hosts", Value::Null).await.1,
+            json!([])
+        );
+        assert_eq!(
+            call(&app, &token, "POST", "/api/ai", json!({"message":"hello"}))
+                .await
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            call(
+                &app,
+                &token,
+                "POST",
+                "/api/terminal-ticket",
+                json!({"hostId":"x"})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    #[tokio::test]
+    async fn import_previews_before_apply() {
+        let (app, token, path) = app().await;
+        let data =
+            json!({"hosts":[{"name":"Imported","ip":"example.test","port":22,"username":"user"}]});
+        let (status, report) = call(&app, &token, "POST", "/api/import/termix", data.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(report["applied"], false);
+        assert_eq!(
+            call(&app, &token, "GET", "/api/hosts", Value::Null).await.1,
+            json!([])
+        );
+        let (status, report) =
+            call(&app, &token, "POST", "/api/import/termix?apply=true", data).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(report["applied"], true);
+        assert_eq!(
+            call(&app, &token, "GET", "/api/hosts", Value::Null)
+                .await
+                .1
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    #[tokio::test]
+    async fn rejects_cross_origin_rebinding_and_forms() {
+        let (app, token, path) = app().await;
+        for (host, origin) in [
+            ("attacker.test:4317", "http://127.0.0.1:4317"),
+            ("127.0.0.1:4317", "https://evil.test"),
+        ] {
+            let req = axum::http::Request::builder()
+                .uri("/api/hosts")
+                .header("host", host)
+                .header("origin", origin)
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/hosts")
+            .header("host", "127.0.0.1:4317")
+            .header("content-type", "text/plain")
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}

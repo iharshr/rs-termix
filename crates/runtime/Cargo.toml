@@ -1,0 +1,23 @@
+[package]
+name = "rs-termix"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+base64 = "0.22"
+rs-termix-sync = { path = "../sync" }
+rs-termix-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
+portable-pty = "0.9"
+rmcp = { version = "1", features = ["server", "transport-io"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
