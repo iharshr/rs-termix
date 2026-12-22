@@ -1,5 +1,39 @@
 # Linux preview verification
 
+## SSH forwarding and OpenConnect profiles
+
+Tested [2de3d5c](https://github.com/iharshr/rs-termix/commit/2de3d5c) on Fedora 45 x86-64 with a Ryzen 5 3600. See the [Network plan](NETWORK.md) for setup, operating system support and limitations.
+
+### Workflow checks
+
+- **M3.6a** passed [authenticated OpenSSH tests](../scripts/test-network.py) with transient keys, a loopback SSH server and a local echo service. Local, reverse and SOCKS5 connections carried bytes, stopped, restarted and released their ports. A changed SSH key, local and server port collisions, duplicate starts, edits while active and stale stop requests were rejected. Terminating only the gateway released all three simultaneous listeners.
+- **M7.3a** passed profile validation and database tests. The temporary OpenConnect connection settings were checked with `nmcli --offline`. A simulated NetworkManager covered activation, ownership, cancellation during sign-in, rejection and cleanup errors. Live VPN sign-in, route and DNS changes, crash recovery and other operating systems remain unverified.
+- The [Slint fixture](../scripts/test-native-ssh.py) saved, reviewed, canceled, started and stopped a forward. The [embedded browser fixture](../apps/web/tests/network-live.mjs) created a forward in Chrome and sent bytes through it. Both saved an inactive VPN profile. [Browser mocks](../apps/web/tests/network.mjs) also covered all connection types, active and hidden states, stale responses, profile removal and a phone-sized viewport.
+- Rust workspace tests, strict Clippy, formatting, the headless build, Svelte checks, browser regressions and offline packaging tests passed locally. No personal VPN, SSH profile or private key was used.
+
+### Startup and idle measurements
+
+The optimized build uses thin link-time optimization and includes the embedded browser UI. At **29,214,120 bytes** it is 739,448 bytes smaller than the previous build. The 65-second idle sample measured **40.54 MB RSS** and **0.0154% of one logical CPU**, with no child processes. The first idle probe was interrupted when its private display closed. The completed sample used a fresh display.
+
+All launches used 1,000 synthetic profiles on a private 1280 × 800 Xvfb display. Interactive time includes selecting a host and waiting for its actions. Installed-copy tests evicted the private executable before each launch and verified zero resident executable pages. Libraries, fonts and other OS caches could stay warm. See [all 91 samples](benchmarks/fedora-2de3d5c.csv).
+
+| Condition | Launches | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Installed, first series | 30 | 512 ms | 530 ms | 1,557 ms | 2,498 ms | 12/30 |
+| Warm | 10 | 96 ms | 113 ms | 118 ms | 118 ms | 10/10 |
+| Alternating, previous build 6a68b6c | 10 | 232 ms | 249 ms | 458 ms | 458 ms | 10/10 |
+| Alternating, current build 2de3d5c | 10 | 201 ms | 219 ms | 242 ms | 242 ms | 10/10 |
+| Installed, repeat series | 30 | 225 ms | 243 ms | 1,108 ms | 1,580 ms | 28/30 |
+
+**Cold launch still misses the target.** The slowest first-series trial spent 2,481 ms reaching the first frame, then 17 ms showing host actions. The repeat had two misses at trials 22 and 24. Linux system-wide I/O pressure was high during the initial series and lower during the comparison. These observations cannot isolate the cause. The [paired probe](benchmarks/paired.py) placed both builds on the same filesystem and reversed their order every two launches. Its small sample supports further profiling under controlled storage loads.
+
+To reproduce the alternating series, use the private display helper below and set `PREVIOUS` to the previous verified binary.
+
+```sh
+run_on_private_display docs/benchmarks/paired.py "$PREVIOUS" "$BINARY" "$work/paired" \
+    --cold-exe --interact --runs 20 --idle .25 --settle .3
+```
+
 ## One-click scripts and saved folder sync
 
 Tested [6a68b6c](https://github.com/iharshr/rs-termix/commit/6a68b6c) on Fedora 45 x86-64 with a Ryzen 5 3600. The optimized Slint executable includes the browser app. The private Xvfb test creates a fresh synthetic SQLite catalog with 1,000 hosts per launch. Interactive time includes clicking a host and observing its actions. See [all 41 measurements](benchmarks/fedora-6a68b6c.csv).
@@ -96,6 +130,7 @@ python -m pip install -r scripts/requirements-test.txt
 export BINARY="$PWD/target/release/rs-termix"
 export WINIT_X11_SCALE_FACTOR=1 SLINT_SCALE_FACTOR=1
 python -B scripts/test-loopback.py "$BINARY" --browser
+python -B scripts/test-network.py "$BINARY" --browser
 run_on_private_display() {
     xvfb-run -a -s '-screen 0 1280x800x24 -dpi 96 -noreset' \
         sh -c 'export RS_TERMIX_TEST_DISPLAY="$DISPLAY"; exec python -B "$@"' sh "$@"

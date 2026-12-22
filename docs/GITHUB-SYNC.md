@@ -2,6 +2,8 @@
 
 This preview provides an explicit CLI operation. It does not create a repository, run on a schedule or sign you into GitHub. Use a private repository dedicated to configuration. The code repository named `rs-termix` is rejected as a sync target.
 
+SSH tunnels and OpenConnect profiles stay in the local database. Syncing an SSH host never opens a port or starts a VPN. If the host address, username or SSH port changes, edit its tunnel in [Network](NETWORK.md) and select the new destination before starting it.
+
 ## Before the first sync
 
 1. Choose an existing private repository such as `OWNER/rs-termix-config` with an initialized default branch. Only the encrypted file `rs-termix/profiles.age` is managed. Use a separate repo for each independent catalog.
