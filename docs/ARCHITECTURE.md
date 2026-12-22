@@ -80,6 +80,10 @@ The browser submits a saved host ID with the address, port and username shown du
 
 Saved-host tickets can include a starting directory when the caller supplies the reviewed endpoint. Desktop sessions pass the same optional directory to the OpenSSH adapter. For directory launches, OpenSSH requests a PTY and sends a fixed remote command after authentication. The path is encoded as octal UTF-8 bytes and decoded by POSIX `printf` inside `/bin/sh`. A successful physical directory change starts the interactive shell. The client never injects keystrokes at a login prompt. The SSH shell must be able to see the SFTP path.
 
+Saved scripts use the same OpenSSH adapter with a separate execution path. The local `host_scripts` table binds each revision to an ID and SSH destination. The authenticated `/api/scripts` route manages definitions and generates previews. Desktop uses the same Rust operations directly. The app detects up to four named inputs and emits quoted POSIX assignments plus an optional guarded working directory change before the saved body. The app never types a script into an authentication prompt.
+
+Execution requires the reviewed revision, destination, inputs and exact preview. The runtime rebuilds the body from SQLite and checks for an exact match at ticket issue and consumption. A one-use ticket expires after 30 seconds. The native adapter performs the same check immediately before opening the PTY. A separate shell reports the exit status. Reconnects, split actions, file transfers and tab changes carry no execution request. Opening Scripts from Files supplies a default directory for new scripts only.
+
 The dashboard reads the runtime version, uptime and feature availability through the authenticated local API. Session counts describe open browser terminals. They provide no evidence of remote authentication or machine health. Recent activity stays in page memory and excludes terminal contents.
 
 The initial integration uses the operating system's OpenSSH client in a pseudoterminal. Validate the destination and pass separate arguments. Do not execute an interpolated local shell command. Keep host-key checking enabled and disable local commands and forwarding by default. A terminal gives its user the privileges of the remote account. Optional process-wide identity and known-host files can only be chosen at local launch. No browser profile can supply an executable path or SSH options.
@@ -98,7 +102,8 @@ The target is one engine owner per data directory. A local MCP process will atta
 
 | Data | Local storage | GitHub sync default |
 | --- | --- | --- |
-| Hosts, folders, tags, pins, bookmark and snippet definitions | SQLite with stable IDs | Selected, encrypted logical records |
+| Hosts, folders, tags, pins and remote directory bookmarks | SQLite with stable host IDs | Encrypted logical records |
+| Script definitions | Local SQLite with stable script IDs and per-edit revisions | Excluded. Execution inputs remain transient |
 | Tunnel definitions and workspace layouts | SQLite | Optional, disabled on receipt |
 | Device paths, local ports in use, window placement | Per-device settings | Excluded |
 | Passwords, private keys, passphrases, provider and OAuth tokens | OS credential manager or encrypted vault | Excluded |
@@ -107,7 +112,9 @@ The target is one engine owner per data directory. A local MCP process will atta
 
 SQLite profile metadata is sensitive. The preview database is plaintext on disk. Protect its directory and backups. Desktop vault unlock should use the OS credential manager. Headless deployments require interactive unlock or an explicit deployment secret. Do not put vault keys in frontend state. Keep recovery material outside the sync repository and test device loss before claiming recovery support.
 
-The current `directory_bookmarks` table is device-local. Each saved path belongs to one host ID and its exact address, port and username. The store verifies that tuple in the same transaction as a bookmark operation. Metadata edits preserve bookmarks. Endpoint edits and deletions clear them. A sync transaction compares the final merged destinations before removing stale bookmarks. Future encrypted bookmark sync requires a separate snapshot schema change.
+Each `directory_bookmarks` row belongs to a stable host ID and its exact address, port and username. The store verifies the destination inside the transaction. Metadata edits preserve folders and scripts. Changing the destination or deleting a host removes the local definitions for that destination.
+
+Version 2 snapshots carry sorted remote paths by host ID. The merge compares the presence of each path on both devices with their common ancestor. Retargeting or deleting a host conflicts with concurrent bookmark edits. A v1 common ancestor starts with no synced paths, so upgrading two devices includes both sets of local folders. A known v2 base rejects a v1 downgrade. Before publishing, the runtime checks for local changes and uses the observed GitHub revision for conditional writes. The final SQLite transaction rechecks profiles, bookmarks and the encrypted base, applies merged profiles and paths, and removes scripts whose original targets disappeared.
 
 ### GitHub configuration contract
 

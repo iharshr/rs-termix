@@ -43,6 +43,7 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 - [ ] **M1.7 · Assistant** — send one explicitly selected piece of context to a configured provider, propose a read-only operation, approve it and show the result. Prove the denied path sends no extra context and runs no tool.
 - [x] **M1.8a · Manual sync** — implement a preview-first CLI against a private repository. Verify conditional writes, stale local state, conflict rejection and a two-device round trip with a mock transport.
 - [ ] **M1.8b · GitHub verification** — sync one encrypted profile between two fresh installations through a dedicated private test repository. Verify metadata stays opaque and no keys, local paths or database files enter Git history. Exercise stale revision and offline retry.
+- [x] **M1.8c · Saved folder sync** — include remote bookmarks in encrypted version 2 snapshots. Merge path additions and deletions, preserve local folders while upgrading, reject stale state and block conflicts with changed destinations. Check two synthetic databases with a mock GitHub transport.
 - [ ] **M1.9 · Interoperability** — run the same host discovery through Codex and Claude Code against a disposable catalog. Capture the negotiated MCP versions and test invalid client input.
 
 **Exit check** — save a host on desktop, reopen it offline, sync it, unlock it on a gateway, connect from a browser, request an explanation and discover that host through MCP. Demonstrate a denied operation with no side effect.
@@ -54,7 +55,8 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 - [ ] **M2.2b · Conflict choices** — add rename and update choices, a dry-run diff and undo by import batch. Recheck the original catalog revision before overwriting anything.
 - [ ] **M2.3 · Linked data** — resolve Termix credential aliases, parent links and jump chains after translating IDs. Flag cycles and missing links. Add opt-in vault migration from supported, unlocked exports only after the vault is tested. Preserve unsupported rows in a local report without raw secrets.
 - [x] **M2.4a · Saved folders** — save up to 64 local SFTP paths per host, reopen in Files or SSH, and preserve the starting folder across a browser reconnect. Verify persistence, endpoint changes, spaces, quotes and Unicode.
-- [ ] **M2.4b · Snippets** — add parameterized commands with an explicit preview of the target, exact expanded command and side effects. Keep imported scripts disabled until reviewed. Test cancellation, missing parameters and reconnect without replay.
+- [x] **M2.4b · One-click scripts** — save local multiline scripts per SSH destination. Preview the exact command, optional directory, up to four inputs and a warning about remote changes. Run once in an independent SSH tab. Test missing inputs, cancellation, changed revisions and reconnect without replay. Termix scripts stay outside the importer.
+- [ ] **M2.4c · Script migration** — review sanitized Termix script export examples, import supported definitions as disabled drafts and require a new review before enabling them.
 - [x] **M2.5a · Local terminal tabs** — open saved and temporary SSH destinations with review, keep both terminals alive while switching tabs, resize side-by-side or stacked panes and disconnect individually. Reject a reconnect when the saved destination has changed. Verify Quick Connect leaves the saved catalog intact.
 - [ ] **M2.5b · Advanced workspace** — add arbitrary pane groups, tab reorder, pane search, per-host themes and saved layouts. Test 20 simultaneous sessions, focus after closing a pane and reconnect without replaying past input against an authenticated test server.
 - [ ] **M2.6 · Connection options** — add SSH agent, vault identities, MFA prompts, jump hosts, per-host keepalive and local shells. Parse a documented subset of OpenSSH config with an explicit report for unsupported directives. Never execute import-time shell directives.
@@ -75,7 +77,7 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 - [ ] **M3.5 · Jobs** — queue transfers with progress, cancellation and bounded concurrency. Resume verified partial transfers, report unknown outcomes and offer cleanup after interruptions. Add SCP compatibility for hosts that require it.
 - [ ] **M3.6 · Tunnels** — implement local, remote and dynamic SOCKS forwarding with loopback defaults, explicit exposure approval, port collision detection and cleanup on exit. Show exactly which machine owns the listening port.
 - [x] **M3.7a · Terminal at destination** — open an interactive SSH session from the SFTP destination or a saved path. Fail closed if changing to the requested directory fails.
-- [ ] **M3.7b · Finish actions** — reveal transferred files and offer an optional post-transfer snippet with a separate user decision.
+- [x] **M3.7b · SFTP finish actions** — refresh the destination listing after upload. Open Scripts from Files and use the current folder for new scripts. Require a separate Run action and preserve existing script directories.
 
 **Exit check** — drop a nested folder on desktop and in a browser, compare the remote tree after each conflict option, interrupt one transfer, safely recover it and close a tunnel without leaving an orphan listener.
 

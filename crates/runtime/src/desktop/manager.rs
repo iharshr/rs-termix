@@ -377,6 +377,7 @@ impl Client {
             "bookmark-files",
             "bookmark-terminal",
             "terminal-directory",
+            "folder-scripts",
         ]
         .contains(&action)
         {
@@ -556,7 +557,7 @@ impl Client {
         }
         let mut path = ui.get_remote_path().to_string();
         let operation = match action {
-            "refresh-files" => "list",
+            "refresh-files" | "refresh-after-upload" => "list",
             "parent-folder" => {
                 path = path
                     .trim_end_matches('/')
@@ -607,6 +608,7 @@ impl Client {
         };
         let store = self.store.clone();
         let filename = arg.to_owned();
+        let completion = (action == "refresh-after-upload").then(|| arg.to_owned());
         let downloading = operation == "download";
         self.manager.borrow_mut().busy = true;
         self.manager.borrow_mut().listed = None;
@@ -671,6 +673,10 @@ impl Client {
                                     .collect::<Vec<_>>(),
                             ))));
                         }
+                        if let Some(summary) = completion.as_ref() {
+                            ui.set_status(format!("{summary} Folder refreshed.").into());
+                            return;
+                        }
                         ui.set_status(
                             if operation == "download" {
                                 "Download saved."
@@ -683,6 +689,9 @@ impl Client {
                         );
                     }
                     Ok(None) => ui.set_status("Download cancelled.".into()),
+                    Err(_) if completion.is_some() => ui.set_status(
+                        "Upload finished. Could not refresh the folder. Check Files before retrying.".into(),
+                    ),
                     Err(_) => failure(ui, "File operation"),
                 }
             },
@@ -703,7 +712,10 @@ impl Client {
         let Some(host) = state.host.clone() else {
             return;
         };
-        let path = if action == "save-directory" || action == "terminal-directory" {
+        let path = if matches!(
+            action,
+            "save-directory" | "terminal-directory" | "folder-scripts"
+        ) {
             ui.get_remote_path().to_string()
         } else {
             arg.to_owned()
@@ -754,6 +766,7 @@ impl Client {
                             .collect::<Vec<slint::SharedString>>();
                         ui.set_bookmarks(ModelRc::from(Rc::new(VecModel::from(bookmarks))));
                         match action.as_str() {
+                            "folder-scripts" => client.load_scripts(ui, host, Some(selected_path)),
                             "terminal-directory" | "bookmark-terminal" => {
                                 client.connect(ui, host, false, Some(selected_path));
                             }
@@ -801,6 +814,7 @@ impl Client {
         }
         let Some(item) = batch.remaining.front().cloned() else {
             let count = batch.completed;
+            let refresh = batch.protocol == "sftp" && count > 0;
             let copied = batch
                 .copied_path
                 .as_ref()
@@ -811,12 +825,13 @@ impl Client {
             ui.set_upload_locked(false);
             ui.set_upload_paused(false);
             ui.set_local_path("".into());
-            ui.set_status(
-                format!(
-                    "Upload finished: {count} entries transferred.{copied} Refresh to view them."
-                )
-                .into(),
-            );
+            drop(state);
+            let summary = format!("Upload finished with {count} entries transferred.{copied}");
+            if refresh {
+                self.file_action(ui, "refresh-after-upload", &summary);
+            } else {
+                ui.set_status(format!("{summary} Refresh to view the folder.").into());
+            }
             return;
         };
         let host = batch.host.clone();

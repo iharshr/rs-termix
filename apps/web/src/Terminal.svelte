@@ -8,11 +8,12 @@
     Copy,
   } from '@lucide/svelte';
   import '@xterm/xterm/css/xterm.css';
-  import type { Host } from './types';
+  import type { Host, ScriptRun } from './types';
   let {
     host,
     quick = false,
     directory,
+    takeScript,
     onfiles,
     token,
     visible = true,
@@ -22,6 +23,7 @@
     host: Host;
     quick?: boolean;
     directory?: string;
+    takeScript?: () => ScriptRun | undefined;
     onfiles: () => void;
     token: string;
     visible?: boolean;
@@ -72,6 +74,7 @@
       cleanup = () => {};
     async function start() {
       const current = ++generation;
+      const run = takeScript?.();
       cleanup();
       cleanup = () => {};
       error = '';
@@ -94,7 +97,11 @@
                 }
               : {
                   hostId: host.id,
-                  ...(directory === undefined ? {} : { directory }),
+                  ...(run
+                    ? { script: run }
+                    : directory === undefined
+                      ? {}
+                      : { directory }),
                   expected: {
                     address: host.address,
                     port: host.port,
@@ -263,4 +270,11 @@
       Reconnect starts a fresh session without replaying input.
     </p>
   </div>{/if}
+{#if takeScript && !pending && status !== 'Terminal open'}<p
+    class="terminal-error"
+    role="status"
+  >
+    Script session ended. Reconnect opens a plain shell and does not run the
+    script again.
+  </p>{/if}
 <div class="terminal-surface" bind:this={element}></div>

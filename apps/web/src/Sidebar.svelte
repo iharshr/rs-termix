@@ -33,6 +33,7 @@
     onadd,
     onedit,
     onfiles,
+    onscripts,
     onpin,
     ondelete,
     onconnect,
@@ -50,6 +51,7 @@
     onadd: (seed?: NewHost) => void;
     onedit: (h: Host) => void;
     onfiles: (h: Host) => void;
+    onscripts: (h: Host) => void;
     onpin: (h: Host) => void;
     ondelete: (h: Host) => void;
     onconnect: (h: Host) => void;
@@ -551,6 +553,12 @@
         </div>
       </div>
       {#if expanded === h.id}<div class="host-actions">
+          <button
+            onclick={() => onscripts(h)}
+            aria-label={`Scripts for ${h.name}`}
+          >
+            <Terminal size={14} /> Scripts
+          </button>
           <button onclick={() => onfiles(h)} aria-label={`Files for ${h.name}`}>
             <Folder size={14} /> Files
           </button>
@@ -816,6 +824,7 @@
   }
   .host-actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     gap: 5px;
     border-top: 1px solid var(--line);

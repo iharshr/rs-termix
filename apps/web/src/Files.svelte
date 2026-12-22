@@ -5,6 +5,7 @@
     Bookmark,
     BookmarkCheck,
     ChevronRight,
+    Code,
     CloudUpload,
     CopyPlus,
     Download,
@@ -25,12 +26,14 @@
     enabled,
     request,
     onterminal,
+    onscripts,
     startingFolder,
   }: {
     host: Host;
     hosts: Host[];
     enabled: boolean;
     onterminal: (host: Host, directory: string) => void;
+    onscripts: (host: Host, directory: string) => void;
     startingFolder?: string;
     request: <T>(url: string, options?: RequestInit) => Promise<T>;
   } = $props();
@@ -620,6 +623,13 @@
           onclick={() => onterminal(host, path)}
         >
           <Terminal />Open terminal here
+        </button>
+        <button
+          disabled={locked || !browsed}
+          title="Open saved scripts for this host. New scripts start in this folder."
+          onclick={() => onscripts(host, path)}
+        >
+          <Code />Open scripts
         </button>
       {/if}
     </div>

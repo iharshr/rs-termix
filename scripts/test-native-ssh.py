@@ -256,6 +256,41 @@ async def verify(binary, output, x):
                     await until(lambda: bookmarks() == ["./" + directory], proc)
                     await asyncio.sleep(.4)
                     x.read().save(output / "saved-folder.png")
+                    # Create a script through the native editor using the saved directory.
+                    x.click((705,206))  # Open Scripts from the SFTP folder
+                    await asyncio.sleep(.35)
+                    x.click((1170,123))  # New script
+                    await asyncio.sleep(.25)
+                    await inputs.focus((725,246))
+                    await inputs.text("location")
+                    await inputs.focus((695,350))
+                    await inputs.text("pwd")
+                    # New script inherits the folder from Files. Opening it must not run anything.
+                    await asyncio.sleep(.25)
+                    x.read().save(output / "new-script.png")
+                    x.click((638,680))  # Save
+                    def saved_scripts():
+                        return list(check.execute("SELECT name,command,directory FROM host_scripts"))
+                    await until(lambda: len(saved_scripts()) == 1, proc)
+                    assert saved_scripts() == [("location", "pwd", "./" + directory)]
+                    await asyncio.sleep(.4)
+                    x.click((456,232))
+                    await asyncio.sleep(.3)
+                    x.read().save(output / "review-script.png")
+                    x.click((722,610))  # Cancel preview
+                    await asyncio.sleep(.25)
+                    x.click((632,610))  # The former Run button must now be absent
+                    await asyncio.sleep(.15)
+                    assert counts["shells"] == 2
+                    x.click((456,232))
+                    await asyncio.sleep(.25)
+                    x.click((632,610))  # Run once
+                    await until(lambda: counts["shells"] == 3, proc)
+                    literal = ("./" + directory).replace("'", "'\\''")
+                    LOOP.verify_script_command(commands[-1], f"CDPATH= cd -P '{literal}' || exit 1\npwd")
+                    assert not streams[-1]  # Never send script bytes as keyboard input
+                    x.click((20,147))
+                    await asyncio.sleep(.4)
                     x.click((388, 162))  # Go to the parent
                     await until(lambda: counts["listings"] >= 3, proc)
                     await asyncio.sleep(.4)
@@ -263,12 +298,12 @@ async def verify(binary, output, x):
                     await until(lambda: counts["listings"] >= 4, proc)
                     await asyncio.sleep(.4)
                     x.click((604, 206))  # Terminal here, using the reopened path
-                    await until(lambda: counts["shells"] == 3, proc)
+                    await until(lambda: counts["shells"] == 4, proc)
                     LOOP.verify_directory_command(commands[-1], "./" + directory)
                     x.click((20, 147))
                     await asyncio.sleep(.4)
                     x.click((1176, 254))  # Open another shell directly from the saved row
-                    await until(lambda: counts["shells"] == 4, proc)
+                    await until(lambda: counts["shells"] == 5, proc)
                     LOOP.verify_directory_command(commands[-1], "./" + directory)
                     x.click((20, 147))
                     await asyncio.sleep(.4)
@@ -279,7 +314,7 @@ async def verify(binary, output, x):
                           "sftp_listings":counts["listings"], "checks":["two encrypted authenticated native PTYs",
                           "per-pane printable input and Return", "application Up arrow", "Ctrl+L", "Alt+X",
                           "per-pane native VT output via actual clipboard action", "native SFTP list",
-                          "save, browse and remove directory bookmark", "current and saved folder SSH"],
+                          "save, browse and remove directory bookmark", "create, cancel, review and run a script once", "current and saved folder SSH"],
                           "scope":"private synthetic loopback only; no shell command execution"}
                 (output / "result.json").write_text(json.dumps(result,indent=2)+"\n")
                 print(json.dumps(result),flush=True)

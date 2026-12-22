@@ -42,6 +42,10 @@ jobs:
         working-directory: apps/web
         env:
           CHROME_PATH: /usr/bin/google-chrome
+      - run: npm run test:scripts
+        working-directory: apps/web
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
       - run: npm run test:smoke
         working-directory: apps/web
         env:

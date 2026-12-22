@@ -3,6 +3,7 @@
 mod catalog;
 mod manager;
 mod screen;
+mod scripts;
 mod sessions;
 
 use rs_termix_core::{Host, Store};
@@ -42,6 +43,7 @@ struct Client {
     manager: Rc<RefCell<manager::Manager>>,
     clipboard: Rc<RefCell<Option<arboard::Clipboard>>>,
     chat_epoch: Rc<Cell<u64>>,
+    scripts: Rc<RefCell<scripts::Scripts>>,
 }
 
 fn rows<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -96,6 +98,7 @@ impl Client {
             | "split" | "split-direction" | "copy-terminal" | "paste-terminal" => {
                 self.session_action(ui, action, arg)
             }
+            a if a.starts_with("script") => self.script_action(ui, action, arg),
             "copy-mcp" => self.copy(ui, ui.get_mcp_command().to_string()),
             "ai-send" => self.ask(ui),
             "clear-chat" => {
@@ -185,6 +188,7 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         manager: Default::default(),
         clipboard: Default::default(),
         chat_epoch: Default::default(),
+        scripts: Default::default(),
     };
     client.show_hosts(&ui, "", 0);
     ui.set_version_text(concat!("v", env!("CARGO_PKG_VERSION")).into());

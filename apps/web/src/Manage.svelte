@@ -247,7 +247,15 @@
         </div>
       </div>
       <footer class="editor-footer">
-        <span class="required-note"><span>*</span> Required fields</span><button
+        {#if editing && (address.trim() !== draft.address || username.trim() !== draft.username || Number(port) !== draft.port)}
+          <span role="alert" class="required-note">
+            Changing this destination removes its saved folders and local
+            scripts.
+          </span>
+        {:else}
+          <span class="required-note">
+            <span>*</span> Required fields
+          </span>{/if}<button
           class="cancel"
           type="button"
           disabled={busy}

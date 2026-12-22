@@ -1,4 +1,7 @@
 //! Local, credential-free SSH profiles and conservative Termix imports.
+mod scripts;
+pub use scripts::*;
+
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -75,10 +78,7 @@ fn validate(h: &NewHost) -> Result<()> {
     }
     Ok(())
 }
-/// A remote path is preserved exactly; interpretation belongs to the transport.
-pub fn valid_directory(path: &str) -> bool {
-    !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control)
-}
+pub use rs_termix_sync::valid_directory;
 pub fn valid_address(address: &str) -> bool {
     if address.parse::<std::net::IpAddr>().is_ok() {
         return true;
@@ -141,6 +141,7 @@ impl Store {
         .execute(&pool)
         .await
         .map_err(db_error)?;
+        scripts::init(&pool).await?;
         Ok(Self { pool })
     }
     pub async fn list_hosts(&self) -> Result<Vec<Host>> {
@@ -203,6 +204,7 @@ impl Store {
             .map_err(db_error)?
             .rows_affected()
             != 0;
+        scripts::reconcile(&mut tx).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(deleted)
     }
@@ -330,17 +332,20 @@ impl Store {
                 serde_json::to_string(&p.tags).map_err(|_| anyhow!("Invalid profile tags"))?;
             sqlx::query("INSERT INTO hosts (id,name,address,port,username,folder,tags,pinned) VALUES (?,?,?,?,?,?,?,?)").bind(&p.id).bind(&p.name).bind(&p.address).bind(i64::from(p.port)).bind(&p.username).bind(&p.folder).bind(tags).bind(p.pinned).execute(&mut *tx).await.map_err(db_error)?;
         }
-        // Sync replaces rows wholesale. Retain local paths only for identical destinations.
-        sqlx::query(
-            "DELETE FROM directory_bookmarks WHERE NOT EXISTS (
-                SELECT 1 FROM hosts WHERE hosts.id=directory_bookmarks.host_id
-                AND hosts.address=directory_bookmarks.address COLLATE BINARY
-                AND hosts.port=directory_bookmarks.port AND hosts.username=directory_bookmarks.username
-            )",
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
+        scripts::reconcile(&mut tx).await?;
+        sqlx::query("DELETE FROM directory_bookmarks")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        for p in merged.profiles() {
+            if let Some(paths) = merged.bookmarks().get(&p.id) {
+                for path in paths {
+                    sqlx::query("INSERT INTO directory_bookmarks(host_id,address,port,username,path) VALUES (?,?,?,?,?)")
+                        .bind(&p.id).bind(&p.address).bind(i64::from(p.port)).bind(&p.username).bind(path)
+                        .execute(&mut *tx).await.map_err(db_error)?;
+                }
+            }
+        }
         sqlx::query("INSERT INTO sync_bases (repo,ciphertext) VALUES (?,?) ON CONFLICT(repo) DO UPDATE SET ciphertext=excluded.ciphertext").bind(repo).bind(encrypted_base).execute(&mut *tx).await.map_err(db_error)?;
         tx.commit().await.map_err(db_error)?;
         Ok(())
@@ -688,7 +693,20 @@ async fn transaction_snapshot(
             pinned: r.try_get("pinned").map_err(db_error)?,
         });
     }
-    let snapshot = rs_termix_sync::Snapshot::new(profiles)
+    let mut bookmarks = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let rows = sqlx::query(
+        "SELECT host_id,path FROM directory_bookmarks ORDER BY host_id,path COLLATE BINARY",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    for row in rows {
+        bookmarks
+            .entry(row.try_get("host_id").map_err(db_error)?)
+            .or_default()
+            .push(row.try_get("path").map_err(db_error)?);
+    }
+    let snapshot = rs_termix_sync::Snapshot::with_bookmarks(profiles, bookmarks)
         .map_err(|_| anyhow!("Invalid stored sync profiles"))?;
     validate_sync(&snapshot)?;
     Ok(snapshot)
@@ -704,7 +722,7 @@ mod tests {
         (dir, store)
     }
     #[tokio::test]
-    async fn bookmarks_are_exact_bounded_persistent_and_local() {
+    async fn bookmarks_are_exact_bounded_persistent_and_bound_to_destinations() {
         let (dir, s) = store().await;
         let new: NewHost = serde_json::from_str(
             r#"{"name":"Example","address":"demo.example","username":"user"}"#,
@@ -774,6 +792,7 @@ mod tests {
         let synced = s.list_hosts().await.unwrap().remove(0);
         assert!(s.list_bookmarks(&synced).await.unwrap().is_empty());
         s.save_bookmark(&synced, "/again").await.unwrap();
+        let (changed_snapshot, _) = s.sync_state("repo").await.unwrap();
         let empty = rs_termix_sync::Snapshot::new(vec![]).unwrap();
         s.apply_sync(
             "repo",
@@ -785,12 +804,14 @@ mod tests {
         .await
         .unwrap();
         assert!(s.list_bookmarks(&synced).await.is_err());
-        // Reintroducing the same ID after sync deletion must not restore old paths.
+        // Reintroducing a profile without paths does not restore deleted local bookmarks.
+        let restored_snapshot =
+            rs_termix_sync::Snapshot::new(changed_snapshot.profiles().to_vec()).unwrap();
         s.apply_sync(
             "repo",
             &empty,
             Some(b"deleted"),
-            &changed_snapshot,
+            &restored_snapshot,
             b"restored",
         )
         .await
@@ -805,6 +826,39 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0);
     }
+    #[tokio::test]
+    async fn bookmark_race_rejects_sync_without_changing_catalog_or_base() {
+        let (_dir, s) = store().await;
+        let host = s
+            .add_host(NewHost {
+                name: "Test".into(),
+                address: "example.invalid".into(),
+                port: 22,
+                username: "u".into(),
+                folder: String::new(),
+                tags: vec![],
+                pinned: false,
+            })
+            .await
+            .unwrap();
+        let (before, base) = s.sync_state("repo").await.unwrap();
+        s.save_bookmark(&host, "/new").await.unwrap();
+        assert!(
+            s.apply_sync(
+                "repo",
+                &before,
+                base.as_deref(),
+                &rs_termix_sync::Snapshot::new(vec![]).unwrap(),
+                b"new-base"
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(s.list_bookmarks(&host).await.unwrap(), ["/new"]);
+        assert_eq!(s.list_hosts().await.unwrap().len(), 1);
+        assert!(s.sync_state("repo").await.unwrap().1.is_none());
+    }
+
     #[tokio::test]
     async fn synthetic_v2_and_share_alias_imports() {
         let (_dir, s) = store().await;

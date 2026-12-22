@@ -21,6 +21,7 @@ export type Session = {
   quick: boolean;
   directory?: string;
   status?: string;
+  takeScript?: () => ScriptRun | undefined;
 };
 export type Activity = {
   at: number;
@@ -29,3 +30,18 @@ export type Activity = {
   hostId?: string;
 };
 export type SidebarMode = 'hosts' | 'quick' | 'connections';
+
+export type SavedScript = {
+  id: string;
+  revision: string;
+  name: string;
+  command: string;
+  directory: string;
+  parameters: string[];
+};
+export type ScriptRun = {
+  id: string;
+  revision: string;
+  values: string[];
+  preview: string;
+};

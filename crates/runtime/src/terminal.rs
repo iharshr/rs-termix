@@ -1,7 +1,7 @@
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use rs_termix_core::Host;
+use rs_termix_core::{Host, PreparedScript};
 use serde::Deserialize;
 use std::io::{Read, Write};
 use std::{path::PathBuf, sync::OnceLock};
@@ -83,6 +83,20 @@ fn directory_command(directory: &str) -> anyhow::Result<String> {
 }
 
 fn ssh_command(host: &Host, directory: Option<&str>) -> anyhow::Result<CommandBuilder> {
+    ssh_with_remote_command(host, directory.map(directory_command).transpose()?)
+}
+
+// Send the reviewed source as a single, quoted argument to the remote shell.
+// Never write it to a PTY where a host-key or password prompt could consume it.
+// A separate outer shell reports status even when the script uses "exit".
+fn script_command(body: &str) -> String {
+    let quoted = body.replace('\'', "'\\''");
+    format!(
+        r#"exec /bin/sh -c '/bin/sh -c "$1" rs-termix; status=$?; printf "\n[rs-termix] Exit status %s\n" "$status"; exit "$status"' rs-termix '{quoted}'"#
+    )
+}
+
+fn ssh_with_remote_command(host: &Host, remote: Option<String>) -> anyhow::Result<CommandBuilder> {
     anyhow::ensure!(
         rs_termix_core::valid_address(&host.address)
             && rs_termix_core::valid_username(&host.username)
@@ -107,7 +121,7 @@ fn ssh_command(host: &Host, directory: Option<&str>) -> anyhow::Result<CommandBu
         cmd.env("PATH", r"C:\Windows\System32");
     }
     cmd.args(flags());
-    if directory.is_some() {
+    if remote.is_some() {
         // OpenSSH normally disables PTYs when given a remote command.
         cmd.arg("-t");
     }
@@ -131,8 +145,8 @@ fn ssh_command(host: &Host, directory: Option<&str>) -> anyhow::Result<CommandBu
         "--",
         &host.address,
     ]);
-    if let Some(path) = directory {
-        cmd.arg(directory_command(path)?);
+    if let Some(remote) = remote {
+        cmd.arg(remote);
     }
     Ok(cmd)
 }
@@ -173,7 +187,18 @@ pub(super) fn open(
     host: &Host,
     directory: Option<&str>,
 ) -> anyhow::Result<(Session, mpsc::Receiver<Vec<u8>>)> {
-    let command = ssh_command(host, directory)?;
+    start(ssh_command(host, directory)?)
+}
+
+pub(super) fn open_script(
+    host: &Host,
+    script: &PreparedScript,
+) -> anyhow::Result<(Session, mpsc::Receiver<Vec<u8>>)> {
+    let command = script_command(script.command_for(host)?);
+    start(ssh_with_remote_command(host, Some(command))?)
+}
+
+fn start(command: CommandBuilder) -> anyhow::Result<(Session, mpsc::Receiver<Vec<u8>>)> {
     let pair = native_pty_system().openpty(PtySize {
         rows: 24,
         cols: 80,
@@ -227,9 +252,17 @@ pub(super) fn open(
     ))
 }
 
-pub async fn run(mut socket: WebSocket, host: Host, directory: Option<String>) {
-    let Ok(Ok((session, mut output_rx))) =
-        tokio::task::spawn_blocking(move || open(&host, directory.as_deref())).await
+pub async fn run(
+    mut socket: WebSocket,
+    host: Host,
+    directory: Option<String>,
+    script: Option<PreparedScript>,
+) {
+    let Ok(Ok((session, mut output_rx))) = tokio::task::spawn_blocking(move || match script {
+        Some(script) => open_script(&host, &script),
+        None => open(&host, directory.as_deref()),
+    })
+    .await
     else {
         let _ = socket
             .send(Message::Binary(
@@ -275,6 +308,78 @@ fn stop_child(child: &mut dyn portable_pty::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn script_runs_exact_body_in_its_directory_and_reports_status() {
+        use rs_termix_core::{NewHost, NewScript, ScriptRun, Store};
+        let root = std::env::temp_dir().join(format!("termix-script-{}", uuid::Uuid::new_v4()));
+        let folder = "-雪's $folder";
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+        let store = Store::open(&root.join("test.sqlite")).await.unwrap();
+        let host = store
+            .add_host(NewHost {
+                name: "Demo".into(),
+                address: "example.invalid".into(),
+                username: "user".into(),
+                port: 22,
+                folder: String::new(),
+                tags: vec![],
+                pinned: false,
+            })
+            .await
+            .unwrap();
+        let script = store
+            .save_script(
+                &host,
+                None,
+                NewScript {
+                    name: "Directory".into(),
+                    directory: folder.into(),
+                    command: "pwd -P\nprintf '%s' \"$RS_label\"\nexit 7".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let value = "one's $HOME; $(echo changed) * \\ \"";
+        let values = vec![value.to_owned()];
+        let preview = script.preview(&values).unwrap();
+        let run = ScriptRun {
+            id: script.id,
+            revision: script.revision,
+            values,
+            preview,
+        };
+        let script = store.prepare_script(&host, &run).await.unwrap();
+        let remote = script_command(script.command_for(&host).unwrap());
+        let argv = ssh_with_remote_command(&host, Some(remote.clone())).unwrap();
+        assert!(argv.get_argv().iter().any(|arg| arg == "-t"));
+        assert_eq!(argv.get_argv().last().unwrap().to_string_lossy(), remote);
+        let run = || {
+            std::process::Command::new("/bin/sh")
+                .env_clear()
+                .current_dir(&root)
+                .arg("-c")
+                .arg(&remote)
+                .output()
+                .unwrap()
+        };
+        let output = run();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "{}\n{value}\n[rs-termix] Exit status 7\n",
+                root.join(folder).canonicalize().unwrap().display()
+            )
+        );
+        std::fs::remove_dir(root.join(folder)).unwrap();
+        let missing = run();
+        assert_eq!(missing.status.code(), Some(1));
+        assert_eq!(missing.stdout, b"\n[rs-termix] Exit status 1\n");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn starting_directory_preserves_literal_bytes_or_refuses_to_open() {

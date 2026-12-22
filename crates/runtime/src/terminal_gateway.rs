@@ -7,7 +7,7 @@ use axum::{
     http::HeaderMap,
 };
 use futures_util::SinkExt;
-use rs_termix_core::Host;
+use rs_termix_core::{Host, ScriptRun};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -16,6 +16,7 @@ use std::{
 struct Destination {
     host: Host,
     directory: Option<String>,
+    script: Option<ScriptRun>,
     saved: bool,
 }
 
@@ -92,6 +93,7 @@ pub struct SavedTicket {
     host_id: String,
     expected: Option<QuickHost>,
     directory: Option<String>,
+    script: Option<ScriptRun>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +108,10 @@ pub struct QuickHost {
     username: String,
 }
 impl QuickHost {
+    pub(super) fn matches(&self, host: &Host) -> bool {
+        self.address == host.address && self.port == host.port && self.username == host.username
+    }
+
     fn snapshot(self) -> rs_termix_core::Host {
         rs_termix_core::Host {
             id: format!("quick-{}", uuid::Uuid::new_v4()),
@@ -145,6 +151,7 @@ pub async fn ticket(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
         Ticket::Quick(quick) => Destination {
             host: quick.quick.snapshot(),
             directory: None,
+            script: None,
             saved: false,
         },
         Ticket::Saved(saved) => {
@@ -161,19 +168,34 @@ pub async fn ticket(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
                 Ok(None) => return error(StatusCode::NOT_FOUND, "Host not found"),
                 Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read host"),
             };
-            if saved.expected.as_ref().is_some_and(|expected| {
-                expected.address != host.address
-                    || expected.port != host.port
-                    || expected.username != host.username
-            }) {
+            if saved
+                .expected
+                .as_ref()
+                .is_some_and(|expected| !expected.matches(&host))
+            {
                 return error(
                     StatusCode::CONFLICT,
                     "Host changed. Reopen it from Hosts to review the destination.",
                 );
             }
+            if let Some(run) = &saved.script {
+                if saved.expected.is_none() || saved.directory.is_some() {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "Review the saved script and its destination.",
+                    );
+                }
+                if app.store.prepare_script(&host, run).await.is_err() {
+                    return error(
+                        StatusCode::CONFLICT,
+                        "Script or inputs changed. Review the preview again.",
+                    );
+                }
+            }
             Destination {
                 host,
                 directory: saved.directory,
+                script: saved.script,
                 saved: true,
             }
         }
@@ -234,7 +256,26 @@ pub async fn upgrade(
                 let _ = socket.close().await;
                 return;
             }
-            crate::terminal::run(socket, target.host, target.directory).await;
+            // A script can change between preview, ticket issuance and consumption.
+            // Rebuild the command from SQLite just before dispatch, once per ticket.
+            let script = match target.script {
+                Some(run) => match app.store.prepare_script(&target.host, &run).await {
+                    Ok(prepared) => Some(prepared),
+                    Err(_) => {
+                        let _ = socket
+                            .send(Message::Binary(
+                                b"\r\nScript changed. Reopen Scripts to review it.\r\n"
+                                    .to_vec()
+                                    .into(),
+                            ))
+                            .await;
+                        let _ = socket.close().await;
+                        return;
+                    }
+                },
+                None => None,
+            };
+            crate::terminal::run(socket, target.host, target.directory, script).await;
         })
         .into_response()
 }
@@ -258,6 +299,7 @@ mod tests {
         let target = Destination {
             host,
             directory: Some("/srv/one two".into()),
+            script: None,
             saved: true,
         };
         let first = state.issue(target.clone()).await.unwrap();

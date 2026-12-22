@@ -39,12 +39,20 @@
       187
     ],
     "wait": 0.3,
-    "screenshot": "ai"
+    "screenshot": "scripts"
   },
   {
     "click": [
       20,
       225
+    ],
+    "wait": 0.3,
+    "screenshot": "ai"
+  },
+  {
+    "click": [
+      20,
+      263
     ],
     "wait": 0.3,
     "screenshot": "mcp"

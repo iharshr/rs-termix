@@ -40,6 +40,7 @@ try {
         .getByRole('button', { name: 'Files', exact: true }),
       page.getByRole('button', { name: 'Go', exact: true }),
       page.getByRole('button', { name: 'Up', exact: true }),
+      page.getByRole('button', { name: 'Open scripts', exact: true }),
       page.getByLabel('Choose files', { exact: true }),
       page.getByLabel('Choose folder', { exact: true }),
     ];
@@ -78,6 +79,11 @@ try {
       if (data.action === 'remove')
         bookmarks = bookmarks.filter((p) => p !== data.path);
       body = { paths: bookmarks };
+    } else if (url.pathname === '/api/scripts') {
+      const input = route.request().postDataJSON();
+      assert.equal(input.action, 'list');
+      assert.equal(input.hostId, host.id);
+      body = { scripts: [] };
     } else if (url.pathname === '/api/terminal-ticket') {
       tickets.push(route.request().postDataJSON());
       await route.fulfill({
@@ -242,6 +248,22 @@ try {
     'Keep both stays at the reviewed batch destination',
   );
   await destinationLocked(false);
+  await page.getByRole('button', { name: 'Open scripts', exact: true }).click();
+  await page.getByRole('button', { name: 'New script', exact: true }).click();
+  assert.equal(
+    await page.getByLabel('Working directory', { exact: true }).inputValue(),
+    "./deploy space/'雪",
+  );
+  assert.equal(tickets.length, 0, 'handoff must not run scripts or connect');
+  await page
+    .getByRole('button', {
+      name: 'Close Scripts · Files test tab',
+      exact: true,
+    })
+    .click();
+  await page
+    .getByRole('tab', { name: 'Files · Files test', exact: true })
+    .click();
   await page.getByRole('button', { name: 'documents', exact: true }).click();
   await page.waitForFunction(() =>
     [...document.querySelectorAll('input')].some(

@@ -147,6 +147,21 @@ export component MainWindow inherits Window {
     background:#0d0e0c;
     default-font-family:"JetBrains Mono";
     default-font-size:12px;
+    in-out property <[string]> script-names;
+    in-out property <[string]> script-folders;
+    in-out property <string> script-target;
+    in-out property <string> script-name;
+    in-out property <string> script-command;
+    in-out property <string> script-directory;
+    in-out property <[string]> script-parameters;
+    in-out property <int> script-parameter-count;
+    in-out property <string> script-v0;
+    in-out property <string> script-v1;
+    in-out property <string> script-v2;
+    in-out property <string> script-v3;
+    in-out property <string> script-preview;
+    in-out property <string> script-mode;
+    in-out property <bool> script-delete;
     in-out property <string> version-text;
     in-out property <string> uptime-text;
     in-out property <int> pinned-count;
@@ -266,6 +281,11 @@ export component MainWindow inherits Window {
                         root.action("files",root.selected-host);
                     }
                 }
+                RailButton {
+                    icon:@image-url("scripts.svg"); label:"Scripts";
+                    accent:root.view=="scripts";
+                    clicked=>{root.action("scripts",root.selected-host);}
+                }
                 RailButton{
                     icon:@image-url("ai.svg");
                     label:"AI assistant";
@@ -384,6 +404,7 @@ export component MainWindow inherits Window {
                                                     root.action("connect",h.id);
                                                 }
                                             }
+                                            Btn { text:"Scripts"; clicked=>{root.action("scripts",h.id);} }
                                             Btn{
                                                 text:"Edit";
                                                 clicked=>{
@@ -525,12 +546,123 @@ export component MainWindow inherits Window {
                 HorizontalLayout{
                     padding:10px;
                     Label{
-                        text:root.view=="dashboard" ? "▦  Dashboard" : root.view=="terminal" ? ">_  Terminal workspace" : (root.view=="files" || root.view=="destinations") ? "▱  File manager" : root.view=="ai" ? "◇  AI assistant" : "⌘  MCP integration";
+                        text:root.view=="scripts" ? ">_  Scripts" : root.view=="dashboard" ? "▦  Dashboard" : root.view=="terminal" ? ">_  Terminal workspace" : (root.view=="files" || root.view=="destinations") ? "▱  File manager" : root.view=="ai" ? "◇  AI assistant" : "⌘  MCP integration";
                         color:#ff9633;
                     }
                     Muted{
                         text:"THIS DEVICE";
                         horizontal-alignment:right;
+                    }
+                }
+            }
+            if root.view=="scripts": VerticalLayout {
+                padding:20px; spacing:14px;
+                HorizontalLayout {
+                    spacing:14px; height:54px;
+                    VerticalLayout {
+                        Label { text:"Scripts"; font-size:20px; font-weight:700; }
+                        Muted { text:root.script-target=="" ? "Select a host and open Scripts." : root.script-target; overflow:elide; }
+                    }
+                    if root.script-target!="": Btn { text:"+ New script"; accent:true; clicked=>{root.action("script-new","");} }
+                }
+                HorizontalLayout {
+                    spacing:16px;
+                    Rectangle {
+                        width:root.width>1000px ? 208px : 134px;
+                        background:#151614; border-color:#292b26; border-width:1px;
+                        ScrollView { VerticalLayout {
+                            padding:10px; spacing:7px;
+                            Muted { text:"SAVED SCRIPTS"; height:24px; }
+                            if root.script-names.length==0: Muted { text:"No scripts yet"; }
+                            for name[index] in root.script-names: Btn {
+                                text:name;
+                                accent:root.script-name==name && root.script-mode=="review";
+                                clicked=>{root.action("script-select",index);}
+                            }
+                            Rectangle {}
+                        } }
+                    }
+                    Rectangle {
+                        background:#191a18; border-color:#2c2d2b; border-width:1px;
+                        ScrollView { VerticalLayout {
+                            spacing:10px; padding:16px;
+                            if root.script-mode=="": VerticalLayout {
+                                spacing:10px;
+                                Label { text:"Run a saved command"; font-size:16px; font-weight:700; }
+                                Muted { text:"Select a script to review its command and inputs, or save a new one for this host."; wrap:word-wrap; }
+                                Muted { text:"Scripts stay on this device. Each run opens a separate SSH tab."; wrap:word-wrap; }
+                            }
+                            if root.script-mode=="edit": VerticalLayout {
+                                spacing:9px;
+                                Label { text:"Name"; }
+                                LineEdit { text <=> root.script-name; placeholder-text:"Disk usage"; }
+                                Label { text:"Shell script  ·  /bin/sh"; }
+                                TextEdit { text <=> root.script-command; height:146px; }
+                                Muted { text:"Use \"$RS_name\" for a required input. Up to four inputs and 8192 bytes per script. Avoid secrets."; wrap:word-wrap; }
+                                Label { text:"Working directory"; }
+                                LineEdit { text <=> root.script-directory; placeholder-text:"Remote home directory"; }
+                                if root.script-folders.length>0: Muted { text:"Saved folders"; }
+                                if root.script-folders.length>0: ScrollView {
+                                    height:48px;
+                                    HorizontalLayout {
+                                        spacing:6px;
+                                        for folder in root.script-folders: Btn { text:folder; clicked=>{root.action("script-folder",folder);} }
+                                        Rectangle {}
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing:8px;
+                                    Btn { text:"Save script"; accent:true; clicked=>{root.action("script-save","");} }
+                                    Btn { text:"Cancel"; clicked=>{root.action("script-cancel","");} }
+                                    Rectangle {}
+                                }
+                            }
+                            if root.script-mode=="review": VerticalLayout {
+                                spacing:10px;
+                                HorizontalLayout {
+                                    spacing:8px;
+                                    Label { text:root.script-name; font-size:16px; font-weight:700; overflow:elide; }
+                                    if !root.script-delete: Btn { text:"Edit"; clicked=>{root.action("script-edit","");} }
+                                    Btn { text:root.script-delete ? "Confirm delete" : "Delete"; clicked=>{root.action("script-remove","");} }
+                                    if root.script-delete: Btn { text:"Cancel"; clicked=>{root.script-delete=false;} }
+                                }
+                                if root.script-delete: Label { text:"Delete this saved script from this device?"; color:#ffa469; wrap:word-wrap; }
+                                if !root.script-delete: VerticalLayout {
+                                    spacing:10px;
+                                    Muted { text:root.script-directory=="" ? "Remote home directory" : root.script-directory; wrap:word-wrap; }
+                                    if root.script-parameter-count>0: HorizontalLayout {
+                                        spacing:8px;
+                                        Label { text:root.script-parameters[0]; }
+                                        LineEdit { placeholder-text:"Required input"; text <=> root.script-v0; edited=>{root.action("script-input","");} }
+                                    }
+                                    if root.script-parameter-count>1: HorizontalLayout {
+                                        spacing:8px;
+                                        Label { text:root.script-parameters[1]; }
+                                        LineEdit { placeholder-text:"Required input"; text <=> root.script-v1; edited=>{root.action("script-input","");} }
+                                    }
+                                    if root.script-parameter-count>2: HorizontalLayout {
+                                        spacing:8px;
+                                        Label { text:root.script-parameters[2]; }
+                                        LineEdit { placeholder-text:"Required input"; text <=> root.script-v2; edited=>{root.action("script-input","");} }
+                                    }
+                                    if root.script-parameter-count>3: HorizontalLayout {
+                                        spacing:8px;
+                                        Label { text:root.script-parameters[3]; }
+                                        LineEdit { placeholder-text:"Required input"; text <=> root.script-v3; edited=>{root.action("script-input","");} }
+                                    }
+                                    Label { text:root.script-preview=="" ? "Saved script  ·  Fill in every input to preview" : "Execution preview  ·  /bin/sh"; wrap:word-wrap; }
+                                    TextEdit { text:root.script-preview=="" ? root.script-command : root.script-preview; read-only:true; height:158px; }
+                                    Label { text:"Runs once with your SSH account’s permissions. Commands may change or delete remote data. Avoid secrets."; wrap:word-wrap; color:#ffad60; }
+                                    HorizontalLayout {
+                                        spacing:8px;
+                                        if root.script-preview!="": Btn { text:"Run script"; accent:true; clicked=>{root.action("script-run","");} }
+                                        Btn { text:"Cancel"; clicked=>{root.action("script-cancel","");} }
+                                        Rectangle {}
+                                    }
+                                }
+                            }
+                            Rectangle {}
+                        } }
                     }
                 }
             }
@@ -833,6 +965,7 @@ export component MainWindow inherits Window {
                     Btn { text:"Save folder"; clicked=>{root.action("save-directory", "");} }
                     Btn { text:"Saved (" + root.bookmarks.length + ")"; accent:root.bookmarks-open; clicked=>{root.bookmarks-open=!root.bookmarks-open;} }
                     Btn { text:"Terminal here"; clicked=>{root.action("terminal-directory", "");} }
+                    Btn { text:"Scripts"; clicked=>{root.action("folder-scripts", "");} }
                     Rectangle { }
                 }
                 if root.file-protocol=="SFTP" && root.bookmarks-open: Rectangle {
@@ -1153,7 +1286,7 @@ export component MainWindow inherits Window {
                     checked<=>root.edit-pinned;
                 }
                 Muted{
-                    text:"Uses your local SSH agent and default identities. SSH verifies the server host key.";
+                    text:root.edit-id=="" ? "Uses your local SSH agent and default identities. SSH verifies the server host key." : "Changing the address, username or port removes this host’s saved folders and local scripts.";
                     wrap:word-wrap;
                     height:40px;
                 }
@@ -1204,7 +1337,7 @@ export component MainWindow inherits Window {
                     font-size:18px;
                 }
                 Muted{
-                    text:root.delete-open ? "This removes the saved profile from this device." : root.conflict-message;
+                    text:root.delete-open ? "This also removes the host’s saved folders and local scripts." : root.conflict-message;
                     wrap:word-wrap;
                 }
                 HorizontalLayout{

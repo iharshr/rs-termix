@@ -8,6 +8,7 @@ pub(super) struct Tab {
     host: Host,
     session: Option<terminal::Session>,
     directory: Option<String>,
+    script: bool,
     status: &'static str,
     screen: Screen,
     dirty: bool,
@@ -59,7 +60,15 @@ impl Client {
                         let title = suffix
                             .map(|name| format!("{} · {name}", tab.host.name))
                             .unwrap_or_else(|| tab.host.name.clone());
-                        title.chars().take(28).collect::<String>().into()
+                        if tab.script {
+                            format!("Script · {title}")
+                        } else {
+                            title
+                        }
+                        .chars()
+                        .take(28)
+                        .collect::<String>()
+                        .into()
                     },
                     state: tab.status.into(),
                 })
@@ -113,6 +122,16 @@ impl Client {
         second: bool,
         directory: Option<String>,
     ) {
+        self.connect_request(ui, host, second, directory, None);
+    }
+    pub(super) fn connect_request(
+        &self,
+        ui: &MainWindow,
+        host: Host,
+        second: bool,
+        directory: Option<String>,
+        run: Option<rs_termix_core::ScriptRun>,
+    ) {
         if self.sessions.borrow().len() >= 12 {
             ui.set_status("Close a terminal tab before starting another session.".into());
             return;
@@ -122,6 +141,7 @@ impl Client {
             id: id.clone(),
             host: host.clone(),
             directory: directory.clone(),
+            script: run.is_some(),
             session: None,
             status: "Starting SSH…",
             screen: Screen::new(),
@@ -147,8 +167,14 @@ impl Client {
                         "Profile changed"
                     );
                 }
-                tokio::task::spawn_blocking(move || terminal::open(&host, directory.as_deref()))
-                    .await?
+                if let Some(run) = run {
+                    let prepared = store.prepare_script(&host, &run).await?;
+                    tokio::task::spawn_blocking(move || terminal::open_script(&host, &prepared))
+                        .await?
+                } else {
+                    tokio::task::spawn_blocking(move || terminal::open(&host, directory.as_deref()))
+                        .await?
+                }
             },
             move |this, ui, opened| {
                 let mut tabs = this.sessions.borrow_mut();

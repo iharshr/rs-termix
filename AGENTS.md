@@ -40,9 +40,10 @@ cargo build --locked -p rs-termix
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:smoke
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:terminal
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:files
+CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:scripts
 python3 -B -m unittest discover -s packaging -p 'test_*.py'
 ```
 
-Set `CHROME_PATH` to a local Chromium-compatible browser. The terminal smoke test uses a system OpenSSH client and a loopback fixture that disconnects before authentication. Set `RS_TERMIX_BINARY` to a standalone copy of the release executable for the catalog and terminal tests. The browser file test uses a mock transport.
+Set `CHROME_PATH` to a local Chromium-compatible browser. The terminal smoke test uses a system OpenSSH client and a loopback fixture that disconnects before authentication. Set `RS_TERMIX_BINARY` to a standalone copy of the release executable for the catalog and terminal tests. The file and script browser suites use mock transports. For the embedded script UI with authenticated OpenSSH, use `scripts/test-loopback.py BINARY --browser` with the isolated test environment described in verification.
 
 Follow [verification](docs/VERIFICATION.md) for authenticated SSH, native panes, SFTP and performance probes. Use only a fresh, private Xvfb display for the native UI tests. Run `cargo check --locked -p rs-termix --no-default-features` after changes to shared services. Record platform, failures and unverified integrations. Update README and task status together with user-facing behavior.

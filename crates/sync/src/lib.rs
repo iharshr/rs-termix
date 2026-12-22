@@ -50,8 +50,8 @@ use zeroize::Zeroizing;
 /// Secret type accepted by age; redacted on debug and zeroized on drop.
 pub use age::secrecy::SecretString as Passphrase;
 
-/// The only supported snapshot schema version.
-pub const SNAPSHOT_VERSION: u32 = 1;
+/// Current output snapshot schema version; version one remains readable.
+pub const SNAPSHOT_VERSION: u32 = 2;
 /// Maximum number of profiles in a snapshot.
 pub const MAX_PROFILES: usize = 1024;
 /// Maximum serialized plaintext JSON size (1 MiB).
@@ -184,13 +184,21 @@ fn text(value: &str, max: usize, field: &'static str) -> Result<(), Error> {
     Ok(())
 }
 
-/// A validated version-one snapshot, sorted lexicographically by stable ID.
+/// Validate remote directory bytes without changing spaces or Unicode.
+pub fn valid_directory(path: &str) -> bool {
+    !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control)
+}
+
+/// A validated snapshot, sorted lexicographically by stable ID.
 ///
 /// Construction is restricted to validated entry points. JSON is a strict object with
-/// required `version` and `profiles` fields. All profile fields are required.
+/// required `version` and `profiles` fields; version two also requires `bookmarks`.
+/// All profile fields are required. Version one represents unknown historical paths.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Snapshot {
     profiles: Vec<Profile>,
+    bookmarks: BTreeMap<String, Vec<String>>,
+    legacy: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -198,12 +206,42 @@ pub struct Snapshot {
 struct WireSnapshot {
     version: u32,
     profiles: Vec<Profile>,
+    #[serde(default, deserialize_with = "read_bookmarks")]
+    bookmarks: Option<BTreeMap<String, Vec<String>>>,
+}
+
+// Maps normally accept a repeated JSON key by keeping its final value. A
+// replaced path list would look like a deletion, so reject the whole snapshot.
+fn read_bookmarks<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<BTreeMap<String, Vec<String>>>, D::Error> {
+    struct Paths;
+    impl<'de> serde::de::Visitor<'de> for Paths {
+        type Value = BTreeMap<String, Vec<String>>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map of saved folders")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut input: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut map = BTreeMap::new();
+            while let Some((id, paths)) = input.next_entry()? {
+                if map.insert(id, paths).is_some() {
+                    return Err(serde::de::Error::custom("duplicate bookmark host"));
+                }
+            }
+            Ok(map)
+        }
+    }
+    d.deserialize_map(Paths).map(Some)
 }
 
 #[derive(Serialize)]
 struct WireSnapshotRef<'a> {
     version: u32,
     profiles: &'a [Profile],
+    bookmarks: &'a BTreeMap<String, Vec<String>>,
 }
 
 impl fmt::Debug for Snapshot {
@@ -217,7 +255,15 @@ impl fmt::Debug for Snapshot {
 
 impl Snapshot {
     /// Validate, bound, and sort profiles. Duplicate IDs are always rejected.
-    pub fn new(mut profiles: Vec<Profile>) -> Result<Self, Error> {
+    pub fn new(profiles: Vec<Profile>) -> Result<Self, Error> {
+        Self::with_bookmarks(profiles, BTreeMap::new())
+    }
+
+    /// Construct a canonical snapshot with bounded, exact directory paths per profile.
+    pub fn with_bookmarks(
+        mut profiles: Vec<Profile>,
+        mut bookmarks: BTreeMap<String, Vec<String>>,
+    ) -> Result<Self, Error> {
         if profiles.len() > MAX_PROFILES {
             return Err(Error::LimitExceeded);
         }
@@ -228,13 +274,45 @@ impl Snapshot {
         if profiles.windows(2).any(|p| p[0].id == p[1].id) {
             return Err(Error::DuplicateId);
         }
-        let snapshot = Self { profiles };
-        // Also bound the encoded representation (escaping can expand input strings).
-        let _encoded = Zeroizing::new(snapshot.to_json()?);
-        Ok(snapshot)
+        for (id, paths) in &mut bookmarks {
+            if profiles
+                .binary_search_by(|profile| profile.id.cmp(id))
+                .is_err()
+            {
+                return Err(Error::InvalidField("bookmark host"));
+            }
+            if paths.len() > 64 {
+                return Err(Error::LimitExceeded);
+            }
+            for path in paths.iter() {
+                if !valid_directory(path) {
+                    return Err(Error::InvalidField("bookmark path"));
+                }
+            }
+            paths.sort();
+            if paths.windows(2).any(|p| p[0] == p[1]) {
+                return Err(Error::InvalidField("duplicate bookmark"));
+            }
+        }
+        bookmarks.retain(|_, paths| !paths.is_empty());
+        let result = Self {
+            profiles,
+            bookmarks,
+            legacy: false,
+        };
+        // Escaped data can exceed the limit even when each field fits.
+        let _encoded = Zeroizing::new(result.to_json()?);
+        Ok(result)
     }
-
-    /// The current schema version.
+    /// Canonical paths keyed by stable host ID.
+    pub fn bookmarks(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.bookmarks
+    }
+    /// Whether this input predates bookmark synchronization.
+    pub fn is_legacy(&self) -> bool {
+        self.legacy
+    }
+    /// The schema version that will be written on the next publication.
     pub fn version(&self) -> u32 {
         SNAPSHOT_VERSION
     }
@@ -250,10 +328,17 @@ impl Snapshot {
             return Err(Error::LimitExceeded);
         }
         let wire: WireSnapshot = serde_json::from_slice(json).map_err(|_| Error::InvalidJson)?;
-        if wire.version != SNAPSHOT_VERSION {
+        if wire.version != 1 && wire.version != SNAPSHOT_VERSION {
             return Err(Error::UnsupportedVersion);
         }
-        Self::new(wire.profiles)
+        if (wire.version == 1 && wire.bookmarks.is_some())
+            || (wire.version == 2 && wire.bookmarks.is_none())
+        {
+            return Err(Error::InvalidJson);
+        }
+        let mut result = Self::with_bookmarks(wire.profiles, wire.bookmarks.unwrap_or_default())?;
+        result.legacy = wire.version == 1;
+        Ok(result)
     }
 
     /// Encode compact JSON in stable record/field order; the caller owns plaintext bytes.
@@ -261,6 +346,7 @@ impl Snapshot {
         let wire = WireSnapshotRef {
             version: SNAPSHOT_VERSION,
             profiles: &self.profiles,
+            bookmarks: &self.bookmarks,
         };
         let mut buffer = BoundedBuffer(Zeroizing::new(Vec::new()));
         serde_json::to_writer(&mut buffer, &wire).map_err(|_| Error::LimitExceeded)?;
@@ -352,6 +438,8 @@ pub enum ConflictKind {
     ModifyModify,
     /// One side deleted a record that the other modified.
     DeleteModify,
+    /// Paths on one device belong to a destination the other device changed or deleted.
+    BookmarkDestination,
 }
 
 /// All three versions of a conflicting record; `None` means absence/deletion.
@@ -384,6 +472,7 @@ impl fmt::Debug for Conflict {
 pub struct MergeOutcome {
     accepted: Vec<Profile>,
     conflicts: Vec<Conflict>,
+    bookmarks: BTreeMap<String, Vec<String>>,
 }
 
 impl fmt::Debug for MergeOutcome {
@@ -416,7 +505,7 @@ impl MergeOutcome {
         if !self.conflicts.is_empty() {
             return Err(Error::UnresolvedConflicts);
         }
-        Snapshot::new(self.accepted)
+        Snapshot::with_bookmarks(self.accepted, self.bookmarks)
     }
 }
 
@@ -449,12 +538,41 @@ pub fn merge(
         .chain(theirs.keys())
         .copied()
         .collect();
+    let mut bookmarks = BTreeMap::new();
     let mut accepted = Vec::new();
     let mut conflicts = Vec::new();
     for id in ids {
         let b = base.get(id).copied();
         let l = ours.get(id).copied();
         let r = theirs.get(id).copied();
+        let bp = ancestor
+            .bookmarks
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let lp = local
+            .bookmarks
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let rp = remote
+            .bookmarks
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let incompatible = l.map(endpoint) != r.map(endpoint)
+            && ((lp != bp && b.map(endpoint) != r.map(endpoint))
+                || (rp != bp && b.map(endpoint) != l.map(endpoint)));
+        if incompatible {
+            conflicts.push(Conflict {
+                id: id.to_owned(),
+                kind: ConflictKind::BookmarkDestination,
+                ancestor: b.cloned(),
+                local: l.cloned(),
+                remote: r.cloned(),
+            });
+            continue;
+        }
         let selected = if l == r {
             l
         } else if l == b {
@@ -478,13 +596,44 @@ pub fn merge(
             continue;
         };
         if let Some(profile) = selected {
+            // Paths are scoped to the complete SSH destination. If both sides
+            // retargeted the same ID, their new paths have an empty ancestor.
+            let target = Some(endpoint(profile));
+            let bp = if b.map(endpoint) == target { bp } else { &[] };
+            let lp = if l.map(endpoint) == target { lp } else { &[] };
+            let rp = if r.map(endpoint) == target { rp } else { &[] };
+            let paths: BTreeSet<_> = bp.iter().chain(lp.iter()).chain(rp.iter()).collect();
+            let merged_paths = paths
+                .into_iter()
+                .filter(|p| {
+                    let b = bp.contains(p);
+                    let l = lp.contains(p);
+                    let r = rp.contains(p);
+                    if l == r {
+                        l
+                    } else if l == b {
+                        r
+                    } else {
+                        l
+                    }
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if !merged_paths.is_empty() {
+                bookmarks.insert(id.to_owned(), merged_paths);
+            }
             accepted.push(profile.clone());
         }
     }
     Ok(MergeOutcome {
         accepted,
         conflicts,
+        bookmarks,
     })
+}
+
+fn endpoint(p: &Profile) -> (&str, u16, &str) {
+    (&p.address, p.port, &p.username)
 }
 
 #[cfg(test)]
@@ -515,6 +664,102 @@ mod tests {
         "test-only long example passphrase".to_owned().into()
     }
 
+    fn folders(paths: &[&str]) -> Snapshot {
+        Snapshot::with_bookmarks(
+            vec![profile("a")],
+            BTreeMap::from([("a".into(), paths.iter().map(|p| p.to_string()).collect())]),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn folder_paths_merge_additions_deletions_and_endpoint_conflicts() {
+        let base = folders(&["/old", "/keep"]);
+        let local = folders(&["/keep", "/local"]);
+        let remote = folders(&["/old", "/remote"]);
+        let merged = merge(&base, &local, &remote)
+            .unwrap()
+            .into_snapshot()
+            .unwrap();
+        assert_eq!(merged, folders(&["/local", "/remote"]));
+        let mut changed = profile("a");
+        changed.address = "other.invalid".into();
+        let endpoint = Snapshot::new(vec![changed]).unwrap();
+        assert!(
+            merge(&base, &local, &endpoint)
+                .unwrap()
+                .into_snapshot()
+                .is_err()
+        );
+        assert!(
+            merge(&base, &local, &snapshot(vec![]))
+                .unwrap()
+                .into_snapshot()
+                .is_err()
+        );
+        assert_eq!(
+            folders(&["/z", "/a"]).to_json().unwrap(),
+            folders(&["/a", "/z"]).to_json().unwrap()
+        );
+    }
+    #[test]
+    fn paired_legacy_devices_union_local_paths_after_upgrade() {
+        let base = snapshot(vec![profile("a")]);
+        let a = folders(&["/device-a"]);
+        let b = folders(&["/device-b"]);
+        let published = merge(&base, &a, &base).unwrap().into_snapshot().unwrap();
+        assert_eq!(
+            merge(&base, &b, &published)
+                .unwrap()
+                .into_snapshot()
+                .unwrap(),
+            folders(&["/device-a", "/device-b"])
+        );
+    }
+
+    #[test]
+    fn legacy_upgrade_preserves_paths_and_strict_v2_limits() {
+        let legacy_json =
+            String::from_utf8(snapshot(vec![profile("a")]).to_json().unwrap()).unwrap();
+        let legacy_json = legacy_json
+            .replace("\"version\":2", "\"version\":1")
+            .replace(",\"bookmarks\":{}", "");
+        let legacy = Snapshot::from_json(legacy_json.as_bytes()).unwrap();
+        assert!(legacy.is_legacy());
+        assert_eq!(
+            merge(&legacy, &folders(&["/private"]), &legacy)
+                .unwrap()
+                .into_snapshot()
+                .unwrap(),
+            folders(&["/private"])
+        );
+        assert!(Snapshot::from_json(br#"{"version":2,"profiles":[]}"#).is_err());
+        assert!(Snapshot::from_json(br#"{"version":1,"profiles":[],"bookmarks":null}"#).is_err());
+        let repeated = legacy_json.replace(
+            "\"version\":1",
+            r#""version":2,"bookmarks":{"a":["/one"],"a":[]}"#,
+        );
+        assert!(Snapshot::from_json(repeated.as_bytes()).is_err());
+        assert_eq!(folders(&[" "]).bookmarks()["a"], [" "]);
+        assert!(
+            Snapshot::with_bookmarks(
+                vec![profile("a")],
+                BTreeMap::from([("a".into(), vec!["x".into(); 65])])
+            )
+            .is_err()
+        );
+        assert!(
+            Snapshot::with_bookmarks(vec![], BTreeMap::from([("a".into(), vec!["x".into()])]))
+                .is_err()
+        );
+        assert!(
+            Snapshot::with_bookmarks(
+                vec![profile("a")],
+                BTreeMap::from([("a".into(), vec!["x\n".into()])])
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn canonical_json_roundtrip_and_stable_ids() {
         let a = profile("a");
@@ -535,7 +780,7 @@ mod tests {
     #[test]
     fn strict_json_schema() {
         assert_eq!(
-            Snapshot::from_json(br#"{"version":2,"profiles":[]}"#),
+            Snapshot::from_json(br#"{"version":9,"profiles":[]}"#),
             Err(Error::UnsupportedVersion)
         );
         for json in [
@@ -745,7 +990,7 @@ mod tests {
                 "synthetic-legacy-fixture-only".to_owned().into()
             )
             .unwrap(),
-            snapshot(vec![])
+            Snapshot::from_json(br#"{"version":1,"profiles":[]}"#).unwrap()
         );
     }
 

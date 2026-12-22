@@ -11,7 +11,8 @@
     "format:check": "prettier --check .",
     "test:smoke": "node tests/smoke.mjs",
     "test:terminal": "node tests/terminal-smoke.mjs",
-    "test:files": "node tests/files.mjs"
+    "test:files": "node tests/files.mjs",
+    "test:scripts": "node tests/scripts.mjs"
   },
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "^5.3.1",

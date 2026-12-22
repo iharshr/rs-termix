@@ -203,10 +203,18 @@ async fn synchronize(
         Some(bytes) => decrypt(bytes.clone(), passphrase.clone()).await?,
         None => empty.clone(),
     };
+    // A v1 base has no saved folders. Keep both devices' local paths as new
+    // additions until each has synchronized against a shared v2 snapshot.
     let remote_snapshot = match &remote {
         Some(r) => decrypt(r.bytes.clone(), passphrase.clone()).await?,
         None => empty,
     };
+    let remote_legacy = remote_snapshot.is_legacy();
+    if remote_legacy && base_bytes.is_some() && !base.is_legacy() {
+        bail!(
+            "Remote snapshot predates saved-folder sync; restore the current snapshot before syncing"
+        );
+    }
     let local_for_merge = local.clone();
     let remote_for_merge = remote_snapshot.clone();
     let merged = tokio::task::spawn_blocking(move || {
@@ -222,9 +230,34 @@ async fn synchronize(
     }
     let merged = merged.into_snapshot()?;
     validate_sync(&merged)?;
-    let remote_changed = merged != remote_snapshot;
+    let remote_changed = remote_legacy || merged != remote_snapshot;
     let local_counts = counts(&local, &merged);
     let remote_counts = counts(&remote_snapshot, &merged);
+    let path_counts = |before: &Snapshot, after: &Snapshot| {
+        let paths = |s: &Snapshot| {
+            s.bookmarks()
+                .iter()
+                .flat_map(|(id, paths)| paths.iter().map(move |path| (id.clone(), path.clone())))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let b = paths(before);
+        let a = paths(after);
+        (a.difference(&b).count(), b.difference(&a).count())
+    };
+    let local_folders = path_counts(&local, &merged);
+    let remote_folders = path_counts(&remote_snapshot, &merged);
+    let folder_summary = format!(
+        " Saved folders: local {} added, {} deleted; remote {} added, {} deleted.{}",
+        local_folders.0,
+        local_folders.1,
+        remote_folders.0,
+        remote_folders.1,
+        if local_folders.1 + remote_folders.1 > 0 {
+            " WARNING: applying removes saved folders."
+        } else {
+            ""
+        }
+    );
     let summary = format!(
         "{}: {} merged profiles. Local: {} added, {} changed, {} deleted. Remote: {} added, {} changed, {} deleted.{}",
         if apply { "Applied" } else { "Preview" },
@@ -241,9 +274,21 @@ async fn synchronize(
             ""
         }
     );
+    let mut summary = format!("{summary}{folder_summary}");
+    if remote_legacy {
+        summary.push_str(
+            " Applying upgrades the snapshot to version 2. Update all devices before syncing.",
+        );
+    }
+    let affected = store.script_removals(&merged).await?;
+    if affected > 0 {
+        summary.push_str(&format!(
+            " WARNING: changed or deleted destinations remove {affected} local script(s)."
+        ));
+    }
     if !apply {
         return Ok(format!(
-            "{summary}. No changes written; use --apply to commit."
+            "{summary} No changes written. Use --apply to commit."
         ));
     }
     if !remote_changed && remote.is_none() {
@@ -258,10 +303,16 @@ async fn synchronize(
         remote.as_ref().unwrap().bytes.clone()
     };
     check_ciphertext(&ciphertext)?;
-    // Validate all local endpoints before publishing; remote writes use the observed SHA.
-    validate_sync(&merged)?;
     if remote_changed {
         transport.verify_private(repo).await?;
+        // Encryption can take seconds. Recheck local edits before the conditional
+        // write as well as inside the final SQLite transaction.
+        let (current, current_base) = store.sync_state(repo).await?;
+        if current != local || current_base != base_bytes {
+            bail!(
+                "Local profiles, saved folders or sync base changed. Nothing published. Retry the preview."
+            );
+        }
         transport
             .publish(repo, remote.as_ref().map(|r| r.sha.as_str()), &ciphertext)
             .await?;
@@ -419,6 +470,25 @@ mod tests {
         synchronize(&b, repo, true, pass(), &remote).await.unwrap();
         assert_eq!(b.list_hosts().await.unwrap()[0].id, initial.id);
         assert_eq!(*remote.puts.lock().unwrap(), 1);
+        a.save_bookmark(&initial, "/a").await.unwrap();
+        let b_host = b.list_hosts().await.unwrap().remove(0);
+        b.save_bookmark(&b_host, "/b").await.unwrap();
+        let before_preview = a.sync_state(repo).await.unwrap();
+        let preview = synchronize(&a, repo, false, pass(), &remote).await.unwrap();
+        assert!(preview.contains("local 0 added, 0 deleted; remote 1 added, 0 deleted"));
+        assert!(!preview.contains("/a"));
+        assert_eq!(a.sync_state(repo).await.unwrap(), before_preview);
+        assert_eq!(*remote.puts.lock().unwrap(), 1);
+        synchronize(&a, repo, true, pass(), &remote).await.unwrap();
+        synchronize(&b, repo, true, pass(), &remote).await.unwrap();
+        synchronize(&a, repo, true, pass(), &remote).await.unwrap();
+        assert_eq!(a.list_bookmarks(&initial).await.unwrap(), ["/a", "/b"]);
+        a.remove_bookmark(&initial, "/a").await.unwrap();
+        b.save_bookmark(&b_host, "/c").await.unwrap();
+        synchronize(&a, repo, true, pass(), &remote).await.unwrap();
+        synchronize(&b, repo, true, pass(), &remote).await.unwrap();
+        synchronize(&a, repo, true, pass(), &remote).await.unwrap();
+        assert_eq!(a.list_bookmarks(&initial).await.unwrap(), ["/b", "/c"]);
         let mut second = host("Second");
         second.address = "second.example.test".into();
         b.add_host(second).await.unwrap();
@@ -452,6 +522,97 @@ mod tests {
         let _ = tokio::fs::remove_file(path_a).await;
         let _ = tokio::fs::remove_file(path_b).await;
     }
+    #[tokio::test]
+    async fn folder_edit_conflicts_with_remote_host_removal_without_writes() {
+        let (store, path) = store().await;
+        let repo = "owner/config";
+        let target = store.add_host(host("Sensitive")).await.unwrap();
+        let (original, _) = store.sync_state(repo).await.unwrap();
+        let bytes = rs_termix_sync::encrypt(&original, pass()).unwrap();
+        store
+            .apply_sync(repo, &original, None, &original, &bytes)
+            .await
+            .unwrap();
+        store
+            .save_bookmark(&target, "/private/reports")
+            .await
+            .unwrap();
+        let before = store.sync_state(repo).await.unwrap();
+        let remote = Mock {
+            private: true,
+            remote: Mutex::new(Some(Remote {
+                sha: "1".repeat(40),
+                bytes: rs_termix_sync::encrypt(&Snapshot::new(vec![]).unwrap(), pass()).unwrap(),
+            })),
+            ..Default::default()
+        };
+        let error = synchronize(&store, repo, true, pass(), &remote)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("conflicts"));
+        assert!(!error.contains("/private") && !error.contains("Sensitive"));
+        assert_eq!(*remote.puts.lock().unwrap(), 0);
+        assert_eq!(store.sync_state(repo).await.unwrap(), before);
+        drop(store);
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_remote_preview_upgrade_and_downgrade_protection() {
+        let (store, path) = store().await;
+        let repo = "owner/config";
+        let pass = || Passphrase::from("synthetic-legacy-fixture-only".to_owned());
+        let legacy = include_bytes!("../../sync/tests/fixtures/age-0.11-passphrase.age");
+        let remote = Mock {
+            private: true,
+            remote: Mutex::new(Some(Remote {
+                sha: "0".repeat(40),
+                bytes: legacy.to_vec(),
+            })),
+            ..Default::default()
+        };
+        let host = store.add_host(host("Example")).await.unwrap();
+        let folder = "/local/owner's 雪";
+        store.save_bookmark(&host, folder).await.unwrap();
+        let summary = synchronize(&store, repo, false, pass(), &remote)
+            .await
+            .unwrap();
+        assert!(summary.contains("version 2") && summary.contains("remote 1 added, 0 deleted"));
+        assert_eq!(*remote.puts.lock().unwrap(), 0);
+        synchronize(&store, repo, true, pass(), &remote)
+            .await
+            .unwrap();
+        let before = store.sync_state(repo).await.unwrap();
+        let published = remote
+            .remote
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .bytes
+            .clone();
+        assert!(
+            !published
+                .windows(folder.len())
+                .any(|w| w == folder.as_bytes())
+        );
+        assert_eq!(
+            rs_termix_sync::decrypt(&published, pass()).unwrap(),
+            before.0
+        );
+        remote.remote.lock().unwrap().as_mut().unwrap().bytes = legacy.to_vec();
+        let error = synchronize(&store, repo, true, pass(), &remote)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("predates"));
+        assert_eq!(*remote.puts.lock().unwrap(), 1);
+        assert_eq!(store.sync_state(repo).await.unwrap(), before);
+        drop(store);
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
     #[tokio::test]
     async fn stale_revision_is_rejected_before_mutation() {
         let remote = Mock {

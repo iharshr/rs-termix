@@ -81,6 +81,15 @@ def verify_directory_command(command, directory):
     assert args[5] == "".join(f"\\0{byte:03o}" for byte in literal.encode())
 
 
+def verify_script_command(command, preview):
+    """Compare the reviewed /bin/sh body with the exact argument received by SSH."""
+    import shlex
+    args = shlex.split(command)
+    assert args[:3] == ["exec", "/bin/sh", "-c"] and len(args) == 6
+    assert args[4:] == ["rs-termix", preview]
+    assert '/bin/sh -c "$1" rs-termix' in args[3]
+
+
 def environment(home):
     env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "SystemRoot") if key in os.environ}
     env.update(HOME=str(home), USERPROFILE=str(home), XDG_CONFIG_HOME=str(home / "config"),
@@ -124,7 +133,7 @@ async def closed_without_output(ws):
             assert msg.type not in (aiohttp.WSMsgType.BINARY, aiohttp.WSMsgType.TEXT), "Rejected ticket produced terminal output"
 
 
-async def verify(binary, root):
+async def verify(binary, root, browser=False, screenshots=None):
     chroot = root / "remote"
     home = root / "home"
     chroot.mkdir()
@@ -257,6 +266,52 @@ async def verify(binary, root):
                 verify_directory_command(counters["commands"][-1], folder)
                 await ws.send_bytes(b"folder-marker\r")
                 await receive_until(ws, b"fixture-echo:folder-marker")
+            # Save and preview are offline. The server records the OpenSSH exec
+            # request without executing it, or receiving it as interactive input.
+            async def scripts(action, **fields):
+                return await request("POST", "/api/scripts", body={**ticket_body, "action":action, **fields})
+
+            command = "printf '%s\\n' \"$RS_label\"\npwd"
+            saved, = (await scripts("save", name="Show path", command=command, directory=folder))["scripts"]
+            assert saved["parameters"] == ["label"]
+            selected = {"id":saved["id"], "revision":saved["revision"]}
+            values = ["owner's 雪 $(echo sample)"]
+            preview = (await scripts("preview", **selected, values=values))["preview"]
+            run = {**selected, "values":values, "preview":preview}
+            await request("POST", "/api/terminal-ticket", 409, body={**ticket_body, "script":{**run, "preview":"pwd"}})
+            single = await ticket(script=run)
+            assert counters["shells"] == 2
+            async with session.ws_connect(ws_url, headers={"Origin": base}) as ws:
+                await ws.send_str(single)
+                await receive_until(ws, b"fixture-ready")
+                verify_script_command(counters["commands"][-1], preview)
+            async with session.ws_connect(ws_url, headers={"Origin": base}) as ws:
+                await ws.send_str(single)
+                await closed_without_output(ws)
+            assert counters["shells"] == 3
+            outdated = await ticket(script=run)
+            await scripts("save", **selected, name="System uptime", command="uptime", directory="")
+            async with session.ws_connect(ws_url, headers={"Origin": base}) as ws:
+                await ws.send_str(outdated)
+                await receive_until(ws, b"Script changed")
+                await closed_without_output(ws)
+            await request("POST", "/api/terminal-ticket", 409, body={**ticket_body, "script":run})
+            if browser:
+                script = Path(__file__).resolve().parents[1] / "apps/web/tests/scripts-live.mjs"
+                env = environment(home)
+                if os.environ.get("CHROME_PATH"):
+                    env["CHROME_PATH"] = os.environ["CHROME_PATH"]
+                worker = await asyncio.create_subprocess_exec(
+                    "node", str(script), stdin=asyncio.subprocess.PIPE, env=env)
+                payload = {"url":base + "#token=" + token, "folder":folder,
+                           "screens":str(screenshots) if screenshots else None}
+                await worker.communicate(json.dumps(payload).encode())
+                assert worker.returncode == 0
+                assert counters["shells"] == 5
+                path = folder.replace("'", "'\\''")
+                expected = f"CDPATH= cd -P '{path}' || exit 1\nRS_label='Today’s report'\n" + 'printf "%s\\n" "$RS_label"\npwd'
+                verify_script_command(counters["commands"][-2], expected)
+                assert counters["commands"][-1] is None  # Reconnect opened a plain shell.
             # A ticket minted just before an endpoint change must not open a PTY.
             stale = await ticket(directory=folder)
             await request("PUT", "/api/hosts/" + host["id"], body={**host, "username":"changed"})
@@ -265,13 +320,15 @@ async def verify(binary, root):
                 await ws.send_str(stale)
                 await receive_until(ws, b"Host changed")
                 await closed_without_output(ws)
-            assert counters["shells"] == 2
+            assert counters["shells"] == (5 if browser else 3)
             print(json.dumps({"result": "passed", "transport": "authenticated encrypted loopback SSH/SFTP",
+                              "embedded_browser":browser,
                               "checks": ["API bearer", "Host and Origin", "SFTP list/mkdir/idempotence",
                                          "binary Unicode-path upload/download", "409 no-clobber", "explicit replace",
                                          "stale saved-host rejection", "PTY WebSocket echo", "resize control",
                                          "single-use host-bound ticket", "SFTP keep both with occupied file and link",
-                                         "saved directory PTY", "stale ticket rejected before SSH"],
+                                         "saved directory PTY", "reviewed SSH script command",
+                                         "single use script", "changed script and stale host rejected before SSH"],
                               "authenticated_shells": counters["shells"]}), flush=True)
     finally:
         if proc is not None:
@@ -294,10 +351,12 @@ async def verify(binary, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--browser", action="store_true", help="Exercise the embedded Scripts UI in Chrome")
+    parser.add_argument("--screenshots", type=Path, help="Existing output directory for synthetic browser captures")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="rs-termix-loopback-") as directory:
-        asyncio.run(asyncio.wait_for(verify(binary, Path(directory)), 90))
+        asyncio.run(asyncio.wait_for(verify(binary, Path(directory), args.browser, args.screenshots), 90))
 
 
 if __name__ == "__main__":

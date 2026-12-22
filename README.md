@@ -2,7 +2,7 @@
 
 A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix workflows to a fast desktop and browser app while keeping control of profiles, credentials and server access.
 
-**Desktop and web preview** · Launch the Slint desktop with no arguments, or run `rs-termix serve --enable-terminal` for the embedded browser workspace. Both use the same SQLite profiles and OpenSSH client. Keep your current Termix installation for scripts, tunnels, account management and plugins.
+**Desktop and web preview** · Launch the Slint desktop with no arguments, or run `rs-termix serve --enable-terminal` for the embedded browser workspace. Both use the same SQLite profiles and OpenSSH client. Keep your current Termix installation for tunnels, account management, plugins and scripts you have yet to migrate.
 
 [Architecture](docs/ARCHITECTURE.md) · [Roadmap and Codex tasks](docs/ROADMAP.md) · [Termix migration](docs/TERMIX-IMPORT.md) · [GitHub sync](docs/GITHUB-SYNC.md) · [Contributor checks](AGENTS.md)
 
@@ -19,15 +19,16 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | Termix migration | Preview a host JSON export or plaintext user export. Apply valid profiles in a transaction. Skip duplicates and unsupported routes. Leave credentials out |
 | Native workspace | Slint software rendering, profile editing and search, Quick Connect, OpenSSH tabs, adjustable horizontal and vertical splits, scrollback, clipboard, AI chat and MCP setup |
 | Folder shortcuts | Save SFTP directories per host in SQLite. Reopen them in Files or start a terminal there on desktop and web |
+| One-click scripts | Review a saved command, optionally fill in inputs and run once in a separate SSH tab. Start a new script from an SFTP folder |
 | File manager | Browse folders, create directories, download files and stage uploads. Keep both copies of an SFTP file when names collide. Filter and page through large listings in the browser. Transfers allow up to 8 MiB per file |
 | Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Launch a saved host or a temporary Quick Connect destination, split two terminal tabs and disconnect individually |
 | MCP | Run a local stdio server exposing a single read-only `list_hosts` tool |
 | AI | Send a typed question to a configured HTTPS chat-completions provider. No automatic profile, terminal or file context |
-| GitHub sync | Manually preview or apply encrypted profile sync against a dedicated private repository. Conflicting edits stop the operation |
+| GitHub sync | Preview and apply encrypted profile and bookmark sync with a dedicated private repository. Independent folder changes merge across devices |
 
 Download published packages from [Releases](https://github.com/iharshr/rs-termix/releases) or use **Run workflow** in [Desktop packages and release](https://github.com/iharshr/rs-termix/actions/workflows/desktop.yml). Packaging and release creation are manual. The [package guide](packaging/README.md) covers build-only runs, drafts, prereleases and stable releases for Windows x64, Linux x64 and both Mac architectures.
 
-A remotely accessible gateway, archive transfers, script shortcuts, port forwarding, subscription-backed AI runners, mobile apps and optional VPN integration are tracked in the [milestones](docs/ROADMAP.md). This preview has no multi-user or internet-facing deployment mode.
+A remotely accessible gateway, archive transfers, port forwarding, subscription-backed AI runners, mobile apps and optional VPN integration are tracked in the [milestones](docs/ROADMAP.md). This preview has no multi-user or internet-facing deployment mode.
 
 ## Run the local preview
 
@@ -70,9 +71,30 @@ Use **Terminal here** on desktop or **Open terminal here** in the browser to wor
 
 Folder shortcuts need a remote POSIX shell with `/bin/sh` and the same paths in SSH and SFTP. If changing directories fails, the shell exits. A server with SFTP-only access or a separate SFTP root may have different paths. Regular SSH sessions and Quick Connect still open normally.
 
-Bookmarks stay in the local runtime's SQLite database. Desktop and browser share them when they use the same database. They are excluded from GitHub sync. Renaming a host preserves its bookmarks. Deleting it or changing its address, port or username clears them.
+Desktop and browser share bookmarks when they use the same SQLite database. [Encrypted GitHub sync](docs/GITHUB-SYNC.md) carries saved remote folders between databases. Renaming a host preserves its bookmarks and local scripts. Deleting it or changing its address, port or username clears them.
 
 [Desktop folder shortcuts](docs/images/desktop-folders.png) · [Browser file manager](docs/images/web-folders.png)
+
+## Run a saved script
+
+1. Expand a saved host, choose **Scripts** and click **New script**. In Files, **Scripts** or **Open scripts** uses the displayed SFTP directory as the default for new scripts. Existing scripts keep their saved directory.
+2. Name the script and enter a command such as `df -h`. Leave the working directory empty to start in the remote login directory. You can also choose a saved folder. Click **Save script**.
+3. Select the script to see the destination and exact command. For a script without inputs, one click on **Run script** starts a separate SSH tab. For a parameterized script, enter all values and check the preview first. In the browser choose **Preview script** after entering values.
+
+For example, save this two-line script with the name **Project status**. It asks for a label before each run.
+
+```sh
+printf '%s\n' "$RS_label"
+pwd
+```
+
+The app recognizes up to four distinct `$RS_name` or `${RS_name}` references in first-use order, including references in comments and quoted text. Use 1–32 ASCII letters, digits or underscores after `RS_`. The app supplies each value through a quoted assignment. Double-quote the variable when using it in the script. Values are single lines of up to 512 bytes. Each host supports 64 scripts, each with up to 8,192 bytes of shell source.
+
+**Only save commands you trust.** Scripts run under the remote account using `/bin/sh` and may change or delete files. A failed directory change stops the script. Output and the exit status appear in the tab. If the connection drops, check the remote outcome before running again. Reconnecting opens a plain SSH shell. Uploads, imports, AI and MCP never launch these scripts.
+
+Scripts stay in the local SQLite database in plaintext. Script inputs are used for that run and excluded from the database and sync. Commands and values can appear in process arguments, so keep credentials out of both. You can manage scripts in catalog-only browser mode, but running requires `--enable-terminal`.
+
+[Desktop script preview](docs/images/desktop-scripts.png) · [Browser script preview](docs/images/web-scripts.png)
 
 ## Transfer files
 
@@ -140,9 +162,9 @@ Enter an endpoint, model and session-only key in the native AI panel, or supply 
 
 Each submitted message is independent. Confirm the provider URL before entering a key. Prompts leave your machine and may incur usage charges. Never paste secrets into chat. The assistant cannot run commands. This preview uses API credentials. See the [DeepSeek API guide](https://api-docs.deepseek.com/) for the default provider.
 
-## Sync profiles
+## Sync profiles and saved folders
 
-Use an existing **separate private configuration repository**. The preview uses `RS_TERMIX_GITHUB_TOKEN` and `RS_TERMIX_SYNC_PASSPHRASE`. Read the [sync guide](docs/GITHUB-SYNC.md) before applying, especially if either device already has profiles.
+Use an existing **separate private configuration repository**. The preview uses `RS_TERMIX_GITHUB_TOKEN` and `RS_TERMIX_SYNC_PASSPHRASE`. Update all devices before applying the version 2 snapshot. Read the [sync guide](docs/GITHUB-SYNC.md) before applying, especially if either device already has profiles.
 
 ```sh
 ./target/release/rs-termix sync OWNER/rs-termix-config

@@ -26,6 +26,8 @@
   import Dashboard from './Dashboard.svelte';
   import Terminal from './Terminal.svelte';
   import Files from './Files.svelte';
+  import Scripts from './Scripts.svelte';
+  import type { ScriptRun } from './types';
   import type {
     Host,
     NewHost,
@@ -36,7 +38,14 @@
   } from './types';
   type Tab = {
     id: string;
-    kind: 'dashboard' | 'manage' | 'import' | 'ai' | 'terminal' | 'files';
+    kind:
+      | 'dashboard'
+      | 'manage'
+      | 'import'
+      | 'ai'
+      | 'terminal'
+      | 'files'
+      | 'scripts';
     host?: Host;
     startingFolder?: string;
     title: string;
@@ -227,6 +236,43 @@
       ];
     active = id;
     closeDrawer();
+  }
+  function openScripts(host: Host, startingFolder?: string) {
+    const id = `scripts-${host.id}`;
+    const tab = tabs.find((t) => t.id === id);
+    if (tab) {
+      tab.startingFolder = startingFolder;
+      tab.host = { ...host };
+      tab.title = `Scripts · ${host.name}`;
+    } else
+      tabs = [
+        ...tabs,
+        {
+          id,
+          kind: 'scripts',
+          host: { ...host },
+          startingFolder,
+          title: `Scripts · ${host.name}`,
+        },
+      ];
+    active = id;
+    closeDrawer();
+  }
+  function runScript(host: Host, script: ScriptRun) {
+    const id = crypto.randomUUID();
+    // One request per click, even if the terminal component is remounted.
+    let pending: ScriptRun | undefined = script;
+    const takeScript = () => {
+      const run = pending;
+      pending = undefined;
+      return run;
+    };
+    sessions = [
+      ...sessions,
+      { id, host, takeScript, quick: false, status: 'Requesting session…' },
+    ];
+    tabs = [...tabs, { id, kind: 'terminal', title: `${host.name} · Script` }];
+    active = id;
   }
   function close(id: string) {
     if (id === 'dashboard') return;
@@ -694,6 +740,7 @@
       onadd={add}
       onedit={edit}
       onfiles={openFiles}
+      onscripts={openScripts}
       onpin={pin}
       ondelete={(h) => (deleting = h)}
       onconnect={(h) => connect(h)}
@@ -749,7 +796,7 @@
               }}
             >
               {#if tab.kind === 'dashboard'}<LayoutGrid
-                />{:else if tab.kind === 'terminal'}<TerminalIcon
+                />{:else if tab.kind === 'terminal' || tab.kind === 'scripts'}<TerminalIcon
                 />{:else if tab.kind === 'manage'}<Settings2
                 />{:else if tab.kind === 'import'}<Import
                 />{:else if tab.kind === 'files'}<FolderOpen />{:else}<Bot
@@ -837,6 +884,24 @@
           onhelp={() => (help = true)}
         />
       </div>
+      {#each tabs.filter((t) => t.kind === 'scripts') as tab (tab.id)}
+        <div
+          id={`panel-${tab.id}`}
+          class={['workspace-panel', { hidden: active !== tab.id }]}
+          role="tabpanel"
+          aria-label={tab.title}
+        >
+          {#if tab.host}{#key JSON.stringify( [tab.host.address, tab.host.username, tab.host.port] )}<Scripts
+                host={tab.host}
+                startingFolder={tab.startingFolder}
+                {hosts}
+                {request}
+                enabled={runtime?.terminalEnabled ?? false}
+                visible={active === tab.id}
+                onrun={runScript}
+              />{/key}{/if}
+        </div>
+      {/each}
       {#each tabs.filter((t) => t.kind === 'files') as tab (tab.id)}
         <div
           class={['workspace-panel', { hidden: active !== tab.id }]}
@@ -845,6 +910,7 @@
         >
           {#if tab.host}<Files
               onterminal={(host, directory) => connect(host, false, directory)}
+              onscripts={openScripts}
               host={tab.host}
               startingFolder={tab.startingFolder}
               {hosts}
@@ -1042,6 +1108,7 @@
               host={session.host}
               onfiles={() => openFiles(session.host, session.directory)}
               directory={session.directory}
+              takeScript={session.takeScript}
               quick={session.quick}
               focused={active === session.id}
               {token}
@@ -1134,8 +1201,8 @@
     >
       <h2 id="delete-title">Delete host?</h2>
       <p>
-        Delete “{deleting.name}” from this workspace? The remote host is
-        unaffected.
+        Delete “{deleting.name}” and its saved folders and local scripts? The
+        remote host is unaffected.
       </p>
       <div class="dialog-actions">
         <button class="secondary" onclick={() => (deleting = null)}>

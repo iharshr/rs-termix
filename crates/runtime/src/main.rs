@@ -3,6 +3,7 @@ mod ai;
 mod desktop;
 mod files;
 mod github_sync;
+mod scripts;
 mod terminal;
 mod terminal_gateway;
 mod assets {
@@ -78,7 +79,7 @@ enum Command {
     },
     /// Print saved host metadata as JSON without opening SSH connections.
     Hosts,
-    /// Preview encrypted profile sync with an existing private GitHub config repository.
+    /// Preview encrypted profile and saved folder sync with a private GitHub repository.
     #[command(
         after_help = "Requires RS_TERMIX_GITHUB_TOKEN and RS_TERMIX_SYNC_PASSPHRASE (at least 12 characters). Uses only rs-termix/profiles.age. No remote or local changes without --apply. Conflicts block publication; use a separate private configuration repo, never the rs-termix source repo."
     )]
@@ -87,7 +88,7 @@ enum Command {
         repo: String,
         #[arg(
             long,
-            help = "Publish encrypted merged profiles and atomically apply them locally; refuses conflicts"
+            help = "Publish encrypted profiles and saved folders, then apply them locally in one transaction"
         )]
         apply: bool,
     },
@@ -236,7 +237,14 @@ fn router(app: App) -> Router {
             "/api/hosts/{id}",
             axum::routing::put(update_host).delete(delete_host),
         )
-        .route("/api/terminal-ticket", post(terminal_gateway::ticket))
+        .route(
+            "/api/terminal-ticket",
+            post(terminal_gateway::ticket).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
+            "/api/scripts",
+            post(scripts::handle).layer(DefaultBodyLimit::max(128 * 1024)),
+        )
         .route("/api/terminal/{id}", get(terminal_gateway::upgrade))
         .route("/api/import/termix", post(import))
         .route("/api/ai", post(chat))
@@ -321,7 +329,9 @@ async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
         response = error(
             response.status(),
             match response.status() {
-                StatusCode::PAYLOAD_TOO_LARGE => "Request exceeds the 16 MiB limit",
+                StatusCode::PAYLOAD_TOO_LARGE => {
+                    "Request exceeds the size limit for this operation"
+                }
                 StatusCode::BAD_REQUEST => "Invalid request parameters or body",
                 _ => "Request could not be completed",
             },
@@ -585,7 +595,81 @@ mod tests {
         let _ = tokio::fs::remove_file(path).await;
     }
     #[tokio::test]
-    async fn bookmarks_are_local_authenticated_and_bound_to_the_reviewed_host() {
+    async fn scripts_require_authenticated_saved_host_and_current_review() {
+        let (app, token, path) = app_enabled(true).await;
+        let expected = json!({"username":"user","address":"fixture.test","port":22});
+        let mut target = expected.clone();
+        target["name"] = json!("Demo");
+        let (status, host) = call(&app, &token, "POST", "/api/hosts", target).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let url = "/api/scripts";
+        let mut save = json!({"action":"save","hostId":host["id"],"expected":expected,
+            "name":"Info","command":"printf '%s' \"$RS_name\"","directory":"./work"});
+        assert_eq!(
+            call(&app, "wrong", "POST", url, save.clone()).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let mut invalid = save.clone();
+        invalid["action"] = json!("run");
+        assert_eq!(
+            call(&app, &token, "POST", url, invalid).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        save["expected"]["port"] = json!(1234);
+        assert_eq!(
+            call(&app, &token, "POST", url, save.clone()).await.0,
+            StatusCode::CONFLICT
+        );
+        save["expected"] = expected.clone();
+        let (status, reply) = call(&app, &token, "POST", url, save.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let saved = &reply["scripts"][0];
+        assert_eq!(saved["parameters"], json!(["name"]));
+        let mut review = json!({"action":"preview","hostId":host["id"],"expected":expected,
+            "id":saved["id"],"revision":saved["revision"],"values":[]});
+        assert_eq!(
+            call(&app, &token, "POST", url, review.clone()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        review["values"] = json!(["a'b"]);
+        let (status, reply) = call(&app, &token, "POST", url, review.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let run = json!({"id":saved["id"],"revision":saved["revision"],"values":["a'b"],"preview":reply["preview"]});
+        let valid = json!({"hostId":host["id"],"expected":expected,"script":run});
+        let ticket = "/api/terminal-ticket";
+        for invalid in [
+            json!({"quick":expected,"script":run}),
+            json!({"hostId":host["id"],"script":run}),
+            json!({"hostId":host["id"],"expected":expected,"script":run,"directory":"elsewhere"}),
+            json!({"hostId":host["id"],"expected":expected,"script":{"command":"pwd"}}),
+        ] {
+            assert_eq!(
+                call(&app, &token, "POST", ticket, invalid).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let mut altered = valid.clone();
+        altered["script"]["values"] = json!(["other"]);
+        assert_eq!(
+            call(&app, &token, "POST", ticket, altered).await.0,
+            StatusCode::CONFLICT
+        );
+        let (status, reply) = call(&app, &token, "POST", ticket, valid.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(reply["ticket"].is_string());
+        assert!(!reply.to_string().contains("printf"));
+        let remove = json!({"hostId":host["id"],"action":"remove","expected":expected,"id":saved["id"],"revision":saved["revision"]});
+        let reply = call(&app, &token, "POST", url, remove).await.1;
+        assert_eq!(reply, json!({"scripts":[]}));
+        assert_eq!(
+            call(&app, &token, "POST", ticket, valid).await.0,
+            StatusCode::CONFLICT
+        );
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn bookmarks_are_authenticated_and_bound_to_the_reviewed_host() {
         let (app, token, path) = app().await;
         let (_, host) = call(
             &app,
