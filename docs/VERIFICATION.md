@@ -1,5 +1,27 @@
 # Linux preview verification
 
+## Saved folders and SFTP conflicts
+
+[0b573b2](https://github.com/iharshr/rs-termix/commit/0b573b2) was tested on Fedora 45 x86-64, Ryzen 5 3600, with 1,000 synthetic hosts and an optimized desktop executable containing the web UI. The private Xvfb, SQLite and timing setup matches the earlier desktop baseline below. [All 41 measurements](benchmarks/fedora-0b573b2.csv) include the slowest launch and a separate 65-second idle run.
+
+| Condition | Launches | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Installed copy with executable pages evicted | 30 | 210 ms | 229 ms | 360 ms | 504 ms | 29/30 |
+| Warm executable | 10 | 104 ms | 123 ms | 135 ms | 135 ms | 10/10 |
+
+The 25th cold launch crossed the target. Its first frame took 489 ms, with a further 15 ms to show the selected host's actions. All 30 cold launches started with zero executable pages resident. System libraries, fonts and filesystem caches remained available. These tests do not measure startup after a reboot.
+
+The binary measured 29,038,016 bytes. After 65 seconds at idle the process used 40.38 MB RSS and 0.0154% of one logical CPU, with no children. The maximum idle RSS in the two startup series was 40.85 MB.
+
+### Functional checks for M2.4a, M3.1b, M3.3b and M3.7a
+
+- All 60 Rust checks and 14 packaging tests passed, along with strict Clippy, headless compilation, formatting, Svelte checks and a locked production build. The packaging tests mock release creation.
+- The [native fixture](../scripts/test-native-ssh.py) verified two authenticated split terminals, then browsed, saved and reopened a folder with an apostrophe and accented text. Both the current and bookmarked folder actions opened additional authenticated terminals. Removing the bookmark left the remote file intact.
+- The [gateway fixture](../scripts/test-loopback.py) verified the directory received by SSH, rejected a ticket after an endpoint edit and exercised Keep both with a pre-existing file and a symlink occupying consecutive names. The echo server never executes commands. A separate Rust test ran the fixed directory change in a clean local POSIX shell and checked its physical working directory and failure behavior.
+- The [browser test](../apps/web/tests/files.mjs) covered a paused batch, cancellation, reconnect, returning to Files, 55 entries across two pages, filtering and a 390-pixel viewport. A separate Chrome run used the standalone embedded app against authenticated loopback SFTP to verify drop, byte-for-byte download, replace, keep both, bookmark navigation and terminal startup. A local X11 drop from a separate Qt process verified the native Keep both dialog, nested folders and preserved bytes.
+
+Mac and Windows runtime checks, live servers, and a remote account with a non-POSIX shell remain unverified for these changes.
+
 ## Slint desktop and embedded browser
 
 Tested [67dbf0a](https://github.com/iharshr/rs-termix/commit/67dbf0a) on Fedora 45 x86-64 with a Ryzen 5 3600, a WDC WDS480G2G0B SSD, Rust 1.100.1 and system OpenSSH 10.6. The local release includes the native Slint software renderer and the Svelte browser bundle. Native UI tests used a private 1280 × 800 Xvfb display at 96 DPI. All hosts, credentials, files and databases were synthetic.
