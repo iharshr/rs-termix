@@ -22,20 +22,23 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 - [x] **M0.3 · Migration spike** — inspect a pinned Termix revision, add synthetic host and plaintext user export tests, keep preview read-only, skip duplicates and reject encrypted input.
 - [x] **M0.4 · Session spike** — connect xterm.js to an opt-in loopback WebSocket and a bounded PTY. Check subprocess arguments and teardown without user machines.
 - [x] **M0.5 · Integrations** — include a read-only MCP server, prompt-only AI route and age-encrypted snapshot merge tests from the start.
-- [ ] **M0.6 · Platform spikes** — open one Tauri window on Windows, Debian, Fedora and both Mac architectures. On an iOS simulator and Android emulator, measure keyboard, paste, text selection, file picker, background suspension and WebSocket recovery. Document failures by platform.
+- [x] **M0.6a · Native foundation** — open a Slint window on Fedora with an isolated X11 display. Keep the browser app embedded and build a separate headless variant.
+- [ ] **M0.6b · Platform checks** — exercise native windows on Windows, Debian, Fedora Wayland and both Mac architectures. On an iOS simulator and Android emulator, measure keyboard, paste, text selection, file picker, background suspension and WebSocket recovery. Document failures by platform.
 - [ ] **M0.7 · Transport decision** — compare the system OpenSSH adapter with russh and russh-sftp on a disposable test server. Test key auth, passphrase, agent, changed host key, keyboard-interactive, resize and disconnect. Write a decision record with unsupported cases.
-- [ ] **M0.8 · Baseline** — add release-build startup and memory probes. Record cold and warm p50/p95, process-tree memory, binary size and active sessions for 0, 100 and 1,000 synthetic hosts. Include the host OS, CPU and disk.
+- [x] **M0.8a · Linux baseline** — measure an optimized build with 1,000 hosts through actual host selection. Record CPU, RSS, child count, executable size, outliers and test conditions in [verification](VERIFICATION.md).
+- [ ] **M0.8b · Full baseline** — repeat after reboot on all platforms with 0, 100 and 1,000 hosts. Record p50/p95, maximum, active-session memory, CPU and disk. Investigate every startup over 500 ms.
 
 **Exit check** — a clean clone builds with the documented commands. CI runs formatting, type checking, unit tests, lint and the embedded UI build. The platform and SSH decisions have reproducible evidence.
 
 ## M1 · First working path through every integration
 
 - [ ] **M1.1 · Schema lifecycle** — add numbered SQLx migrations with a pre-upgrade backup, a restore test and exclusive ownership for each running data directory. Migrate a copy of the preview schema without losing IDs.
-- [ ] **M1.2 · Shared operations** — model actor, runtime, host, typed action, scope, decision, result and audit event. Route desktop IPC, web, MCP and AI through the same policy. Test denial, expiry, replay and a target that changes after approval.
-- [ ] **M1.3 · Desktop** — build the Tauri shell, narrow IPC adapter and OS credential-store abstraction. Show local hosts without a network connection. Open and resize a direct SSH session with verified host identity.
+- [ ] **M1.2 · Shared operations** — model actor, runtime, host, typed action, scope, decision, result and audit event. Route desktop calls, web, MCP and AI through the same policy. Test denial, expiry, replay and a target that changes after approval.
+- [x] **M1.3a · Desktop** — use in-process Rust services from Slint, without a web server. Show SQLite profiles offline, preview a Termix import, launch authenticated OpenSSH PTYs, and display AI and MCP setup.
+- [ ] **M1.3b · Credentials** — integrate OS storage for per-host secrets and verify cancellation, lock, expired access and removal.
 - [ ] **M1.4 · Gateway** — implement self-hosted HTTPS/WSS, login, session expiry, logout and per-user ownership. Reject cross-origin requests and cross-user host IDs. Test reconnect after a browser refresh and distinguish a restarted gateway.
 - [x] **M1.5a · Browser workspace** — build the Classic-style navigation rail, resizable Hosts sidebar, Dashboard and Homepage, Manage editor and command palette. Keep terminal tabs mounted while switching views. Check the local runtime state, keyboard path, import preview and mobile drawer in a browser.
-- [ ] **M1.5b · Shared desktop and gateway UI** — share the workspace between desktop and web. Show the selected runtime and key location alongside connection progress, failure reason and disconnect controls. Test switching runtimes with sessions open.
+- [ ] **M1.5b · Desktop and web parity** — mirror workspace behavior across Slint and Svelte. Bring command search, collapsible folder navigation and runtime switching to native. Show the selected runtime and key location alongside connection progress, failure reason and disconnect controls.
 - [x] **M1.6 · MCP discovery** — ship local stdio `list_hosts` over the official Rust SDK. Other tools remain unavailable until scoped operations land.
 - [ ] **M1.7 · Assistant** — send one explicitly selected piece of context to a configured provider, propose a read-only operation, approve it and show the result. Prove the denied path sends no extra context and runs no tool.
 - [x] **M1.8a · Manual sync** — implement a preview-first CLI against a private repository. Verify conditional writes, stale local state, conflict rejection and a two-device round trip with a mock transport.
@@ -60,9 +63,11 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 
 ## M3 · File manager, transfers and tunnels
 
-- [ ] **M3.1 · SFTP** — implement paginated browsing, path breadcrumbs, bookmarks, create, rename, copy, chmod, download and delete with confirmation. Exercise permission errors, broken links and non-ASCII names.
-- [ ] **M3.2 · Drop planner** — accept files and folders via native picker or browser drop. Choose host, destination and transport. Preview paths, available space, byte counts and file or directory conflicts without writing anything.
-- [ ] **M3.3 · Conflict actions** — implement skip, replace, keep both and merge. Show a separate deletion list for full directory replacement. Reject a stale plan if the destination changed.
+- [x] **M3.1a · File manager** — browse, create folders, upload and download from native and web. Use trusted SFTP by default, with a separate plaintext FTP choice. Test Unicode paths, byte preservation, changed profiles and exclusive creation.
+- [ ] **M3.1b · File operations** — add pagination, path breadcrumbs, bookmarks, rename, copy, chmod and delete with confirmation. Test permission errors and broken links.
+- [x] **M3.2a · Drop review** — stage dropped files and folders without remote writes. Let the user choose a saved host, remote directory and protocol before upload.
+- [x] **M3.3a · Conflict actions** — support skip, explicit replacement and cancellation of remaining work. Require confirmation for every FTP write because FTP offers no exclusive create.
+- [ ] **M3.3b · Full preview** — check available space and preflight the entire tree. Add keep-both and merge choices. Show a separate deletion list for full directory replacement. Reject stale destinations.
 - [ ] **M3.4 · Transfer engine** — implement recursive SFTP and streamed tar or ZIP where supported. Probe remote capability, stage safely, reject traversal and escaping links, bound extraction, verify results and fall back to SFTP. Test a host with no archive tools.
 - [ ] **M3.5 · Jobs** — queue transfers with progress, cancellation and bounded concurrency. Resume verified partial transfers, report unknown outcomes and offer cleanup after interruptions. Add SCP compatibility for hosts that require it.
 - [ ] **M3.6 · Tunnels** — implement local, remote and dynamic SOCKS forwarding with loopback defaults, explicit exposure approval, port collision detection and cleanup on exit. Show exactly which machine owns the listening port.
@@ -85,8 +90,9 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 
 ## M5 · Desktop and web beta
 
-- [ ] **M5.1 · Windows** — build x64 installer and portable artifacts. Test WebView2 bootstrap, key storage, PTY resize, install, upgrade and uninstall on a clean VM.
-- [ ] **M5.2 · Linux** — produce and install a Debian/Ubuntu x64 `.deb`, Fedora x64 `.rpm` and optional AppImage. Check WebKitGTK, secret service availability, Wayland, X11 and file pickers.
+- [x] **M5.0 · Package pipeline** — configure the [desktop matrix](../.github/workflows/desktop.yml) for Windows x64, Linux x64 and both Mac architectures. Test archive permissions, contents, checksums and isolated CLI startup on compatible runners.
+- [ ] **M5.1 · Windows** — build an x64 installer. Test portable launch, key storage, PTY resize, install, upgrade and uninstall on a clean VM.
+- [ ] **M5.2 · Linux** — install the Debian/Ubuntu x64 `.deb` and Fedora x64 `.rpm` on clean systems. Check secret service availability, Wayland, X11, file pickers and drag-and-drop. Evaluate an AppImage.
 - [ ] **M5.3 · macOS** — build and test Intel and Apple Silicon targets. Validate entitlements, keychain prompts, signing, notarization and updates on each architecture.
 - [ ] **M5.4 · Gateway** — publish Linux x64 and ARM64 binaries with embedded UI and a container. Verify TLS, proxy headers, WebSocket upgrades, backup and restore, session limits and deployment without Node.
 - [ ] **M5.5 · Web** — validate current Chrome, Firefox, Edge and Safari, including touch layouts, slow networks, paste, large downloads and fresh login after expiry. Keep credentials and session output out of service-worker caches.

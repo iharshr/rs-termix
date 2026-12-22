@@ -6,13 +6,15 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 
 [Architecture](docs/ARCHITECTURE.md) · [Roadmap and Codex tasks](docs/ROADMAP.md) · [Termix migration](docs/TERMIX-IMPORT.md) · [GitHub sync](docs/GITHUB-SYNC.md) · [Contributor checks](AGENTS.md)
 
-![The browser workspace with a synthetic host tree, dashboard, host actions and recent activity](docs/images/workspace.png)
+![Slint desktop dashboard showing grouped synthetic SQLite profiles and host actions](docs/images/desktop.png)
+
+[Split SSH terminals](docs/images/desktop-split.png) · [File drop review](docs/images/desktop-files.png) · [Browser workspace](docs/images/workspace.png) · [Linux measurements](docs/VERIFICATION.md)
 
 ## What works today
 
 | Capability | Current scope |
 | --- | --- |
-| Workspace | Switch between Dashboard and Homepage. Keep the host tree, Quick Connect or Connections beside the current tab. Search hosts and actions from the command palette |
+| Browser workspace | Switch between Dashboard and Homepage. Keep the host tree, Quick Connect or Connections beside the current tab. Search hosts and actions from the command palette |
 | Profiles | Create, edit, delete, search, pin and organize SSH destinations in SQLite. Filter by tag, expand nested folders and copy a shell-quoted SSH command |
 | Termix migration | Preview a host JSON export or plaintext user export. Apply valid profiles in a transaction. Skip duplicates and unsupported routes. Leave credentials out |
 | Native workspace | Slint software rendering, profile editing and search, Quick Connect, OpenSSH tabs, adjustable horizontal and vertical splits, scrollback, clipboard, AI chat and MCP setup |
@@ -22,7 +24,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | AI | Send a typed question to a configured HTTPS chat-completions provider. No automatic profile, terminal or file context |
 | GitHub sync | Manually preview or apply encrypted profile sync against a dedicated private repository. Conflicting edits stop the operation |
 
-Unsigned [desktop packages](packaging/README.md) are built by GitHub Actions for Windows, Linux and macOS. A remotely accessible gateway, archive transfers, script shortcuts, port forwarding, subscription-backed AI runners, mobile apps and optional VPN integration are tracked in the [milestones](docs/ROADMAP.md). It has no multi-user or internet-facing deployment mode.
+Download unsigned previews from a successful [Desktop packages run](https://github.com/iharshr/rs-termix/actions/workflows/desktop.yml). The [package guide](packaging/README.md) covers Windows x64, Linux x64 and both Mac architectures. A remotely accessible gateway, archive transfers, script shortcuts, port forwarding, subscription-backed AI runners, mobile apps and optional VPN integration are tracked in the [milestones](docs/ROADMAP.md). This preview has no multi-user or internet-facing deployment mode.
 
 ## Run the local preview
 
@@ -49,7 +51,23 @@ The HTTP server binds to `127.0.0.1`. Use the exact printed address. Never forwa
 
 The CLI stores the database at `$XDG_DATA_HOME/rs-termix/hosts.sqlite3`, then under `%LOCALAPPDATA%` if defined, otherwise under `~/.local/share/rs-termix/`. Use `--db PATH` before the subcommand to select a different database. Protect this file and its backups. Profile metadata is plaintext locally.
 
-## Use the workspace
+## Use the native workspace
+
+Click **+ Add Host**, **Import Termix** or **Quick Connect**. Search by host, user, address, folder or tag. Click the terminal icon on a dashboard row to start SSH. Click the host name in the sidebar for edit and pin actions. A temporary Quick Connect destination is saved only if you choose **Save as Host**.
+
+The split button in the top right reuses a second open tab, or opens a second SSH connection when only one tab exists. The adjacent button changes orientation. Drag the divider and click a pane to focus it. Use `Ctrl+Shift+C` for the visible screen and `Ctrl+Shift+V` to paste. A closed connection leaves a readable tab. Closing a tab ends its session. The native preview supports twelve tabs and two visible panes.
+
+Use **AI assistant** for a typed message and **MCP integration** to copy the stdio client configuration for this executable and database.
+
+## Transfer files
+
+On desktop, drop files or a folder into the workspace and choose the target. To browse first, use the folder icon beside a saved host. In the browser, expand a host and choose **Files**, then drop into the transfer area. Choose the remote folder and use **Go** or **Refresh** to check it. Upload starts only after confirmation. A conflict lets you approve one file, skip it, or cancel remaining entries. Completed entries stay on the server.
+
+- **SFTP** uses the saved host port, a trusted server key and a noninteractive identity. Connect in the terminal first and independently verify the fingerprint. Encrypted keys generally need a loaded agent. To set an isolated identity and trust file, put `--identity-file PATH --known-hosts PATH` before `desktop` or `serve`. These options apply to all sessions in that process.
+- **FTP** uses the port of the selected profile. Create a separate profile for an FTP service on a different port. FTP is unencrypted, requires passive mode and uses MLSD for listings. Every FTP upload needs permission to create or replace a file. Use SFTP for sensitive data.
+- Each file is limited to **8 MiB**. The native queue permits 512 entries and 64 MiB total. A folder is sent entry by entry. An interruption can leave a partial file. Archive streaming, resume and automatic extraction remain on the roadmap.
+
+## Use the browser workspace
 
 The browser workspace follows the [Termix Classic layout](https://demo.termix.site/). The navigation rail changes the sidebar independently of the active tab. JetBrains Mono and Lucide icons ship with the app. See the [web dependency notices](apps/web/public/THIRD-PARTY-NOTICES.txt).
 
@@ -66,7 +84,7 @@ Dashboard activity lasts for the current page. Saved profiles and open tabs desc
 
 ## Migrate from Termix
 
-Prefer a credential-free host export. In the web app, click **Import**, drop the JSON file, review eligible and skipped rows and confirm. The CLI previews by default.
+Prefer a credential-free host export. On desktop, **Import Termix** opens a JSON picker and shows counts before applying. In the web app, click **Import**, drop the JSON file, review eligible and skipped rows and confirm. The CLI previews by default.
 
 ```sh
 ./target/release/rs-termix import /path/to/termix-hosts.json
@@ -95,7 +113,7 @@ The client can read **all profile metadata** in the selected database. Point it 
 
 ## Configure AI
 
-Supply these environment variables to the desktop or `serve` process through your local secret manager. Without a key, chat is disabled and the rest of the app works offline.
+Enter an endpoint, model and session-only key in the native AI panel, or supply the following environment variables to the desktop or `serve` process through your local secret manager. The browser uses the server configuration. Each endpoint edit clears the native key field. Without a key, chat is disabled and the rest of the app works offline.
 
 | Setting | Meaning |
 | --- | --- |
@@ -116,4 +134,4 @@ Use an existing **separate private configuration repository**. The preview uses 
 
 ## Verification scope
 
-The local development target is Linux x86-64. The test suite uses synthetic profiles, temporary SQLite databases, mock GitHub and AI responses, an MCP subprocess and browser-driven loopback checks. The terminal check exercises OpenSSH client identification and socket teardown. It stops before authentication. The adapter currently expects `/usr/bin/ssh` on Unix and `C:\Windows\System32\OpenSSH\ssh.exe` on Windows. Windows and macOS execution, platform packages, real-account integrations and production deployment require separate verification. See [AGENTS.md](AGENTS.md) for commands and the [preview measurements](docs/VERIFICATION.md) for the first Linux results.
+The Linux checks use synthetic profiles, temporary SQLite databases, mock GitHub and AI responses, an MCP subprocess, headless Chrome and a temporary authenticated SSH/SFTP server. Native tests type into both panes and read the rendered output through the clipboard on a private X display. The adapter expects `/usr/bin/ssh` on Unix and `C:\Windows\System32\OpenSSH\ssh.exe` on Windows. Interactive Windows and macOS checks, real-account integrations and production deployment require separate verification. See [AGENTS.md](AGENTS.md) and the [verification report](docs/VERIFICATION.md).

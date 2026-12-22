@@ -1,6 +1,75 @@
 # Linux preview verification
 
-## Classic workspace update
+## Slint desktop and embedded browser
+
+Tested [67dbf0a](https://github.com/iharshr/rs-termix/commit/67dbf0a) on Fedora 45 x86-64 with a Ryzen 5 3600, a WDC WDS480G2G0B SSD, Rust 1.100.1 and system OpenSSH 10.6. The local release includes the native Slint software renderer and the Svelte browser bundle. Native UI tests used a private 1280 × 800 Xvfb display at 96 DPI. All hosts, credentials, files and databases were synthetic.
+
+### Startup and idle measurements
+
+The interactive time starts immediately before spawning the executable and ends after a real click on the first saved host reveals its actions. Every trial opened a fresh SQLite catalog with 1,000 hosts. The first frame needs text in both the sidebar and dashboard. The interactive probe then looks for the selected row's amber indicator. Times include polling overhead. The p95 uses nearest rank.
+
+| Linux release trial | Launches | First frame median | Interactive median | Interactive p95 | Slowest | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One installed copy, executable pages evicted | 60 | 227 ms | 245 ms | 331 ms | 1,884 ms | 58/60 |
+| New copy on disk before each trial, eviction requested | 60 | 226 ms | 245 ms | 536 ms | 1,894 ms | 55/60 |
+| Warm executable | 10 | 115 ms | 138 ms | 147 ms | 147 ms | 10/10 |
+
+The installed-copy test verified zero resident executable pages before every launch with `mincore`. The fresh-copy test wrote and synced a new private executable before each run. Copy and sync time were outside both timers. Neither test evicted system libraries, fonts or the filesystem cache globally. The database was freshly seeded in a temporary directory. These tests approximate cold starts on this system. Reboot-level and real desktop compositor timings remain unverified.
+
+**The 500 ms target still has tail misses.** Two installed-copy launches took 792 and 1,884 ms. The fresh-copy p95 also exceeded the budget. An earlier first launch during compilation took about 1.4 seconds. The results do not isolate a single cause. Retain the slow samples in comparisons. See [all 131 measurements](benchmarks/fedora-67dbf0a.csv), including the separate idle sample.
+
+| Budget | Measurement |
+| --- | --- |
+| Stripped binary under 30 MB | 28,686,784 bytes locally. The Linux Actions binary was 28,738,352 bytes |
+| Idle process tree under 50 MB RSS | 40.28 MB at 65 seconds. No child processes. Largest idle sample in the two cold series was 40.91 MB |
+| Near-zero idle CPU | 0.0308% of one logical CPU over 65 seconds |
+| No background service by default | The Slint entry point calls local services. The HTTP listener starts only with `serve` |
+
+Memory uses decimal MB and excludes the external X server. Open SSH sessions, active transfers and browser memory are separate from this idle target.
+
+### Functional checks
+
+| Area | Observed coverage |
+| --- | --- |
+| Build | Locked web install, Prettier, Svelte checks, Vite build, Rust format, 55 Rust checks including MCP stdio, strict Clippy, headless Cargo check and six packaging tests passed. [Linux CI](https://github.com/iharshr/rs-termix/actions/runs/51032036249) also passed |
+| Native profiles | Added a pinned profile in Slint, inspected SQLite after shutting down, reopened it and checked filtering by tag. The dashboard [example](images/desktop.png) uses synthetic data |
+| [Native split](images/desktop-split.png) | Two independent system OpenSSH clients authenticated to a temporary AsyncSSH server. Each pane sent printable characters, Return, application cursor Up, Ctrl+L and Alt+X. The test read each rendered VT screen through its own copy shortcut and checked the banner and echo |
+| Browser | Headless Chrome checked the embedded catalog, import, responsive layout, session splits, temporary destinations, reconnect guards and cleanup. The file review UI used a mock service. A separate authenticated gateway test verified terminal echo, actual resize delivery, host-bound one-use tickets and request guards |
+| [File manager](images/desktop-files.png) | Native SFTP listing, binary transfer over authenticated SSH, Unicode paths, exclusive creation, explicit replacement and stale-host rejection. Additional Linux checks dragged a folder from a separate Qt process to Slint over X11. Both SFTP and passive FTP preserved an empty subfolder and binary content. The FTP service used an isolated pyftpdlib server. A second SFTP drop preserved the original until the overwrite dialog was approved |
+| Packaging | [Desktop workflow](https://github.com/iharshr/rs-termix/actions/runs/51032036224). Verified SHA-256 manifests. The DEB, RPM and portable Linux payloads matched byte for byte. The Linux Actions binary passed the native authenticated and browser checks again on Fedora. macOS archives contained executable app bundles for Intel and Apple Silicon |
+
+The SSH fixture echoes bytes without executing commands. Tests used no personal SSH keys, live infrastructure, paid AI provider or GitHub configuration repository. Checks against AI and GitHub sync use controlled responses. Interactive Windows and macOS usage, actual package installation, Wayland drag-and-drop, signed distribution and off-device gateway access remain unverified.
+
+### Reproduce the checked-in Linux tests
+
+Build the release as in the [README](../README.md). Use Python 3.11+, OpenSSH, Xvfb, Xauth, libX11 and libXtst. All commands below run from the checkout. The helper guard accepts only an explicitly designated private display numbered at least 90. The extra Qt and FTP drag tests above were separate local exercises.
+
+```sh
+work="$(mktemp -d)"
+python3 -m venv "$work/venv"
+. "$work/venv/bin/activate"
+python -m pip install -r scripts/requirements-test.txt
+export BINARY="$PWD/target/release/rs-termix"
+export WINIT_X11_SCALE_FACTOR=1 SLINT_SCALE_FACTOR=1
+python -B scripts/test-loopback.py "$BINARY"
+run_on_private_display() {
+    xvfb-run -a -s '-screen 0 1280x800x24 -dpi 96 -noreset' \
+        sh -c 'export RS_TERMIX_TEST_DISPLAY="$DISPLAY"; exec python -B "$@"' sh "$@"
+}
+run_on_private_display scripts/test-native-ssh.py "$BINARY" "$work/auth"
+run_on_private_display docs/benchmarks/installed.py "$BINARY" "$work/installed" \
+    --cold-exe --interact --runs 60 --idle .25 --settle .3
+run_on_private_display scripts/test-desktop.py "$BINARY" "$work/cold" \
+    --cold-exe --interact --runs 60 --idle .25 --settle .3
+run_on_private_display scripts/test-desktop.py "$BINARY" "$work/warm" \
+    --interact --runs 10 --idle .25 --settle .35
+run_on_private_display scripts/test-desktop.py "$BINARY" "$work/idle" \
+    --cold-exe --interact --runs 1 --idle 65
+```
+
+## Historical browser checks
+
+### Classic workspace update
 
 The updated [workspace](images/workspace.png) was checked on Linux x86-64 using an optimized executable copied outside the checkout. The browser loaded its assets from the executable. The locked web install, formatting, type checking and production build passed. The browser tests used temporary SQLite catalogs and blocked off-device requests. All 44 Rust checks and strict Clippy passed. Three memory-intensive sync tests now run one at a time after one of them failed during concurrent runs.
 
@@ -42,4 +111,4 @@ The release binary ran from outside the checkout with embedded web assets. It me
 
 The Rust measurements are medians of five warm process launches after one warm-up per size. Each run opened an existing SQLite file in a temporary memory-backed directory and returned the full authenticated host list on loopback. RSS was read from the process status about 120 ms after that response. The browser measurements are medians of three navigations after a warm-up in a running headless Chrome process at 1440 × 900. Measurement ended one animation frame after all expected rows appeared. A unique host search was checked at each size.
 
-These samples exclude browser startup and memory, authentication to a real SSH host, active terminal traffic, AI inference and network sync. They cannot predict cold disk launches, mobile behavior or total desktop memory. The [M0 baseline task](ROADMAP.md#m0--foundation-and-feasibility) remains open for reproducible cold-start and process-tree measurements.
+These earlier samples exclude browser startup and memory, authentication to a real SSH host, active terminal traffic, AI inference and network sync. The [M0 baseline task](ROADMAP.md#m0--foundation-and-feasibility) tracks the remaining platform measurements.

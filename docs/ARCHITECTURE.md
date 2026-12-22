@@ -21,12 +21,12 @@ The browser sends terminal bytes over a WebSocket. The runtime initiates SSH. A 
 ```mermaid
 flowchart TB
   subgraph Clients
-    D[Desktop · Tauri 2]
+    D[Desktop · Slint]
     W[Browser · Svelte]
     P[Mobile · later]
     M[Codex, Claude and MCP clients]
   end
-  D -->|IPC| L[Local Rust runtime]
+  D -->|In-process calls| L[Local Rust runtime]
   D -->|HTTPS / WSS| G[Gateway Rust runtime]
   W -->|HTTPS / WSS| G
   P -->|HTTPS / WSS| G
@@ -46,19 +46,21 @@ The local preview combines the browser and runtime on one computer, over HTTP at
 
 ## 2. Runtime boundaries
 
-Use a modular Rust application with a Tokio runtime. Keep the shared engine independent of UI toolkits and transport frameworks. A feature starts as a typed operation. Axum routes, Tauri commands, MCP tools and the built-in assistant adapt that operation to their transports.
+Use a modular Rust application with a Tokio runtime. Keep the shared engine independent of UI toolkits and transport frameworks. Slint callbacks and Axum routes call the same storage, OpenSSH, file and chat services. The MCP server has read-only host discovery. Future tools with side effects must pass the approval checks below.
 
 | Component | Responsibility | Boundary |
 | --- | --- | --- |
 | `crates/core` | Profile validation, stable IDs, import, storage via SQLx | Takes typed values or bounded export bytes, returns sanitized records |
 | `crates/runtime` | CLI, Axum HTTP, terminal WebSockets, MCP stdio, provider integration, embedded web assets | Owns network listeners, subprocesses and policy enforcement |
 | `crates/sync` | Versioned snapshots, age encryption, deterministic three-way merge | Takes explicit records, a base and secrets from the caller |
-| `apps/web` | Svelte, TypeScript, Vite, xterm.js | One UI for browser and desktop, with platform adapters for privileged actions |
-| Desktop shell, planned | Tauri 2, native window controls, pickers, keychain, updates | Exposes narrowly scoped IPC, no general shell API to the webview |
+| `apps/web` | Svelte, TypeScript, Vite, xterm.js | Browser rendering, authenticated HTTP requests, terminal bytes via WebSocket |
+| `crates/runtime/src/desktop` and `crates/runtime/ui` | Slint, winit, software rendering, VT100 screens, native pickers | UI state stays on the main thread. Workers perform storage and network operations. No HTTP listener on desktop |
 | Gateway, planned | Identity, authorization, session ownership, quotas, remote MCP | Runs the same engine. Only the runtime opens sockets to managed hosts |
 | Mobile shell, planned | Safe areas, soft keyboard, biometric unlock, share targets, foreground recovery | Reuses the engine where the OS permits and the gateway elsewhere |
 
-Node is a build dependency for the UI. Build web assets first, then embed them in each Rust release binary. Use the system WebView on desktop. Package a separate executable per operating system and CPU. Data, vault material and optional external tools live outside the executable.
+Build the Svelte assets with Node first, then embed them in each Rust release. Each OS and CPU has a separate executable. Running it without arguments starts the native Slint workspace. The same binary can serve the browser app explicitly or act as an MCP subprocess. The `--no-default-features` build omits the desktop dependencies. Node and a webview are unnecessary at runtime. Profiles, credentials and the system OpenSSH client live outside the executable.
+
+The native view loads the local SQLite catalog before opening a window. It groups matching hosts on pages of 32. Each SSH tab owns a PTY and VT screen. Only the two visible panes need a raster image. PTY input and output queues are bounded, and resize and paint follow window events. An idle workspace updates its uptime once a minute. Linux uses advisory read-ahead on the running executable. Neither network access nor AI initialization is on the startup path.
 
 ### Operation lifecycle
 
@@ -78,7 +80,9 @@ The browser submits a saved host ID with the address, port and username shown du
 
 The dashboard reads the runtime version, uptime and feature availability through the authenticated local API. Session counts describe open browser terminals. They provide no evidence of remote authentication or machine health. Recent activity stays in page memory and excludes terminal contents.
 
-The initial integration uses the operating system's OpenSSH client in a pseudoterminal. Validate the destination and pass separate arguments. Do not execute an interpolated local shell command. Keep host-key checking enabled and disable local commands and forwarding by default. A terminal gives its user the privileges of the remote account.
+The initial integration uses the operating system's OpenSSH client in a pseudoterminal. Validate the destination and pass separate arguments. Do not execute an interpolated local shell command. Keep host-key checking enabled and disable local commands and forwarding by default. A terminal gives its user the privileges of the remote account. Optional process-wide identity and known-host files can only be chosen at local launch. No browser profile can supply an executable path or SSH options.
+
+Both UIs use SFTP v3 over an OpenSSH subsystem with a previously trusted host key and noninteractive authentication. The alternate FTP adapter supports passive data connections to the control peer. FTP sends content and credentials in plaintext and needs explicit permission on every write. Both adapters bound each file to 8 MiB. The preview stages a folder as individual entries, preserving the relative paths. Interrupted transfers can leave partial files on the remote host.
 
 Evaluate [russh](https://github.com/Eugeny/russh) and [russh-sftp](https://github.com/AspectUnk/russh-sftp) for the in-process engine. Test host keys, certificates, SSH agent, key passphrases, keyboard-interactive authentication, jump chains, PTY resizing, exit status and compatibility against OpenSSH. Retain an explicit OpenSSH adapter when necessary. Use portable-pty for local shells and subprocesses.
 
@@ -143,6 +147,6 @@ Start with `list_hosts`. Add typed host details, file listing, bounded reads, pr
 
 ## 6. Delivery and performance
 
-Build Windows x64 installer and portable packages, Debian/Ubuntu x64 `.deb`, Fedora x64 `.rpm`, optional AppImage, macOS Intel and Apple Silicon signed and notarized packages, plus Linux x64 and ARM64 gateway binaries and a container. Check [Tauri distribution requirements](https://v2.tauri.app/distribute/) on each supported OS. Mobile delivery follows desktop and web, with an early feasibility spike for keyboard, file picker, biometrics and suspend/resume.
+The [package workflow](../.github/workflows/desktop.yml) targets Windows x64 portable ZIP, Linux x64 portable, Debian/Ubuntu `.deb`, Fedora `.rpm`, and macOS Intel and Apple Silicon app bundles. Preview archives are unsigned. The beta still needs installers, signing, notarization, updates, and gateway deployment. Mobile follows desktop and web, with a feasibility spike for keyboard input, file pickers, biometrics and suspend/resume.
 
-Provisional targets on documented reference hardware in release mode are a cold profile list within 2 seconds, warm startup near 1 second, idle gateway below 60 MiB and desktop below 150 MiB including owned webview processes. Measure median and p95 with empty and large catalogs. Record process-tree memory, platform, storage, CPU and build revision. These are goals, not measured results. Never wait for network, AI startup or GitHub to show local profiles.
+The release budgets for the local desktop are **under 500 ms to an interactive host list**, **under 50 MB idle RSS for the process tree**, **under 30 MB for the stripped executable including the browser UI**, and **near-zero idle CPU**. MB here means 1,000,000 bytes. Measure the launch through a host action and its visible response. Report median, p95, tail misses, catalog size, host OS, hardware, runtime duration and build revision. Record remote sessions and browser costs separately. See [verification](VERIFICATION.md) for the evidence and test limitations.
