@@ -125,6 +125,62 @@ fn stage(paths: Vec<PathBuf>) -> anyhow::Result<Vec<Item>> {
     }
     Ok(out)
 }
+fn add_items(staged: &mut Vec<Item>, items: Vec<Item>) -> anyhow::Result<()> {
+    let mut extra = Vec::new();
+    for item in items {
+        if let Some(other) = staged
+            .iter()
+            .chain(&extra)
+            .find(|i| i.relative == item.relative)
+        {
+            anyhow::ensure!(
+                other.local == item.local,
+                "Multiple items share the same remote name"
+            );
+        } else {
+            extra.push(item);
+        }
+    }
+    let total: u64 = staged.iter().chain(&extra).map(|item| item.size).sum();
+    anyhow::ensure!(
+        staged.len() + extra.len() <= 512 && total <= 64 * 1024 * 1024,
+        "Selection exceeds 512 entries or 64 MiB"
+    );
+    staged.extend(extra);
+    Ok(())
+}
+
+fn selection_summary(items: &[Item]) -> String {
+    let names = items
+        .iter()
+        .take(3)
+        .map(|item| item.relative.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if items.len() > 3 { " …" } else { "" };
+    let bytes: u64 = items.iter().map(|item| item.size).sum();
+    format!("{} entries · {bytes} bytes · {names}{more}", items.len())
+}
+
+fn read_staged(item: Item) -> anyhow::Result<String> {
+    use std::io::Read;
+    reject_symlink_ancestors(&item.local)?;
+    let metadata = std::fs::symlink_metadata(&item.local)?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() == item.size && item.size <= FILE_LIMIT,
+        "File changed after selection"
+    );
+    let mut bytes = Vec::with_capacity(item.size as usize);
+    std::fs::File::open(&item.local)?
+        .take(item.size + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 == item.size,
+        "File changed while reading"
+    );
+    Ok(STANDARD.encode(bytes))
+}
+
 async fn execute(
     store: rs_termix_core::Store,
     reviewed: rs_termix_core::Host,
@@ -166,6 +222,10 @@ fn failure(ui: &MainWindow, context: &str) {
 }
 impl Client {
     pub(super) fn dropped(&self, ui: &MainWindow, path: PathBuf) {
+        if ui.get_view() != "files" && !ui.get_editor_open() && !ui.get_overwrite_open() {
+            ui.set_sidebar("hosts".into());
+            ui.set_view("destinations".into());
+        }
         self.stage_files(ui, vec![path]);
     }
     fn stage_files(&self, ui: &MainWindow, paths: Vec<PathBuf>) {
@@ -187,29 +247,30 @@ impl Client {
             state.staging = true;
         }
         ui.set_file_busy(true);
-        self.task(async move {tokio::task::spawn_blocking(move||stage(paths)).await}, |client,ui,result| {
-            let mut state=client.manager.borrow_mut();state.busy=false;state.staging=false;ui.set_file_busy(false);
-            match result {
-                Ok(Ok(items))=>{
-                    let total:u64=state.staged.iter().chain(items.iter()).map(|i|i.size).sum();
-                    if state.staged.len()+items.len()>512 || total>64*1024*1024 {
-                        ui.set_status("Combined selection exceeds 512 entries or 64 MiB. Extra selection rejected.".into());
-                    }else{
-                        let duplicate=items.iter().any(|i|state.staged.iter().any(|old|old.relative==i.relative && old.local!=i.local));
-                        if duplicate {ui.set_status("Two selections have the same remote name. Extra selection rejected.".into());}
-                        else {
-                            for item in items {if !state.staged.iter().any(|i|i.relative==item.relative){state.staged.push(item);}}
-                            ui.set_status("Files staged locally. Review host, protocol and remote folder, then Upload.".into());
-                        }
+        self.task(
+            async move {tokio::task::spawn_blocking(move||stage(paths)).await},
+            |client,ui,result| {
+                let mut state = client.manager.borrow_mut();
+                state.busy = false;
+                state.staging = false;
+                ui.set_file_busy(false);
+                let staged = result.map_err(anyhow::Error::from)
+                    .and_then(|items| items)
+                    .and_then(|items| add_items(&mut state.staged,items));
+                match staged {
+                    Ok(()) => {
+                        ui.set_local_path(selection_summary(&state.staged).into());
+                        ui.set_status("Files staged locally. Review the host, protocol and folder before uploading.".into());
                     }
-                    ui.set_local_path(format!("{} entries: {}{}",state.staged.len(),state.staged.iter().take(3).map(|i|i.relative.as_str()).collect::<Vec<_>>().join(", "),if state.staged.len()>3{" …"}else{""}).into());
+                    Err(error) => ui.set_status(format!("Could not stage selection. {error}").into()),
                 }
-                Ok(Err(e))=>ui.set_status(format!("Could not stage selection: {e}").into()),
-                Err(_)=>ui.set_status("Could not inspect local selection.".into()),
+                let pending = std::mem::take(&mut state.pending);
+                drop(state);
+                if !pending.is_empty() {
+                    client.stage_files(ui,pending);
+                }
             }
-            let pending=std::mem::take(&mut state.pending);drop(state);
-            if !pending.is_empty(){client.stage_files(ui,pending);}
-        });
+        );
     }
     pub(super) fn file_action(&self, ui: &MainWindow, action: &str, arg: &str) {
         if action == "files" {
@@ -222,7 +283,15 @@ impl Client {
             } else {
                 arg.to_owned()
             };
+            if id.is_empty() {
+                ui.set_sidebar("hosts".into());
+                ui.set_view("destinations".into());
+                ui.set_status("Choose a saved host. No connection has been made.".into());
+                return;
+            }
             let store = self.store.clone();
+            self.manager.borrow_mut().busy = true;
+            ui.set_file_busy(true);
             self.task(
                 async move {
                     store
@@ -230,39 +299,54 @@ impl Client {
                         .await
                         .map(|hs| hs.into_iter().find(|h| h.id == id))
                 },
-                |client, ui, result| match result {
-                    Ok(Some(host)) => {
-                        let mut state = client.manager.borrow_mut();
-                        let changed = state.host.as_ref().is_none_or(|h| {
-                            h.id != host.id
-                                || h.address != host.address
-                                || h.port != host.port
-                                || h.username != host.username
-                        });
-                        if changed {
-                            state.listed = None;
-                            if state.batch.is_some() {
-                                state.staged.clear();
-                                ui.set_local_path("".into());
+                |client, ui, result| {
+                    client.manager.borrow_mut().busy = false;
+                    ui.set_file_busy(false);
+                    match result {
+                        Ok(Some(host)) => {
+                            let mut state = client.manager.borrow_mut();
+                            let changed = state.host.as_ref().is_none_or(|h| {
+                                h.id != host.id
+                                    || h.address != host.address
+                                    || h.port != host.port
+                                    || h.username != host.username
+                            });
+                            if changed {
+                                state.listed = None;
+                                if state.batch.is_some() {
+                                    state.staged.clear();
+                                    ui.set_local_path("".into());
+                                }
+                                ui.set_ftp_password("".into());
+                                ui.set_file_protocol("SFTP".into());
+                                ui.set_remote_path(".".into());
+                                ui.set_files(ModelRc::default());
+                                state.batch = None;
+                                ui.set_overwrite_open(false);
                             }
-                            ui.set_ftp_password("".into());
-                            ui.set_remote_path(".".into());
-                            ui.set_files(ModelRc::default());
-                            state.batch = None;
-                            ui.set_overwrite_open(false);
+                            ui.set_file_target(
+                                format!("{}@{}:{}", host.username, host.address, host.port).into(),
+                            );
+                            ui.set_selected_host(host.id.as_str().into());
+                            state.host = Some(host);
+                            ui.set_view("files".into());
+                            ui.set_status(
+                                "Review destination. Go or Refresh connects to this saved host."
+                                    .into(),
+                            );
                         }
-                        ui.set_file_target(
-                            format!("{}@{}:{}", host.username, host.address, host.port).into(),
-                        );
-                        state.host = Some(host);
-                        ui.set_view("files".into());
-                        ui.set_status(
-                            "Review destination. Go or Refresh connects to this saved host.".into(),
-                        );
+                        _ => ui.set_status("Select a saved host before opening Files.".into()),
                     }
-                    _ => ui.set_status("Select a saved host before opening Files.".into()),
                 },
             );
+            return;
+        }
+        if action == "clear-staged" && !self.manager.borrow().busy {
+            let mut manager = self.manager.borrow_mut();
+            manager.staged.clear();
+            manager.batch = None;
+            ui.set_local_path("".into());
+            ui.set_status("Upload selection cleared".into());
             return;
         }
         if action == "cancel-overwrite" {
@@ -280,6 +364,16 @@ impl Client {
         }
         if self.manager.borrow().busy {
             ui.set_status("A file operation is in progress.".into());
+            return;
+        }
+        if action == "protocol" && (arg == "SFTP" || arg == "FTP") {
+            if arg != ui.get_file_protocol().as_str() {
+                ui.set_ftp_password("".into());
+                ui.set_file_protocol(arg.into());
+                ui.set_files(ModelRc::default());
+                self.manager.borrow_mut().listed = None;
+                ui.set_status("Check the saved host port, then choose Go.".into());
+            }
             return;
         }
         if action == "confirm-overwrite" {
@@ -539,34 +633,86 @@ impl Client {
         ui.set_file_busy(true);
         ui.set_status(format!("Uploading {}…", item.relative).into());
         let conflict_path = remote.clone();
-        self.task(async move {
-            let data=if item.directory {String::new()}else{
-                let local=item.local;
-                let bytes=tokio::task::spawn_blocking(move||->anyhow::Result<Vec<u8>>{
-                    reject_symlink_ancestors(&local)?;
-                    let meta=std::fs::symlink_metadata(&local)?;
-                    anyhow::ensure!(meta.is_file()&&!meta.file_type().is_symlink()&&meta.len()<=FILE_LIMIT,"Local file changed");
-                    let mut reader=std::fs::File::open(local)?;let mut bytes=Vec::new();
-                    std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader,FILE_LIMIT+1),&mut bytes)?;
-                    anyhow::ensure!(bytes.len()<=FILE_LIMIT as usize,"File exceeds 8 MiB");Ok(bytes)
-                }).await??;STANDARD.encode(bytes)
-            };
-            execute(store,host,protocol,password,if item.directory{"mkdir"}else{"upload"}.into(),remote,Some((data,replace))).await
-        },move|client,ui,result|{
-            {let mut state=client.manager.borrow_mut();state.busy=false;ui.set_file_busy(false);}
-            match result {
-                Ok(_)=>{
-                    if let Some(batch)=client.manager.borrow_mut().batch.as_mut(){batch.remaining.pop_front();batch.completed+=1;}
-                    client.next_upload(ui,false);
-                }
-                Err(e) if crate::files::is_conflict(&e)=>{
-                    ui.set_conflict_message(format!("{conflict_path}\nSFTP: destination exists. FTP: explicit permission to create or replace is required for every file. Approve only this file, skip it, or cancel the remaining queue.").into());ui.set_overwrite_open(true);
-                }
-                Err(_)=>{
-                    if let Some(batch)=client.manager.borrow_mut().batch.as_mut(){batch.remaining.pop_front();}
-                    ui.set_status("Upload failed; the failed file was removed from this queue to avoid repeating a partial write. Review the server before retrying. Upload resumes only remaining entries.".into());
+        let ftp = protocol == "ftp";
+        self.task(
+            async move {
+                let action = if item.directory {"mkdir"} else {"upload"};
+                let data = if item.directory {String::new()} else {
+                    tokio::task::spawn_blocking(move || read_staged(item)).await??
+                };
+                execute(store,host,protocol,password,action.into(),remote,Some((data,replace))).await
+            },
+            move |client,ui,result| {
+                client.manager.borrow_mut().busy=false;
+                ui.set_file_busy(false);
+                match result {
+                    Ok(_) => {
+                        if let Some(batch)=client.manager.borrow_mut().batch.as_mut(){
+                            batch.remaining.pop_front();
+                            batch.completed+=1;
+                        }
+                        client.next_upload(ui,false);
+                    }
+                    Err(e) if crate::files::is_conflict(&e) => {
+                        let warning = if ftp {
+                            "FTP may replace an existing file. Allow writing this file?"
+                        } else {
+                            "A file already exists at this destination. Replace it?"
+                        };
+                        ui.set_conflict_message(format!("{conflict_path}\n{warning}").into());
+                        ui.set_overwrite_open(true);
+                    }
+                    Err(_) => {
+                        if let Some(batch)=client.manager.borrow_mut().batch.as_mut(){
+                            batch.remaining.pop_front();
+                        }
+                        ui.set_status("Upload failed. Check for a partial write before continuing with remaining files.".into());
+                    }
                 }
             }
-        });
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn staged_tree_preserves_paths_and_rejects_ambiguity() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(uuid::Uuid::new_v4().to_string());
+        let folder = root.join("upload");
+        fs::create_dir_all(folder.join("empty")).unwrap();
+        let file = folder.join("file.bin");
+        fs::write(&file, b"file").unwrap();
+        let mut items = stage(vec![folder.clone()]).unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| i.relative.as_str())
+                .collect::<Vec<_>>(),
+            ["upload", "upload/empty", "upload/file.bin"]
+        );
+        assert_eq!(
+            read_staged(items[2].clone()).unwrap(),
+            STANDARD.encode(b"file")
+        );
+        add_items(&mut items, stage(vec![folder.clone()]).unwrap()).unwrap();
+        assert_eq!(items.len(), 3);
+        let collision = root.join("other/upload");
+        fs::create_dir_all(&collision).unwrap();
+        assert!(add_items(&mut items, stage(vec![collision]).unwrap()).is_err());
+        fs::write(&file, b"changed").unwrap();
+        assert!(read_staged(items[2].clone()).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&file, folder.join("link")).unwrap();
+            assert!(stage(vec![folder]).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

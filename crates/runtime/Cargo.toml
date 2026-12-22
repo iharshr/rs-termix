@@ -5,12 +5,13 @@ edition = "2024"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:slint", "dep:slint-build", "dep:fontique", "dep:vt100", "dep:ab_glyph", "dep:rfd", "dep:arboard"]
+desktop = ["dep:slint", "dep:slint-build", "dep:fontique", "dep:vt100", "dep:ab_glyph", "dep:rfd", "dep:arboard", "dep:rustix"]
 
 [build-dependencies]
 slint-build = { version = "=1.19.1", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"], optional = true }
 fontique = { version = "0.12", features = ["fontconfig-dlopen"], default-features = false, optional = true }
 
 [dependencies]

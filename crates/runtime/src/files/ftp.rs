@@ -186,6 +186,15 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn passive_download_ignores_advertised_address() {
+        exercise_transfer("download", false).await;
+    }
+    #[tokio::test]
+    async fn upload_requires_explicit_consent_before_stor() {
+        exercise_transfer("upload", false).await;
+        exercise_transfer("upload", true).await;
+    }
+    async fn exercise_transfer(action: &'static str, replace: bool) {
+        let upload = action == "upload";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -199,10 +208,17 @@ mod tests {
                 ("TYPE I", "200 OK\r\n"),
                 ("EPSV", "500 Unsupported\r\n"),
                 ("PASV", ""),
-                ("RETR /hello", "150 Ready\r\n"),
+                (
+                    if upload { "STOR /hello" } else { "RETR /hello" },
+                    "150 Ready\r\n",
+                ),
             ] {
                 let mut line = String::new();
                 control.read_line(&mut line).await.unwrap();
+                if expected == "EPSV" && upload && !replace {
+                    assert!(line.is_empty(), "No data channel before confirmation");
+                    return;
+                }
                 assert_eq!(line.trim_end(), expected);
                 if expected == "PASV" {
                     let data = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -225,7 +241,13 @@ mod tests {
                 }
             }
             let (mut stream, _) = data_listener.unwrap().accept().await.unwrap();
-            stream.write_all(b"hello").await.unwrap();
+            if upload {
+                let mut data = vec![];
+                stream.read_to_end(&mut data).await.unwrap();
+                assert_eq!(data, b"hello");
+            } else {
+                stream.write_all(b"hello").await.unwrap();
+            }
             stream.shutdown().await.unwrap();
             drop(stream);
             control.get_mut().write_all(b"226 Done\r\n").await.unwrap();
@@ -247,13 +269,23 @@ mod tests {
             port,
             protocol: "ftp".into(),
             password: "synthetic".into(),
-            action: "download".into(),
+            action: action.into(),
             path: "/hello".into(),
-            data: String::new(),
-            replace: false,
+            data: if upload {
+                STANDARD.encode(b"hello")
+            } else {
+                String::new()
+            },
+            replace,
         };
-        let reply = execute(host, req).await.unwrap();
-        assert_eq!(STANDARD.decode(reply.data).unwrap(), b"hello");
+        let result = execute(host, req).await;
+        if upload && !replace {
+            assert!(is_conflict(&result.err().unwrap()));
+        } else if upload {
+            result.unwrap();
+        } else {
+            assert_eq!(STANDARD.decode(result.unwrap().data).unwrap(), b"hello");
+        }
         server.await.unwrap();
     }
     #[tokio::test]

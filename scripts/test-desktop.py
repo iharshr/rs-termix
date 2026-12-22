@@ -25,6 +25,8 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
+import tempfile
 import socket
 import sqlite3
 import subprocess
@@ -143,6 +145,29 @@ def cpu(pid):
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
+def desktop_children(pid):
+    return sorted({int(child) for directory in Path(f"/proc/{pid}/task").iterdir()
+                   for child in (directory / "children").read_text().split()
+                   if child.isdecimal()})
+
+
+def test_interaction(x, proc, started, timeout, root):
+    # The first synthetic host is unpinned and ungrouped. Expanding its
+    # actions draws an amber line down the left edge of its row.
+    x.click((105, 111))
+    while proc.poll() is None and NOW() - started < timeout:
+        frame = x.read()
+        stripe = frame.crop((40, 98, 46, 160)).convert("RGB")
+        if sum(n for n, (r, g, b) in stripe.getcolors(512) if r > 210 and 100 < g < 185 and b < 100) > 60:
+            elapsed_ms = round((NOW() - started) * 1000, 2)
+            frame.save(root / "host-actions.png")
+            x.click((105, 111))
+            return elapsed_ms
+        time.sleep(.005)
+    x.read().save(root / "interaction-timeout.png")
+    raise RuntimeError("Saved host actions did not respond on the private test display")
+
+
 def meaningful(image, regions):
     """Foreground glyph contrast on dark content, in both catalog and dashboard."""
     for x, y, w, h in regions:
@@ -235,6 +260,22 @@ class FakeSSH:
 
 
 def run(args, x, run_id, root, smoke_plan=None):
+    if not args.cold_exe:
+        return measure(args, x, run_id, root, args.binary, smoke_plan)
+    # Never evict a real application, shared library or system-wide cache.
+    # Copy without reflinks, sync the private file and request page eviction.
+    with tempfile.TemporaryDirectory(dir=args.binary.parent, prefix="rs-termix-cold-") as tmp:
+        copy = Path(tmp) / "rs-termix"
+        with args.binary.open("rb") as src, copy.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            copy.chmod(0o700)
+            os.fsync(dst.fileno())
+            os.posix_fadvise(dst.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        return measure(args, x, run_id, root, copy, smoke_plan)
+
+
+def measure(args, x, run_id, root, executable, smoke_plan):
     home = root / "home"
     env = environment(home)
     fake = FakeSSH() if smoke_plan is not None else None
@@ -254,7 +295,7 @@ def run(args, x, run_id, root, smoke_plan=None):
             raise RuntimeError("Private display contains another visible app; use an empty isolated display")
         with (root / "desktop.log").open("wb") as log:
             started = NOW()
-            proc = subprocess.Popen([str(args.binary), "--db", str(db), "desktop"], env=env,
+            proc = subprocess.Popen([str(executable), "--db", str(db), "desktop"], env=env,
                                     stdout=log, stderr=log, start_new_session=True)
             try:
                 peak_pss = 0
@@ -264,13 +305,14 @@ def run(args, x, run_id, root, smoke_plan=None):
                     image = x.read()
                     if meaningful(image, regions):
                         first_ms = (NOW() - started) * 1000
-                        image.save(root / "first-meaningful.png")
                         break
                     if NOW() - started > args.timeout:
                         image.save(root / "render-timeout.png")
                         raise RuntimeError("Meaningful render timed out; inspect screenshot and calibrate ready regions")
                     time.sleep(args.poll)
                 first_memory = memory(proc.pid)
+                interactive_ms = test_interaction(x, proc, started, args.timeout, root) if args.interact else None
+                image.save(root / "first-meaningful.png")
                 peak_pss = first_memory["Pss_bytes"]
                 time.sleep(args.settle)
                 idle_start, cpu_start = NOW(), cpu(proc.pid)
@@ -283,13 +325,18 @@ def run(args, x, run_id, root, smoke_plan=None):
                 elapsed = NOW() - idle_start
                 cpu_elapsed = cpu(proc.pid) - cpu_start
                 idle_memory = memory(proc.pid)
+                children = desktop_children(proc.pid)
+                if children:
+                    raise RuntimeError("Unexpected child process in idle desktop benchmark")
                 x.read().save(root / "settled.png")
                 result = dict(run=run_id, hosts=2 if fake else args.hosts, first_meaningful_frame_ms=round(first_ms, 2),
                               frame_detection="two-region dark-background glyph contrast; verify screenshots",
                               ready_regions=regions, first_frame_memory=first_memory, idle_memory=idle_memory,
                               sampled_peak_Pss_bytes=peak_pss, idle_seconds=round(elapsed, 3),
                               idle_cpu_percent_one_core=round(cpu_elapsed / elapsed * 100, 4) if elapsed > 0 else None,
-                              binary_bytes=args.binary.stat().st_size, display=os.environ["DISPLAY"])
+                              binary_bytes=executable.stat().st_size, display=os.environ["DISPLAY"],
+                              idle_child_count=len(children), host_actions_ms=interactive_ms,
+                              private_executable_eviction_requested=args.cold_exe)
                 if smoke_plan is not None:
                     for i, step in enumerate(smoke_plan):
                         if "click" in step:
@@ -323,6 +370,10 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--interact", action="store_true",
+                        help="Measure launch through a real synthetic host action click and paint at 1280x800")
+    parser.add_argument("--cold-exe", action="store_true",
+                        help="Launch a private executable copy after a Linux cache eviction hint. Shared libraries and fonts may be warm.")
     parser.add_argument("--hosts", type=int, default=1000)
     parser.add_argument("--idle", type=float, default=3)
     parser.add_argument("--settle", type=float, default=.7)
@@ -350,6 +401,8 @@ def main():
     if any(args.output_dir.iterdir()):
         parser.error("output directory must be empty to prevent mixing or overwriting measurements")
     x = X11()
+    if args.interact and (x.width, x.height) != (1280, 800):
+        parser.error("The reviewed interaction coordinates require a 1280x800 display")
     try:
         for i in range(args.runs):
             root = args.output_dir / f"run-{i:03}"

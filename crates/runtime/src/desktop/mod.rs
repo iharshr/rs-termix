@@ -16,6 +16,22 @@ use std::{
 
 slint::include_modules!();
 
+// Avoid serial page faults across the native UI and font resources on a cold
+// disk. The kernel can ignore these hints, and no pages are locked in RAM.
+#[cfg(target_os = "linux")]
+pub(super) fn prefetch() {
+    use rustix::fs::{Advice, fadvise};
+    use std::num::NonZeroU64;
+    if let Ok(exe) = std::fs::File::open("/proc/self/exe")
+        && let Ok(meta) = exe.metadata()
+    {
+        const BLOCK: u64 = 1024 * 1024;
+        for offset in (0..meta.len()).step_by(BLOCK as usize) {
+            let _ = fadvise(&exe, offset, NonZeroU64::new(BLOCK), Advice::WillNeed);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Client {
     ui: slint::Weak<MainWindow>,
@@ -73,7 +89,9 @@ impl Client {
     fn action(&self, ui: &MainWindow, action: &str, arg: &str) {
         match action {
             "new-host" | "edit" | "pin" | "save" | "delete" | "confirm-delete" | "quick-save"
-            | "search" | "hosts-prev" | "hosts-next" => self.catalog_action(ui, action, arg),
+            | "search" | "hosts-prev" | "hosts-next" | "import" => {
+                self.catalog_action(ui, action, arg)
+            }
             "connect" | "quick-connect" | "select-session" | "close-session" | "disconnect"
             | "split" | "split-direction" | "copy-terminal" | "paste-terminal" => {
                 self.session_action(ui, action, arg)
@@ -169,6 +187,20 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         chat_epoch: Default::default(),
     };
     client.show_hosts(&ui, "", 0);
+    ui.set_version_text(concat!("v", env!("CARGO_PKG_VERSION")).into());
+    ui.set_uptime_text("0m".into());
+    let tick = slint::Timer::default();
+    let opened = std::time::Instant::now();
+    let window = ui.as_weak();
+    tick.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_secs(60),
+        move || {
+            if let Some(ui) = window.upgrade() {
+                ui.set_uptime_text(format!("{}m", opened.elapsed().as_secs() / 60).into());
+            }
+        },
+    );
     ui.set_activity("Your activity appears here as you work.".into());
     ui.set_status("Local workspace  ·  SQLite".into());
     ui.set_ai_endpoint(ai_base().into());

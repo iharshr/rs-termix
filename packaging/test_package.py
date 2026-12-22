@@ -16,6 +16,16 @@ spec.loader.exec_module(module)
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_unix_archive_marks_executable_even_on_windows(self):
+        member = tarfile.TarInfo("bundle/rs-termix.app/Contents/MacOS/rs-termix")
+        member.mode = 0o644
+        self.assertEqual(module.portable_mode(member).mode, 0o755)
+
+    def test_apple_input_precedes_arch_list(self):
+        with patch.object(module.platform, "machine", return_value="arm64"), patch.object(module, "run") as run:
+            module.verify(Path("synthetic"), "x86_64-apple-darwin", None)
+            run.assert_called_once_with("lipo", Path("synthetic"), "-verify_arch", "x86_64")
+
     def check_archive(self, target, platform):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

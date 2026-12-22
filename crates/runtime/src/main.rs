@@ -36,6 +36,12 @@ struct Cli {
         help = "SQLite database path (default: app-local rs-termix/hosts.sqlite3 under XDG_DATA_HOME, LOCALAPPDATA, or ~/.local/share)"
     )]
     db: Option<PathBuf>,
+    /// Use only this OpenSSH identity for terminal and SFTP sessions.
+    #[arg(long)]
+    identity_file: Option<PathBuf>,
+    /// Require a matching host key in this dedicated OpenSSH known_hosts file.
+    #[arg(long)]
+    known_hosts: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -143,9 +149,27 @@ fn make_ai(key: String, base: String, model: String) -> Result<Ai> {
             .build()?,
     })
 }
+async fn import_bytes(path: PathBuf) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await?;
+    let mut bytes = Vec::new();
+    file.take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        bail!("Import exceeds 16 MiB")
+    }
+    Ok(bytes)
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    if matches!(cli.command, None | Some(Command::Desktop)) {
+        desktop::prefetch();
+    }
+    terminal::configure(cli.identity_file, cli.known_hosts)?;
     let path = cli.db.unwrap_or_else(db_path);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(parent).await?;
@@ -190,16 +214,7 @@ async fn main() -> Result<()> {
             serde_json::to_string_pretty(&store.list_hosts().await?)?
         ),
         Command::Import { file, apply } => {
-            let file = tokio::fs::File::open(file).await?;
-            let mut bytes = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(
-                &mut tokio::io::AsyncReadExt::take(file, 16 * 1024 * 1024 + 1),
-                &mut bytes,
-            )
-            .await?;
-            if bytes.len() > 16 * 1024 * 1024 {
-                bail!("Import exceeds 16 MiB")
-            }
+            let bytes = import_bytes(file).await?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&store.import_termix(&bytes, apply).await?)?

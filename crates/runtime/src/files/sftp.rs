@@ -31,7 +31,7 @@ impl<'a> Cursor<'a> {
         let n = self.num()? as usize;
         self.take(n)
     }
-    fn attrs(&mut self) -> anyhow::Result<(u64, bool)> {
+    fn attrs(&mut self) -> anyhow::Result<(u64, u32)> {
         let flags = self.num()?;
         anyhow::ensure!(flags & !0x8000000f == 0, "Unknown attrs");
         let size = if flags & 1 != 0 {
@@ -54,7 +54,7 @@ impl<'a> Cursor<'a> {
                 self.string()?;
             }
         }
-        Ok((size, mode & 0o170000 == 0o040000))
+        Ok((size, mode & 0o170000))
     }
 }
 impl Session {
@@ -121,6 +121,7 @@ pub(super) async fn run(
             cmd.env(key, v);
         }
     }
+    cmd.args(crate::terminal::flags());
     cmd.args([
         "-F",
         "none",
@@ -179,8 +180,12 @@ async fn operate(s: &mut Session, req: &FileRequest, bytes: &[u8]) -> anyhow::Re
             u32b(&mut b, 0);
             let (k, b) = s.call(14, b).await?;
             if success(k, &b).is_err() {
-                let (k, b) = s.path(17, &req.path).await?;
-                anyhow::ensure!(k == 105 && Cursor(&b).attrs()?.1, "Cannot create directory");
+                // LSTAT: never merge a dropped directory into a remote symlink.
+                let (k, b) = s.path(7, &req.path).await?;
+                anyhow::ensure!(
+                    k == 105 && Cursor(&b).attrs()?.1 == 0o040000,
+                    "Cannot create directory"
+                );
             }
         }
         "list" => {
@@ -205,7 +210,8 @@ async fn operate(s: &mut Session, req: &FileRequest, bytes: &[u8]) -> anyhow::Re
                 for _ in 0..count {
                     let name = String::from_utf8(c.string()?.to_vec())?;
                     c.string()?;
-                    let (size, directory) = c.attrs()?;
+                    let (size, mode) = c.attrs()?;
+                    let directory = mode == 0o040000;
                     if name != "." && name != ".." {
                         anyhow::ensure!(
                             name.len() <= 4096
@@ -228,19 +234,29 @@ async fn operate(s: &mut Session, req: &FileRequest, bytes: &[u8]) -> anyhow::Re
         }
         "upload" | "download" => {
             let upload = req.action == "upload";
-            if upload && !req.replace {
+            if upload {
                 let (k, b) = s.path(7, &req.path).await?;
                 if k == 105 {
-                    return Err(Conflict.into());
+                    anyhow::ensure!(
+                        Cursor(&b).attrs()?.1 == 0o100000,
+                        "Only regular files can be replaced"
+                    );
+                    if !req.replace {
+                        return Err(Conflict.into());
+                    }
+                } else {
+                    anyhow::ensure!(
+                        !req.replace && status(k, &b)? == 2,
+                        "Cannot check destination"
+                    );
                 }
-                anyhow::ensure!(status(k, &b)? == 2, "Cannot check destination");
             }
             let mut b = vec![];
             string(&mut b, req.path.as_bytes());
             u32b(
                 &mut b,
                 if upload {
-                    2 | 8 | if req.replace { 16 } else { 32 }
+                    2 | if req.replace { 16 } else { 8 | 32 }
                 } else {
                     1
                 },
@@ -362,6 +378,17 @@ mod tests {
         assert_eq!(result.entries.len(), 1);
         assert_eq!(result.entries[0].name, "hello");
         assert_eq!(result.entries[0].size, 11);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("folder/hello"), root.join("shortcut")).unwrap();
+            req.path = root.join("shortcut").to_string_lossy().into();
+            req.action = "upload".into();
+            assert!(local(&req, b"unexpected").await.is_err());
+            assert_eq!(
+                std::fs::read(root.join("folder/hello")).unwrap(),
+                b"replacement"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

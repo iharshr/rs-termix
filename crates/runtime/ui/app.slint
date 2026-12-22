@@ -4,7 +4,7 @@ import {
 }
 from "std-widgets.slint";
 export struct HostRow {
-    id:string, name:string, address:string, username:string, port:string, folder:string, tags:string, pinned:bool
+    id:string, name:string, address:string, username:string, port:string, folder:string, tags:string, pinned:bool, group:string
 }
 export struct SessionRow {
     id:string, title:string, state:string
@@ -13,42 +13,63 @@ export struct FileRow {
     name:string, detail:string, directory:bool
 }
 component Label inherits Text {
-    color:#dadbd5;
+    color:#e4e5df;
     font-size:12px;
     vertical-alignment:center;
 }
 component Muted inherits Label {
-    color:#858982;
+    color:#96998e;
     font-size:11px;
 }
 component Btn inherits Rectangle {
     in property <string> text;
+    in property <string> label:text;
     in property <bool> accent:false;
+    in property <bool> flat:false;
     in property <image> icon;
     callback clicked;
+    accessible-role:button;
+    accessible-label:root.label;
+    accessible-action-default=>{root.clicked();}
+    forward-focus:button-focus;
+    button-focus := FocusScope {
+        key-pressed(event)=>{if event.text=="\n" || event.text==" " {root.clicked();return accept;}return reject;}
+    }
     min-width:28px;
     height:30px;
-    border-width:1px;
-    border-color:accent ? #67421e : #30332d;
-    background: touch.has-hover ? #303127 : accent ? #241b10 : #171916;
-    Image {
-        source:root.icon;
-        width:17px;
-        height:17px;
-        x:(parent.width - self.width)/2;
-        y:(parent.height - self.height)/2;
+    border-width:root.flat ? 0px : 1px;
+    border-color:button-focus.has-focus ? #bf8848 : accent ? #65401d : #303030;
+    background:touch.pressed ? #37302a : touch.has-hover ? #262626 : accent ? #251c12 : root.flat ? transparent : #191919;
+    HorizontalLayout {
+        padding-left:root.flat ? 4px : 10px;
+        padding-right:root.flat ? 4px : 10px;
+        Label { text:root.text; color:root.accent ? #ff9838 : #bfc0ba; horizontal-alignment:center; }
     }
-    Label {
-        text:root.text;
-        color:root.accent ? #f69a36 : #b9bdb4;
-        horizontal-alignment:center;
-    }
-    touch := TouchArea {
-        clicked=>{
-            root.clicked();
-        }
-    }
+    Image { source:root.icon; width:16px; height:16px; x:(parent.width - self.width)/2; y:(parent.height - self.height)/2; }
+    touch := TouchArea { mouse-cursor:pointer; clicked=>{button-focus.focus();root.clicked();} }
 }
+component RailButton inherits Btn {
+    flat:true;
+    height:38px;
+    background:self.accent ? #201b15 : touch.has-hover ? #212121 : transparent;
+    Rectangle { x:0; width:2px; background:root.accent ? #ff9633 : transparent; }
+    touch := TouchArea {mouse-cursor:pointer;clicked=>{root.clicked();}}
+}
+component Metric inherits Rectangle {
+    in property <string> title;
+    in property <string> value;
+    in property <string> detail;
+    in property <bool> accent:false;
+    background:#191a18;
+    border-width:1px;
+    border-color:#2a2b28;
+    HorizontalLayout { padding-left:16px; padding-right:12px; padding-top:10px; padding-bottom:10px; VerticalLayout { spacing:4px;
+        Muted { text:root.title; color:#b7b9ad; }
+        Label {text:root.value; color:root.accent ? #ff9633 : #f0f0e9; font-size:22px; font-weight:700;}
+        Muted {text:root.detail;}
+    }}
+}
+
 component Field inherits VerticalLayout {
     in property <string> label;
     in-out property <string> value;
@@ -79,7 +100,7 @@ component TerminalPane inherits Rectangle {
         spacing:0px;
         Rectangle {
             height:30px;
-            background:#171916;
+            background:#191a17;
             HorizontalLayout {
                 padding-left:12px;
                 padding-right:12px;
@@ -121,9 +142,12 @@ export component MainWindow inherits Window {
     preferred-height:800px;
     min-width:760px;
     min-height:520px;
-    background:#0d0f0c;
+    background:#0d0e0c;
     default-font-family:"JetBrains Mono";
     default-font-size:12px;
+    in-out property <string> version-text;
+    in-out property <string> uptime-text;
+    in-out property <int> pinned-count;
     in-out property <int> host-page:0;
     in-out property <int> host-pages:1;
     in-out property <string> file-target;
@@ -182,6 +206,7 @@ export component MainWindow inherits Window {
     in-out property <string> ai-prompt;
     in-out property <string> ai-transcript;
     in-out property <string> ai-endpoint;
+    changed ai-endpoint => { root.ai-key = ""; }
     in-out property <string> ai-model;
     in-out property <string> ai-key;
     in-out property <bool> ai-busy;
@@ -191,52 +216,60 @@ export component MainWindow inherits Window {
         spacing:0px;
         Rectangle {
             width:40px;
-            background:#10120f;
+            background:#11120f;
             border-width:1px;
-            border-color:#2b2e27;
+            border-color:#2c2d29;
             VerticalLayout {
-                padding:5px;
-                spacing:9px;
-                Btn{
+                padding:0px;
+                spacing:0px;
+                RailButton{
                     icon:@image-url("search.svg");
+                    height:54px;
+                    label:"Search hosts";
                     clicked=>{
                         root.sidebar="hosts";
+                        search-box.focus();
                     }
                 }
-                Btn{
+                RailButton{
                     icon:@image-url("hosts.svg");
-                    accent:root.sidebar=="hosts";
+                    label:"Saved hosts";
+                    accent:root.sidebar=="hosts" && (root.view=="dashboard" || root.view=="terminal");
                     clicked=>{
                         root.sidebar="hosts";
                     }
                 }
-                Btn{
+                RailButton{
                     icon:@image-url("quick.svg");
-                    accent:root.sidebar=="quick";
+                    label:"Quick connect";
+                    accent:root.sidebar=="quick" && (root.view=="dashboard" || root.view=="terminal");
                     clicked=>{
                         root.sidebar="quick";
                     }
                 }
                 Rectangle {
                     height:1px;
-                    background:#30332b;
+                    background:#2c2d29;
                 }
-                Btn{
+                RailButton{
                     icon:@image-url("files.svg");
-                    accent:root.view=="files";
+                    label:"File manager";
+                    accent:root.view=="files" || root.view=="destinations";
                     clicked=>{
                         root.action("files",root.selected-host);
                     }
                 }
-                Btn{
+                RailButton{
                     icon:@image-url("ai.svg");
+                    label:"AI assistant";
                     accent:root.view=="ai";
                     clicked=>{
                         root.view="ai";
                     }
                 }
-                Btn{
+                RailButton{
                     icon:@image-url("mcp.svg");
+                    label:"MCP setup";
                     accent:root.view=="mcp";
                     clicked=>{
                         root.view="mcp";
@@ -253,9 +286,9 @@ export component MainWindow inherits Window {
         }
         Rectangle {
             width:root.width < 950px ? 235px : 289px;
-            background:#171916;
+            background:#191a17;
             border-width:1px;
-            border-color:#2c2f29;
+            border-color:#2d2e2a;
             VerticalLayout {
                 spacing:0px;
                 Rectangle{
@@ -276,11 +309,13 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                if root.sidebar=="hosts": VerticalLayout {
+                VerticalLayout {
+                    visible:root.sidebar=="hosts";
+                    max-height:root.sidebar=="hosts" ? 100000px : 0px;
                     spacing:0px;
                     HorizontalLayout{
                         padding:8px;
-                        LineEdit{
+                        search-box := LineEdit{
                             placeholder-text:"Search hosts…";
                             text<=>root.search;
                             edited=>{
@@ -291,16 +326,19 @@ export component MainWindow inherits Window {
                     ScrollView {
                         VerticalLayout {
                             spacing:0px;
-                            for h in root.hosts: Rectangle {
+                            for h in root.hosts: VerticalLayout {
+                                spacing:0px;
+                                if h.group!="": Rectangle { height:31px; background:#161715; HorizontalLayout {padding-left:15px;padding-right:12px;Label {text:"⌄  ▱  "+h.group; font-weight:700;} } }
+                            Rectangle {
                                 height:root.selected-host==h.id ? 112px : 78px;
-                                background:root.selected-host==h.id ? #22251d : #171916;
-                                border-width:1px;
-                                border-color:#2a2d26;
+                                background:root.selected-host==h.id ? #22231e : #191a17;
+                                border-width:0px;
+                                border-color:#2b2c28;
                                 HorizontalLayout {
                                     spacing:0px;
                                     Rectangle{
                                         width:3px;
-                                        background:h.pinned ? #ef9839 : #34392d;
+                                        background:h.pinned || root.selected-host==h.id ? #ff9633 : #33352e;
                                     }
                                     VerticalLayout{
                                         padding:10px;
@@ -308,10 +346,11 @@ export component MainWindow inherits Window {
                                         HorizontalLayout{
                                             Label{
                                                 text:h.name;
+                                                color:#e7e7e1;
                                                 font-weight:700;
                                                 TouchArea{
                                                     clicked=>{
-                                                        root.selected-host=h.id;
+                                                        root.selected-host=root.selected-host==h.id ? "" : h.id;
                                                     }
                                                 }
                                             }
@@ -326,7 +365,7 @@ export component MainWindow inherits Window {
                                             overflow:elide;
                                         }
                                         Muted{
-                                            text:h.folder+(h.tags!="" ? " · "+h.tags : "");
+                                            text:h.tags;
                                             overflow:elide;
                                         }
                                         if root.selected-host==h.id: HorizontalLayout{
@@ -353,7 +392,8 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                 }
-                            }
+                            }                            }
+
                             if root.host-count==0: Muted{
                                 text:"No hosts yet. Add your first host.";
                                 wrap:word-wrap;
@@ -412,7 +452,7 @@ export component MainWindow inherits Window {
                 Rectangle{
                     height:27px;
                     border-width:1px;
-                    border-color:#2b2e27;
+                    border-color:#2c2d29;
                     Muted{
                         x:11px;
                         text:root.host-count+" hosts · SQLite";
@@ -424,9 +464,9 @@ export component MainWindow inherits Window {
             spacing:0px;
             Rectangle{
                 height:44px;
-                background:#131510;
+                background:#141511;
                 border-width:1px;
-                border-color:#2c2e27;
+                border-color:#2b2c27;
                 HorizontalLayout{
                     padding:6px;
                     spacing:5px;
@@ -472,14 +512,14 @@ export component MainWindow inherits Window {
             }
             Rectangle{
                 height:43px;
-                background:#171914;
+                background:#171814;
                 border-width:1px;
-                border-color:#2b2e26;
+                border-color:#2c2d28;
                 HorizontalLayout{
                     padding:10px;
                     Label{
-                        text:root.view=="dashboard" ? "▦  Dashboard" : root.view=="terminal" ? ">_  Terminal workspace" : root.view=="files" ? "▱  File manager" : root.view=="ai" ? "◇  AI assistant" : "⌘  MCP integration";
-                        color:#f39a39;
+                        text:root.view=="dashboard" ? "▦  Dashboard" : root.view=="terminal" ? ">_  Terminal workspace" : (root.view=="files" || root.view=="destinations") ? "▱  File manager" : root.view=="ai" ? "◇  AI assistant" : "⌘  MCP integration";
+                        color:#ff9633;
                     }
                     Muted{
                         text:"THIS DEVICE";
@@ -489,63 +529,24 @@ export component MainWindow inherits Window {
             }
             if root.view=="dashboard": VerticalLayout {
                 spacing:0px;
-                Rectangle{
-                    height:84px;
-                    background:#191b16;
-                    border-width:1px;
-                    border-color:#2c2f26;
-                    HorizontalLayout{
-                        padding:16px;
-                        VerticalLayout{
-                            Muted{
-                                text:"◉  Runtime";
-                            }
-                            Label{
-                                text:"Native Slint";
-                                font-size:20px;
-                                font-weight:700;
-                            }
-                            Muted{
-                                text:"Rust · local workspace";
-                            }
-                        }
-                        VerticalLayout{
-                            Muted{
-                                text:"▤  Saved hosts";
-                            }
-                            Label{
-                                text:root.host-count;
-                                font-size:22px;
-                                color:#f69b36;
-                            }
-                            Muted{
-                                text:"Stored on this device";
-                            }
-                        }
-                        VerticalLayout{
-                            Muted{
-                                text:">_  Open terminals";
-                            }
-                            Label{
-                                text:root.sessions.length;
-                                font-size:22px;
-                            }
-                            Muted{
-                                text:"SSH sessions";
-                            }
-                        }
-                    }
+                HorizontalLayout {
+                    height:84px; spacing:0px;
+                    Metric {title:"▱ Version";value:root.version-text;detail:"This device";}
+                    Metric {title:"◷ Uptime";value:root.uptime-text;detail:"Since launch";}
+                    Metric {title:"▤ Saved hosts";value:root.host-count;detail:root.pinned-count+" pinned";accent:true;}
+                    Metric {title:"⌑ Open terminals";value:root.sessions.length;detail:"Local SSH sessions";}
                 }
+
                 HorizontalLayout{
                     spacing:0px;
                     VerticalLayout{
                         spacing:0px;
                         Rectangle{
                             height:40px;
-                            background:#161813;
+                            background:#151613;
                             Muted{
                                 x:16px;
-                                text:"◇  WORKSPACE";
+                                text:"◇  NEEDS ATTENTION";
                                 letter-spacing:1px;
                             }
                         }
@@ -555,7 +556,7 @@ export component MainWindow inherits Window {
                                 padding:20px;
                                 spacing:12px;
                                 Label{
-                                    text:root.host-count==0 ? "Your workspace starts here" : "Ready when you are";
+                                    text:root.host-count==0 ? "Add your first destination" : "✓  Your workspace is ready";
                                     font-weight:700;
                                 }
                                 Muted{
@@ -570,6 +571,7 @@ export component MainWindow inherits Window {
                                             root.action("new-host","");
                                         }
                                     }
+                                    Btn {text:"↥ Import Termix";clicked=>{root.action("import","");}}
                                     Btn{
                                         text:"ϟ Quick Connect";
                                         clicked=>{
@@ -583,7 +585,7 @@ export component MainWindow inherits Window {
                         }
                         Rectangle{
                             height:40px;
-                            background:#161813;
+                            background:#151613;
                             Muted{
                                 x:16px;
                                 text:"♡  HOST STATUS   "+root.host-count;
@@ -596,18 +598,19 @@ export component MainWindow inherits Window {
                                 for h in root.hosts: Rectangle{
                                     height:42px;
                                     border-width:1px;
-                                    border-color:#262a23;
+                                    border-color:#282a24;
                                     HorizontalLayout{
                                         padding-left:15px;
                                         padding-right:10px;
                                         spacing:10px;
                                         Label{
                                             text:"• "+h.name;
-                                            color:#e3d9c7;
+                                            font-weight:700;
+                                            color:#e9dfcf;
                                             min-width:110px;
                                         }
                                         Muted{
-                                            text:h.username+"@"+h.address;
+                                            text:h.username+"@"+h.address+":"+h.port;
                                             overflow:elide;
                                         }
                                         Muted{
@@ -616,22 +619,22 @@ export component MainWindow inherits Window {
                                             width:46px;
                                         }
                                         Btn{
-                                            text:">_";
+                                            text:">_";label:"Connect to host";flat:true;
                                             width:29px;
                                             clicked=>{
                                                 root.action("connect",h.id);
                                             }
                                         }
                                         Btn{
-                                            text:"Files";
-                                            width:45px;
+                                            icon:@image-url("files.svg");label:"Open host files";flat:true;
+                                            width:28px;
                                             clicked=>{
                                                 root.action("files",h.id);
                                             }
                                         }
                                         Btn{
-                                            text:"Edit";
-                                            width:45px;
+                                            icon:@image-url("edit.svg");label:"Edit saved host";flat:true;
+                                            width:28px;
                                             clicked=>{
                                                 root.action("edit",h.id);
                                             }
@@ -646,7 +649,7 @@ export component MainWindow inherits Window {
                     Rectangle{
                         width:root.width > 1180px ? 300px : 210px;
                         border-width:1px;
-                        border-color:#2b2e25;
+                        border-color:#2c2d27;
                         VerticalLayout{
                             padding:15px;
                             spacing:15px;
@@ -718,6 +721,36 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+            if root.view=="destinations": VerticalLayout {
+                padding:20px;
+                spacing:12px;
+                Label { text:"Choose a file destination"; font-size:19px; height:32px; }
+                Muted { text:root.local-path=="" ? "Select a saved host to browse files. Search or change pages in Hosts." : "Staged locally  ·  "+root.local-path; overflow:elide; height:22px; }
+                if root.hosts.length==0: HorizontalLayout {
+                    height:36px;
+                    Btn { text:"+ Add Host"; accent:true; clicked=>{root.action("new-host","");} }
+                    Btn { text:"Import Termix"; clicked=>{root.action("import","");} }
+                    Rectangle {}
+                }
+                ScrollView {
+                    VerticalLayout {
+                        spacing:1px;
+                        for h in root.hosts: Rectangle {
+                            background:#191a17;
+                            height:46px;
+                            HorizontalLayout {
+                                padding:8px;
+                                spacing:14px;
+                                Label {text:h.name; overflow:elide;}
+                                Muted {text:h.username+"@"+h.address+":"+h.port; overflow:elide;}
+                                Btn { text:"Select →"; width:90px; clicked=>{root.action("files",h.id);} }
+                            }
+                        }
+                        Rectangle {}
+                    }
+                }
+                if root.local-path!="": Btn {text:"Clear selection"; clicked=>{root.action("clear-staged","");}}
+            }
             if root.view=="files": VerticalLayout{
                 padding:18px;
                 spacing:12px;
@@ -727,20 +760,23 @@ export component MainWindow inherits Window {
                         text:"SFTP";
                         accent:root.file-protocol=="SFTP";
                         clicked=>{
-                            root.file-protocol="SFTP";
+                            root.action("protocol","SFTP");
                         }
                     }
                     Btn{
                         text:"FTP";
                         accent:root.file-protocol=="FTP";
                         clicked=>{
-                            root.file-protocol="FTP";
+                            root.action("protocol","FTP");
                         }
                     }
                     Label{
                         text:root.file-target;
+                        overflow:elide;
                     }
-                    Rectangle{
+                    Btn {
+                        text:"Change host";
+                        clicked=>{if !root.file-busy {root.view="destinations";root.sidebar="hosts";}}
                     }
                     Btn{
                         text:"Refresh";
@@ -756,7 +792,7 @@ export component MainWindow inherits Window {
                         color:#e5a14c;
                     }
                     Field{
-                        label:"FTP password · used for this transfer only";
+                        label:"FTP password · session only";
                         value<=>root.ftp-password;
                         secret:true;
                     }
@@ -850,8 +886,10 @@ export component MainWindow inherits Window {
                         HorizontalLayout{
                             spacing:8px;
                             Muted{
-                                text:"Review destination above, then confirm upload.";
+                                text:"Review the destination before uploading.";
+                                overflow:elide;
                             }
+                            if root.local-path!="": Btn { text:"Clear"; clicked=>{root.action("clear-staged","");} }
                             Btn{
                                 text:"Choose files…";
                                 clicked=>{

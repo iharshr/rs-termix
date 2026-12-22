@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Optional authenticated native Slint integration test on a PRIVATE 1280x800 X display.
+
+Dependencies: asyncssh, aiohttp, Pillow (only in an isolated /tmp test venv).
+The caller provisions Xvfb/Xwayland; this script NEVER starts an X server.
+  RS_TERMIX_TEST_DISPLAY=$DISPLAY /tmp/rs-termix-native/loopback-venv/bin/python \
+    scripts/test-native-ssh.py /absolute/rs-termix /tmp/empty-native-ssh-output
+
+Uses reviewed coordinates from desktop-smoke.json and smoke3 1280x800 captures.
+No real profiles/keys, production desktop, external SSH, shell execution or daemon.
+Native terminal contents are verified through its actual Ctrl+Shift+C action and
+an X11 clipboard request, alongside server-side authenticated input assertions.
+SFTP listing is verified at the fixture and captured in a screenshot; the native
+app offers file download rather than an inline content viewer.
+"""
+import argparse
+import asyncio
+import ctypes as C
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+
+import asyncssh
+
+HERE = Path(__file__).resolve().parent
+
+
+def load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, HERE / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+GUI = load("rs_termix_desktop_test", "test-desktop.py")
+LOOP = load("rs_termix_loopback_test", "test-loopback.py")
+
+
+class Input:
+    def __init__(self, x):
+        self.x = x
+        self.p = C.c_void_p
+        self.w = C.c_ulong
+        x.bind("XKeysymToKeycode", C.c_uint, self.p, self.w)
+        x.bind("XQueryPointer", C.c_int, self.p, self.w, C.POINTER(self.w), C.POINTER(self.w),
+               *[C.POINTER(C.c_int)] * 4, C.POINTER(C.c_uint))
+        x.bind("XSetInputFocus", C.c_int, self.p, self.w, C.c_int, self.w)
+        x.bind("XInternAtom", self.w, self.p, C.c_char_p, C.c_int)
+        x.bind("XCreateSimpleWindow", self.w, self.p, self.w, C.c_int, C.c_int,
+               C.c_uint, C.c_uint, C.c_uint, self.w, self.w)
+        x.bind("XDestroyWindow", C.c_int, self.p, self.w)
+        x.bind("XConvertSelection", C.c_int, self.p, self.w, self.w, self.w, self.w, self.w)
+        x.bind("XGetWindowProperty", C.c_int, self.p, self.w, self.w, C.c_long, C.c_long,
+               C.c_int, self.w, C.POINTER(self.w), C.POINTER(C.c_int),
+               C.POINTER(self.w), C.POINTER(self.w), C.POINTER(self.p))
+        x.bind("XFree", C.c_int, self.p)
+        self.requestor = x.x.XCreateSimpleWindow(x.d, x.root, 0, 0, 1, 1, 0, 0, 0)
+
+    async def focus(self, xy):
+        self.x.click(xy)
+        root, child = self.w(), self.w()
+        coords = [C.c_int() for _ in range(4)]
+        mask = C.c_uint()
+        if not self.x.x.XQueryPointer(self.x.d, self.x.root, C.byref(root), C.byref(child),
+                                     *[C.byref(c) for c in coords], C.byref(mask)) or not child.value:
+            raise AssertionError("No private app window under terminal focus coordinate")
+        self.x.x.XSetInputFocus(self.x.d, child, 2, 0)
+        self.x.x.XSync(self.x.d, False)
+        await asyncio.sleep(.08)
+
+    def key(self, keysym, modifiers=()):
+        GUI.display_guard()
+        xt = self.x.xt  # Initialized by focus/click.
+        xt.XTestFakeKeyEvent.argtypes = [self.p, C.c_uint, C.c_int, self.w]
+        xt.XTestFakeKeyEvent.restype = C.c_int
+        def event(sym, pressed):
+            code = self.x.x.XKeysymToKeycode(self.x.d, sym)
+            if not code:
+                raise RuntimeError(f"Private display lacks test keysym {sym}")
+            xt.XTestFakeKeyEvent(self.x.d, code, pressed, 0)
+        try:
+            for sym in modifiers:
+                event(sym, True)
+            event(keysym, True)
+            event(keysym, False)
+        finally:
+            for sym in reversed(modifiers):
+                event(sym, False)
+            self.x.x.XSync(self.x.d, False)
+
+    async def text(self, text):
+        for ch in text:
+            assert ch.isascii() and ch.islower() or ch.isdigit()
+            self.key(ord(ch))
+            await asyncio.sleep(.015)
+
+    async def clipboard(self):
+        atom = lambda name: self.x.x.XInternAtom(self.x.d, name, False)
+        selection, target, prop = atom(b"CLIPBOARD"), atom(b"UTF8_STRING"), atom(b"RS_TERMIX_SYNTHETIC_TEST")
+        self.x.x.XConvertSelection(self.x.d, selection, target, prop, self.requestor, 0)
+        self.x.x.XSync(self.x.d, False)
+        async with asyncio.timeout(4):
+            while True:
+                kind, fmt, count, remaining, data = self.w(), C.c_int(), self.w(), self.w(), self.p()
+                rc = self.x.x.XGetWindowProperty(self.x.d, self.requestor, prop, 0, 65536,
+                                                True, target, C.byref(kind), C.byref(fmt),
+                                                C.byref(count), C.byref(remaining), C.byref(data))
+                try:
+                    if rc == 0 and kind.value:
+                        assert fmt.value == 8 and remaining.value == 0
+                        return C.string_at(data, count.value).decode("utf-8")
+                finally:
+                    if data:
+                        self.x.x.XFree(data)
+                await asyncio.sleep(.02)
+
+    def close(self):
+        self.x.x.XDestroyWindow(self.x.d, self.requestor)
+
+
+async def until(predicate, proc, timeout=15):
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            if proc.poll() is not None:
+                raise RuntimeError("Native app exited; inspect native.log")
+            await asyncio.sleep(.025)
+
+
+async def verify(binary, output, x):
+    # All cryptographic keys and profile state disappear after this context exits.
+    with tempfile.TemporaryDirectory(prefix="rs-termix-native-auth-") as tmp:
+        root = Path(tmp)
+        home, remote = root / "home", root / "remote"
+        home.mkdir(); remote.mkdir()
+        (remote / "native-sftp-proof.txt").write_text("Synthetic encrypted SFTP fixture\n")
+        client, server = asyncssh.generate_private_key("ssh-ed25519"), asyncssh.generate_private_key("ssh-ed25519")
+        identity, trust = root / "identity", root / "known_hosts"
+        identity.write_bytes(client.export_private_key("openssh")); identity.chmod(0o600)
+        counts = {"key_validations": 0, "shells": 0, "listings": 0}
+        streams = []
+
+        async def echo(process):
+            index = len(streams)
+            streams.append(bytearray())
+            counts["shells"] += 1
+            process.stdout.write(f"nativefixture{index}ready\r\n".encode() + b"\x1b[?1h")
+            try:
+                while True:
+                    try:
+                        data = await process.stdin.read(4096)
+                    except asyncssh.TerminalSizeChanged:
+                        continue  # Native pane layout forwards authenticated PTY resize.
+                    if not data:
+                        break
+                    streams[index].extend(data)
+                    if len(streams[index]) > 65536:
+                        break
+                    # Echo ordinary input continuously so native screen text can
+                    # be verified regardless of transport chunk boundaries. Do
+                    # not replay terminal control keys as display instructions.
+                    if all(32 <= byte < 127 or byte in (10,13) for byte in data):
+                        process.stdout.write(data.replace(b"\r", b"\r\n"))
+            except (asyncssh.Error, OSError):
+                pass
+            finally:
+                process.exit(0)
+
+        class SFTP(asyncssh.SFTPServer):
+            async def scandir(self, path):
+                counts["listings"] += 1
+                async for entry in super().scandir(path):
+                    yield entry
+
+        listener = await asyncssh.create_server(
+            lambda: LOOP.Fixture(client.convert_to_public(), counts), "127.0.0.1", 0,
+            server_host_keys=[server], encoding=None, line_editor=False,
+            process_factory=echo, sftp_factory=lambda channel: SFTP(channel, chroot=str(remote)),
+            allow_scp=False, login_timeout=10)
+        port = listener.get_port()
+        trust.write_bytes(f"[127.0.0.1]:{port} ".encode() + server.export_public_key("openssh"))
+        trust.chmod(0o600)
+        env = GUI.environment(home)
+        db = root / "synthetic.sqlite3"
+        GUI.database(binary, db, env, 1, port)
+        with sqlite3.connect(db) as connection:
+            connection.execute("UPDATE hosts SET username='synthetic'")
+        plan = json.loads((HERE / "desktop-smoke.json").read_text())
+        proc = None
+        inputs = None
+        try:
+            x.clear()
+            with (output / "native.log").open("wb") as log:
+                proc = subprocess.Popen([str(binary), "--db", str(db), "--identity-file", str(identity),
+                                         "--known-hosts", str(trust), "desktop"], env=env,
+                                        stdout=log, stderr=log, start_new_session=True)
+                await until(lambda: GUI.meaningful(x.read(), [(50,90,260,75),(400,130,420,350)]), proc)
+                await asyncio.sleep(.6)
+                x.read().save(output / "dashboard.png")
+                inputs = Input(x)
+                # Reviewed first-host connect and split controls from the existing plan.
+                x.click(plan[0]["click"])
+                await until(lambda: counts["shells"] == 1, proc)
+                await asyncio.sleep(.3)
+                x.click(plan[1]["click"])
+                await until(lambda: counts["shells"] == 2, proc)
+                await asyncio.sleep(.3)
+                for index, xy in enumerate(((500,200),(1000,200))):
+                    await inputs.focus(xy)
+                    marker = f"nativepane{index}proof"
+                    await inputs.text(marker)
+                    inputs.key(0xff0d)  # Return
+                    await until(lambda: marker.encode() in streams[index] and b"\r" in streams[index], proc)
+                    # Verify actual app keyboard encoding at the authenticated remote side.
+                    inputs.key(0xff52)  # Up, application cursor mode enabled by fixture.
+                    inputs.key(ord('l'), (0xffe3,))  # Ctrl+L
+                    inputs.key(ord('x'), (0xffe9,))  # Alt+X
+                    await until(lambda: b"\x1bOA" in streams[index] and b"\x0c" in streams[index]
+                                and b"\x1bx" in streams[index], proc)
+                    # Ctrl+Shift+C copies THAT pane's parsed terminal screen to X11.
+                    # Poll until the marker has passed through remote echo + native VT rendering.
+                    async with asyncio.timeout(8):
+                        while True:
+                            inputs.key(ord('c'), (0xffe3,0xffe1))
+                            await asyncio.sleep(.1)
+                            rendered = await inputs.clipboard()
+                            if marker in rendered and f"nativefixture{index}ready" in rendered:
+                                break
+                            await asyncio.sleep(.05)
+                    (output / f"pane-{index}.txt").write_text(rendered)
+                x.read().save(output / "authenticated-split.png")
+                # File rail opens the selected authenticated saved host through shared SFTP.
+                x.click(next(step["click"] for step in plan if step.get("screenshot") == "files"))
+                await asyncio.sleep(.25)
+                x.click((1207,120))  # Explicit Refresh after reviewing host/path/transport.
+                await until(lambda: counts["listings"] > 0, proc)
+                await asyncio.sleep(.5)
+                x.read().save(output / "authenticated-sftp-list.png")
+                result = {"result":"passed", "authenticated_shells":counts["shells"],
+                          "sftp_listings":counts["listings"], "checks":["two encrypted authenticated native PTYs",
+                          "per-pane printable input and Return", "application Up arrow", "Ctrl+L", "Alt+X",
+                          "per-pane native VT output via actual clipboard action", "native SFTP list"],
+                          "scope":"private synthetic loopback only; no shell command execution"}
+                (output / "result.json").write_text(json.dumps(result,indent=2)+"\n")
+                print(json.dumps(result),flush=True)
+        finally:
+            if inputs:
+                inputs.close()
+            if proc:
+                GUI.stop(proc)
+            listener.close()
+            await listener.wait_closed()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binary",type=Path)
+    parser.add_argument("output_dir",type=Path)
+    args=parser.parse_args()
+    GUI.display_guard()
+    binary=args.binary.resolve(strict=True)
+    output=args.output_dir.resolve()
+    output.mkdir(parents=True,exist_ok=True)
+    if any(output.iterdir()):
+        parser.error("output directory must be empty")
+    x=GUI.X11()
+    try:
+        if (x.width,x.height)!=(1280,800):
+            parser.error("reviewed test coordinates require a private 1280x800 display")
+        asyncio.run(asyncio.wait_for(verify(binary,output,x),90))
+    finally:
+        x.close()
+
+
+if __name__=="__main__":
+    main()

@@ -2,12 +2,15 @@ name: Desktop packages
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: desktop-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   package:
     name: ${{ matrix.platform }}
@@ -50,18 +53,31 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev libx11-dev libxcb1-dev libwayland-dev rpm
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libxcb1-dev libwayland-dev rpm xvfb xauth libxtst6 openssh-client python3-venv
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: desktop-${{ matrix.target }}
+          cache-on-failure: true
       - name: Compile native desktop and embedded web
         run: cargo build --release --locked -p rs-termix --target ${{ matrix.target }}
       - name: Check packaging archive logic
         shell: bash
         run: python3 -B -m unittest discover -s packaging -p 'test_*.py'
+      - name: Verify authenticated desktop panes and browser gateway on loopback
+        if: runner.os == 'Linux'
+        env:
+          WINIT_X11_SCALE_FACTOR: '1'
+          SLINT_SCALE_FACTOR: '1'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fixture"
+          source "$RUNNER_TEMP/fixture/bin/activate"
+          python -m pip install -r scripts/requirements-test.txt
+          export BINARY="$PWD/target/${{ matrix.target }}/release/rs-termix"
+          python -B scripts/test-loopback.py "$BINARY"
+          xvfb-run -a -s '-screen 0 1280x800x24 -dpi 96 -noreset' bash -c 'RS_TERMIX_TEST_DISPLAY="$DISPLAY" python -B scripts/test-native-ssh.py "$BINARY" "$RUNNER_TEMP/native-check"'
       - name: Verify CLI against an isolated database and package
         shell: bash
         run: python3 packaging/package.py --target '${{ matrix.target }}' --platform '${{ matrix.platform }}'

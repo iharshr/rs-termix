@@ -4,7 +4,53 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use rs_termix_core::Host;
 use serde::Deserialize;
 use std::io::{Read, Write};
+use std::{path::PathBuf, sync::OnceLock};
 use tokio::sync::mpsc;
+
+// Set once by the local CLI, never from a saved profile or an HTTP request.
+static SSH_FLAGS: OnceLock<Vec<String>> = OnceLock::new();
+
+fn ssh_path(path: PathBuf) -> anyhow::Result<String> {
+    let path = std::path::absolute(path)?;
+    anyhow::ensure!(path.is_file(), "SSH file does not exist");
+    let value = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Invalid SSH path"))?;
+    #[cfg(windows)]
+    let value = value.replace('\\', "/");
+    anyhow::ensure!(
+        !value.contains(['"', '%', '$', '\\']) && !value.chars().any(char::is_control),
+        "Unsupported characters in SSH file path"
+    );
+    Ok(value.to_string())
+}
+
+pub(super) fn configure(identity: Option<PathBuf>, known: Option<PathBuf>) -> anyhow::Result<()> {
+    let mut args = Vec::new();
+    if let Some(path) = identity {
+        args.extend([
+            "-i".into(),
+            ssh_path(path)?,
+            "-oIdentitiesOnly=yes".into(),
+            "-oIdentityAgent=none".into(),
+        ]);
+    }
+    if let Some(path) = known {
+        args.extend([
+            format!("-oUserKnownHostsFile=\"{}\"", ssh_path(path)?),
+            "-oGlobalKnownHostsFile=none".into(),
+            "-oStrictHostKeyChecking=yes".into(),
+            "-oUpdateHostKeys=no".into(),
+        ]);
+    }
+    SSH_FLAGS
+        .set(args)
+        .map_err(|_| anyhow::anyhow!("SSH is already configured"))
+}
+
+pub(super) fn flags() -> &'static [String] {
+    SSH_FLAGS.get().map(Vec::as_slice).unwrap_or_default()
+}
 
 #[cfg(unix)]
 fn ssh_binary() -> &'static str {
@@ -39,6 +85,7 @@ fn ssh_command(host: &Host) -> anyhow::Result<CommandBuilder> {
         cmd.env("WINDIR", r"C:\Windows");
         cmd.env("PATH", r"C:\Windows\System32");
     }
+    cmd.args(flags());
     cmd.args([
         "-F",
         "none",

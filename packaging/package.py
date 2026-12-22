@@ -30,11 +30,19 @@ def write(path, text):
     path.write_text(text, encoding="utf-8")
 
 
+def portable_mode(member):
+    # Windows file metadata cannot represent Unix executable permission bits.
+    # Set them on the archive entry so the same tarball works on either OS.
+    if member.isfile() and member.name.endswith("/rs-termix"):
+        member.mode = 0o755
+    return member
+
+
 def verify(binary, target, scratch):
     native = not (target == "x86_64-apple-darwin" and platform.machine() == "arm64")
     if target.endswith("apple-darwin"):
         arch = "arm64" if target.startswith("aarch64") else "x86_64"
-        run("lipo", "-verify_arch", arch, binary)
+        run("lipo", binary, "-verify_arch", arch)
     if native:
         output = subprocess.check_output(
             [str(binary), "--db", str(scratch / "smoke.sqlite3"), "hosts"],
@@ -144,7 +152,7 @@ def package(args):
                         archive.write(file, file.relative_to(stage))
         else:
             with tarfile.open(output / f"{name}.tar.gz", "w:gz") as archive:
-                archive.add(bundle, arcname=name)
+                archive.add(bundle, arcname=name, filter=portable_mode)
         if args.platform == "linux-x64":
             linux_packages(binary, version, stage, output)
     manifest = []

@@ -119,7 +119,12 @@ impl Client {
             },
             move |this, ui, opened| {
                 let mut tabs = this.sessions.borrow_mut();
-                let Some(tab) = tabs.iter_mut().find(|t| t.id == id) else {
+                let Some(tab) = tabs
+                    .iter_mut()
+                    .find(|t| t.id == id && t.status == "Starting SSH…")
+                else {
+                    // A close or disconnect can race with creating the PTY.
+                    tokio::task::spawn_blocking(move || drop(opened));
                     return;
                 };
                 let Ok((session, mut receiver)) = opened else {

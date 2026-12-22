@@ -44,7 +44,13 @@ impl Client {
     pub(super) fn show_hosts(&self, ui: &MainWindow, query: &str, page: i32) {
         let query = query.trim().to_lowercase();
         let hosts = self.hosts.borrow();
-        let visible: Vec<_> = hosts.iter().filter(|h| matches(h, &query)).collect();
+        let mut visible: Vec<_> = hosts.iter().filter(|h| matches(h, &query)).collect();
+        visible.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| a.folder.cmp(&b.folder))
+        });
+        let mut last_group = None;
         let pages = visible.len().div_ceil(PER_PAGE).max(1);
         let page = (page.max(0) as usize).min(pages - 1);
         let items = visible
@@ -52,6 +58,15 @@ impl Client {
             .skip(page * PER_PAGE)
             .take(PER_PAGE)
             .map(|h| HostRow {
+                group: {
+                    let group = (h.pinned, h.folder.as_str());
+                    if last_group == Some(group) {
+                        Default::default()
+                    } else {
+                        last_group = Some(group);
+                        h.folder.as_str().into()
+                    }
+                },
                 id: h.id.as_str().into(),
                 name: h.name.as_str().into(),
                 address: h.address.as_str().into(),
@@ -63,6 +78,7 @@ impl Client {
             })
             .collect();
         ui.set_host_count(hosts.len() as i32);
+        ui.set_pinned_count(hosts.iter().filter(|h| h.pinned).count() as i32);
         ui.set_host_page(page as i32);
         ui.set_host_pages(pages as i32);
         ui.set_hosts(rows(items));
@@ -83,6 +99,7 @@ impl Client {
             return;
         }
         let (id, change) = match action {
+            "import" => return self.import_profiles(ui),
             "new-host" => return form(ui, None),
             "edit" => {
                 if let Some(h) = self.host(arg) {
@@ -184,6 +201,62 @@ impl Client {
                     }
                     Err(_) => ui.set_status(
                         "Could not save. Check for a duplicate username, address and port.".into(),
+                    ),
+                }
+            },
+        );
+    }
+    fn import_profiles(&self, ui: &MainWindow) {
+        self.saving.set(true);
+        let store = self.store.clone();
+        ui.set_status("Select a Termix export".into());
+        self.task(
+            async move {
+                let Some(file) = rfd::AsyncFileDialog::new()
+                    .add_filter("Termix JSON", &["json"])
+                    .pick_file()
+                    .await
+                else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
+                let bytes = crate::import_bytes(file.path().to_owned()).await?;
+                let preview = store.import_termix(&bytes, false).await?;
+                let confirmation = rfd::AsyncMessageDialog::new()
+                    .set_title("Import Termix profiles")
+                    .set_description(format!(
+                        "Import {} new hosts? {} entries skipped. Credentials are excluded.",
+                        preview.hosts.len(),
+                        preview.skipped
+                    ))
+                    .set_buttons(rfd::MessageButtons::OkCancel)
+                    .show()
+                    .await;
+                if confirmation != rfd::MessageDialogResult::Ok {
+                    return Ok(None);
+                }
+                let report = store.import_termix(&bytes, true).await?;
+                Ok(Some((
+                    store.list_hosts().await?,
+                    report.hosts.len(),
+                    report.skipped,
+                )))
+            },
+            |this, ui, result| {
+                this.saving.set(false);
+                match result {
+                    Ok(Some((hosts, count, skipped))) => {
+                        *this.hosts.borrow_mut() = hosts;
+                        ui.set_search("".into());
+                        ui.set_sidebar("hosts".into());
+                        this.show_hosts(ui, "", 0);
+                        let message = format!("Imported {count} hosts, skipped {skipped}").into();
+                        ui.set_status(message);
+                        ui.set_activity(ui.get_status());
+                    }
+                    Ok(None) => ui.set_status("Import cancelled".into()),
+                    Err(_) => ui.set_status(
+                        "Could not import. Choose a supported Termix JSON export up to 16 MiB."
+                            .into(),
                     ),
                 }
             },
