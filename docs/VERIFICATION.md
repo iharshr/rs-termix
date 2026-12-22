@@ -1,5 +1,27 @@
 # Linux preview verification
 
+## One-click scripts and saved folder sync
+
+Tested [6a68b6c](https://github.com/iharshr/rs-termix/commit/6a68b6c) on Fedora 45 x86-64 with a Ryzen 5 3600. The optimized Slint executable includes the browser app. The private Xvfb test creates a fresh synthetic SQLite catalog with 1,000 hosts per launch. Interactive time includes clicking a host and observing its actions. See [all 41 measurements](benchmarks/fedora-6a68b6c.csv).
+
+| Condition | Launches | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Installed executable with pages evicted | 30 | 242 ms | 260 ms | 306 ms | 527 ms | 29/30 |
+| Warm executable | 10 | 108 ms | 125 ms | 132 ms | 132 ms | 10/10 |
+
+All 30 installed-copy trials started with zero executable pages resident. Libraries, fonts and filesystem caches remained available. Trial 17 missed the 500 ms target. The delay occurred before the first meaningful frame at 509 ms. Host selection took a further 18 ms. The desktop log contained no error and the measurements do not isolate the cause. Compared with the previous installed-copy series, median interactive time rose by 31 ms and p95 fell by 54 ms.
+
+The binary was 29,953,568 bytes, just 46,432 bytes below the 30 MB budget. The separate 65-second idle run measured 41.07 MB RSS and 0.0308% of one logical CPU, with no child processes. Maximum sampled RSS across the 40 startup trials was 41.47 MB. Short CPU samples during startup use a quarter-second window and are sensitive to individual scheduler ticks.
+
+### Workflow checks
+
+- **M2.4b** passed local storage and validation tests, the [native fixture](../scripts/test-native-ssh.py), [mocked browser tests](../apps/web/tests/scripts.mjs) and the [embedded Chrome workflow](../apps/web/tests/scripts-live.mjs). The authenticated SSH fixture recorded the exact remote command and never executed it. A separate test ran the generated command in an isolated POSIX shell, verifying literal inputs, a directory containing quotes and Unicode, exit status 7 and failure before execution on a missing folder. Canceled previews, changed revisions, reused tickets and reconnects launched no duplicate script.
+- **M3.7b** passed a desktop folder drop from a separate Qt process, including the Keep both dialog, preserved bytes and refreshed listings. Native and browser tests opened Scripts from Files and verified the directory supplied for a new script. The transfer itself opened no extra shell.
+- **M1.8c** passed two-device tests with temporary databases, real age encryption and a mock GitHub transport. Tests covered legacy upgrade, independent additions, deletion, downgrade refusal, stale local state, and no publication on conflict. Local script definitions stayed out of the snapshot.
+- All 71 Rust checks, 14 offline packaging tests and four browser suites passed. Formatting, Svelte checks, strict Clippy, the headless check and both development and optimized builds also passed.
+
+Windows and macOS runtime behavior, a physical desktop compositor, startup after reboot and a live private GitHub sync repository remain unverified in this pass.
+
 ## Saved folders and SFTP conflicts
 
 [0b573b2](https://github.com/iharshr/rs-termix/commit/0b573b2) was tested on Fedora 45 x86-64, Ryzen 5 3600, with 1,000 synthetic hosts and an optimized desktop executable containing the web UI. The private Xvfb, SQLite and timing setup matches the earlier desktop baseline below. [All 41 measurements](benchmarks/fedora-0b573b2.csv) include the slowest launch and a separate 65-second idle run.
@@ -73,7 +95,7 @@ python3 -m venv "$work/venv"
 python -m pip install -r scripts/requirements-test.txt
 export BINARY="$PWD/target/release/rs-termix"
 export WINIT_X11_SCALE_FACTOR=1 SLINT_SCALE_FACTOR=1
-python -B scripts/test-loopback.py "$BINARY"
+python -B scripts/test-loopback.py "$BINARY" --browser
 run_on_private_display() {
     xvfb-run -a -s '-screen 0 1280x800x24 -dpi 96 -noreset' \
         sh -c 'export RS_TERMIX_TEST_DISPLAY="$DISPLAY"; exec python -B "$@"' sh "$@"
