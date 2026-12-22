@@ -1,10 +1,33 @@
 # Desktop packages
 
-`Desktop packages` runs on pushes to `main` and manual dispatch. It builds the
-browser assets first and then the default Slint-enabled Rust release binary.
-Artifacts are available on the Actions run for 14 days, with SHA-256 checksums.
-They are development previews, unsigned and not notarized; the workflow does
-not publish a release or use signing credentials.
+## Run a build or release
+
+Open [Desktop packages and release](https://github.com/iharshr/rs-termix/actions/workflows/desktop.yml)
+in GitHub Actions, select **Run workflow**, choose the branch (usually `main`),
+pick a mode and click **Run workflow**. This workflow is manual only. Pushes
+and pull requests still run CI tests.
+
+| Mode | Result |
+| --- | --- |
+| `build-only` (default) | Download the platform packages from the Actions run for 14 days. No release or tag is created. |
+| `draft` | Save an unpublished GitHub Release with all assets for review. Publish it from the [Releases page](https://github.com/iharshr/rs-termix/releases) when ready. |
+| `prerelease` | Publish a numbered candidate, for example `v0.1.0-rc.17`. The number comes from the workflow run. |
+| `publish` | Publish a regular release immediately after all builds and checksum checks succeed. |
+
+The version comes from `crates/runtime/Cargo.toml`. Both `draft` and `publish`
+use `v<version>`, currently `v0.1.0`. Each run targets the exact commit selected
+when the run starts. An existing tag, release or draft with the same name
+stops creation. To finish a draft, publish that draft in GitHub. For the
+next stable version, update the runtime version and commit the corresponding
+`Cargo.lock` change first.
+
+The workflow builds the embedded browser workspace and Slint desktop together.
+It verifies each platform's SHA-256 manifest and attaches six packages and a
+combined `SHA256SUMS` to the release with generated release notes. Only the
+release job gets repository write permission through GitHub's built-in token.
+The packages are unsigned and the Mac apps have no notarization.
+
+## Supported platforms
 
 - Linux x86-64: portable tar.gz, Debian/Ubuntu `.deb`, Fedora `.rpm`.
   Built on Ubuntu 24.04; the portable binary needs a compatible glibc and desktop
@@ -28,7 +51,9 @@ approve it through macOS Privacy & Security if you trust its source. Windows
 may display a SmartScreen reputation prompt. Packaging does not bypass these
 checks or install anything automatically.
 
-To reproduce after building web assets and the Rust release target:
+## Build a Linux package locally
+
+After building the web assets and the Rust release target, run the packaging script.
 
 ```sh
 python3 packaging/package.py --target x86_64-unknown-linux-gnu --platform linux-x64

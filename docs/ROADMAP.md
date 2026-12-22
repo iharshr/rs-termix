@@ -91,6 +91,7 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 ## M5 · Desktop and web beta
 
 - [x] **M5.0 · Package pipeline** — configure the [desktop matrix](../.github/workflows/desktop.yml) for Windows x64, Linux x64 and both Mac architectures. Test archive permissions, contents, checksums and isolated CLI startup on compatible runners.
+- [x] **M5.0a · Manual release workflow** — add build-only, draft, prerelease and publish choices. Verify six packages, combine checksums and reject duplicate release tags. See the [release guide](../packaging/README.md).
 - [ ] **M5.1 · Windows** — build an x64 installer. Test portable launch, key storage, PTY resize, install, upgrade and uninstall on a clean VM.
 - [ ] **M5.2 · Linux** — install the Debian/Ubuntu x64 `.deb` and Fedora x64 `.rpm` on clean systems. Check secret service availability, Wayland, X11, file pickers and drag-and-drop. Evaluate an AppImage.
 - [ ] **M5.3 · macOS** — build and test Intel and Apple Silicon targets. Validate entitlements, keychain prompts, signing, notarization and updates on each architecture.

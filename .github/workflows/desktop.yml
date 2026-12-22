@@ -1,18 +1,40 @@
-name: Desktop packages
+name: Desktop packages and release
+run-name: Desktop · ${{ inputs.mode }} · ${{ github.ref_name }}
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - '*.md'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Choose build-only for artifacts, draft for review, or publish a prerelease or stable release
+        required: true
+        type: choice
+        default: build-only
+        options:
+          - build-only
+          - draft
+          - prerelease
+          - publish
 permissions:
   contents: read
 concurrency:
-  group: desktop-${{ github.ref }}
+  group: desktop-${{ github.repository }}
   cancel-in-progress: false
 jobs:
+  prepare:
+    name: Check release version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check for existing tags and releases before starting builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+        run: python3 packaging/release.py check "$MODE"
+
   package:
+    needs: prepare
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -93,3 +115,26 @@ jobs:
       - name: Remove uploaded package staging
         shell: bash
         run: python3 -c "import shutil; shutil.rmtree('target/packages')"
+
+  release:
+    name: Create GitHub release
+    needs: package
+    if: github.event_name == 'workflow_dispatch' && inputs.mode != 'build-only'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rs-termix-*
+          path: target/release-assets
+          merge-multiple: false
+      - name: Check all six packages and create the requested release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode }}
+        run: python3 packaging/release.py create "$MODE"
