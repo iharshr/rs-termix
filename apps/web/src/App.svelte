@@ -24,6 +24,7 @@
   import Manage from './Manage.svelte';
   import Dashboard from './Dashboard.svelte';
   import Terminal from './Terminal.svelte';
+  import Files from './Files.svelte';
   import type {
     Host,
     NewHost,
@@ -34,7 +35,8 @@
   } from './types';
   type Tab = {
     id: string;
-    kind: 'dashboard' | 'manage' | 'import' | 'ai' | 'terminal';
+    kind: 'dashboard' | 'manage' | 'import' | 'ai' | 'terminal' | 'files';
+    host?: Host;
     title: string;
   };
   type Preview = {
@@ -154,7 +156,7 @@
       try {
         message = (await response.json()).error || message;
       } catch {}
-      throw new Error(message);
+      throw Object.assign(new Error(message), { status: response.status });
     }
     return response.status === 204 ? (undefined as T) : response.json();
   }
@@ -190,6 +192,26 @@
     active = kind;
     closeDrawer();
     allTabs = false;
+  }
+  function openFiles(host: Host) {
+    const saved = hosts.find((h) => h.id === host.id);
+    if (!saved) {
+      error = 'Save this host before opening files.';
+      return;
+    }
+    const id = `files-${host.id}`;
+    if (!tabs.some((t) => t.id === id))
+      tabs = [
+        ...tabs,
+        {
+          id,
+          kind: 'files',
+          title: `Files · ${saved.name}`,
+          host: { ...saved },
+        },
+      ];
+    active = id;
+    closeDrawer();
   }
   function close(id: string) {
     if (id === 'dashboard') return;
@@ -650,6 +672,7 @@
       onreset={() => (sidebarWidth = 290)}
       onadd={add}
       onedit={edit}
+      onfiles={openFiles}
       onpin={pin}
       ondelete={(h) => (deleting = h)}
       onconnect={(h) => connect(h)}
@@ -792,6 +815,31 @@
           onhelp={() => (help = true)}
         />
       </div>
+      {#each tabs.filter((t) => t.kind === 'files') as tab (tab.id)}
+        <div
+          class={['workspace-panel', { hidden: active !== tab.id }]}
+          role="tabpanel"
+          aria-label={tab.title}
+        >
+          {#if tab.host}<Files
+              host={tab.host}
+              {hosts}
+              enabled={runtime?.terminalEnabled ?? false}
+              {request}
+            />{/if}
+        </div>
+      {/each}
+      {#if activeTab?.kind === 'terminal'}
+        <button
+          class="files-session"
+          onclick={() => {
+            const s = sessions.find((s) => s.id === active);
+            if (s) openFiles(s.host);
+          }}
+        >
+          Open session files
+        </button>
+      {/if}
       {#if tabs.some((t) => t.id === 'manage')}<div
           id="panel-manage"
           class={['workspace-panel', { hidden: active !== 'manage' }]}

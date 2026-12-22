@@ -27,6 +27,10 @@ fn ssh_command(host: &Host) -> anyhow::Result<CommandBuilder> {
     let mut cmd = CommandBuilder::new(ssh_binary());
     cmd.env_clear();
     cmd.env("TERM", "xterm-256color");
+    // Only the local agent is available for authentication. Forwarding stays off.
+    if let Some(socket) = std::env::var_os("SSH_AUTH_SOCK") {
+        cmd.env("SSH_AUTH_SOCK", socket);
+    }
     #[cfg(unix)]
     cmd.env("PATH", "/usr/bin:/bin");
     #[cfg(windows)]
@@ -68,31 +72,42 @@ enum Input {
     Resize(Resize),
 }
 
-pub async fn run(mut socket: WebSocket, host: Host) {
-    let started = (|| -> anyhow::Result<_> {
-        let pair = native_pty_system().openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
-        let reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
-        let child = pair.slave.spawn_command(ssh_command(&host)?)?;
-        drop(pair.slave);
-        Ok((pair.master, child, reader, writer))
-    })();
-    let Ok((master, mut child, mut reader, mut writer)) = started else {
-        let _ = socket
-            .send(Message::Binary(
-                b"\r\nUnable to start SSH terminal.\r\n".to_vec().into(),
-            ))
-            .await;
-        let _ = socket.close().await;
-        return;
-    };
-    let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(16);
-    let read_task = tokio::task::spawn_blocking(move || {
+/// One PTY owner per tab. Closing a window, a socket or a pending tab reaps ssh.
+pub(super) struct Session {
+    input: mpsc::Sender<Input>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        stop_child(&mut *self.child);
+    }
+}
+#[cfg(feature = "desktop")]
+impl Session {
+    pub(super) fn write(&self, bytes: Vec<u8>) -> bool {
+        bytes.len() <= 65536 && self.input.try_send(Input::Bytes(bytes)).is_ok()
+    }
+    pub(super) fn resize(&self, cols: u16, rows: u16) -> bool {
+        self.input
+            .try_send(Input::Resize(Resize { cols, rows }))
+            .is_ok()
+    }
+}
+
+pub(super) fn open(host: &Host) -> anyhow::Result<(Session, mpsc::Receiver<Vec<u8>>)> {
+    let pair = native_pty_system().openpty(PtySize {
+        rows: 24,
+        cols: 80,
+        pixel_width: 0,
+        pixel_height: 0,
+    })?;
+    let mut reader = pair.master.try_clone_reader()?;
+    let mut writer = pair.master.take_writer()?;
+    let child = pair.slave.spawn_command(ssh_command(host)?)?;
+    drop(pair.slave);
+    let master = pair.master;
+    let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(16);
+    tokio::task::spawn_blocking(move || {
         let mut buf = [0; 8192];
         loop {
             match reader.read(&mut buf) {
@@ -106,7 +121,7 @@ pub async fn run(mut socket: WebSocket, host: Host) {
         }
     });
     let (input_tx, mut input_rx) = mpsc::channel::<Input>(16);
-    let write_task = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         while let Some(input) = input_rx.blocking_recv() {
             let result = match input {
                 Input::Bytes(bytes) => writer.write_all(&bytes).and_then(|_| writer.flush()),
@@ -124,6 +139,27 @@ pub async fn run(mut socket: WebSocket, host: Host) {
             }
         }
     });
+    Ok((
+        Session {
+            input: input_tx,
+            child,
+        },
+        output_rx,
+    ))
+}
+
+pub async fn run(mut socket: WebSocket, host: Host) {
+    let Ok(Ok((session, mut output_rx))) = tokio::task::spawn_blocking(move || open(&host)).await
+    else {
+        let _ = socket
+            .send(Message::Binary(
+                b"\r\nUnable to start SSH terminal.\r\n".to_vec().into(),
+            ))
+            .await;
+        let _ = socket.close().await;
+        return;
+    };
+    let input_tx = &session.input;
     let (mut sink, mut stream) = socket.split();
     loop {
         tokio::select! {
@@ -146,16 +182,9 @@ pub async fn run(mut socket: WebSocket, host: Host) {
             }
         }
     }
-    // Drop queued I/O and stop the child before joining blocking PTY tasks.
-    drop(input_tx);
     drop(output_rx);
+    let _ = tokio::task::spawn_blocking(move || drop(session)).await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), sink.close()).await;
-    let _ = tokio::task::spawn_blocking(move || {
-        stop_child(&mut *child);
-    })
-    .await;
-    let _ = read_task.await;
-    let _ = write_task.await;
 }
 
 fn stop_child(child: &mut dyn portable_pty::Child) {

@@ -1,4 +1,7 @@
 mod ai;
+#[cfg(feature = "desktop")]
+mod desktop;
+mod files;
 mod github_sync;
 mod terminal;
 mod terminal_gateway;
@@ -25,7 +28,7 @@ use std::{path::PathBuf, sync::Arc};
 #[command(
     version,
     about = "Local-first SSH host catalog",
-    after_help = "AI (serve only): set RS_TERMIX_AI_API_KEY to opt in; optionally RS_TERMIX_AI_BASE_URL (HTTPS, default https://api.deepseek.com) and RS_TERMIX_AI_MODEL (default deepseek-flash). Only explicitly submitted messages are sent.\nSync: set RS_TERMIX_GITHUB_TOKEN and RS_TERMIX_SYNC_PASSPHRASE (at least 12 characters). Sync previews unless --apply is given."
+    after_help = "AI (desktop and serve): set RS_TERMIX_AI_API_KEY to opt in; optionally RS_TERMIX_AI_BASE_URL (HTTPS, default https://api.deepseek.com) and RS_TERMIX_AI_MODEL (default deepseek-flash). Only explicitly submitted messages are sent.\nSync: set RS_TERMIX_GITHUB_TOKEN and RS_TERMIX_SYNC_PASSPHRASE (at least 12 characters). Sync previews unless --apply is given."
 )]
 struct Cli {
     #[arg(
@@ -34,10 +37,13 @@ struct Cli {
     )]
     db: Option<PathBuf>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Launch the native Slint desktop workspace without a local web server.
+    #[cfg(feature = "desktop")]
+    Desktop,
     /// Serve the embedded UI and authenticated local API on 127.0.0.1 only.
     #[command(
         after_help = "Open the printed URL including #token=... to authorize API access. SSH terminals require --enable-terminal. AI is disabled unless RS_TERMIX_AI_API_KEY is set; optional RS_TERMIX_AI_BASE_URL and RS_TERMIX_AI_MODEL configure the HTTPS provider."
@@ -113,6 +119,10 @@ fn ai_config() -> Result<Option<Ai>> {
     }
     let base = std::env::var("RS_TERMIX_AI_BASE_URL")
         .unwrap_or_else(|_| "https://api.deepseek.com".into());
+    let model = std::env::var("RS_TERMIX_AI_MODEL").unwrap_or_else(|_| "deepseek-flash".into());
+    make_ai(key, base, model).map(Some)
+}
+fn make_ai(key: String, base: String, model: String) -> Result<Ai> {
     let url = reqwest::Url::parse(&base).context("AI base URL must be a valid HTTPS URL")?;
     if url.scheme() != "https"
         || url.host_str().is_none()
@@ -123,17 +133,17 @@ fn ai_config() -> Result<Option<Ai>> {
     {
         bail!("AI base URL must be HTTPS without credentials, query or fragment")
     }
-    Ok(Some(Ai {
+    Ok(Ai {
         key,
         base: base.trim_end_matches('/').into(),
-        model: std::env::var("RS_TERMIX_AI_MODEL").unwrap_or_else(|_| "deepseek-flash".into()),
+        model,
         client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(60))
             .build()?,
-    }))
+    })
 }
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let path = cli.db.unwrap_or_else(db_path);
@@ -141,7 +151,16 @@ async fn main() -> Result<()> {
         tokio::fs::create_dir_all(parent).await?;
     }
     let store = Store::open(&path).await?;
-    match cli.command {
+    let command = match cli.command {
+        Some(c) => c,
+        #[cfg(feature = "desktop")]
+        None => Command::Desktop,
+        #[cfg(not(feature = "desktop"))]
+        None => bail!("Specify a command, for example serve --enable-terminal"),
+    };
+    match command {
+        #[cfg(feature = "desktop")]
+        Command::Desktop => desktop::run(store, path).await?,
         Command::Serve {
             port,
             enable_terminal,
@@ -206,6 +225,7 @@ fn router(app: App) -> Router {
         .route("/api/terminal/{id}", get(terminal_gateway::upgrade))
         .route("/api/import/termix", post(import))
         .route("/api/ai", post(chat))
+        .route("/api/files", post(files::handle))
         .fallback(static_asset);
     router
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
@@ -374,30 +394,7 @@ async fn chat(State(app): State<App>, bytes: Bytes) -> Response {
             "Message must contain 1–16000 bytes",
         );
     }
-    let result = ai::request(ai, &input.message).send().await;
-    let Ok(mut response) = result else {
-        return error(StatusCode::BAD_GATEWAY, "AI provider request failed");
-    };
-    if !response.status().is_success() {
-        return error(
-            StatusCode::BAD_GATEWAY,
-            "AI provider rejected the request; check credentials and model",
-        );
-    }
-    let mut response_bytes = Vec::new();
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                if response_bytes.len() + chunk.len() > 1024 * 1024 {
-                    return error(StatusCode::BAD_GATEWAY, "AI provider response too large");
-                }
-                response_bytes.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(_) => return error(StatusCode::BAD_GATEWAY, "AI provider response failed"),
-        }
-    }
-    match ai::reply(response.status(), &response_bytes) {
+    match ai::ask(ai, &input.message).await {
         Ok(reply) => Json(json!({"reply":reply})).into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, message),
     }

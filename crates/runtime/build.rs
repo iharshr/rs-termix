@@ -3,6 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 fn main() {
+    #[cfg(feature = "desktop")]
+    slint_build::compile("ui/app.slint").expect("compile the Slint desktop workspace");
     let dist = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../apps/web/dist");
     println!("cargo:rerun-if-changed={}", dist.display());
     let mut entries = Vec::new();

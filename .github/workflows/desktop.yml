@@ -1,0 +1,79 @@
+name: Desktop packages
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  package:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - platform: windows-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - platform: macos-x64
+            runner: macos-15
+            target: x86_64-apple-darwin
+    env:
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Build embedded browser workspace
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
+      - name: Install Linux build and packaging tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev libx11-dev libxcb1-dev libwayland-dev rpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-${{ matrix.target }}
+      - name: Compile native desktop and embedded web
+        run: cargo build --release --locked -p rs-termix --target ${{ matrix.target }}
+      - name: Check packaging archive logic
+        shell: bash
+        run: python3 -B -m unittest discover -s packaging -p 'test_*.py'
+      - name: Verify CLI against an isolated database and package
+        shell: bash
+        run: python3 packaging/package.py --target '${{ matrix.target }}' --platform '${{ matrix.platform }}'
+      - name: Upload packages and SHA-256 manifest
+        uses: actions/upload-artifact@v7
+        with:
+          name: rs-termix-${{ matrix.platform }}
+          path: target/packages/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      # Keep generated archives out of the Rust target cache saved in post steps.
+      - name: Remove uploaded package staging
+        shell: bash
+        run: python3 -c "import shutil; shutil.rmtree('target/packages')"

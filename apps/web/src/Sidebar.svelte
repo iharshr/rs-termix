@@ -32,6 +32,7 @@
     onreset,
     onadd,
     onedit,
+    onfiles,
     onpin,
     ondelete,
     onconnect,
@@ -48,6 +49,7 @@
     onreset: () => void;
     onadd: (seed?: NewHost) => void;
     onedit: (h: Host) => void;
+    onfiles: (h: Host) => void;
     onpin: (h: Host) => void;
     ondelete: (h: Host) => void;
     onconnect: (h: Host) => void;
@@ -549,6 +551,9 @@
         </div>
       </div>
       {#if expanded === h.id}<div class="host-actions">
+          <button onclick={() => onfiles(h)} aria-label={`Files for ${h.name}`}>
+            <Folder size={14} /> Files
+          </button>
           <button
             aria-label={`Edit ${h.name}`}
             onclick={() => onedit(h)}

@@ -1,0 +1,1164 @@
+import "../fonts/JetBrainsMono-Regular.ttf";
+import {
+    Palette, ScrollView, LineEdit, TextEdit, CheckBox
+}
+from "std-widgets.slint";
+export struct HostRow {
+    id:string, name:string, address:string, username:string, port:string, folder:string, tags:string, pinned:bool
+}
+export struct SessionRow {
+    id:string, title:string, state:string
+}
+export struct FileRow {
+    name:string, detail:string, directory:bool
+}
+component Label inherits Text {
+    color:#dadbd5;
+    font-size:12px;
+    vertical-alignment:center;
+}
+component Muted inherits Label {
+    color:#858982;
+    font-size:11px;
+}
+component Btn inherits Rectangle {
+    in property <string> text;
+    in property <bool> accent:false;
+    in property <image> icon;
+    callback clicked;
+    min-width:28px;
+    height:30px;
+    border-width:1px;
+    border-color:accent ? #67421e : #30332d;
+    background: touch.has-hover ? #303127 : accent ? #241b10 : #171916;
+    Image {
+        source:root.icon;
+        width:17px;
+        height:17px;
+        x:(parent.width - self.width)/2;
+        y:(parent.height - self.height)/2;
+    }
+    Label {
+        text:root.text;
+        color:root.accent ? #f69a36 : #b9bdb4;
+        horizontal-alignment:center;
+    }
+    touch := TouchArea {
+        clicked=>{
+            root.clicked();
+        }
+    }
+}
+component Field inherits VerticalLayout {
+    in property <string> label;
+    in-out property <string> value;
+    in property <bool> secret:false;
+    spacing:5px;
+    Muted {
+        text:root.label;
+        height:16px;
+    }
+    LineEdit {
+        text<=>root.value;
+        input-type:root.secret ? InputType.password : InputType.text;
+        height:32px;
+    }
+}
+component TerminalPane inherits Rectangle {
+    in property <image> frame;
+    in property <string> title;
+    in property <string> status;
+    callback key(KeyEvent)->EventResult;
+    callback focus-terminal();
+    focus-terminal => { focus.focus(); }
+    callback scroll(float);
+    out property <length> content-width:display.width;
+    out property <length> content-height:display.height;
+    background:#0b0d0b;
+    VerticalLayout {
+        spacing:0px;
+        Rectangle {
+            height:30px;
+            background:#171916;
+            HorizontalLayout {
+                padding-left:12px;
+                padding-right:12px;
+                Label{
+                    text:root.title;
+                }
+                Muted{
+                    text:root.status;
+                    horizontal-alignment:right;
+                }
+            }
+        }
+        display := Rectangle {
+            Image {
+                source:root.frame;
+                image-fit:fill;
+            }
+            focus := FocusScope {
+                key-pressed(event)=>{
+                    return root.key(event);
+                }
+            }
+            TouchArea {
+                clicked=>{
+                    focus.focus();
+                }
+                scroll-event(event)=>{
+                    root.scroll(event.delta-y / 1px);
+                    return accept;
+                }
+            }
+        }
+    }
+}
+export component MainWindow inherits Window {
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    title:"rs-termix";
+    preferred-width:1280px;
+    preferred-height:800px;
+    min-width:760px;
+    min-height:520px;
+    background:#0d0f0c;
+    default-font-family:"JetBrains Mono";
+    default-font-size:12px;
+    in-out property <int> host-page:0;
+    in-out property <int> host-pages:1;
+    in-out property <string> file-target;
+    in-out property <string> conflict-message;
+    in-out property <[HostRow]> hosts;
+    in-out property <[SessionRow]> sessions;
+    in-out property <[FileRow]> files;
+    in-out property <string> view:"dashboard";
+    in-out property <string> sidebar:"hosts";
+    in-out property <string> search;
+    in-out property <string> selected-host;
+    in-out property <string> status:"Ready";
+    in-out property <string> activity;
+    in-out property <int> host-count;
+    in-out property <string> active-session;
+    in-out property <string> secondary-session;
+    in-out property <bool> split:false;
+    in-out property <bool> split-vertical:false;
+    in-out property <float> split-ratio:0.5;
+    in-out property <image> terminal-image;
+    in-out property <image> secondary-image;
+    in-out property <string> terminal-title;
+    in-out property <string> secondary-title;
+    in-out property <string> terminal-status;
+    in-out property <string> secondary-status;
+    out property <length> terminal-width:pane.content-width;
+    out property <length> terminal-height:pane.content-height;
+    out property <length> secondary-width:pane2.content-width;
+    out property <length> secondary-height:pane2.content-height;
+    callback terminal-key(int,KeyEvent)->bool;
+    callback focus-terminal(int);
+    focus-terminal(index) => { if index == 0 { pane.focus-terminal(); } else { pane2.focus-terminal(); } }
+    callback terminal-scroll(int,float);
+    callback action(string,string);
+    in-out property <bool> editor-open;
+    in-out property <string> edit-id;
+    in-out property <string> edit-name;
+    in-out property <string> edit-address;
+    in-out property <string> edit-port:"22";
+    in-out property <string> edit-user;
+    in-out property <string> edit-folder;
+    in-out property <string> edit-tags;
+    in-out property <string> edit-key;
+    in-out property <bool> edit-pinned;
+    in-out property <bool> delete-open;
+    in-out property <string> quick-address;
+    in-out property <string> quick-user;
+    in-out property <string> quick-port:"22";
+    in-out property <string> file-protocol:"SFTP";
+    in-out property <string> remote-path:".";
+    in-out property <string> ftp-password;
+    in-out property <string> local-path;
+    in-out property <string> new-folder;
+    in-out property <bool> overwrite-open;
+    in-out property <bool> file-busy;
+    in-out property <string> ai-prompt;
+    in-out property <string> ai-transcript;
+    in-out property <string> ai-endpoint;
+    in-out property <string> ai-model;
+    in-out property <string> ai-key;
+    in-out property <bool> ai-busy;
+    in-out property <string> mcp-command;
+    HorizontalLayout {
+        x:0px; y:0px; width:root.width; height:root.height;
+        spacing:0px;
+        Rectangle {
+            width:40px;
+            background:#10120f;
+            border-width:1px;
+            border-color:#2b2e27;
+            VerticalLayout {
+                padding:5px;
+                spacing:9px;
+                Btn{
+                    icon:@image-url("search.svg");
+                    clicked=>{
+                        root.sidebar="hosts";
+                    }
+                }
+                Btn{
+                    icon:@image-url("hosts.svg");
+                    accent:root.sidebar=="hosts";
+                    clicked=>{
+                        root.sidebar="hosts";
+                    }
+                }
+                Btn{
+                    icon:@image-url("quick.svg");
+                    accent:root.sidebar=="quick";
+                    clicked=>{
+                        root.sidebar="quick";
+                    }
+                }
+                Rectangle {
+                    height:1px;
+                    background:#30332b;
+                }
+                Btn{
+                    icon:@image-url("files.svg");
+                    accent:root.view=="files";
+                    clicked=>{
+                        root.action("files",root.selected-host);
+                    }
+                }
+                Btn{
+                    icon:@image-url("ai.svg");
+                    accent:root.view=="ai";
+                    clicked=>{
+                        root.view="ai";
+                    }
+                }
+                Btn{
+                    icon:@image-url("mcp.svg");
+                    accent:root.view=="mcp";
+                    clicked=>{
+                        root.view="mcp";
+                    }
+                }
+                Rectangle {
+                }
+                Muted{
+                    text:"RS";
+                    horizontal-alignment:center;
+                    height:25px;
+                }
+            }
+        }
+        Rectangle {
+            width:root.width < 950px ? 235px : 289px;
+            background:#171916;
+            border-width:1px;
+            border-color:#2c2f29;
+            VerticalLayout {
+                spacing:0px;
+                Rectangle{
+                    height:44px;
+                    HorizontalLayout{
+                        padding:12px;
+                        Label{
+                            text:root.sidebar=="quick" ? "Quick Connect" : "Hosts";
+                            font-weight:700;
+                        }
+                        Btn{
+                            text:"+";
+                            width:28px;
+                            accent:true;
+                            clicked=>{
+                                root.action("new-host","");
+                            }
+                        }
+                    }
+                }
+                if root.sidebar=="hosts": VerticalLayout {
+                    spacing:0px;
+                    HorizontalLayout{
+                        padding:8px;
+                        LineEdit{
+                            placeholder-text:"Search hosts…";
+                            text<=>root.search;
+                            edited=>{
+                                root.action("search",self.text);
+                            }
+                        }
+                    }
+                    ScrollView {
+                        VerticalLayout {
+                            spacing:0px;
+                            for h in root.hosts: Rectangle {
+                                height:root.selected-host==h.id ? 112px : 78px;
+                                background:root.selected-host==h.id ? #22251d : #171916;
+                                border-width:1px;
+                                border-color:#2a2d26;
+                                HorizontalLayout {
+                                    spacing:0px;
+                                    Rectangle{
+                                        width:3px;
+                                        background:h.pinned ? #ef9839 : #34392d;
+                                    }
+                                    VerticalLayout{
+                                        padding:10px;
+                                        spacing:4px;
+                                        HorizontalLayout{
+                                            Label{
+                                                text:h.name;
+                                                font-weight:700;
+                                                TouchArea{
+                                                    clicked=>{
+                                                        root.selected-host=h.id;
+                                                    }
+                                                }
+                                            }
+                                            Muted{
+                                                text:h.pinned ? "◆" : "";
+                                                horizontal-alignment:right;
+                                                width:18px;
+                                            }
+                                        }
+                                        Muted{
+                                            text:h.username+"@"+h.address+":"+h.port;
+                                            overflow:elide;
+                                        }
+                                        Muted{
+                                            text:h.folder+(h.tags!="" ? " · "+h.tags : "");
+                                            overflow:elide;
+                                        }
+                                        if root.selected-host==h.id: HorizontalLayout{
+                                            spacing:5px;
+                                            Btn{
+                                                text:">_";
+                                                accent:true;
+                                                clicked=>{
+                                                    root.action("connect",h.id);
+                                                }
+                                            }
+                                            Btn{
+                                                text:"Edit";
+                                                clicked=>{
+                                                    root.action("edit",h.id);
+                                                }
+                                            }
+                                            Btn{
+                                                text:h.pinned ? "Unpin" : "Pin";
+                                                clicked=>{
+                                                    root.action("pin",h.id);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if root.host-count==0: Muted{
+                                text:"No hosts yet. Add your first host.";
+                                wrap:word-wrap;
+                                height:75px;
+                            }
+                            Rectangle{
+                            }
+                        }
+                    }
+                }
+                if root.sidebar=="quick": VerticalLayout{
+                    padding:15px;
+                    spacing:15px;
+                    Muted{
+                        text:"ONE-OFF SSH CONNECTION";
+                        height:25px;
+                    }
+                    Field{
+                        label:"Hostname / IP address";
+                        value<=>root.quick-address;
+                    }
+                    Field{
+                        label:"Username";
+                        value<=>root.quick-user;
+                    }
+                    Field{
+                        label:"Port";
+                        value<=>root.quick-port;
+                    }
+                    Btn{
+                        text:"Connect →";
+                        accent:true;
+                        clicked=>{
+                            root.action("quick-connect","");
+                        }
+                    }
+                    Btn{
+                        text:"Save as Host";
+                        clicked=>{
+                            root.action("quick-save","");
+                        }
+                    }
+                    Muted{
+                        text:"SSH authenticates with your local agent or configured identity.";
+                        wrap:word-wrap;
+                    }
+                    Rectangle{
+                    }
+                }
+                if root.host-pages > 1: HorizontalLayout {
+                    padding:6px; spacing:5px; height:42px;
+                    Btn { text:"←"; clicked=>{root.action("hosts-prev","");} }
+                    Muted { text:(root.host-page+1)+" / "+root.host-pages; horizontal-alignment:center; }
+                    Btn { text:"→"; clicked=>{root.action("hosts-next","");} }
+                }
+                Rectangle{
+                    height:27px;
+                    border-width:1px;
+                    border-color:#2b2e27;
+                    Muted{
+                        x:11px;
+                        text:root.host-count+" hosts · SQLite";
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            spacing:0px;
+            Rectangle{
+                height:44px;
+                background:#131510;
+                border-width:1px;
+                border-color:#2c2e27;
+                HorizontalLayout{
+                    padding:6px;
+                    spacing:5px;
+                    Btn{
+                        text:"▦ Dashboard";
+                        accent:root.view=="dashboard";
+                        clicked=>{
+                            root.view="dashboard";
+                        }
+                    }
+                    for s in root.sessions: HorizontalLayout{
+                        spacing:0px;
+                        Btn{
+                            text:s.title;
+                            accent:root.active-session==s.id && root.view=="terminal";
+                            clicked=>{
+                                root.action("select-session",s.id);
+                            }
+                        }
+                        Btn{
+                            text:"×";
+                            width:28px;
+                            clicked=>{
+                                root.action("close-session",s.id);
+                            }
+                        }
+                    }
+                    Rectangle{
+                    }
+                    Btn{
+                        text:"◫";
+                        clicked=>{
+                            root.action("split","");
+                        }
+                    }
+                    Btn{
+                        text:"↕";
+                        clicked=>{
+                            root.action("split-direction","");
+                        }
+                    }
+                }
+            }
+            Rectangle{
+                height:43px;
+                background:#171914;
+                border-width:1px;
+                border-color:#2b2e26;
+                HorizontalLayout{
+                    padding:10px;
+                    Label{
+                        text:root.view=="dashboard" ? "▦  Dashboard" : root.view=="terminal" ? ">_  Terminal workspace" : root.view=="files" ? "▱  File manager" : root.view=="ai" ? "◇  AI assistant" : "⌘  MCP integration";
+                        color:#f39a39;
+                    }
+                    Muted{
+                        text:"THIS DEVICE";
+                        horizontal-alignment:right;
+                    }
+                }
+            }
+            if root.view=="dashboard": VerticalLayout {
+                spacing:0px;
+                Rectangle{
+                    height:84px;
+                    background:#191b16;
+                    border-width:1px;
+                    border-color:#2c2f26;
+                    HorizontalLayout{
+                        padding:16px;
+                        VerticalLayout{
+                            Muted{
+                                text:"◉  Runtime";
+                            }
+                            Label{
+                                text:"Native Slint";
+                                font-size:20px;
+                                font-weight:700;
+                            }
+                            Muted{
+                                text:"Rust · local workspace";
+                            }
+                        }
+                        VerticalLayout{
+                            Muted{
+                                text:"▤  Saved hosts";
+                            }
+                            Label{
+                                text:root.host-count;
+                                font-size:22px;
+                                color:#f69b36;
+                            }
+                            Muted{
+                                text:"Stored on this device";
+                            }
+                        }
+                        VerticalLayout{
+                            Muted{
+                                text:">_  Open terminals";
+                            }
+                            Label{
+                                text:root.sessions.length;
+                                font-size:22px;
+                            }
+                            Muted{
+                                text:"SSH sessions";
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout{
+                    spacing:0px;
+                    VerticalLayout{
+                        spacing:0px;
+                        Rectangle{
+                            height:40px;
+                            background:#161813;
+                            Muted{
+                                x:16px;
+                                text:"◇  WORKSPACE";
+                                letter-spacing:1px;
+                            }
+                        }
+                        Rectangle{
+                            height:129px;
+                            VerticalLayout{
+                                padding:20px;
+                                spacing:12px;
+                                Label{
+                                    text:root.host-count==0 ? "Your workspace starts here" : "Ready when you are";
+                                    font-weight:700;
+                                }
+                                Muted{
+                                    text:"Choose a saved host or start a quick connection.";
+                                }
+                                HorizontalLayout{
+                                    spacing:8px;
+                                    Btn{
+                                        text:"+ Add Host";
+                                        accent:true;
+                                        clicked=>{
+                                            root.action("new-host","");
+                                        }
+                                    }
+                                    Btn{
+                                        text:"ϟ Quick Connect";
+                                        clicked=>{
+                                            root.sidebar="quick";
+                                        }
+                                    }
+                                    Rectangle{
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle{
+                            height:40px;
+                            background:#161813;
+                            Muted{
+                                x:16px;
+                                text:"♡  HOST STATUS   "+root.host-count;
+                                letter-spacing:1px;
+                            }
+                        }
+                        ScrollView{
+                            VerticalLayout{
+                                spacing:0px;
+                                for h in root.hosts: Rectangle{
+                                    height:42px;
+                                    border-width:1px;
+                                    border-color:#262a23;
+                                    HorizontalLayout{
+                                        padding-left:15px;
+                                        padding-right:10px;
+                                        spacing:10px;
+                                        Label{
+                                            text:"• "+h.name;
+                                            color:#e3d9c7;
+                                            min-width:110px;
+                                        }
+                                        Muted{
+                                            text:h.username+"@"+h.address;
+                                            overflow:elide;
+                                        }
+                                        Muted{
+                                            text:"Saved";
+                                            color:#c58c44;
+                                            width:46px;
+                                        }
+                                        Btn{
+                                            text:">_";
+                                            width:29px;
+                                            clicked=>{
+                                                root.action("connect",h.id);
+                                            }
+                                        }
+                                        Btn{
+                                            text:"Files";
+                                            width:45px;
+                                            clicked=>{
+                                                root.action("files",h.id);
+                                            }
+                                        }
+                                        Btn{
+                                            text:"Edit";
+                                            width:45px;
+                                            clicked=>{
+                                                root.action("edit",h.id);
+                                            }
+                                        }
+                                    }
+                                }
+                                Rectangle{
+                                }
+                            }
+                        }
+                    }
+                    Rectangle{
+                        width:root.width > 1180px ? 300px : 210px;
+                        border-width:1px;
+                        border-color:#2b2e25;
+                        VerticalLayout{
+                            padding:15px;
+                            spacing:15px;
+                            Muted{
+                                text:"ϟ  RECENT ACTIVITY";
+                                height:24px;
+                                letter-spacing:1px;
+                            }
+                            Label{
+                                text:root.activity;
+                                wrap:word-wrap;
+                                vertical-alignment:top;
+                            }
+                            Rectangle{
+                            }
+                        }
+                    }
+                }
+            }
+            terminal-space := Rectangle {
+                visible:root.view=="terminal";
+                min-height:0px;
+                max-height:root.view=="terminal" ? 100000px : 0px;
+                vertical-stretch:1;
+                pane := TerminalPane {
+                    x:0px;
+                    y:0px;
+                    width:root.split && !root.split-vertical ? parent.width * root.split-ratio - 3px : parent.width;
+                    height:root.split && root.split-vertical ? parent.height * root.split-ratio - 3px : parent.height;
+                    frame:root.terminal-image;
+                    title:root.terminal-title;
+                    status:root.terminal-status;
+                    key(e)=>{
+                        return root.terminal-key(0,e) ? accept : reject;
+                    }
+                    scroll(d)=>{
+                        root.terminal-scroll(0,d);
+                    }
+                }
+                pane2 := TerminalPane {
+                    visible:root.split;
+                    x:root.split-vertical ? 0px : parent.width * root.split-ratio + 3px;
+                    y:root.split-vertical ? parent.height * root.split-ratio + 3px : 0px;
+                    width:root.split-vertical ? parent.width : parent.width * (1-root.split-ratio) - 3px;
+                    height:root.split-vertical ? parent.height*(1-root.split-ratio)-3px : parent.height;
+                    frame:root.secondary-image;
+                    title:root.secondary-title;
+                    status:root.secondary-status;
+                    key(e)=>{
+                        return root.terminal-key(1,e) ? accept : reject;
+                    }
+                    scroll(d)=>{
+                        root.terminal-scroll(1,d);
+                    }
+                }
+                Rectangle{
+                    visible:root.split;
+                    x:root.split-vertical ? 0px : parent.width * root.split-ratio - 3px;
+                    y:root.split-vertical ? parent.height * root.split-ratio - 3px : 0px;
+                    width:root.split-vertical ? parent.width : 6px;
+                    height:root.split-vertical ? 6px : parent.height;
+                    background:drag.has-hover ? #e4953c : #34392c;
+                    drag:=TouchArea{
+                        moved=>{
+                            if self.pressed {
+                                root.split-ratio = clamp(root.split-vertical ? (self.mouse-y + parent.y)/terminal-space.height : (self.mouse-x+parent.x)/terminal-space.width,0.2,0.8);
+                            }
+                        }
+                    }
+                }
+            }
+            if root.view=="files": VerticalLayout{
+                padding:18px;
+                spacing:12px;
+                HorizontalLayout{
+                    spacing:8px;
+                    Btn{
+                        text:"SFTP";
+                        accent:root.file-protocol=="SFTP";
+                        clicked=>{
+                            root.file-protocol="SFTP";
+                        }
+                    }
+                    Btn{
+                        text:"FTP";
+                        accent:root.file-protocol=="FTP";
+                        clicked=>{
+                            root.file-protocol="FTP";
+                        }
+                    }
+                    Label{
+                        text:root.file-target;
+                    }
+                    Rectangle{
+                    }
+                    Btn{
+                        text:"Refresh";
+                        clicked=>{
+                            root.action("refresh-files","");
+                        }
+                    }
+                }
+                if root.file-protocol=="FTP": VerticalLayout{
+                    spacing:6px;
+                    Label{
+                        text:"FTP sends credentials and files without encryption.";
+                        color:#e5a14c;
+                    }
+                    Field{
+                        label:"FTP password · used for this transfer only";
+                        value<=>root.ftp-password;
+                        secret:true;
+                    }
+                }
+                HorizontalLayout{
+                    spacing:8px;
+                    Btn{
+                        text:"↑ Parent";
+                        clicked=>{
+                            root.action("parent-folder","");
+                        }
+                    }
+                    LineEdit{
+                        text<=>root.remote-path;
+                        placeholder-text:"Remote folder";
+                        accepted=>{
+                            root.action("refresh-files","");
+                        }
+                    }
+                    Btn{
+                        text:"Go";
+                        accent:true;
+                        clicked=>{
+                            root.action("refresh-files","");
+                        }
+                    }
+                }
+                ScrollView{
+                    VerticalLayout{
+                        spacing:0px;
+                        for f in root.files: Rectangle{
+                            height:43px;
+                            border-width:1px;
+                            border-color:#2c3027;
+                            HorizontalLayout{
+                                padding:7px;
+                                spacing:12px;
+                                Btn{
+                                    text:(f.directory ? "▱ " : "· ")+f.name;
+                                    clicked=>{
+                                        root.action("open-file",f.name);
+                                    }
+                                }
+                                Muted{
+                                    text:f.detail;
+                                }
+                                if !f.directory: Btn{
+                                    text:"Download";
+                                    width:100px;
+                                    clicked=>{
+                                        root.action("download",f.name);
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle{
+                        }
+                    }
+                }
+                HorizontalLayout{
+                    spacing:8px;
+                    LineEdit{
+                        text<=>root.new-folder;
+                        placeholder-text:"New folder name";
+                    }
+                    Btn{
+                        text:"Create folder";
+                        clicked=>{
+                            root.action("mkdir","");
+                        }
+                    }
+                    Btn{
+                        text:"Choose folder…";
+                        clicked=>{
+                            root.action("pick-folder","");
+                        }
+                    }
+                }
+                Rectangle{
+                    height:107px;
+                    border-width:1px;
+                    border-color:#65502f;
+                    background:#1b1b13;
+                    VerticalLayout{
+                        padding:12px;
+                        spacing:8px;
+                        Label{
+                            text:root.local-path=="" ? "Drop files into this window to stage an upload" : root.local-path;
+                            overflow:elide;
+                        }
+                        HorizontalLayout{
+                            spacing:8px;
+                            Muted{
+                                text:"Review destination above, then confirm upload.";
+                            }
+                            Btn{
+                                text:"Choose files…";
+                                clicked=>{
+                                    root.action("pick-upload","");
+                                }
+                            }
+                            Btn{
+                                text:root.file-busy ? "Working…" : "Upload";
+                                accent:true;
+                                clicked=>{
+                                    if !root.file-busy {
+                                        root.action("upload","");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if root.view=="ai": VerticalLayout{
+                padding:18px;
+                spacing:12px;
+                Muted{
+                    text:"Only your typed message is sent. Terminal and file content are not attached.";
+                    height:22px;
+                }
+                HorizontalLayout{
+                    spacing:12px;
+                    Field{
+                        label:"HTTPS provider endpoint";
+                        value<=>root.ai-endpoint;
+                    }
+                    Field{
+                        label:"Model";
+                        value<=>root.ai-model;
+                    }
+                    Field{
+                        label:"API key · session only";
+                        value<=>root.ai-key;
+                        secret:true;
+                    }
+                }
+                TextEdit{
+                    text:root.ai-transcript;
+                    read-only:true;
+                }
+                TextEdit{
+                    text<=>root.ai-prompt;
+                    height:100px;
+                }
+                HorizontalLayout{
+                    spacing:8px;
+                    Btn{
+                        text:"Clear conversation";
+                        clicked=>{
+                            root.action("clear-chat","");
+                        }
+                    }
+                    Rectangle{
+                    }
+                    Btn{
+                        text:root.ai-busy ? "Thinking…" : "Send message →";
+                        accent:true;
+                        clicked=>{
+                            if !root.ai-busy {
+                                root.action("ai-send","");
+                            }
+                        }
+                    }
+                }
+            }
+            if root.view=="mcp": VerticalLayout{
+                padding:30px;
+                spacing:18px;
+                Label{
+                    text:"Connect your assistant";
+                    font-size:23px;
+                    height:40px;
+                }
+                Label{
+                    text:"Run the local MCP server over stdio to let an MCP client list your saved hosts.";
+                    wrap:word-wrap;
+                    height:55px;
+                }
+                Muted{
+                    text:"Available tool: list_hosts · read only";
+                    height:30px;
+                }
+                TextEdit{
+                    text:root.mcp-command;
+                    read-only:true;
+                    height:170px;
+                }
+                Btn{
+                    text:"Copy MCP configuration";
+                    accent:true;
+                    clicked=>{
+                        root.action("copy-mcp","");
+                    }
+                }
+                Muted{
+                    text:"Configure this command in your client’s MCP settings. The client launches a separate process; this window does not open a network listener.";
+                    wrap:word-wrap;
+                    height:80px;
+                }
+                Rectangle{
+                }
+            }
+            if root.view=="terminal": HorizontalLayout{
+                padding:5px;
+                spacing:6px;
+                height:38px;
+                Btn{
+                    text:"Copy screen";
+                    clicked=>{
+                        root.action("copy-terminal","0");
+                    }
+                }
+                Btn{
+                    text:"Paste";
+                    clicked=>{
+                        root.action("paste-terminal","0");
+                    }
+                }
+                if root.split: Btn{
+                    text:"Paste second";
+                    clicked=>{
+                        root.action("paste-terminal","1");
+                    }
+                }
+                Rectangle{
+                }
+                Btn{
+                    text:"Files";
+                    clicked=>{
+                        root.action("files",root.selected-host);
+                    }
+                }
+                Btn{
+                    text:"Disconnect";
+                    clicked=>{
+                        root.action("disconnect",root.active-session);
+                    }
+                }
+            }
+            Rectangle{
+                height:27px;
+                background:#141610;
+                border-width:1px;
+                border-color:#2c3026;
+                HorizontalLayout{
+                    padding-left:12px;
+                    padding-right:12px;
+                    Muted{
+                        text:root.status;
+                        overflow:elide;
+                    }
+                    Muted{
+                        text:"SSH · LOCAL";
+                        horizontal-alignment:right;
+                        width:100px;
+                    }
+                }
+            }
+        }
+    }
+    if root.editor-open: Rectangle{
+        background:#090b08;
+        TouchArea {}
+        Rectangle{
+            width:min(560px,parent.width - 40px);
+            height:min(700px,parent.height - 36px);
+            x:(parent.width - self.width)/2;
+            y:(parent.height - self.height)/2;
+            background:#1b1e17;
+            border-width:1px;
+            border-color:#65502f;
+            VerticalLayout{
+                padding:24px;
+                spacing:12px;
+                HorizontalLayout{
+                    Label{
+                        text:root.edit-id=="" ? "Add Host" : "Edit Host";
+                        font-size:21px;
+                    }
+                    Btn{
+                        text:"×";
+                        width:30px;
+                        clicked=>{
+                            root.editor-open=false;
+                            root.delete-open=false;
+                        }
+                    }
+                }
+                Field{
+                    label:"Name";
+                    value<=>root.edit-name;
+                }
+                Field{
+                    label:"Hostname / IP address";
+                    value<=>root.edit-address;
+                }
+                HorizontalLayout{
+                    spacing:12px;
+                    Field{
+                        label:"Username";
+                        value<=>root.edit-user;
+                    }
+                    Field{
+                        label:"Port";
+                        value<=>root.edit-port;
+                    }
+                }
+                Field{
+                    label:"Folder";
+                    value<=>root.edit-folder;
+                }
+                Field{
+                    label:"Tags · comma separated";
+                    value<=>root.edit-tags;
+                }
+                Label { text:root.status; color:#e8a858; wrap:word-wrap; height:40px; }
+                CheckBox{
+                    text:"Pin to top";
+                    checked<=>root.edit-pinned;
+                }
+                Muted{
+                    text:"Uses your local SSH agent and default identities. SSH verifies the server host key.";
+                    wrap:word-wrap;
+                    height:40px;
+                }
+                HorizontalLayout{
+                    spacing:8px;
+                    if root.edit-id!="": Btn{
+                        text:"Delete";
+                        clicked=>{
+                            root.action("delete",root.edit-id);
+                        }
+                    }
+                    Rectangle{
+                    }
+                    Btn{
+                        text:"Cancel";
+                        clicked=>{
+                            root.editor-open=false;
+                            root.delete-open=false;
+                        }
+                    }
+                    Btn{
+                        text:"Save Host";
+                        accent:true;
+                        clicked=>{
+                            root.action("save","");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if root.delete-open || root.overwrite-open: Rectangle{
+        background:#090b08;
+        TouchArea {}
+        Rectangle{
+            width:450px;
+            height:260px;
+            x:(parent.width - self.width)/2;
+            y:(parent.height - self.height)/2;
+            background:#1e2119;
+            border-width:1px;
+            border-color:#946431;
+            VerticalLayout{
+                padding:24px;
+                spacing:16px;
+                Label{
+                    text:root.delete-open ? "Delete this saved host?" : "Overwrite remote files?";
+                    font-size:18px;
+                }
+                Muted{
+                    text:root.delete-open ? "This removes the saved profile from this device." : root.conflict-message;
+                    wrap:word-wrap;
+                }
+                HorizontalLayout{
+                    spacing:10px;
+                    Rectangle{
+                    }
+                    Btn{
+                        text:"Cancel";
+                        clicked=>{
+                            root.delete-open=false;
+                            if root.overwrite-open {
+                                root.action("cancel-overwrite","");
+                            }
+                        }
+                    }
+                    if root.overwrite-open: Btn {
+                        text:"Skip file";
+                        clicked=>{root.action("skip-overwrite","");}
+                    }
+                    Btn{
+                        text:root.delete-open ? "Delete Host" : "Approve file";
+                        accent:true;
+                        clicked=>{
+                            root.action(root.delete-open ? "confirm-delete" : "confirm-overwrite",root.edit-id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

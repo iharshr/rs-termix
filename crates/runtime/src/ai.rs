@@ -15,6 +15,30 @@ pub fn reply(
         .map(str::to_owned)
         .ok_or("AI provider returned no reply")
 }
+pub(super) async fn ask(ai: &Ai, message: &str) -> std::result::Result<String, &'static str> {
+    if message.trim().is_empty() || message.len() > 16_000 {
+        return Err("Message must contain 1–16000 bytes");
+    }
+    let mut response = request(ai, message)
+        .send()
+        .await
+        .map_err(|_| "AI provider request failed")?;
+    if !response.status().is_success() {
+        return Err("AI provider rejected the request. Check credentials and model");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "AI provider response failed")?
+    {
+        if bytes.len() + chunk.len() > 1024 * 1024 {
+            return Err("AI provider response too large");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    reply(response.status(), &bytes)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

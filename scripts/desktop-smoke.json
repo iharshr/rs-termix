@@ -1,0 +1,52 @@
+[
+  {
+    "click": [
+      844,
+      395
+    ],
+    "wait": 0.45,
+    "expect_ssh": 1,
+    "screenshot": "terminal"
+  },
+  {
+    "click": [
+      1225,
+      20
+    ],
+    "wait": 0.55,
+    "expect_ssh": 2,
+    "screenshot": "split"
+  },
+  {
+    "click": [
+      1260,
+      20
+    ],
+    "wait": 0.35,
+    "screenshot": "rows"
+  },
+  {
+    "click": [
+      20,
+      147
+    ],
+    "wait": 0.3,
+    "screenshot": "files"
+  },
+  {
+    "click": [
+      20,
+      187
+    ],
+    "wait": 0.3,
+    "screenshot": "ai"
+  },
+  {
+    "click": [
+      20,
+      225
+    ],
+    "wait": 0.3,
+    "screenshot": "mcp"
+  }
+]

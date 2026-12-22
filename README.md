@@ -2,7 +2,7 @@
 
 A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix workflows to a fast desktop and browser app while keeping control of profiles, credentials and server access.
 
-**Development preview** · The current build serves a browser UI on the same machine. Keep your existing Termix installation for workflows that still need its file manager, scripts, tunnels, account management or plugins.
+**Desktop and web preview** · Launch the Slint desktop with no arguments, or run `rs-termix serve --enable-terminal` for the embedded browser workspace. Both use the same SQLite profiles and OpenSSH client. Keep your current Termix installation for scripts, tunnels, account management and plugins.
 
 [Architecture](docs/ARCHITECTURE.md) · [Roadmap and Codex tasks](docs/ROADMAP.md) · [Termix migration](docs/TERMIX-IMPORT.md) · [GitHub sync](docs/GITHUB-SYNC.md) · [Contributor checks](AGENTS.md)
 
@@ -15,12 +15,14 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | Workspace | Switch between Dashboard and Homepage. Keep the host tree, Quick Connect or Connections beside the current tab. Search hosts and actions from the command palette |
 | Profiles | Create, edit, delete, search, pin and organize SSH destinations in SQLite. Filter by tag, expand nested folders and copy a shell-quoted SSH command |
 | Termix migration | Preview a host JSON export or plaintext user export. Apply valid profiles in a transaction. Skip duplicates and unsupported routes. Leave credentials out |
+| Native workspace | Slint software rendering, profile editing and search, Quick Connect, OpenSSH tabs, adjustable horizontal and vertical splits, scrollback, clipboard, AI chat and MCP setup |
+| File manager | List folders, create directories, download files and stage file or folder uploads on desktop and web. Choose SFTP or explicitly select unencrypted FTP. Transfers currently allow up to 8 MiB per file |
 | Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Launch a saved host or a temporary Quick Connect destination, split two terminal tabs and disconnect individually |
 | MCP | Run a local stdio server exposing a single read-only `list_hosts` tool |
 | AI | Send a typed question to a configured HTTPS chat-completions provider. No automatic profile, terminal or file context |
 | GitHub sync | Manually preview or apply encrypted profile sync against a dedicated private repository. Conflicting edits stop the operation |
 
-Native Tauri packaging for Windows, Debian/Ubuntu, Fedora and macOS Intel/Apple Silicon, a remotely accessible gateway, SFTP and archive transfers, script shortcuts, port forwarding, subscription-backed AI runners, mobile apps and optional VPN integration are tracked in the [milestones](docs/ROADMAP.md). The browser preview is the first deliverable. It has no multi-user or internet-facing deployment mode.
+Unsigned [desktop packages](packaging/README.md) are built by GitHub Actions for Windows, Linux and macOS. A remotely accessible gateway, archive transfers, script shortcuts, port forwarding, subscription-backed AI runners, mobile apps and optional VPN integration are tracked in the [milestones](docs/ROADMAP.md). It has no multi-user or internet-facing deployment mode.
 
 ## Run the local preview
 
@@ -30,6 +32,12 @@ Use a recent stable Rust toolchain with the 2024 edition, a C compiler for bundl
 npm --prefix apps/web ci
 npm --prefix apps/web run build
 cargo build --locked --release -p rs-termix
+./target/release/rs-termix desktop
+```
+
+Launching the binary without a subcommand opens the same native window. Local desktop mode starts no HTTP listener. The optional browser mode uses the embedded Svelte and xterm.js bundle. For a headless build add `--no-default-features` to the Cargo command.
+
+```sh
 ./target/release/rs-termix serve --enable-terminal
 ```
 
@@ -87,7 +95,7 @@ The client can read **all profile metadata** in the selected database. Point it 
 
 ## Configure AI
 
-Supply these environment variables to the `serve` process through your local secret manager. Without a key, chat is disabled and the rest of the app works offline.
+Supply these environment variables to the desktop or `serve` process through your local secret manager. Without a key, chat is disabled and the rest of the app works offline.
 
 | Setting | Meaning |
 | --- | --- |

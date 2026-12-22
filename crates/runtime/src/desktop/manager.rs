@@ -1,0 +1,572 @@
+use super::{Client, FileRow, MainWindow};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use slint::{Model, ModelRc, VecModel};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+const FILE_LIMIT: u64 = 8 * 1024 * 1024;
+#[derive(Clone)]
+struct Item {
+    local: PathBuf,
+    relative: String,
+    directory: bool,
+    size: u64,
+}
+struct Batch {
+    host: rs_termix_core::Host,
+    protocol: String,
+    password: String,
+    destination: String,
+    remaining: VecDeque<Item>,
+    completed: usize,
+}
+#[derive(Default)]
+pub(super) struct Manager {
+    host: Option<rs_termix_core::Host>,
+    staged: Vec<Item>,
+    batch: Option<Batch>,
+    busy: bool,
+    staging: bool,
+    pending: Vec<PathBuf>,
+    listed: Option<(String, String)>,
+}
+fn join(base: &str, name: &str) -> String {
+    format!("{}/{}", base.trim_end_matches('/'), name)
+}
+fn name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+fn reject_symlink_ancestors(path: &Path) -> anyhow::Result<()> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        anyhow::ensure!(
+            !std::fs::symlink_metadata(ancestor)?
+                .file_type()
+                .is_symlink(),
+            "Symbolic links cannot be uploaded"
+        );
+    }
+    Ok(())
+}
+fn stage(paths: Vec<PathBuf>) -> anyhow::Result<Vec<Item>> {
+    fn walk(
+        path: &Path,
+        relative: String,
+        depth: usize,
+        total: &mut u64,
+        out: &mut Vec<Item>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            depth <= 24 && out.len() < 512,
+            "Selection exceeds 512 entries or 24 folder levels"
+        );
+        let meta = std::fs::symlink_metadata(path)?;
+        anyhow::ensure!(
+            !meta.file_type().is_symlink(),
+            "Symbolic links cannot be uploaded"
+        );
+        anyhow::ensure!(
+            meta.is_dir() || meta.is_file(),
+            "Only regular files and folders can be uploaded"
+        );
+        if meta.is_file() {
+            anyhow::ensure!(meta.len() <= FILE_LIMIT, "Each file must be at most 8 MiB");
+            *total += meta.len();
+            anyhow::ensure!(*total <= 64 * 1024 * 1024, "Selection exceeds 64 MiB");
+        }
+        out.push(Item {
+            local: path.to_owned(),
+            relative: relative.clone(),
+            directory: meta.is_dir(),
+            size: if meta.is_file() { meta.len() } else { 0 },
+        });
+        if meta.is_dir() {
+            let mut children = std::fs::read_dir(path)?
+                .take(513)
+                .collect::<Result<Vec<_>, _>>()?;
+            anyhow::ensure!(children.len() <= 512, "Folder contains too many entries");
+            children.sort_by_key(|e| e.file_name());
+            for entry in children {
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("Names must be valid UTF-8"))?;
+                anyhow::ensure!(name_ok(&name), "Unsupported file name");
+                walk(
+                    &entry.path(),
+                    format!("{relative}/{name}"),
+                    depth + 1,
+                    total,
+                    out,
+                )?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    let mut total = 0;
+    for path in paths {
+        reject_symlink_ancestors(&path)?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow::anyhow!("Select a named file or folder"))?;
+        anyhow::ensure!(name_ok(name), "Unsupported file name");
+        walk(&path, name.to_owned(), 0, &mut total, &mut out)?;
+    }
+    Ok(out)
+}
+async fn execute(
+    store: rs_termix_core::Store,
+    reviewed: rs_termix_core::Host,
+    protocol: String,
+    password: String,
+    action: String,
+    path: String,
+    upload: Option<(String, bool)>,
+) -> anyhow::Result<crate::files::FileReply> {
+    let (data, replace) = upload.unwrap_or_default();
+    let fresh = store
+        .list_hosts()
+        .await?
+        .into_iter()
+        .find(|h| h.id == reviewed.id)
+        .ok_or_else(|| anyhow::anyhow!("Host was removed; reopen Files"))?;
+    anyhow::ensure!(
+        fresh.address == reviewed.address
+            && fresh.username == reviewed.username
+            && fresh.port == reviewed.port,
+        "Host changed; reopen Files and review destination"
+    );
+    let req = crate::files::FileRequest {
+        host_id: reviewed.id,
+        address: reviewed.address,
+        username: reviewed.username,
+        port: reviewed.port,
+        protocol,
+        password,
+        action,
+        path,
+        data,
+        replace,
+    };
+    crate::files::execute(fresh, req).await
+}
+fn failure(ui: &MainWindow, context: &str) {
+    ui.set_status(format!("{context} failed. Check host profile, authentication, host trust, path and permissions. Reopen Files if the profile changed.").into());
+}
+impl Client {
+    pub(super) fn dropped(&self, ui: &MainWindow, path: PathBuf) {
+        self.stage_files(ui, vec![path]);
+    }
+    fn stage_files(&self, ui: &MainWindow, paths: Vec<PathBuf>) {
+        {
+            let mut state = self.manager.borrow_mut();
+            if state.staging {
+                if state.pending.len() + paths.len() <= 512 {
+                    state.pending.extend(paths);
+                } else {
+                    ui.set_status("Too many dropped paths; extra selection rejected.".into());
+                }
+                return;
+            }
+            if state.busy || state.batch.is_some() {
+                ui.set_status("Finish or cancel the current transfer before staging files.".into());
+                return;
+            }
+            state.busy = true;
+            state.staging = true;
+        }
+        ui.set_file_busy(true);
+        self.task(async move {tokio::task::spawn_blocking(move||stage(paths)).await}, |client,ui,result| {
+            let mut state=client.manager.borrow_mut();state.busy=false;state.staging=false;ui.set_file_busy(false);
+            match result {
+                Ok(Ok(items))=>{
+                    let total:u64=state.staged.iter().chain(items.iter()).map(|i|i.size).sum();
+                    if state.staged.len()+items.len()>512 || total>64*1024*1024 {
+                        ui.set_status("Combined selection exceeds 512 entries or 64 MiB. Extra selection rejected.".into());
+                    }else{
+                        let duplicate=items.iter().any(|i|state.staged.iter().any(|old|old.relative==i.relative && old.local!=i.local));
+                        if duplicate {ui.set_status("Two selections have the same remote name. Extra selection rejected.".into());}
+                        else {
+                            for item in items {if !state.staged.iter().any(|i|i.relative==item.relative){state.staged.push(item);}}
+                            ui.set_status("Files staged locally. Review host, protocol and remote folder, then Upload.".into());
+                        }
+                    }
+                    ui.set_local_path(format!("{} entries: {}{}",state.staged.len(),state.staged.iter().take(3).map(|i|i.relative.as_str()).collect::<Vec<_>>().join(", "),if state.staged.len()>3{" …"}else{""}).into());
+                }
+                Ok(Err(e))=>ui.set_status(format!("Could not stage selection: {e}").into()),
+                Err(_)=>ui.set_status("Could not inspect local selection.".into()),
+            }
+            let pending=std::mem::take(&mut state.pending);drop(state);
+            if !pending.is_empty(){client.stage_files(ui,pending);}
+        });
+    }
+    pub(super) fn file_action(&self, ui: &MainWindow, action: &str, arg: &str) {
+        if action == "files" {
+            if self.manager.borrow().busy {
+                ui.set_status("Wait for the current file operation.".into());
+                return;
+            }
+            let id = if arg.is_empty() {
+                ui.get_selected_host().to_string()
+            } else {
+                arg.to_owned()
+            };
+            let store = self.store.clone();
+            self.task(
+                async move {
+                    store
+                        .list_hosts()
+                        .await
+                        .map(|hs| hs.into_iter().find(|h| h.id == id))
+                },
+                |client, ui, result| match result {
+                    Ok(Some(host)) => {
+                        let mut state = client.manager.borrow_mut();
+                        let changed = state.host.as_ref().is_none_or(|h| {
+                            h.id != host.id
+                                || h.address != host.address
+                                || h.port != host.port
+                                || h.username != host.username
+                        });
+                        if changed {
+                            state.listed = None;
+                            if state.batch.is_some() {
+                                state.staged.clear();
+                                ui.set_local_path("".into());
+                            }
+                            ui.set_ftp_password("".into());
+                            ui.set_remote_path(".".into());
+                            ui.set_files(ModelRc::default());
+                            state.batch = None;
+                            ui.set_overwrite_open(false);
+                        }
+                        ui.set_file_target(
+                            format!("{}@{}:{}", host.username, host.address, host.port).into(),
+                        );
+                        state.host = Some(host);
+                        ui.set_view("files".into());
+                        ui.set_status(
+                            "Review destination. Go or Refresh connects to this saved host.".into(),
+                        );
+                    }
+                    _ => ui.set_status("Select a saved host before opening Files.".into()),
+                },
+            );
+            return;
+        }
+        if action == "cancel-overwrite" {
+            {
+                let mut state = self.manager.borrow_mut();
+                state.batch = None;
+                state.staged.clear();
+            }
+            ui.set_local_path("".into());
+            ui.set_overwrite_open(false);
+            ui.set_status(
+                "Remaining upload queue cancelled. Completed files remain on the server.".into(),
+            );
+            return;
+        }
+        if self.manager.borrow().busy {
+            ui.set_status("A file operation is in progress.".into());
+            return;
+        }
+        if action == "confirm-overwrite" {
+            ui.set_overwrite_open(false);
+            self.next_upload(ui, true);
+            return;
+        }
+        if action == "skip-overwrite" {
+            if let Some(batch) = self.manager.borrow_mut().batch.as_mut() {
+                batch.remaining.pop_front();
+            }
+            ui.set_overwrite_open(false);
+            self.next_upload(ui, false);
+            return;
+        }
+        if action == "pick-upload" || action == "pick-folder" {
+            let folder = action == "pick-folder";
+            self.task(
+                async move {
+                    if folder {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Choose a folder to upload")
+                            .pick_folder()
+                            .await
+                            .map(|h| vec![h.path().to_owned()])
+                    } else {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Choose files to upload")
+                            .pick_files()
+                            .await
+                            .map(|hs| hs.into_iter().map(|h| h.path().to_owned()).collect())
+                    }
+                },
+                |client, ui, paths| {
+                    if let Some(paths) = paths {
+                        client.stage_files(ui, paths);
+                    }
+                },
+            );
+            return;
+        }
+        if action == "upload" {
+            if self.manager.borrow().batch.is_some() {
+                self.next_upload(ui, false);
+                return;
+            }
+            let mut state = self.manager.borrow_mut();
+            let Some(host) = state.host.clone() else {
+                ui.set_status("Open Files for a saved host first.".into());
+                return;
+            };
+            if state.staged.is_empty() {
+                ui.set_status("Choose or drop files to stage an upload.".into());
+                return;
+            }
+            state.batch = Some(Batch {
+                host,
+                protocol: ui.get_file_protocol().to_lowercase(),
+                password: if ui.get_file_protocol() == "FTP" {
+                    ui.get_ftp_password().to_string()
+                } else {
+                    String::new()
+                },
+                destination: ui.get_remote_path().to_string(),
+                remaining: state.staged.clone().into(),
+                completed: 0,
+            });
+            drop(state);
+            self.next_upload(ui, false);
+            return;
+        }
+        let Some(host) = self.manager.borrow().host.clone() else {
+            ui.set_status("Open Files for a saved host first.".into());
+            return;
+        };
+        if ["open-file", "download"].contains(&action)
+            && self.manager.borrow().listed.as_ref()
+                != Some(&(
+                    ui.get_remote_path().to_string(),
+                    ui.get_file_protocol().to_string(),
+                ))
+        {
+            ui.set_files(ModelRc::default());
+            ui.set_status(
+                "Path or protocol changed. Go or Refresh before selecting an entry.".into(),
+            );
+            return;
+        }
+        let mut path = ui.get_remote_path().to_string();
+        let operation = match action {
+            "refresh-files" => "list",
+            "parent-folder" => {
+                path = path
+                    .trim_end_matches('/')
+                    .rsplit_once('/')
+                    .map(|(p, _)| if p.is_empty() { "/" } else { p })
+                    .unwrap_or(".")
+                    .to_owned();
+                ui.set_remote_path(path.clone().into());
+                "list"
+            }
+            "mkdir" => {
+                let name = ui.get_new_folder().to_string();
+                if !name_ok(&name) {
+                    ui.set_status("Enter a single valid folder name.".into());
+                    return;
+                }
+                path = join(&path, &name);
+                "mkdir"
+            }
+            "open-file" => {
+                let is_dir = ui.get_files().iter().any(|f| f.name == arg && f.directory);
+                if !is_dir {
+                    ui.set_status("Choose Download beside the file to save it locally.".into());
+                    return;
+                }
+                if !name_ok(arg) {
+                    return;
+                }
+                path = join(&path, arg);
+                ui.set_remote_path(path.clone().into());
+                "list"
+            }
+            "download" => {
+                if !name_ok(arg) {
+                    return;
+                }
+                path = join(&path, arg);
+                "download"
+            }
+            _ => return,
+        }
+        .to_owned();
+        let protocol = ui.get_file_protocol().to_lowercase();
+        let password = if protocol == "ftp" {
+            ui.get_ftp_password().to_string()
+        } else {
+            String::new()
+        };
+        let store = self.store.clone();
+        let filename = arg.to_owned();
+        let downloading = operation == "download";
+        self.manager.borrow_mut().busy = true;
+        self.manager.borrow_mut().listed = None;
+        ui.set_files(ModelRc::default());
+        let listed_path = ui.get_remote_path().to_string();
+        let listed_protocol = ui.get_file_protocol().to_string();
+        ui.set_file_busy(true);
+        ui.set_status("File operation in progress…".into());
+        self.task(
+            async move {
+                let destination = if downloading {
+                    match rfd::AsyncFileDialog::new()
+                        .set_title("Save downloaded file")
+                        .set_file_name(filename)
+                        .save_file()
+                        .await
+                    {
+                        Some(h) => Some(h.path().to_owned()),
+                        None => return Ok(None),
+                    }
+                } else {
+                    None
+                };
+                let reply = execute(
+                    store,
+                    host,
+                    protocol,
+                    password,
+                    operation.clone(),
+                    path,
+                    None,
+                )
+                .await?;
+                if let Some(destination) = destination {
+                    let bytes = STANDARD.decode(reply.data)?;
+                    anyhow::ensure!(bytes.len() <= FILE_LIMIT as usize, "Download exceeds limit");
+                    tokio::fs::write(destination, bytes).await?;
+                    Ok(Some((operation, Vec::new())))
+                } else {
+                    Ok(Some((operation, reply.entries)))
+                }
+            },
+            move |client, ui, result: anyhow::Result<Option<(String, Vec<crate::files::FileEntry>)>>| {
+                client.manager.borrow_mut().busy = false;
+                ui.set_file_busy(false);
+                match result {
+                    Ok(Some((operation, entries))) => {
+                        if operation == "list" {
+                        client.manager.borrow_mut().listed=Some((listed_path.clone(),listed_protocol.clone()));
+                            ui.set_files(ModelRc::from(Rc::new(VecModel::from(
+                                entries
+                                    .into_iter()
+                                    .map(|e| FileRow {
+                                        name: e.name.into(),
+                                        directory: e.directory,
+                                        detail: if e.directory {
+                                            "Folder".into()
+                                        } else {
+                                            format!("{} bytes", e.size).into()
+                                        },
+                                    })
+                                    .collect::<Vec<_>>(),
+                            ))));
+                        }
+                        ui.set_status(
+                            if operation == "download" {
+                                "Download saved."
+                            } else if operation == "mkdir" {
+                                "Folder created. Refresh to view it."
+                            } else {
+                                "Remote folder loaded."
+                            }
+                            .into(),
+                        );
+                    }
+                    Ok(None) => ui.set_status("Download cancelled.".into()),
+                    Err(_) => failure(ui, "File operation"),
+                }
+            },
+        );
+    }
+    fn next_upload(&self, ui: &MainWindow, replace: bool) {
+        let mut state = self.manager.borrow_mut();
+        if state.busy {
+            return;
+        }
+        let Some(batch) = state.batch.as_ref() else {
+            return;
+        };
+        if ui.get_remote_path().as_str() != batch.destination
+            || ui.get_file_protocol().to_lowercase() != batch.protocol
+        {
+            ui.set_status("Destination or protocol changed during upload. Restore the reviewed values to resume, or cancel the queue.".into());
+            ui.set_conflict_message("Upload queue paused because the displayed destination changed. Cancel clears remaining entries.".into());
+            ui.set_overwrite_open(true);
+            return;
+        }
+        let Some(item) = batch.remaining.front().cloned() else {
+            let count = batch.completed;
+            state.batch = None;
+            state.staged.clear();
+            ui.set_local_path("".into());
+            ui.set_status(
+                format!("Upload finished: {count} entries transferred. Refresh to view them.")
+                    .into(),
+            );
+            return;
+        };
+        let host = batch.host.clone();
+        let protocol = batch.protocol.clone();
+        let password = batch.password.clone();
+        let remote = join(&batch.destination, &item.relative);
+        let store = self.store.clone();
+        state.busy = true;
+        drop(state);
+        ui.set_file_busy(true);
+        ui.set_status(format!("Uploading {}…", item.relative).into());
+        let conflict_path = remote.clone();
+        self.task(async move {
+            let data=if item.directory {String::new()}else{
+                let local=item.local;
+                let bytes=tokio::task::spawn_blocking(move||->anyhow::Result<Vec<u8>>{
+                    reject_symlink_ancestors(&local)?;
+                    let meta=std::fs::symlink_metadata(&local)?;
+                    anyhow::ensure!(meta.is_file()&&!meta.file_type().is_symlink()&&meta.len()<=FILE_LIMIT,"Local file changed");
+                    let mut reader=std::fs::File::open(local)?;let mut bytes=Vec::new();
+                    std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader,FILE_LIMIT+1),&mut bytes)?;
+                    anyhow::ensure!(bytes.len()<=FILE_LIMIT as usize,"File exceeds 8 MiB");Ok(bytes)
+                }).await??;STANDARD.encode(bytes)
+            };
+            execute(store,host,protocol,password,if item.directory{"mkdir"}else{"upload"}.into(),remote,Some((data,replace))).await
+        },move|client,ui,result|{
+            {let mut state=client.manager.borrow_mut();state.busy=false;ui.set_file_busy(false);}
+            match result {
+                Ok(_)=>{
+                    if let Some(batch)=client.manager.borrow_mut().batch.as_mut(){batch.remaining.pop_front();batch.completed+=1;}
+                    client.next_upload(ui,false);
+                }
+                Err(e) if crate::files::is_conflict(&e)=>{
+                    ui.set_conflict_message(format!("{conflict_path}\nSFTP: destination exists. FTP: explicit permission to create or replace is required for every file. Approve only this file, skip it, or cancel the remaining queue.").into());ui.set_overwrite_open(true);
+                }
+                Err(_)=>{
+                    if let Some(batch)=client.manager.borrow_mut().batch.as_mut(){batch.remaining.pop_front();}
+                    ui.set_status("Upload failed; the failed file was removed from this queue to avoid repeating a partial write. Review the server before retrying. Upload resumes only remaining entries.".into());
+                }
+            }
+        });
+    }
+}
