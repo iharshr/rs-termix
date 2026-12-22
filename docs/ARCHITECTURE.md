@@ -76,13 +76,17 @@ Keep control messages and high-volume byte streams separate. Use backpressure an
 
 The browser preview keeps the sidebar independent of the active workspace tab. Changing views hides an existing terminal and preserves its WebSocket. Showing or resizing the pane refits the terminal grid. Ending a session and closing its tab are separate actions. A disconnected tab can start a fresh session without replaying input.
 
-The browser submits a saved host ID with the address, port and username shown during review. The runtime compares those fields with SQLite before issuing a connection ticket. A changed destination requires a fresh review. Quick Connect sends only a temporary destination and skips the database. Both paths validate the destination and use a short-lived, one-use ticket tied to the selected host. Saving a temporary destination goes through the ordinary profile editor.
+The browser submits a saved host ID with the address, port and username shown during review. The runtime compares those fields with SQLite before issuing a connection ticket and again when consuming it. A changed destination requires a fresh review. Quick Connect sends only a temporary destination and skips the database. Both paths validate the destination and use a short-lived, one-use ticket tied to the selected host. Saving a temporary destination goes through the ordinary profile editor.
+
+Saved-host tickets can include a starting directory when the caller supplies the reviewed endpoint. Desktop sessions pass the same optional directory to the OpenSSH adapter. For directory launches, OpenSSH requests a PTY and sends a fixed remote command after authentication. The path is encoded as octal UTF-8 bytes and decoded by POSIX `printf` inside `/bin/sh`. A successful physical directory change starts the interactive shell. The client never injects keystrokes at a login prompt. The SSH shell must be able to see the SFTP path.
 
 The dashboard reads the runtime version, uptime and feature availability through the authenticated local API. Session counts describe open browser terminals. They provide no evidence of remote authentication or machine health. Recent activity stays in page memory and excludes terminal contents.
 
 The initial integration uses the operating system's OpenSSH client in a pseudoterminal. Validate the destination and pass separate arguments. Do not execute an interpolated local shell command. Keep host-key checking enabled and disable local commands and forwarding by default. A terminal gives its user the privileges of the remote account. Optional process-wide identity and known-host files can only be chosen at local launch. No browser profile can supply an executable path or SSH options.
 
 Both UIs use SFTP v3 over an OpenSSH subsystem with a previously trusted host key and noninteractive authentication. The alternate FTP adapter supports passive data connections to the control peer. FTP sends content and credentials in plaintext and needs explicit permission on every write. Both adapters bound each file to 8 MiB. The preview stages a folder as individual entries, preserving the relative paths. Interrupted transfers can leave partial files on the remote host.
+
+The first upload confirmation fixes the destination for the batch. SFTP Keep both checks numbered sibling names from 2 through 101 with LSTAT and opens the first missing candidate with exclusive creation. An ambiguous status, creation race or write failure stops that operation. The reply includes the chosen path. Browser paging and search operate on a single directory listing fetched by the runtime.
 
 Evaluate [russh](https://github.com/Eugeny/russh) and [russh-sftp](https://github.com/AspectUnk/russh-sftp) for the in-process engine. Test host keys, certificates, SSH agent, key passphrases, keyboard-interactive authentication, jump chains, PTY resizing, exit status and compatibility against OpenSSH. Retain an explicit OpenSSH adapter when necessary. Use portable-pty for local shells and subprocesses.
 
@@ -102,6 +106,8 @@ The target is one engine owner per data directory. A local MCP process will atta
 | Accepted host keys | Per-device trust store | Require separate verification before trust changes |
 
 SQLite profile metadata is sensitive. The preview database is plaintext on disk. Protect its directory and backups. Desktop vault unlock should use the OS credential manager. Headless deployments require interactive unlock or an explicit deployment secret. Do not put vault keys in frontend state. Keep recovery material outside the sync repository and test device loss before claiming recovery support.
+
+The current `directory_bookmarks` table is device-local. Each saved path belongs to one host ID and its exact address, port and username. The store verifies that tuple in the same transaction as a bookmark operation. Metadata edits preserve bookmarks. Endpoint edits and deletions clear them. A sync transaction compares the final merged destinations before removing stale bookmarks. Future encrypted bookmark sync requires a separate snapshot schema change.
 
 ### GitHub configuration contract
 

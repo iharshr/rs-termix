@@ -241,6 +241,7 @@ fn router(app: App) -> Router {
         .route("/api/import/termix", post(import))
         .route("/api/ai", post(chat))
         .route("/api/files", post(files::handle))
+        .route("/api/bookmarks", post(files::bookmarks))
         .fallback(static_asset);
     router
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
@@ -308,6 +309,7 @@ async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
             "Open the startup URL containing the authorization fragment",
         );
     }
+    let api = req.uri().path().starts_with("/api/");
     let mut response = next.run(req).await;
     if (response.status().is_client_error() || response.status().is_server_error())
         && response
@@ -326,6 +328,11 @@ async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
         );
     }
 
+    if api {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    }
     response
         .headers_mut()
         .insert("x-content-type-options", "nosniff".parse().unwrap());
@@ -575,6 +582,98 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(ticket["hostId"], saved["id"]);
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    #[tokio::test]
+    async fn bookmarks_are_local_authenticated_and_bound_to_the_reviewed_host() {
+        let (app, token, path) = app().await;
+        let (_, host) = call(
+            &app,
+            &token,
+            "POST",
+            "/api/hosts",
+            json!({"name":"Demo","address":"demo.test","username":"user"}),
+        )
+        .await;
+        let folder = " ./project's 雪 ";
+        let mut request = json!({"action":"save","host_id":host["id"],"address":"demo.test","port":22,"username":"user","path":folder});
+        let route = "/api/bookmarks";
+        assert_eq!(
+            call(&app, "wrong", "POST", route, request.clone()).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let expected = (StatusCode::OK, json!({"paths":[folder]}));
+        assert_eq!(
+            call(&app, &token, "POST", route, request.clone()).await,
+            expected
+        );
+        request["port"] = json!(2222);
+        assert_eq!(
+            call(&app, &token, "POST", route, request.clone()).await.0,
+            StatusCode::CONFLICT
+        );
+        request["port"] = json!(22);
+        request["path"] = json!("folder\n");
+        assert_eq!(
+            call(&app, &token, "POST", route, request.clone()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        request.as_object_mut().unwrap().remove("path");
+        assert_eq!(
+            call(&app, &token, "POST", route, request.clone()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        request["action"] = json!("list");
+        assert_eq!(
+            call(&app, &token, "POST", route, request.clone()).await,
+            expected
+        );
+        request["action"] = json!("remove");
+        request["path"] = json!(folder);
+        assert_eq!(
+            call(&app, &token, "POST", route, request).await,
+            (StatusCode::OK, json!({"paths":[]}))
+        );
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    #[tokio::test]
+    async fn directory_tickets_require_a_reviewed_saved_destination_and_literal_path() {
+        let (app, token, path) = app_enabled(true).await;
+        let (_, host) = call(
+            &app,
+            &token,
+            "POST",
+            "/api/hosts",
+            json!({"name":"Demo","address":"demo.test","username":"user"}),
+        )
+        .await;
+        let expected = json!({"address":"demo.test","port":22,"username":"user"});
+        let route = "/api/terminal-ticket";
+        for invalid in [
+            json!({"hostId":host["id"],"directory":"/tmp"}),
+            json!({"quick":expected,"directory":"."}),
+            json!({"hostId":host["id"],"expected":expected,"directory":"bad\npath"}),
+            json!({"hostId":host["id"],"expected":expected,"directory":"a".repeat(4097)}),
+            json!({"hostId":host["id"],"expected":expected,"directory":""}),
+            json!({"hostId":host["id"],"expected":expected,"directory":".","command":"pwd"}),
+        ] {
+            let (status, response) = call(&app, &token, "POST", route, invalid).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(response.get("ticket").is_none());
+        }
+        let (status, result) = call(
+            &app,
+            &token,
+            "POST",
+            route,
+            json!({
+                "hostId":host["id"],"expected":expected,"directory":"./a'b 雪",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(result["ticket"].is_string());
+        assert!(result.get("directory").is_none());
         let _ = tokio::fs::remove_file(path).await;
     }
     #[tokio::test]

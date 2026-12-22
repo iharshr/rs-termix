@@ -26,6 +26,8 @@ pub(super) struct FileRequest {
 pub(super) struct FileReply {
     pub(super) entries: Vec<FileEntry>,
     pub(super) data: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) saved_path: Option<String>,
 }
 #[derive(Serialize)]
 pub(super) struct FileEntry {
@@ -44,6 +46,78 @@ impl std::error::Error for Conflict {}
 pub(super) fn is_conflict(error: &anyhow::Error) -> bool {
     error.is::<Conflict>()
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum BookmarkAction {
+    List,
+    Save,
+    Remove,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BookmarkRequest {
+    host_id: String,
+    address: String,
+    port: u16,
+    username: String,
+    action: BookmarkAction,
+    path: Option<String>,
+}
+
+// Bookmarks belong to the selected runtime. No SFTP connection or credential
+// is needed to read them or change the set stored on this device.
+pub(super) async fn bookmarks(
+    State(app): State<App>,
+    Json(req): Json<BookmarkRequest>,
+) -> Response {
+    let host = match app.store.get_host(&req.host_id).await {
+        Ok(Some(host)) => host,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "Saved host not found"),
+        Err(_) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not read saved host",
+            );
+        }
+    };
+    if host.address != req.address || host.port != req.port || host.username != req.username {
+        return error(
+            StatusCode::CONFLICT,
+            "Host changed. Reopen Files to review the destination.",
+        );
+    }
+    if req
+        .path
+        .as_deref()
+        .is_some_and(|path| !rs_termix_core::valid_directory(path))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Choose a valid directory of up to 4096 bytes.",
+        );
+    }
+    let result = match (req.action, req.path.as_deref()) {
+        (BookmarkAction::List, None) => app.store.list_bookmarks(&host).await,
+        (BookmarkAction::Save, Some(path)) => app.store.save_bookmark(&host, path).await,
+        (BookmarkAction::Remove, Some(path)) => app.store.remove_bookmark(&host, path).await,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Provide a directory only when saving or removing a bookmark.",
+            );
+        }
+    };
+    match result {
+        Ok(paths) => Json(json!({"paths":paths})).into_response(),
+        Err(_) => error(
+            StatusCode::CONFLICT,
+            "Could not update bookmarks. Check the profile and the limit of 64 folders per host.",
+        ),
+    }
+}
+
 pub(super) async fn handle(State(app): State<App>, Json(req): Json<FileRequest>) -> Response {
     if !app.terminal.enabled() {
         return error(
@@ -51,11 +125,9 @@ pub(super) async fn handle(State(app): State<App>, Json(req): Json<FileRequest>)
             "File access requires --enable-terminal",
         );
     }
-    let host = match app.store.list_hosts().await {
-        Ok(hosts) => match hosts.into_iter().find(|h| h.id == req.host_id) {
-            Some(h) => h,
-            None => return error(StatusCode::NOT_FOUND, "Saved host not found"),
-        },
+    let host = match app.store.get_host(&req.host_id).await {
+        Ok(Some(host)) => host,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "Saved host not found"),
         Err(_) => {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -90,15 +162,16 @@ pub(super) async fn execute(
         "Invalid host"
     );
     anyhow::ensure!(
-        !req.path.is_empty()
-            && req.path.len() <= 4096
-            && !req.path.chars().any(char::is_control)
+        rs_termix_core::valid_directory(&req.path)
             && req.password.len() <= 4096
             && !req.password.chars().any(char::is_control),
         "Invalid input"
     );
     anyhow::ensure!(
-        ["list", "mkdir", "upload", "download"].contains(&req.action.as_str()),
+        matches!(
+            req.action.as_str(),
+            "list" | "mkdir" | "upload" | "download"
+        ) || (req.action == "upload_copy" && req.protocol == "sftp" && !req.replace),
         "Invalid action"
     );
     anyhow::ensure!(req.data.len() <= LIMIT.div_ceil(3) * 4, "File too large");

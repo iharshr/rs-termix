@@ -1,15 +1,37 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
+  import {
+    ArrowUp,
+    Bookmark,
+    BookmarkCheck,
+    ChevronRight,
+    CloudUpload,
+    CopyPlus,
+    Download,
+    File as FileIcon,
+    Folder,
+    FolderOpen,
+    FolderPlus,
+    RefreshCw,
+    Search,
+    Terminal,
+    Unplug,
+    X,
+  } from '@lucide/svelte';
   import type { Host } from './types';
   let {
     host,
     hosts,
     enabled,
     request,
+    onterminal,
+    startingFolder,
   }: {
     host: Host;
     hosts: Host[];
     enabled: boolean;
+    onterminal: (host: Host, directory: string) => void;
+    startingFolder?: string;
     request: <T>(url: string, options?: RequestInit) => Promise<T>;
   } = $props();
   type Entry = { name: string; directory: boolean; size: number };
@@ -18,14 +40,88 @@
     password = $state(''),
     reviewed = $state(false),
     path = $state('.'),
-    location = $state('.'),
+    location = $state(untrack(() => startingFolder ?? '.')),
     folder = $state(''),
     busy = $state(false),
     error = $state(''),
     progress = $state(''),
     entries = $state<Entry[]>([]),
     queue = $state<Item[]>([]),
-    collision = $state(false);
+    collision = $state(false),
+    bookmarks = $state<string[]>([]),
+    bookmarkBusy = $state(false),
+    browsed = $state(false),
+    savedCopies = $state<string[]>([]),
+    uploadTarget = $state<string | null>(null),
+    filter = $state(''),
+    page = $state(0);
+  // Staged files can follow navigation until the user approves a destination.
+  // A conflict or error must never redirect part of an active batch.
+  const locked = $derived(busy || uploadTarget !== null);
+  const pageSize = 50;
+  const filtered = $derived(
+    filter
+      ? entries.filter((e) =>
+          e.name.toLowerCase().includes(filter.toLowerCase()),
+        )
+      : entries,
+  );
+  const visible = $derived(
+    filtered.slice(page * pageSize, (page + 1) * pageSize),
+  );
+  const breadcrumbs = $derived.by(() => {
+    const parts = path.startsWith('/') ? [{ label: '/', target: '/' }] : [];
+    for (const match of path.matchAll(/[^/]+/g)) {
+      parts.push({
+        label: match[0] === '.' && match.index === 0 ? 'Home' : match[0],
+        target: path.slice(0, match.index + match[0].length),
+      });
+    }
+    return parts;
+  });
+  function clearQueue() {
+    uploadTarget = null;
+    queue = [];
+    collision = false;
+    progress = '';
+  }
+  function skip() {
+    if (busy || !collision) return;
+    queue = queue.slice(1);
+    collision = false;
+    if (queue.length) void upload();
+    else {
+      clearQueue();
+      progress = 'File skipped';
+      void browse(path);
+    }
+  }
+  $effect(() => {
+    if (valid && enabled) untrack(() => void bookmark('list'));
+  });
+  async function bookmark(action: 'list' | 'save' | 'remove', target?: string) {
+    if (!valid || !enabled || bookmarkBusy) return;
+    const g = generation;
+    bookmarkBusy = true;
+    try {
+      const result = await request<{ paths: string[] }>('/api/bookmarks', {
+        method: 'POST',
+        body: JSON.stringify({
+          host_id: host.id,
+          address: host.address,
+          port: host.port,
+          username: host.username,
+          action,
+          ...(target === undefined ? {} : { path: target }),
+        }),
+      });
+      if (live(g)) bookmarks = result.paths;
+    } catch (e) {
+      if (live(g)) fail(e);
+    } finally {
+      bookmarkBusy = false;
+    }
+  }
   let generation = 0,
     dead = false;
   const valid = $derived(
@@ -48,9 +144,16 @@
     generation++;
     password = '';
     reviewed = false;
-    queue = [];
+    path = '.';
+    location = '.';
+    folder = '';
+    error = '';
+    filter = '';
+    page = 0;
+    browsed = false;
+    savedCopies = [];
+    clearQueue();
     entries = [];
-    collision = false;
     busy = false;
   }
   function live(g: number) {
@@ -91,7 +194,7 @@
     });
   }
   async function browse(target: string) {
-    if (busy) return;
+    if (locked) return;
     const g = generation;
     busy = true;
     error = '';
@@ -105,21 +208,33 @@
               Number(b.directory) - Number(a.directory) ||
               a.name.localeCompare(b.name),
           );
+        if (target !== path) {
+          savedCopies = [];
+          progress = '';
+          filter = '';
+          folder = '';
+        }
+        page = 0;
+        browsed = true;
         path = target;
         location = target;
-        queue = [];
         collision = false;
       }
     } catch (e) {
-      if (live(g)) fail(e);
+      if (live(g)) {
+        if (browsed) location = path;
+        fail(e);
+      }
     } finally {
       if (live(g)) busy = false;
     }
   }
   function stage(files: File[]) {
-    if (busy) return;
+    if (locked || !files.length) return;
     error = '';
     try {
+      if (files.length > 10000)
+        throw new Error('Select at most 10,000 entries');
       queue = files.map((file) => {
         const relative = file.webkitRelativePath || file.name;
         if (relative.split('/').some((s) => !safe(s)))
@@ -129,6 +244,8 @@
         return { path: relative, file };
       });
       collision = false;
+      savedCopies = [];
+      progress = '';
     } catch (e) {
       queue = [];
       fail(e);
@@ -136,7 +253,7 @@
   }
   async function drop(e: DragEvent) {
     e.preventDefault();
-    if (busy) return;
+    if (locked) return;
     const g = generation;
     const roots = Array.from(e.dataTransfer?.items || [])
       .map((i) => i.webkitGetAsEntry?.())
@@ -176,6 +293,8 @@
       if (live(g)) {
         queue = next;
         collision = false;
+        savedCopies = [];
+        progress = '';
       }
     } catch (e) {
       if (live(g)) fail(e);
@@ -184,6 +303,7 @@
     }
   }
   async function mkdir() {
+    if (locked || !browsed) return;
     if (!safe(folder)) {
       error = 'Enter a single folder name';
       return;
@@ -201,8 +321,12 @@
     }
     if (live(g) && !error) await browse(path);
   }
-  async function upload(replace = false) {
-    if (busy || !queue.length) return;
+  async function upload(choice: 'create' | 'replace' | 'copy' = 'create') {
+    if (busy || !queue.length || !browsed) return;
+    if (choice !== 'create' && !collision) return;
+    if (choice === 'copy' && protocol !== 'sftp') return;
+    uploadTarget ??= path;
+    const destination = uploadTarget;
     const g = generation;
     busy = true;
     error = '';
@@ -212,7 +336,7 @@
       while (queue.length && live(g)) {
         const item = queue[0];
         progress = `Uploading ${item.path} · ${queue.length} remaining`;
-        let parent = path;
+        let parent = destination;
         const parts = item.path.split('/');
         parts.pop();
         for (const part of parts) {
@@ -234,13 +358,19 @@
             let raw = '';
             for (let i = 0; i < bytes.length; i += 32768)
               raw += String.fromCharCode(...bytes.subarray(i, i + 32768));
-            await call('upload', join(path, item.path), {
-              data: btoa(raw),
-              replace,
-            });
+            const result = await call<{ saved_path?: string }>(
+              choice === 'copy' ? 'upload_copy' : 'upload',
+              join(destination, item.path),
+              {
+                data: btoa(raw),
+                replace: choice === 'replace',
+              },
+            );
+            if (live(g) && result.saved_path)
+              savedCopies = [...savedCopies, result.saved_path];
           } else {
             try {
-              await call('mkdir', join(path, item.path));
+              await call('mkdir', join(destination, item.path));
             } catch (e) {
               if (status(e) !== 409) throw e;
             }
@@ -248,21 +378,32 @@
         } catch (e) {
           if (live(g) && status(e) === 409) {
             collision = true;
+            progress = '';
             return;
           }
           throw e;
         }
         if (!live(g)) return;
         queue = queue.slice(1);
-        replace = false;
+        choice = 'create';
       }
-      if (live(g)) progress = 'Upload complete';
+      if (live(g)) {
+        uploadTarget = null;
+        progress = 'Refreshing folder…';
+      }
     } catch (e) {
-      if (live(g)) fail(e);
+      if (live(g)) {
+        progress =
+          'Upload paused. Check the destination for partial files before retrying.';
+        fail(e);
+      }
     } finally {
       if (live(g)) busy = false;
     }
-    if (live(g) && !queue.length) await browse(path);
+    if (live(g) && !queue.length) {
+      await browse(destination);
+      if (live(g)) progress = 'Upload complete';
+    }
   }
   async function download(entry: Entry) {
     const g = generation;
@@ -289,88 +430,200 @@
   }
 </script>
 
-<section class="file-manager flow-panel" aria-label={`Files for ${host.name}`}>
-  <h1>Files · {host.name}</h1>
-  <p>{host.username}@{host.address}:{host.port}</p>
-  {#if !valid}<p role="alert">
-      This profile changed or was removed. Close this tab and reopen Files from
-      the current saved profile.
-    </p>{:else if !enabled}<p role="alert">
-      Restart with --enable-terminal to use files.
-    </p>{:else if !reviewed}
+<section class="file-manager" aria-label={`Files for ${host.name}`}>
+  <header class="heading">
+    <FolderOpen />
+    <div class="identity">
+      <h1>Files · {host.name}</h1>
+      <p>{host.username}@{host.address}:{host.port}</p>
+    </div>
+    {#if reviewed && valid}
+      <strong class="protocol">{protocol.toUpperCase()}</strong>
+      <button disabled={locked} onclick={reset}><Unplug />Disconnect</button>
+    {/if}
+  </header>
+  {#if valid && enabled && protocol === 'sftp'}
+    <details class="bookmarks" open>
+      <summary>Saved folders <span>{bookmarks.length}</span></summary>
+      {#if !bookmarks.length}
+        <p class="muted">
+          Save a folder while browsing to open it here next time.
+        </p>
+      {/if}
+      {#each bookmarks as saved (saved)}
+        <div class="bookmark-row">
+          <code title={saved}><Bookmark />{saved}</code>
+          <button
+            disabled={locked}
+            title={`Browse ${saved}`}
+            onclick={() => {
+              location = saved;
+              if (reviewed) void browse(saved);
+            }}
+          >
+            <Folder />Files
+          </button>
+          <button
+            disabled={busy}
+            title={`Start SSH in ${saved}`}
+            onclick={() => onterminal(host, saved)}
+          >
+            <Terminal />Terminal
+          </button>
+          <button
+            class="icon"
+            title="Remove bookmark"
+            aria-label={`Remove saved folder ${saved}`}
+            disabled={bookmarkBusy}
+            onclick={() => bookmark('remove', saved)}
+          >
+            <X />
+          </button>
+        </div>
+      {/each}
+    </details>
+  {/if}
+  {#if !valid}
+    <p role="alert">
+      This profile changed or was removed. Reopen Files from the current saved
+      profile.
+    </p>
+  {:else if !enabled}
+    <p role="alert">Restart with --enable-terminal to use files.</p>
+  {:else if !reviewed}
     <form
-      class="flow-card"
+      class="connection"
       onsubmit={(e) => {
         e.preventDefault();
         reviewed = true;
-        browse('.');
+        void browse(protocol === 'sftp' ? location : '.');
       }}
     >
       <h2>Review file connection</h2>
-      <p>
-        SFTP uses pretrusted host keys and system identities for {host.username}@{host.address}:{host.port}.
-      </p>
-      <label>
-        Protocol <select bind:value={protocol} onchange={() => (password = '')}>
-          <option value="sftp">SFTP (SSH)</option><option value="ftp">
-            FTP (plaintext)
-          </option>
-        </select>
-      </label>{#if protocol === 'ftp'}<p role="alert">
-          FTP sends passwords and files in plaintext. Password stays in memory
-          for this connection and is never saved.
+      {#if protocol === 'sftp'}
+        <p class="muted">
+          SFTP uses your system SSH identity and a previously trusted server
+          key.
         </p>
+      {:else}
+        <p role="alert">
+          FTP sends passwords and files in plaintext. The password stays in
+          memory for this connection.
+        </p>
+      {/if}
+      <div class="form-row">
         <label>
-          FTP password <input
-            type="password"
-            autocomplete="off"
-            bind:value={password}
-          />
-        </label>{/if}<button class="primary">Connect and browse</button>
+          Protocol
+          <select
+            bind:value={protocol}
+            onchange={() => {
+              password = '';
+              location = '.';
+              error = '';
+            }}
+          >
+            <option value="sftp">SFTP (SSH)</option>
+            <option value="ftp">FTP (plaintext)</option>
+          </select>
+        </label>
+        {#if protocol === 'sftp'}
+          <label class="grow">
+            Starting folder <input required bind:value={location} />
+          </label>
+        {:else}
+          <label class="grow">
+            FTP password <input
+              type="password"
+              autocomplete="off"
+              bind:value={password}
+            />
+          </label>
+        {/if}
+        <button class="primary"><FolderOpen />Connect and browse</button>
+      </div>
     </form>
   {:else}
-    <div class="file-toolbar">
-      <strong>{protocol.toUpperCase()}</strong><button
-        disabled={busy}
-        onclick={reset}
-      >
-        Disconnect
-      </button>
-    </div>
     <form
-      class="file-toolbar"
+      class="form-row location"
       onsubmit={(e) => {
         e.preventDefault();
-        browse(location);
+        void browse(location);
       }}
     >
-      <label>
-        Remote folder <input bind:value={location} disabled={busy} />
-      </label><button disabled={busy}>Go</button><button
+      <button
         type="button"
-        disabled={busy}
+        title="Parent folder"
+        disabled={locked || !browsed}
         onclick={() => browse(join(path, '..'))}
       >
-        Up
-      </button><button
+        <ArrowUp />Up
+      </button>
+      <input
+        class="grow"
+        required
+        aria-label="Remote folder"
+        placeholder="Remote folder"
+        bind:value={location}
+        disabled={locked}
+      />
+      <button class="primary" disabled={locked}>Go</button>
+      <button
         type="button"
-        disabled={busy}
-        onclick={() => browse(path)}
+        title="Refresh"
+        aria-label="Refresh"
+        class="icon"
+        disabled={locked}
+        onclick={() => browse(browsed ? path : location)}
       >
-        Refresh
+        <RefreshCw />
       </button>
     </form>
-    <form
-      class="file-toolbar"
-      onsubmit={(e) => {
-        e.preventDefault();
-        mkdir();
-      }}
-    >
-      <label>
-        New folder <input bind:value={folder} disabled={busy} />
-      </label><button disabled={busy || !folder}>Create folder</button>
-    </form>
+    <div class="file-toolbar">
+      {#if browsed}
+        <nav
+          class="breadcrumbs"
+          aria-label="Remote folder breadcrumbs"
+          title={`Current folder: ${path}`}
+        >
+          {#each breadcrumbs as part, i}
+            {#if i}<ChevronRight />{/if}
+            <button
+              disabled={locked}
+              aria-current={i === breadcrumbs.length - 1
+                ? 'location'
+                : undefined}
+              title={part.target}
+              onclick={() => browse(part.target)}
+            >
+              {part.label}
+            </button>
+          {/each}
+        </nav>
+      {:else}
+        <span class="muted grow">
+          {busy ? 'Opening folder…' : 'Browse a folder to get started.'}
+        </span>
+      {/if}
+      {#if protocol === 'sftp'}
+        <button
+          disabled={busy ||
+            !browsed ||
+            bookmarkBusy ||
+            bookmarks.includes(path)}
+          onclick={() => bookmark('save', path)}
+        >
+          {#if bookmarks.includes(path)}<BookmarkCheck />Folder saved{:else}<Bookmark
+            />Save folder{/if}
+        </button>
+        <button
+          disabled={busy || !browsed}
+          onclick={() => onterminal(host, path)}
+        >
+          <Terminal />Open terminal here
+        </button>
+      {/if}
+    </div>
+    {#if error}<p role="alert">{error}</p>{/if}
     <div
       class="file-drop"
       role="region"
@@ -378,26 +631,28 @@
       ondragover={(e) => e.preventDefault()}
       ondrop={drop}
     >
-      <p>
-        Drop files or folders, then review before uploading. Limit: 8 MiB per
-        file.
-      </p>
-      <label>
-        Choose files <input
+      <CloudUpload />
+      <div class="grow">
+        <h2>Drop files or folders</h2>
+        <p class="muted">Review before uploading · 8 MiB per file</p>
+      </div>
+      <label class="picker">
+        Choose files<input
           type="file"
           multiple
-          disabled={busy}
+          disabled={locked}
           onchange={(e) => {
             stage(Array.from(e.currentTarget.files || []));
             e.currentTarget.value = '';
           }}
         />
-      </label><label>
-        Choose folder <input
+      </label>
+      <label class="picker">
+        Choose folder<input
           type="file"
           multiple
           webkitdirectory
-          disabled={busy}
+          disabled={locked}
           onchange={(e) => {
             stage(Array.from(e.currentTarget.files || []));
             e.currentTarget.value = '';
@@ -405,10 +660,11 @@
         />
       </label>
     </div>
-    {#if queue.length}<div class="flow-card">
-        <h2>Review upload to {path}</h2>
-        <p>
-          {queue.length} entries · {protocol.toUpperCase()} · {host.username}@{host.address}:{host.port}
+    {#if queue.length}
+      <div class="review">
+        <h2>Review upload to {uploadTarget ?? path}</h2>
+        <p class="muted">
+          {protocol.toUpperCase()} · {host.username}@{host.address}:{host.port}
         </p>
         <ul>
           {#each queue.slice(0, 100) as item}<li>
@@ -416,113 +672,534 @@
               {item.file ? `(${item.file.size} bytes)` : '(folder)'}
             </li>{/each}
         </ul>
-        {#if queue.length > 100}<p>
-            Showing first 100 entries.
-          </p>{/if}{#if collision}<p role="alert">
+        {#if queue.length > 100}<p>Showing the first 100 entries.</p>{/if}
+        {#if collision}
+          <p role="alert">
             {protocol === 'ftp'
               ? `FTP requires permission to create or replace ${queue[0].path}.`
               : `${queue[0].path} already exists.`}
           </p>
-          <button disabled={busy} onclick={() => upload(true)}>
-            {protocol === 'ftp' ? 'Create or replace file' : 'Replace file'}
-          </button><button
-            disabled={busy}
-            onclick={() => {
-              queue = queue.slice(1);
-              collision = false;
-              if (queue.length) upload();
-            }}
-          >
-            Skip file
-          </button>{:else}<button
-            class="primary"
-            disabled={busy}
-            onclick={() => upload()}
-          >
-            Upload {queue.length} entries
-          </button>{/if}<button
-          disabled={busy}
-          onclick={() => {
-            queue = [];
-            collision = false;
+        {/if}
+        <div class="actions">
+          {#if collision}
+            {#if protocol === 'sftp' && queue[0].file}
+              <button
+                class="primary"
+                disabled={busy}
+                onclick={() => upload('copy')}
+              >
+                <CopyPlus />Keep both
+              </button>
+            {/if}
+            <button disabled={busy} onclick={skip}>Skip file</button>
+            <button
+              class="replace"
+              disabled={busy}
+              onclick={() => upload('replace')}
+            >
+              {protocol === 'ftp' ? 'Create or replace file' : 'Replace file'}
+            </button>
+          {:else}
+            <button
+              class="primary"
+              disabled={busy || !browsed}
+              onclick={() => upload()}
+            >
+              Upload {queue.length}
+              {queue.length === 1 ? 'entry' : 'entries'}
+            </button>
+          {/if}
+          <button disabled={busy} onclick={clearQueue}>Cancel queue</button>
+        </div>
+      </div>
+    {/if}
+    {#if busy || progress}<p role="status">{progress || 'Working…'}</p>{/if}
+    {#each savedCopies as saved}<p role="status">Saved copy: {saved}</p>{/each}
+    {#if browsed}
+      <div class="listing-tools">
+        <label class="search grow">
+          <Search /><input
+            type="search"
+            placeholder="Filter this folder"
+            aria-label="Filter this folder"
+            bind:value={filter}
+            oninput={() => (page = 0)}
+          />
+        </label>
+        <form
+          class="form-row"
+          onsubmit={(e) => {
+            e.preventDefault();
+            void mkdir();
           }}
         >
-          Cancel queue
-        </button>
-      </div>{/if}
-    <table>
-      <thead><tr><th>Name</th><th>Size</th><th>Action</th></tr></thead><tbody>
-        {#each entries as entry}<tr>
-            <td>
-              {#if entry.directory}<button
-                  disabled={busy}
-                  onclick={() => browse(join(path, entry.name))}
-                >
-                  📁 {entry.name}
-                </button>{:else}{entry.name}{/if}
-            </td><td>{entry.directory ? 'Folder' : `${entry.size} B`}</td><td>
-              {#if !entry.directory}<button
-                  disabled={busy}
-                  onclick={() => download(entry)}
-                >
-                  Download {entry.name}
-                </button>{/if}
-            </td>
-          </tr>{/each}
-      </tbody>
-    </table>
-    {#if !entries.length && !busy}<p>This directory is empty.</p>{/if}
+          <input
+            class="grow"
+            aria-label="New folder"
+            placeholder="New folder"
+            bind:value={folder}
+            disabled={locked}
+          />
+          <button disabled={locked || !folder}>
+            <FolderPlus />Create folder
+          </button>
+        </form>
+      </div>
+      {#if filtered.length > pageSize}
+        <nav aria-label="Folder pages" class="pages">
+          <button disabled={!page} onclick={() => page--}>Previous</button>
+          <span>
+            {page * pageSize + 1}–{page * pageSize + visible.length} of {filtered.length}
+          </span>
+          <button
+            disabled={(page + 1) * pageSize >= filtered.length}
+            onclick={() => page++}
+          >
+            Next
+          </button>
+        </nav>
+      {/if}
+      <table>
+        <thead><tr><th>Name</th><th>Size</th><th>Action</th></tr></thead>
+        <tbody>
+          {#each visible as entry}
+            <tr>
+              <td>
+                {#if entry.directory}
+                  <button
+                    class="folder"
+                    disabled={locked}
+                    onclick={() => browse(join(path, entry.name))}
+                  >
+                    <Folder />{entry.name}
+                  </button>
+                {:else}<span class="filename">
+                    <FileIcon />{entry.name}
+                  </span>{/if}
+              </td>
+              <td>{entry.directory ? 'Folder' : `${entry.size} B`}</td>
+              <td>
+                {#if !entry.directory}
+                  <button
+                    class="download"
+                    title={`Download ${entry.name}`}
+                    aria-label={`Download ${entry.name}`}
+                    disabled={busy}
+                    onclick={() => download(entry)}
+                  >
+                    <Download /><span>Download</span>
+                  </button>
+                {/if}
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+      {#if !visible.length && !busy}
+        <p class="empty">
+          {filter ? 'No matching items.' : 'This directory is empty.'}
+        </p>
+      {/if}
+    {/if}
   {/if}
-  {#if busy}<p role="status">Working… {progress}</p>{:else if progress}<p
-      role="status"
-    >
-      {progress}
-    </p>{/if}{#if error}<p role="alert">{error}</p>{/if}
+  {#if error && !reviewed}<p role="alert">{error}</p>{/if}
 </section>
 
 <style>
   .file-manager {
-    overflow: auto;
+    --faint: #a6a8a1;
+    padding: 20px 24px;
     height: 100%;
-    padding: 24px;
+    min-width: 0;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    container-type: inline-size;
+  }
+  .file-manager :global(svg) {
+    width: 14px;
+    height: 14px;
+  }
+  .heading,
+  .file-toolbar,
+  .bookmark-row,
+  .form-row,
+  .file-drop,
+  .listing-tools,
+  .pages,
+  .actions {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .heading {
+    padding-bottom: 15px;
+    gap: 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .heading :global(svg:first-child),
+  .file-drop > :global(svg) {
+    color: var(--accent);
+  }
+  .heading > :global(svg),
+  .file-drop > :global(svg) {
+    width: 22px;
+    height: 22px;
+  }
+  .identity {
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+  .identity p,
+  .file-drop p,
+  .connection p,
+  .bookmarks p {
+    color: var(--faint);
+    margin-top: 3px;
+  }
+  .identity h1 {
+    font-size: 15px;
+  }
+  .protocol {
+    font-size: 10px;
+    letter-spacing: 0.06em;
+    color: var(--accent);
+  }
+  .form-row {
+    align-items: flex-end;
+  }
+  .grow {
+    flex: 1 1 160px;
+    min-width: 0;
+  }
+  .connection,
+  .review,
+  .bookmarks {
+    margin: 14px 0;
+    padding: 14px 16px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+  }
+  .connection {
+    padding: 20px;
+  }
+  .connection .form-row {
+    margin-top: 16px;
+  }
+  .connection label {
+    display: grid;
+    gap: 7px;
+    color: var(--faint);
+  }
+  input,
+  select {
+    height: 32px;
+    max-width: 100%;
+    color: var(--text);
+  }
+  button,
+  .picker {
+    min-height: 32px;
+    padding: 6px 10px;
+    display: inline-flex;
+    gap: 7px;
+    align-items: center;
+    justify-content: center;
+  }
+  button:not(.primary),
+  .picker {
+    background: var(--field);
+    border: 1px solid #353631;
+    color: #d7d8d3;
+  }
+  button:not(.primary):enabled:hover,
+  .picker:hover {
+    background: #2b2c29;
+    border-color: #51534b;
+  }
+  .picker {
+    position: relative;
+  }
+  .picker:focus-within {
+    outline: 1px solid var(--accent);
+  }
+  .picker:has(input:disabled) {
+    opacity: 0.4;
+  }
+  .picker input {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    width: 100%;
+    height: 100%;
+    cursor: pointer;
+  }
+  .icon {
+    width: 32px;
+    padding: 0;
+  }
+  .bookmarks {
+    max-height: 202px;
+    overflow: auto;
+    padding: 10px 14px;
+    background: var(--sidebar);
+  }
+  summary {
+    font-weight: 600;
+    cursor: pointer;
+    line-height: 20px;
+  }
+  summary span {
+    margin-left: 6px;
+    color: var(--accent);
+  }
+  .bookmark-row {
+    gap: 6px;
+    border-top: 1px solid var(--line);
+    padding-top: 6px;
+    margin-top: 6px;
+  }
+  .bookmark-row code,
+  .filename {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 150px;
+    white-space: pre-wrap;
+    font: inherit;
+  }
+  .bookmark-row code :global(svg),
+  .folder :global(svg) {
+    color: var(--accent);
+  }
+  .bookmark-row button,
+  .download {
+    min-height: 27px;
+    font-size: 10px;
+    padding: 4px 8px;
+  }
+  .location {
+    flex-wrap: nowrap;
+    align-items: center;
+    margin: 12px 0;
   }
   .file-toolbar {
-    display: flex;
-    gap: 10px;
-    align-items: end;
-    flex-wrap: wrap;
-    margin: 14px 0;
+    margin: 10px 0;
   }
-  label {
-    display: grid;
-    gap: 6px;
-    margin: 8px 0;
+  .breadcrumbs {
+    display: flex;
+    align-items: center;
+    flex: 1 1 160px;
+    gap: 2px;
+    min-width: 0;
+    overflow: auto;
+  }
+  .breadcrumbs button,
+  .folder,
+  .download {
+    background: none !important;
+    border-color: transparent !important;
+  }
+  .breadcrumbs button {
+    padding: 0 5px;
+    flex-shrink: 0;
+    font-size: 11px;
+    color: var(--muted);
+    white-space: pre;
+  }
+  .breadcrumbs :global(svg) {
+    color: #6e7068;
+  }
+  .breadcrumbs button[aria-current],
+  .breadcrumbs button:hover,
+  .folder:hover,
+  .download:hover {
+    color: var(--accent);
   }
   .file-drop {
-    border: 1px dashed #555;
-    border-radius: 8px;
-    padding: 16px;
-    margin: 16px 0;
+    gap: 10px;
+    border: 1px dashed #494b42;
+    background: #131411;
+    margin: 14px 0;
+    padding: 14px 16px;
+  }
+  .file-drop h2 {
+    font-size: 11px;
+  }
+  .file-drop p {
+    font-size: 10px;
+  }
+  .review {
+    border-left: 2px solid var(--accent);
+  }
+  .review ul {
+    list-style: none;
+    padding: 0;
+    margin: 10px 0;
+    max-height: 128px;
+    overflow: auto;
+    color: #e5e6e1;
+    white-space: pre-wrap;
+  }
+  .review li {
+    padding: 3px 0;
+  }
+  .review .replace {
+    color: #ffa9a0;
+  }
+  [role='alert'] {
+    color: #ffb185;
+    margin: 10px 0;
+  }
+  [role='status'] {
+    color: #c3d9ae;
+    margin: 5px 0;
+  }
+  .listing-tools {
+    justify-content: space-between;
+    margin: 14px 0 10px;
+  }
+  .search {
+    position: relative;
+    flex: 1 1 120px;
+    max-width: 350px;
+  }
+  .search :global(svg) {
+    position: absolute;
+    left: 10px;
+    top: 9px;
+    color: var(--muted);
+  }
+  .search input {
+    padding-left: 31px;
+    width: 100%;
+  }
+  .pages {
+    justify-content: flex-end;
+    margin: 10px 0;
+  }
+  .pages span {
+    font-size: 10px;
+    color: var(--muted);
   }
   table {
     width: 100%;
     text-align: left;
     border-collapse: collapse;
+    table-layout: fixed;
   }
   td,
   th {
-    padding: 10px;
-    border-bottom: 1px solid #444;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--line);
+    height: 38px;
   }
-  ul {
-    max-height: 200px;
-    overflow: auto;
+  th {
+    background: var(--sidebar);
+    color: var(--muted);
+    font-size: 10px;
   }
-  button {
-    margin: 3px;
+  th:nth-child(2) {
+    width: 116px;
   }
-  input,
-  select {
+  th:last-child {
+    width: 126px;
+  }
+  td:last-child,
+  th:last-child {
+    text-align: right;
+  }
+  td:nth-child(2),
+  .filename :global(svg) {
+    color: var(--faint);
+  }
+  tbody tr:hover {
+    background: #ffffff06;
+  }
+  .folder {
+    padding: 0;
+    min-height: 26px;
     max-width: 100%;
+    white-space: pre-wrap;
+    text-align: left;
+  }
+  .empty {
+    text-align: center;
+    color: var(--muted);
+    padding: 25px 10px;
+  }
+  @media (max-width: 700px) {
+    .file-manager {
+      padding: 12px;
+    }
+  }
+  @container (max-width:590px) {
+    .heading {
+      gap: 8px;
+    }
+    .identity {
+      flex-basis: calc(100% - 32px);
+    }
+    .heading button {
+      margin-left: auto;
+    }
+    .bookmarks,
+    .file-drop,
+    .connection,
+    .review {
+      padding: 10px;
+    }
+    .bookmark-row code,
+    .breadcrumbs,
+    .search,
+    .listing-tools form {
+      flex-basis: 100%;
+      max-width: 100%;
+    }
+    .connection label {
+      width: 100%;
+    }
+    .file-drop .grow {
+      flex-basis: calc(100% - 34px);
+    }
+    .form-row,
+    .file-toolbar,
+    .actions {
+      gap: 5px;
+    }
+    .file-toolbar > button,
+    .picker {
+      flex-grow: 1;
+      font-size: 10px;
+    }
+    .listing-tools .grow {
+      flex-basis: 70px;
+    }
+    .listing-tools .search {
+      flex-basis: 100%;
+    }
+    th:nth-child(2) {
+      width: 62px;
+    }
+    th:last-child {
+      width: 52px;
+    }
+    td,
+    th {
+      padding: 5px;
+    }
+    .download span {
+      display: none;
+    }
+    button,
+    .picker {
+      padding: 6px 7px;
+      min-height: 34px;
+      gap: 5px;
+    }
+    .location button:first-child :global(svg) {
+      display: none;
+    }
   }
 </style>

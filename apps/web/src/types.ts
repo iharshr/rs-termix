@@ -19,6 +19,7 @@ export type Session = {
   id: string;
   host: Host;
   quick: boolean;
+  directory?: string;
   status?: string;
 };
 export type Activity = {

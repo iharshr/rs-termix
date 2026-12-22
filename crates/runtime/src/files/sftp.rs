@@ -99,6 +99,34 @@ fn success(kind: u8, b: &[u8]) -> anyhow::Result<()> {
     anyhow::ensure!(status(kind, b)? == 0, "Remote operation failed");
     Ok(())
 }
+// Preserve the parent prefix verbatim, including relative components and spaces.
+fn copy_path(path: &str, number: u32) -> anyhow::Result<String> {
+    anyhow::ensure!(rs_termix_core::valid_directory(path), "Invalid destination");
+    let split = path.rfind('/').map_or(0, |index| index + 1);
+    let (parent, name) = path.split_at(split);
+    anyhow::ensure!(
+        !name.is_empty() && name != "." && name != "..",
+        "Invalid filename"
+    );
+    let extension = name.rfind('.').filter(|index| *index > 0);
+    let (stem, suffix) = name.split_at(extension.unwrap_or(name.len()));
+    let candidate = format!("{parent}{stem} ({number}){suffix}");
+    anyhow::ensure!(candidate.len() <= 4096, "Destination too long");
+    Ok(candidate)
+}
+async fn available_copy(s: &mut Session, path: &str) -> anyhow::Result<String> {
+    for number in 2..=101 {
+        let candidate = copy_path(path, number)?;
+        let (kind, body) = s.path(7, &candidate).await?; // LSTAT includes symlinks.
+        if kind == 105 {
+            Cursor(&body).attrs()?;
+            continue;
+        }
+        anyhow::ensure!(status(kind, &body)? == 2, "Cannot check destination");
+        return Ok(candidate);
+    }
+    anyhow::bail!("No available copy name")
+}
 pub(super) async fn run(
     host: &rs_termix_core::Host,
     req: &FileRequest,
@@ -232,9 +260,17 @@ async fn operate(s: &mut Session, req: &FileRequest, bytes: &[u8]) -> anyhow::Re
             let (k, b) = s.call(4, b).await?;
             success(k, &b)?;
         }
-        "upload" | "download" => {
-            let upload = req.action == "upload";
-            if upload {
+        "upload" | "upload_copy" | "download" => {
+            let copy = req.action == "upload_copy";
+            let upload = req.action != "download";
+            anyhow::ensure!(!copy || !req.replace, "Invalid copy request");
+            let copy_destination = if copy {
+                Some(available_copy(s, &req.path).await?)
+            } else {
+                None
+            };
+            let destination = copy_destination.as_deref().unwrap_or(&req.path);
+            if upload && !copy {
                 let (k, b) = s.path(7, &req.path).await?;
                 if k == 105 {
                     anyhow::ensure!(
@@ -252,7 +288,7 @@ async fn operate(s: &mut Session, req: &FileRequest, bytes: &[u8]) -> anyhow::Re
                 }
             }
             let mut b = vec![];
-            string(&mut b, req.path.as_bytes());
+            string(&mut b, destination.as_bytes());
             u32b(
                 &mut b,
                 if upload {
@@ -304,6 +340,7 @@ async fn operate(s: &mut Session, req: &FileRequest, bytes: &[u8]) -> anyhow::Re
             if !upload {
                 reply.data = STANDARD.encode(data);
             }
+            reply.saved_path = copy_destination;
         }
         _ => unreachable!(),
     }
@@ -314,6 +351,23 @@ async fn operate(s: &mut Session, req: &FileRequest, bytes: &[u8]) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_names_preserve_parent_and_extension() {
+        for (source, expected) in [
+            ("notes.txt", "notes (2).txt"),
+            ("./parent//notes.txt", "./parent//notes (2).txt"),
+            ("/雪 space/.env", "/雪 space/.env (2)"),
+            ("foo.tar.gz", "foo.tar (2).gz"),
+            ("quote'\"", "quote'\" (2)"),
+        ] {
+            assert_eq!(copy_path(source, 2).unwrap(), expected);
+        }
+        assert_eq!(copy_path("notes.txt", 3).unwrap(), "notes (3).txt");
+        for invalid in ["", "/", "dir/", ".", "..", "dir/..", "x\n"] {
+            assert!(copy_path(invalid, 2).is_err());
+        }
+        assert!(copy_path(&"x".repeat(4096), 2).is_err());
+    }
     async fn local(req: &FileRequest, bytes: &[u8]) -> anyhow::Result<FileReply> {
         let mut child = Command::new("/usr/libexec/openssh/sftp-server")
             .env_clear()
@@ -362,6 +416,38 @@ mod tests {
         req.action = "upload".into();
         local(&req, b"hello").await.unwrap();
         assert!(is_conflict(&local(&req, b"bad").await.err().unwrap()));
+        req.action = "upload_copy".into();
+        let saved = local(&req, b"copy").await.unwrap().saved_path.unwrap();
+        assert_eq!(saved, root.join("folder/hello (2)").to_string_lossy());
+        assert_eq!(std::fs::read(&saved).unwrap(), b"copy");
+        let saved = local(&req, b"next").await.unwrap().saved_path.unwrap();
+        assert_eq!(saved, root.join("folder/hello (3)").to_string_lossy());
+        std::fs::remove_file(root.join("folder/hello (2)")).unwrap();
+        std::fs::remove_file(root.join("folder/hello (3)")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("folder/hello"), root.join("folder/hello (2)"))
+                .unwrap();
+            let saved = local(&req, b"symlink skipped")
+                .await
+                .unwrap()
+                .saved_path
+                .unwrap();
+            assert_eq!(saved, root.join("folder/hello (3)").to_string_lossy());
+            assert_eq!(std::fs::read(root.join("folder/hello")).unwrap(), b"hello");
+            std::fs::remove_file(root.join("folder/hello (2)")).unwrap();
+            std::fs::remove_file(root.join("folder/hello (3)")).unwrap();
+        }
+        for number in 2..=101 {
+            std::fs::write(root.join(format!("folder/hello ({number})")), b"occupied").unwrap();
+        }
+        assert!(local(&req, b"no room").await.is_err());
+        assert!(!root.join("folder/hello (102)").exists());
+        for number in 2..=101 {
+            let path = root.join(format!("folder/hello ({number})"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"occupied");
+            std::fs::remove_file(path).unwrap();
+        }
         req.action = "download".into();
         assert_eq!(
             STANDARD

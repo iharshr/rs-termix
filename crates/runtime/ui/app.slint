@@ -106,6 +106,8 @@ component TerminalPane inherits Rectangle {
                 padding-right:12px;
                 Label{
                     text:root.title;
+                    overflow:elide;
+                    horizontal-stretch:1;
                 }
                 Muted{
                     text:root.status;
@@ -155,6 +157,8 @@ export component MainWindow inherits Window {
     in-out property <[HostRow]> hosts;
     in-out property <[SessionRow]> sessions;
     in-out property <[FileRow]> files;
+    in-out property <[string]> bookmarks;
+    in-out property <bool> bookmarks-open:false;
     in-out property <string> view:"dashboard";
     in-out property <string> sidebar:"hosts";
     in-out property <string> search;
@@ -202,6 +206,9 @@ export component MainWindow inherits Window {
     in-out property <string> local-path;
     in-out property <string> new-folder;
     in-out property <bool> overwrite-open;
+    in-out property <bool> upload-paused;
+    in-out property <bool> upload-locked;
+    in-out property <bool> keep-both-allowed;
     in-out property <bool> file-busy;
     in-out property <string> ai-prompt;
     in-out property <string> ai-transcript;
@@ -776,7 +783,7 @@ export component MainWindow inherits Window {
                     }
                     Btn {
                         text:"Change host";
-                        clicked=>{if !root.file-busy {root.view="destinations";root.sidebar="hosts";}}
+                        clicked=>{if !root.file-busy && !root.upload-locked {root.view="destinations";root.sidebar="hosts";}}
                     }
                     Btn{
                         text:"Refresh";
@@ -807,6 +814,7 @@ export component MainWindow inherits Window {
                     }
                     LineEdit{
                         text<=>root.remote-path;
+                        enabled:!root.file-busy && !root.upload-locked;
                         placeholder-text:"Remote folder";
                         accepted=>{
                             root.action("refresh-files","");
@@ -817,6 +825,34 @@ export component MainWindow inherits Window {
                         accent:true;
                         clicked=>{
                             root.action("refresh-files","");
+                        }
+                    }
+                }
+                if root.file-protocol=="SFTP": HorizontalLayout {
+                    spacing:8px;
+                    Btn { text:"Save folder"; clicked=>{root.action("save-directory", "");} }
+                    Btn { text:"Saved (" + root.bookmarks.length + ")"; accent:root.bookmarks-open; clicked=>{root.bookmarks-open=!root.bookmarks-open;} }
+                    Btn { text:"Terminal here"; clicked=>{root.action("terminal-directory", "");} }
+                    Rectangle { }
+                }
+                if root.file-protocol=="SFTP" && root.bookmarks-open: Rectangle {
+                    height:root.bookmarks.length==0 ? 36px : root.bookmarks.length==1 ? 44px : root.bookmarks.length==2 ? 78px : 112px;
+                    border-width:1px; border-color:#30332c;
+                    VerticalLayout {
+                        padding:6px;
+                        if root.bookmarks.length==0: Muted { text:"Save a folder to revisit it here."; }
+                        if root.bookmarks.length>0: ScrollView {
+                            VerticalLayout {
+                                spacing:4px;
+                                for directory in root.bookmarks: HorizontalLayout {
+                                    spacing:6px;
+                                    Label { text:directory; overflow:elide; horizontal-stretch:1; }
+                                    Btn { text:"Files"; clicked=>{root.action("bookmark-files",directory);} }
+                                    Btn { text:"Terminal"; label:"Open terminal at " + directory; clicked=>{root.action("bookmark-terminal",directory);} }
+                                    Btn { text:"×"; label:"Remove saved folder " + directory; clicked=>{root.action("remove-directory",directory);} }
+                                }
+                                Rectangle { }
+                            }
                         }
                     }
                 }
@@ -1164,7 +1200,7 @@ export component MainWindow inherits Window {
                 padding:24px;
                 spacing:16px;
                 Label{
-                    text:root.delete-open ? "Delete this saved host?" : "Overwrite remote files?";
+                    text:root.delete-open ? "Delete this saved host?" : root.upload-paused ? "Upload queue paused" : root.keep-both-allowed ? "File already exists" : "Allow FTP upload?";
                     font-size:18px;
                 }
                 Muted{
@@ -1184,12 +1220,16 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    if root.overwrite-open: Btn {
+                    if root.overwrite-open && !root.upload-paused && root.keep-both-allowed: Btn {
+                        text:"Keep both";
+                        clicked=>{root.action("keep-both", "");}
+                    }
+                    if root.overwrite-open && !root.upload-paused: Btn {
                         text:"Skip file";
                         clicked=>{root.action("skip-overwrite","");}
                     }
-                    Btn{
-                        text:root.delete-open ? "Delete Host" : "Approve file";
+                    if root.delete-open || !root.upload-paused: Btn{
+                        text:root.delete-open ? "Delete Host" : root.keep-both-allowed ? "Replace" : "Allow write";
                         accent:true;
                         clicked=>{
                             root.action(root.delete-open ? "confirm-delete" : "confirm-overwrite",root.edit-id);

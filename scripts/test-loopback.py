@@ -46,6 +46,7 @@ class Fixture(asyncssh.SSHServer):
 
 async def echo(process, counters):
     counters["shells"] += 1
+    counters["commands"].append(process.command)
     process.stdout.write(b"fixture-ready\r\n")
     total = 0
     try:
@@ -67,6 +68,17 @@ async def echo(process, counters):
         pass
     finally:
         process.exit(0)
+
+
+def verify_directory_command(command, directory):
+    """Decode the literal path received by sshd without executing any input."""
+    import shlex
+    args = shlex.split(command)
+    assert args[:3] == ["exec", "/bin/sh", "-c"] and len(args) == 6
+    assert args[4] == "rs-termix"
+    assert 'cd -P "$dir" && exec' in args[3]
+    literal = directory if directory.startswith("/") else "./" + directory
+    assert args[5] == "".join(f"\\0{byte:03o}" for byte in literal.encode())
 
 
 def environment(home):
@@ -122,7 +134,7 @@ async def verify(binary, root):
     identity = root / "ephemeral-identity"
     identity.write_bytes(client.export_private_key("openssh"))
     identity.chmod(0o600)
-    counters = {"key_validations": 0, "shells": 0}
+    counters = {"key_validations": 0, "shells": 0, "commands": []}
     listener = await asyncssh.create_server(
         lambda: Fixture(client.convert_to_public(), counters), "127.0.0.1", 0,
         server_host_keys=[server_key], encoding=None,
@@ -178,6 +190,18 @@ async def verify(binary, root):
             listing = await files("list", "/folder with spaces")
             assert any(e["name"] == "Unicode café.bin" and e["size"] == len(payload)
                        and not e["directory"] for e in listing["entries"])
+            parent = chroot / "folder with spaces"
+            (parent / "Unicode café (2).bin").write_bytes(b"other upload")
+            link = parent / "Unicode café (3).bin"
+            link.symlink_to("Unicode café.bin")
+            copy = base64.b64encode(b"kept separately").decode()
+            await files("upload_copy", path, 400, data=copy, replace=True)
+            await files("upload_copy", path, 400, data=copy, protocol="ftp")
+            saved = await files("upload_copy", path, data=copy)
+            assert saved["saved_path"] == "/folder with spaces/Unicode café (4).bin"
+            assert (parent / "Unicode café (4).bin").read_bytes() == b"kept separately"
+            assert (parent / "Unicode café (2).bin").read_bytes() == b"other upload"
+            assert link.is_symlink() and link.read_bytes() == payload
             replacement = b"explicit replacement only"
             await files("upload", path, replace=True, data=base64.b64encode(replacement).decode())
             assert base64.b64decode((await files("download", path))["data"]) == replacement
@@ -186,8 +210,8 @@ async def verify(binary, root):
 
             ticket_body = {"hostId": host["id"], "expected": {
                 "address": "127.0.0.1", "port": ssh_port, "username": "synthetic"}}
-            async def ticket():
-                return (await request("POST", "/api/terminal-ticket", body=ticket_body))["ticket"]
+            async def ticket(**extra):
+                return (await request("POST", "/api/terminal-ticket", body={**ticket_body, **extra}))["ticket"]
 
             ws_url = base.replace("http://", "ws://") + "/api/terminal/" + host["id"]
             for headers in ({"Origin": "http://127.0.0.1:1"}, {"Origin": base, "Host": "localhost:1"}, {}):
@@ -221,11 +245,33 @@ async def verify(binary, root):
                 await closed_without_output(ws)
             assert counters["shells"] == before
             assert counters["key_validations"] > 0 and counters["shells"] == 1
+            assert counters["commands"] == [None]
+            folder = "/folder with spaces/owner's 雪"
+            await files("mkdir", folder)
+            bookmark = {"host_id":host["id"], **ticket_body["expected"], "action":"save", "path":folder}
+            paths = (await request("POST", "/api/bookmarks", body=bookmark))["paths"]
+            assert paths == [folder]
+            async with session.ws_connect(ws_url, headers={"Origin": base}) as ws:
+                await ws.send_str(await ticket(directory=paths[0]))
+                await receive_until(ws, b"fixture-ready")
+                verify_directory_command(counters["commands"][-1], folder)
+                await ws.send_bytes(b"folder-marker\r")
+                await receive_until(ws, b"fixture-echo:folder-marker")
+            # A ticket minted just before an endpoint change must not open a PTY.
+            stale = await ticket(directory=folder)
+            await request("PUT", "/api/hosts/" + host["id"], body={**host, "username":"changed"})
+            await request("POST", "/api/bookmarks", 409, body=bookmark)
+            async with session.ws_connect(ws_url, headers={"Origin": base}) as ws:
+                await ws.send_str(stale)
+                await receive_until(ws, b"Host changed")
+                await closed_without_output(ws)
+            assert counters["shells"] == 2
             print(json.dumps({"result": "passed", "transport": "authenticated encrypted loopback SSH/SFTP",
                               "checks": ["API bearer", "Host and Origin", "SFTP list/mkdir/idempotence",
                                          "binary Unicode-path upload/download", "409 no-clobber", "explicit replace",
                                          "stale saved-host rejection", "PTY WebSocket echo", "resize control",
-                                         "single-use host-bound ticket"],
+                                         "single-use host-bound ticket", "SFTP keep both with occupied file and link",
+                                         "saved directory PTY", "stale ticket rejected before SSH"],
                               "authenticated_shells": counters["shells"]}), flush=True)
     finally:
         if proc is not None:

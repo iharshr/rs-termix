@@ -136,15 +136,19 @@ async def verify(binary, output, x):
         root = Path(tmp)
         home, remote = root / "home", root / "remote"
         home.mkdir(); remote.mkdir()
-        (remote / "native-sftp-proof.txt").write_text("Synthetic encrypted SFTP fixture\n")
+        directory = "Project's café"
+        (remote / directory).mkdir()
+        (remote / directory / "native-sftp-proof.txt").write_text("Synthetic encrypted SFTP fixture\n")
         client, server = asyncssh.generate_private_key("ssh-ed25519"), asyncssh.generate_private_key("ssh-ed25519")
         identity, trust = root / "identity", root / "known_hosts"
         identity.write_bytes(client.export_private_key("openssh")); identity.chmod(0o600)
         counts = {"key_validations": 0, "shells": 0, "listings": 0}
         streams = []
+        commands = []
 
         async def echo(process):
             index = len(streams)
+            commands.append(process.command)
             streams.append(bytearray())
             counts["shells"] += 1
             process.stdout.write(f"nativefixture{index}ready\r\n".encode() + b"\x1b[?1h")
@@ -239,10 +243,43 @@ async def verify(binary, output, x):
                 await until(lambda: counts["listings"] > 0, proc)
                 await asyncio.sleep(.5)
                 x.read().save(output / "authenticated-sftp-list.png")
+                assert commands == [None, None]
+                x.click((525, 254))  # Only directory in the synthetic root.
+                await until(lambda: counts["listings"] >= 2, proc)
+                await asyncio.sleep(.4)
+                with sqlite3.connect(db) as check:
+                    def bookmarks():
+                        return [r[0] for r in check.execute("SELECT path FROM directory_bookmarks")]
+
+                    assert bookmarks() == []
+                    x.click((400, 204))  # Save folder
+                    await until(lambda: bookmarks() == ["./" + directory], proc)
+                    await asyncio.sleep(.4)
+                    x.read().save(output / "saved-folder.png")
+                    x.click((388, 162))  # Go to the parent
+                    await until(lambda: counts["listings"] >= 3, proc)
+                    await asyncio.sleep(.4)
+                    x.click((1105, 253))  # Reopen bookmark in Files
+                    await until(lambda: counts["listings"] >= 4, proc)
+                    await asyncio.sleep(.4)
+                    x.click((604, 206))  # Terminal here, using the reopened path
+                    await until(lambda: counts["shells"] == 3, proc)
+                    LOOP.verify_directory_command(commands[-1], "./" + directory)
+                    x.click((20, 147))
+                    await asyncio.sleep(.4)
+                    x.click((1176, 254))  # Open another shell directly from the saved row
+                    await until(lambda: counts["shells"] == 4, proc)
+                    LOOP.verify_directory_command(commands[-1], "./" + directory)
+                    x.click((20, 147))
+                    await asyncio.sleep(.4)
+                    x.click((1242, 254))  # Remove only the bookmark
+                    await until(lambda: bookmarks() == [], proc)
+                    assert (remote / directory / "native-sftp-proof.txt").is_file()
                 result = {"result":"passed", "authenticated_shells":counts["shells"],
                           "sftp_listings":counts["listings"], "checks":["two encrypted authenticated native PTYs",
                           "per-pane printable input and Return", "application Up arrow", "Ctrl+L", "Alt+X",
-                          "per-pane native VT output via actual clipboard action", "native SFTP list"],
+                          "per-pane native VT output via actual clipboard action", "native SFTP list",
+                          "save, browse and remove directory bookmark", "current and saved folder SSH"],
                           "scope":"private synthetic loopback only; no shell command execution"}
                 (output / "result.json").write_text(json.dumps(result,indent=2)+"\n")
                 print(json.dumps(result),flush=True)

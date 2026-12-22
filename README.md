@@ -18,7 +18,8 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | Profiles | Create, edit, delete, search, pin and organize SSH destinations in SQLite. Filter by tag, expand nested folders and copy a shell-quoted SSH command |
 | Termix migration | Preview a host JSON export or plaintext user export. Apply valid profiles in a transaction. Skip duplicates and unsupported routes. Leave credentials out |
 | Native workspace | Slint software rendering, profile editing and search, Quick Connect, OpenSSH tabs, adjustable horizontal and vertical splits, scrollback, clipboard, AI chat and MCP setup |
-| File manager | List folders, create directories, download files and stage file or folder uploads on desktop and web. Choose SFTP or explicitly select unencrypted FTP. Transfers currently allow up to 8 MiB per file |
+| Folder shortcuts | Save SFTP directories per host in SQLite. Reopen them in Files or start a terminal there on desktop and web |
+| File manager | Browse folders, create directories, download files and stage uploads. Keep both copies of an SFTP file when names collide. Filter and page through large listings in the browser. Transfers allow up to 8 MiB per file |
 | Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Launch a saved host or a temporary Quick Connect destination, split two terminal tabs and disconnect individually |
 | MCP | Run a local stdio server exposing a single read-only `list_hosts` tool |
 | AI | Send a typed question to a configured HTTPS chat-completions provider. No automatic profile, terminal or file context |
@@ -61,9 +62,23 @@ The split button in the top right reuses a second open tab, or opens a second SS
 
 Use **AI assistant** for a typed message and **MCP integration** to copy the stdio client configuration for this executable and database.
 
+## Save a working directory
+
+Open **Files** for a saved SSH host, browse over SFTP and choose **Save folder**. Each host can have up to 64 folders. In **Saved folders**, choose **Files** to browse or **Terminal** to start SSH in that folder. The browser shows the destination for review first. The **×** beside a bookmark removes the shortcut and leaves the remote directory intact.
+
+Use **Terminal here** on desktop or **Open terminal here** in the browser to work in a folder without saving it. In a browser terminal, the folder icon returns to the host's Files tab. If you closed that tab, the starting directory is prefilled for review. The path describes where the session started. The app does not track subsequent shell commands.
+
+Folder shortcuts need a remote POSIX shell with `/bin/sh` and the same paths in SSH and SFTP. If changing directories fails, the shell exits. A server with SFTP-only access or a separate SFTP root may have different paths. Regular SSH sessions and Quick Connect still open normally.
+
+Bookmarks stay in the local runtime's SQLite database. Desktop and browser share them when they use the same database. They are excluded from GitHub sync. Renaming a host preserves its bookmarks. Deleting it or changing its address, port or username clears them.
+
+[Desktop folder shortcuts](docs/images/desktop-folders.png) · [Browser file manager](docs/images/web-folders.png)
+
 ## Transfer files
 
-On desktop, drop files or a folder into the workspace and choose the target. To browse first, use the folder icon beside a saved host. In the browser, expand a host and choose **Files**, then drop into the transfer area. Choose the remote folder and use **Go** or **Refresh** to check it. Upload starts only after confirmation. A conflict lets you approve one file, skip it, or cancel remaining entries. Completed entries stay on the server.
+On desktop, drop files or a folder into the workspace and choose the target. To browse first, use the folder icon beside a saved host. In the browser, expand a host and choose **Files**, then drop into the transfer area. Choose the remote folder and use **Go** or **Refresh** to check it. The browser shows up to 50 entries at a time. Its filter searches the whole listing.
+
+You can switch folders while staging files. Once you confirm an upload, the destination stays fixed for the batch. On an SFTP file conflict, choose **Keep both** to create a numbered sibling such as `notes (2).txt`, **Replace** to overwrite that file, **Skip file** to move on, or cancel the remaining queue. Completed entries stay on the server. Keep both tries up to 100 names and stops if it cannot create the new file exclusively. It applies to individual files within a folder.
 
 - **SFTP** uses the saved host port, a trusted server key and a noninteractive identity. Connect in the terminal first and independently verify the fingerprint. Encrypted keys generally need a loaded agent. To set an isolated identity and trust file, put `--identity-file PATH --known-hosts PATH` before `desktop` or `serve`. These options apply to all sessions in that process.
 - **FTP** uses the port of the selected profile. Create a separate profile for an FTP service on a different port. FTP is unencrypted, requires passive mode and uses MLSD for listings. Every FTP upload needs permission to create or replace a file. Use SFTP for sensitive data.

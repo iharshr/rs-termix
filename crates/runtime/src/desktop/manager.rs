@@ -15,6 +15,12 @@ struct Item {
     directory: bool,
     size: u64,
 }
+#[derive(Clone, Copy)]
+enum UploadDecision {
+    Continue,
+    Replace,
+    KeepBoth,
+}
 struct Batch {
     host: rs_termix_core::Host,
     protocol: String,
@@ -22,6 +28,8 @@ struct Batch {
     destination: String,
     remaining: VecDeque<Item>,
     completed: usize,
+    copied_path: Option<String>,
+    conflict: bool,
 }
 #[derive(Default)]
 pub(super) struct Manager {
@@ -192,10 +200,8 @@ async fn execute(
 ) -> anyhow::Result<crate::files::FileReply> {
     let (data, replace) = upload.unwrap_or_default();
     let fresh = store
-        .list_hosts()
+        .get_host(&reviewed.id)
         .await?
-        .into_iter()
-        .find(|h| h.id == reviewed.id)
         .ok_or_else(|| anyhow::anyhow!("Host was removed; reopen Files"))?;
     anyhow::ensure!(
         fresh.address == reviewed.address
@@ -274,9 +280,24 @@ impl Client {
     }
     pub(super) fn file_action(&self, ui: &MainWindow, action: &str, arg: &str) {
         if action == "files" {
-            if self.manager.borrow().busy {
-                ui.set_status("Wait for the current file operation.".into());
-                return;
+            {
+                let state = self.manager.borrow();
+                if state.busy || state.batch.is_some() {
+                    if state
+                        .host
+                        .as_ref()
+                        .is_some_and(|host| arg.is_empty() || arg == host.id)
+                    {
+                        ui.set_view("files".into());
+                        ui.set_status("Returned to the current file operation. Finish or cancel it before changing host.".into());
+                    } else {
+                        ui.set_status(
+                            "Finish or cancel the current file operation before changing host."
+                                .into(),
+                        );
+                    }
+                    return;
+                }
             }
             let id = if arg.is_empty() {
                 ui.get_selected_host().to_string()
@@ -294,16 +315,25 @@ impl Client {
             ui.set_file_busy(true);
             self.task(
                 async move {
-                    store
-                        .list_hosts()
-                        .await
-                        .map(|hs| hs.into_iter().find(|h| h.id == id))
+                    let host = store.get_host(&id).await?;
+                    let bookmarks = if let Some(host) = host.as_ref() {
+                        store.list_bookmarks(host).await?
+                    } else {
+                        Vec::new()
+                    };
+                    Ok::<_, anyhow::Error>((host, bookmarks))
                 },
                 |client, ui, result| {
                     client.manager.borrow_mut().busy = false;
                     ui.set_file_busy(false);
                     match result {
-                        Ok(Some(host)) => {
+                        Ok((Some(host), bookmarks)) => {
+                            ui.set_bookmarks(ModelRc::from(Rc::new(VecModel::from(
+                                bookmarks
+                                    .into_iter()
+                                    .map(Into::into)
+                                    .collect::<Vec<slint::SharedString>>(),
+                            ))));
                             let mut state = client.manager.borrow_mut();
                             let changed = state.host.as_ref().is_none_or(|h| {
                                 h.id != host.id
@@ -341,10 +371,25 @@ impl Client {
             );
             return;
         }
+        if [
+            "save-directory",
+            "remove-directory",
+            "bookmark-files",
+            "bookmark-terminal",
+            "terminal-directory",
+        ]
+        .contains(&action)
+        {
+            self.directory_action(ui, action, arg);
+            return;
+        }
         if action == "clear-staged" && !self.manager.borrow().busy {
             let mut manager = self.manager.borrow_mut();
             manager.staged.clear();
             manager.batch = None;
+            ui.set_upload_locked(false);
+            ui.set_upload_paused(false);
+            ui.set_overwrite_open(false);
             ui.set_local_path("".into());
             ui.set_status("Upload selection cleared".into());
             return;
@@ -356,6 +401,8 @@ impl Client {
                 state.staged.clear();
             }
             ui.set_local_path("".into());
+            ui.set_upload_locked(false);
+            ui.set_upload_paused(false);
             ui.set_overwrite_open(false);
             ui.set_status(
                 "Remaining upload queue cancelled. Completed files remain on the server.".into(),
@@ -366,11 +413,52 @@ impl Client {
             ui.set_status("A file operation is in progress.".into());
             return;
         }
+        if self.manager.borrow().batch.is_some()
+            && [
+                "protocol",
+                "refresh-files",
+                "parent-folder",
+                "open-file",
+                "mkdir",
+                "download",
+            ]
+            .contains(&action)
+        {
+            ui.set_status(
+                "Finish or cancel the upload queue before changing destination or protocol.".into(),
+            );
+            return;
+        }
+        if ["keep-both", "confirm-overwrite", "skip-overwrite"].contains(&action)
+            && !self
+                .manager
+                .borrow()
+                .batch
+                .as_ref()
+                .is_some_and(|batch| batch.conflict)
+        {
+            ui.set_status(
+                "Queue paused. Cancel it and review the saved host and destination.".into(),
+            );
+            return;
+        }
+        if action == "keep-both" {
+            let allowed = self.manager.borrow().batch.as_ref().is_some_and(|batch| {
+                batch.protocol == "sftp"
+                    && batch.remaining.front().is_some_and(|item| !item.directory)
+            });
+            if allowed {
+                ui.set_overwrite_open(false);
+                self.next_upload(ui, UploadDecision::KeepBoth);
+            }
+            return;
+        }
         if action == "protocol" && (arg == "SFTP" || arg == "FTP") {
             if arg != ui.get_file_protocol().as_str() {
                 ui.set_ftp_password("".into());
                 ui.set_file_protocol(arg.into());
                 ui.set_files(ModelRc::default());
+                ui.set_remote_path(".".into());
                 self.manager.borrow_mut().listed = None;
                 ui.set_status("Check the saved host port, then choose Go.".into());
             }
@@ -378,7 +466,7 @@ impl Client {
         }
         if action == "confirm-overwrite" {
             ui.set_overwrite_open(false);
-            self.next_upload(ui, true);
+            self.next_upload(ui, UploadDecision::Replace);
             return;
         }
         if action == "skip-overwrite" {
@@ -386,7 +474,7 @@ impl Client {
                 batch.remaining.pop_front();
             }
             ui.set_overwrite_open(false);
-            self.next_upload(ui, false);
+            self.next_upload(ui, UploadDecision::Continue);
             return;
         }
         if action == "pick-upload" || action == "pick-folder" {
@@ -417,7 +505,7 @@ impl Client {
         }
         if action == "upload" {
             if self.manager.borrow().batch.is_some() {
-                self.next_upload(ui, false);
+                self.next_upload(ui, UploadDecision::Continue);
                 return;
             }
             let mut state = self.manager.borrow_mut();
@@ -440,9 +528,13 @@ impl Client {
                 destination: ui.get_remote_path().to_string(),
                 remaining: state.staged.clone().into(),
                 completed: 0,
+                copied_path: None,
+                conflict: false,
             });
             drop(state);
-            self.next_upload(ui, false);
+            ui.set_upload_locked(true);
+            ui.set_upload_paused(false);
+            self.next_upload(ui, UploadDecision::Continue);
             return;
         }
         let Some(host) = self.manager.borrow().host.clone() else {
@@ -596,7 +688,95 @@ impl Client {
             },
         );
     }
-    fn next_upload(&self, ui: &MainWindow, replace: bool) {
+    fn directory_action(&self, ui: &MainWindow, action: &str, arg: &str) {
+        let state = self.manager.borrow();
+        if state.busy || state.batch.is_some() {
+            ui.set_status("Finish or cancel the current file operation first.".into());
+            return;
+        }
+        if ui.get_file_protocol() != "SFTP" {
+            ui.set_status(
+                "Saved folders and terminal destinations are available with SFTP.".into(),
+            );
+            return;
+        }
+        let Some(host) = state.host.clone() else {
+            return;
+        };
+        let path = if action == "save-directory" || action == "terminal-directory" {
+            ui.get_remote_path().to_string()
+        } else {
+            arg.to_owned()
+        };
+        if !rs_termix_core::valid_directory(&path) {
+            ui.set_status(
+                "Enter a folder path of at most 4096 bytes without control characters.".into(),
+            );
+            return;
+        }
+        drop(state);
+        let store = self.store.clone();
+        let action = action.to_owned();
+        let requested = action.clone();
+        let selected_path = path.clone();
+        self.manager.borrow_mut().busy = true;
+        ui.set_file_busy(true);
+        self.task(
+            async move {
+                let fresh = store
+                    .get_host(&host.id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("Host removed"))?;
+                anyhow::ensure!(
+                    fresh.address == host.address
+                        && fresh.username == host.username
+                        && fresh.port == host.port,
+                    "Host changed"
+                );
+                let bookmarks = match requested.as_str() {
+                    "save-directory" => store.save_bookmark(&host, &path).await?,
+                    "remove-directory" => store.remove_bookmark(&host, &path).await?,
+                    _ => store.list_bookmarks(&host).await?,
+                };
+                if requested.starts_with("bookmark-") {
+                    anyhow::ensure!(bookmarks.contains(&path), "Saved folder removed");
+                }
+                Ok::<_, anyhow::Error>((fresh, bookmarks))
+            },
+            move |client, ui, result| {
+                client.manager.borrow_mut().busy = false;
+                ui.set_file_busy(false);
+                match result {
+                    Ok((host, bookmarks)) => {
+                        let bookmarks = bookmarks
+                            .into_iter()
+                            .map(Into::into)
+                            .collect::<Vec<slint::SharedString>>();
+                        ui.set_bookmarks(ModelRc::from(Rc::new(VecModel::from(bookmarks))));
+                        match action.as_str() {
+                            "terminal-directory" | "bookmark-terminal" => {
+                                client.connect(ui, host, false, Some(selected_path));
+                            }
+                            "bookmark-files" => {
+                                ui.set_remote_path(selected_path.into());
+                                client.file_action(ui, "refresh-files", "");
+                            }
+                            "save-directory" => {
+                                ui.set_bookmarks_open(true);
+                                ui.set_status("Folder saved for this SSH destination.".into());
+                            }
+                            _ => ui.set_status("Saved folder removed.".into()),
+                        }
+                    }
+                    Err(_) => ui.set_status(
+                        "Folder action failed. Reopen Files to review the current saved host and folders."
+                            .into(),
+                    ),
+                }
+            },
+        );
+    }
+    fn next_upload(&self, ui: &MainWindow, decision: UploadDecision) {
         let mut state = self.manager.borrow_mut();
         if state.busy {
             return;
@@ -607,19 +787,35 @@ impl Client {
         if ui.get_remote_path().as_str() != batch.destination
             || ui.get_file_protocol().to_lowercase() != batch.protocol
         {
-            ui.set_status("Destination or protocol changed during upload. Restore the reviewed values to resume, or cancel the queue.".into());
+            ui.set_status(
+                "Destination changed. Cancel the queue and review the new destination.".into(),
+            );
+            if let Some(batch) = state.batch.as_mut() {
+                batch.conflict = false;
+            }
+            ui.set_upload_paused(true);
+            ui.set_keep_both_allowed(false);
             ui.set_conflict_message("Upload queue paused because the displayed destination changed. Cancel clears remaining entries.".into());
             ui.set_overwrite_open(true);
             return;
         }
         let Some(item) = batch.remaining.front().cloned() else {
             let count = batch.completed;
+            let copied = batch
+                .copied_path
+                .as_ref()
+                .map(|path| format!(" Kept copy: {path}."))
+                .unwrap_or_default();
             state.batch = None;
             state.staged.clear();
+            ui.set_upload_locked(false);
+            ui.set_upload_paused(false);
             ui.set_local_path("".into());
             ui.set_status(
-                format!("Upload finished: {count} entries transferred. Refresh to view them.")
-                    .into(),
+                format!(
+                    "Upload finished: {count} entries transferred.{copied} Refresh to view them."
+                )
+                .into(),
             );
             return;
         };
@@ -629,47 +825,72 @@ impl Client {
         let remote = join(&batch.destination, &item.relative);
         let store = self.store.clone();
         state.busy = true;
+        if let Some(batch) = state.batch.as_mut() {
+            batch.conflict = false;
+        }
         drop(state);
+        ui.set_upload_paused(false);
         ui.set_file_busy(true);
         ui.set_status(format!("Uploading {}…", item.relative).into());
         let conflict_path = remote.clone();
         let ftp = protocol == "ftp";
+        let keep_allowed = !ftp && !item.directory;
         self.task(
             async move {
-                let action = if item.directory {"mkdir"} else {"upload"};
-                let data = if item.directory {String::new()} else {
+                let action = if item.directory {
+                    "mkdir"
+                } else if matches!(decision, UploadDecision::KeepBoth) && !ftp {
+                    "upload_copy"
+                } else {
+                    "upload"
+                };
+                let data = if item.directory {
+                    String::new()
+                } else {
                     tokio::task::spawn_blocking(move || read_staged(item)).await??
                 };
-                execute(store,host,protocol,password,action.into(),remote,Some((data,replace))).await
+                let replace = matches!(decision, UploadDecision::Replace);
+                execute(store, host, protocol, password, action.into(), remote, Some((data, replace))).await
             },
-            move |client,ui,result| {
-                client.manager.borrow_mut().busy=false;
+            move |client, ui, result| {
+                client.manager.borrow_mut().busy = false;
                 ui.set_file_busy(false);
                 match result {
-                    Ok(_) => {
-                        if let Some(batch)=client.manager.borrow_mut().batch.as_mut(){
+                    Ok(reply) => {
+                        if let Some(batch) = client.manager.borrow_mut().batch.as_mut() {
                             batch.remaining.pop_front();
-                            batch.completed+=1;
+                            batch.completed += 1;
+                            if let Some(path) = reply.saved_path {
+                                batch.copied_path = Some(path);
+                            }
                         }
-                        client.next_upload(ui,false);
+                        client.next_upload(ui, UploadDecision::Continue);
                     }
                     Err(e) if crate::files::is_conflict(&e) => {
                         let warning = if ftp {
                             "FTP may replace an existing file. Allow writing this file?"
                         } else {
-                            "A file already exists at this destination. Replace it?"
+                            "This file exists. Keep both saves a numbered copy."
                         };
-                        ui.set_conflict_message(format!("{conflict_path}\n{warning}").into());
+                        if let Some(batch) = client.manager.borrow_mut().batch.as_mut() {
+                            batch.conflict = true;
+                        }
+                        ui.set_upload_paused(false);
+                        ui.set_keep_both_allowed(keep_allowed);
+                        ui.set_conflict_message(format!("{}\n{conflict_path}\n{warning}", ui.get_file_target()).into());
                         ui.set_overwrite_open(true);
                     }
                     Err(_) => {
-                        if let Some(batch)=client.manager.borrow_mut().batch.as_mut(){
-                            batch.remaining.pop_front();
+                        if let Some(batch) = client.manager.borrow_mut().batch.as_mut() {
+                            batch.conflict = false;
                         }
-                        ui.set_status("Upload failed. Check for a partial write before continuing with remaining files.".into());
+                        ui.set_upload_paused(true);
+                        ui.set_conflict_message("Review the host, authentication and destination. Cancel the queue and check for a partial write before retrying.".into());
+                        ui.set_overwrite_open(true);
+                        ui.set_status("Upload paused. Cancel the queue and review the destination.".into());
                     }
                 }
-            }
+            },
         );
     }
 }

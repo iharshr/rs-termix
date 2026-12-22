@@ -7,14 +7,32 @@ use axum::{
     http::HeaderMap,
 };
 use futures_util::SinkExt;
+use rs_termix_core::Host;
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
+#[derive(Clone)]
+struct Destination {
+    host: Host,
+    directory: Option<String>,
+    saved: bool,
+}
+
+impl Destination {
+    // A ticket can sit in the browser while its terminal component loads.
+    // Recheck the reviewed destination immediately before opening the PTY.
+    async fn current(&self, store: &Store) -> bool {
+        !self.saved
+            || matches!(store.get_host(&self.host.id).await, Ok(Some(h))
+            if h.address == self.host.address && h.port == self.host.port && h.username == self.host.username)
+    }
+}
+
 pub struct TerminalState {
     token: String,
     enabled: bool,
-    tickets: tokio::sync::Mutex<HashMap<String, (Instant, rs_termix_core::Host)>>,
+    tickets: tokio::sync::Mutex<HashMap<String, (Instant, Destination)>>,
 }
 impl TerminalState {
     pub fn new(enabled: bool) -> Self {
@@ -24,7 +42,7 @@ impl TerminalState {
             tickets: Default::default(),
         }
     }
-    async fn issue(&self, host: rs_termix_core::Host) -> Option<String> {
+    async fn issue(&self, target: Destination) -> Option<String> {
         let mut tickets = self.tickets.lock().await;
         tickets.retain(|_, (when, _)| when.elapsed() < Duration::from_secs(30));
         if tickets.len() >= 64 {
@@ -33,18 +51,20 @@ impl TerminalState {
         loop {
             let token = uuid::Uuid::new_v4().to_string();
             if let std::collections::hash_map::Entry::Vacant(entry) = tickets.entry(token.clone()) {
-                entry.insert((Instant::now(), host));
+                entry.insert((Instant::now(), target));
                 return Some(token);
             }
         }
     }
-    async fn consume(&self, ticket: &str, host_id: &str) -> Option<rs_termix_core::Host> {
+    async fn consume(&self, ticket: &str, host_id: &str) -> Option<Destination> {
         self.tickets
             .lock()
             .await
             .remove(ticket)
-            .filter(|(when, host)| when.elapsed() < Duration::from_secs(30) && host.id == host_id)
-            .map(|(_, host)| host)
+            .filter(|(when, target)| {
+                when.elapsed() < Duration::from_secs(30) && target.host.id == host_id
+            })
+            .map(|(_, target)| target)
     }
     pub fn fragment(&self) -> String {
         format!("#token={}", self.token)
@@ -71,6 +91,7 @@ pub struct SavedTicket {
     #[serde(rename = "hostId")]
     host_id: String,
     expected: Option<QuickHost>,
+    directory: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,28 +141,44 @@ pub async fn ticket(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
             );
         }
     };
-    let host = match request {
-        Ticket::Quick(quick) => quick.quick.snapshot(),
-        Ticket::Saved(saved) => match app.store.list_hosts().await {
-            Ok(hosts) => match hosts.into_iter().find(|h| h.id == saved.host_id) {
-                Some(host) => {
-                    if saved.expected.as_ref().is_some_and(|expected| {
-                        expected.address != host.address
-                            || expected.port != host.port
-                            || expected.username != host.username
-                    }) {
-                        return error(
-                            StatusCode::CONFLICT,
-                            "Host changed. Reopen it from Hosts to review the destination.",
-                        );
-                    }
-                    host
-                }
-                None => return error(StatusCode::NOT_FOUND, "Host not found"),
-            },
-            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read host"),
+    let target = match request {
+        Ticket::Quick(quick) => Destination {
+            host: quick.quick.snapshot(),
+            directory: None,
+            saved: false,
         },
+        Ticket::Saved(saved) => {
+            if let Some(path) = &saved.directory
+                && (saved.expected.is_none() || !rs_termix_core::valid_directory(path))
+            {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "Review the host and choose a valid directory.",
+                );
+            }
+            let host = match app.store.get_host(&saved.host_id).await {
+                Ok(Some(host)) => host,
+                Ok(None) => return error(StatusCode::NOT_FOUND, "Host not found"),
+                Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read host"),
+            };
+            if saved.expected.as_ref().is_some_and(|expected| {
+                expected.address != host.address
+                    || expected.port != host.port
+                    || expected.username != host.username
+            }) {
+                return error(
+                    StatusCode::CONFLICT,
+                    "Host changed. Reopen it from Hosts to review the destination.",
+                );
+            }
+            Destination {
+                host,
+                directory: saved.directory,
+                saved: true,
+            }
+        }
     };
+    let host = &target.host;
     if !rs_termix_core::valid_address(&host.address)
         || !rs_termix_core::valid_username(&host.username)
         || host.port == 0
@@ -149,7 +186,7 @@ pub async fn ticket(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
         return error(StatusCode::BAD_REQUEST, "Invalid terminal host profile");
     }
     let host_id = host.id.clone();
-    let Some(token) = app.terminal.issue(host).await else {
+    let Some(token) = app.terminal.issue(target).await else {
         return error(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many pending terminal requests",
@@ -182,11 +219,22 @@ pub async fn upgrade(
                 let _ = socket.close().await;
                 return;
             };
-            let Some(host) = app.terminal.consume(ticket.as_str(), &id).await else {
+            let Some(target) = app.terminal.consume(ticket.as_str(), &id).await else {
                 let _ = socket.close().await;
                 return;
             };
-            crate::terminal::run(socket, host).await;
+            if !target.current(&app.store).await {
+                let _ = socket
+                    .send(Message::Binary(
+                        b"\r\nHost changed. Reopen it from Hosts to review the destination.\r\n"
+                            .to_vec()
+                            .into(),
+                    ))
+                    .await;
+                let _ = socket.close().await;
+                return;
+            }
+            crate::terminal::run(socket, target.host, target.directory).await;
         })
         .into_response()
 }
@@ -207,10 +255,18 @@ mod tests {
             tags: vec![],
             pinned: false,
         };
-        let first = state.issue(host.clone()).await.unwrap();
-        let second = state.issue(host.clone()).await.unwrap();
+        let target = Destination {
+            host,
+            directory: Some("/srv/one two".into()),
+            saved: true,
+        };
+        let first = state.issue(target.clone()).await.unwrap();
+        let second = state.issue(target.clone()).await.unwrap();
         assert_ne!(first, second);
-        assert!(state.consume(&first, "host-a").await.is_some());
+        assert_eq!(
+            state.consume(&first, "host-a").await.unwrap().directory,
+            target.directory
+        );
         assert!(state.consume(&first, "host-a").await.is_none());
         for (ticket, when) in [
             ("valid", Instant::now()),
@@ -221,7 +277,7 @@ mod tests {
                 .tickets
                 .lock()
                 .await
-                .insert(ticket.into(), (when, host.clone()));
+                .insert(ticket.into(), (when, target.clone()));
         }
         assert!(state.consume("valid", "host-a").await.is_some());
         assert!(state.consume("valid", "host-a").await.is_none());

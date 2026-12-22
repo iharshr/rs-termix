@@ -53,7 +53,8 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 - [x] **M2.2a · Migration report** — document the [compatibility matrix](TERMIX-IMPORT.md) and show bounded row-specific reasons. Prove importing the same fixture twice creates no duplicates.
 - [ ] **M2.2b · Conflict choices** — add rename and update choices, a dry-run diff and undo by import batch. Recheck the original catalog revision before overwriting anything.
 - [ ] **M2.3 · Linked data** — resolve Termix credential aliases, parent links and jump chains after translating IDs. Flag cycles and missing links. Add opt-in vault migration from supported, unlocked exports only after the vault is tested. Preserve unsupported rows in a local report without raw secrets.
-- [ ] **M2.4 · Shortcuts** — add saved directories, one-click shell/file bookmarks and parameterized snippets. Handle spaces, quotes and Unicode. Keep imported scripts disabled until reviewed. Show the target and exact command before a side effect.
+- [x] **M2.4a · Saved folders** — save up to 64 local SFTP paths per host, reopen in Files or SSH, and preserve the starting folder across a browser reconnect. Verify persistence, endpoint changes, spaces, quotes and Unicode.
+- [ ] **M2.4b · Snippets** — add parameterized commands with an explicit preview of the target, exact expanded command and side effects. Keep imported scripts disabled until reviewed. Test cancellation, missing parameters and reconnect without replay.
 - [x] **M2.5a · Local terminal tabs** — open saved and temporary SSH destinations with review, keep both terminals alive while switching tabs, resize side-by-side or stacked panes and disconnect individually. Reject a reconnect when the saved destination has changed. Verify Quick Connect leaves the saved catalog intact.
 - [ ] **M2.5b · Advanced workspace** — add arbitrary pane groups, tab reorder, pane search, per-host themes and saved layouts. Test 20 simultaneous sessions, focus after closing a pane and reconnect without replaying past input against an authenticated test server.
 - [ ] **M2.6 · Connection options** — add SSH agent, vault identities, MFA prompts, jump hosts, per-host keepalive and local shells. Parse a documented subset of OpenSSH config with an explicit report for unsupported directives. Never execute import-time shell directives.
@@ -64,14 +65,17 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 ## M3 · File manager, transfers and tunnels
 
 - [x] **M3.1a · File manager** — browse, create folders, upload and download from native and web. Use trusted SFTP by default, with a separate plaintext FTP choice. Test Unicode paths, byte preservation, changed profiles and exclusive creation.
-- [ ] **M3.1b · File operations** — add pagination, path breadcrumbs, bookmarks, rename, copy, chmod and delete with confirmation. Test permission errors and broken links.
+- [x] **M3.1b · Browser folder navigation** — show clickable path segments and filter the fetched directory before rendering 50 rows at a time. Check mobile sizing and preserve staged selections before upload.
+- [ ] **M3.1c · File operations** — add native paging, breadcrumbs and filtering. Add rename, copy, chmod and delete with confirmation on both surfaces. Test permission errors and broken links.
 - [x] **M3.2a · Drop review** — stage dropped files and folders without remote writes. Let the user choose a saved host, remote directory and protocol before upload.
 - [x] **M3.3a · Conflict actions** — support skip, explicit replacement and cancellation of remaining work. Require confirmation for every FTP write because FTP offers no exclusive create.
-- [ ] **M3.3b · Full preview** — check available space and preflight the entire tree. Add keep-both and merge choices. Show a separate deletion list for full directory replacement. Reject stale destinations.
+- [x] **M3.3b · Keep both** — choose a numbered sibling for SFTP file conflicts on desktop and web. Skip occupied names and symlinks, require exclusive creation and lock the destination of a paused batch.
+- [ ] **M3.3c · Full preview** — check available space and preflight the entire tree. Add merge choices. Show a separate deletion list for full directory replacement. Reject stale destinations.
 - [ ] **M3.4 · Transfer engine** — implement recursive SFTP and streamed tar or ZIP where supported. Probe remote capability, stage safely, reject traversal and escaping links, bound extraction, verify results and fall back to SFTP. Test a host with no archive tools.
 - [ ] **M3.5 · Jobs** — queue transfers with progress, cancellation and bounded concurrency. Resume verified partial transfers, report unknown outcomes and offer cleanup after interruptions. Add SCP compatibility for hosts that require it.
 - [ ] **M3.6 · Tunnels** — implement local, remote and dynamic SOCKS forwarding with loopback defaults, explicit exposure approval, port collision detection and cleanup on exit. Show exactly which machine owns the listening port.
-- [ ] **M3.7 · Finish actions** — reveal transferred files or open a terminal at the destination. A post-transfer snippet requires a separate user decision.
+- [x] **M3.7a · Terminal at destination** — open an interactive SSH session from the SFTP destination or a saved path. Fail closed if changing to the requested directory fails.
+- [ ] **M3.7b · Finish actions** — reveal transferred files and offer an optional post-transfer snippet with a separate user decision.
 
 **Exit check** — drop a nested folder on desktop and in a browser, compare the remote tree after each conflict option, interrupt one transfer, safely recover it and close a tunnel without leaving an orphan listener.
 

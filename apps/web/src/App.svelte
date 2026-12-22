@@ -11,6 +11,7 @@
     CircleHelp,
     PanelLeft,
     LayoutGrid,
+    FolderOpen,
     X,
     ChevronDown,
     Columns2,
@@ -37,6 +38,7 @@
     id: string;
     kind: 'dashboard' | 'manage' | 'import' | 'ai' | 'terminal' | 'files';
     host?: Host;
+    startingFolder?: string;
     title: string;
   };
   type Preview = {
@@ -106,7 +108,11 @@
     palette = $state(false),
     query = $state(''),
     help = $state(false),
-    confirmation = $state<{ host: Host; quick: boolean } | null>(null),
+    confirmation = $state<{
+      host: Host;
+      quick: boolean;
+      directory?: string;
+    } | null>(null),
     deleting = $state<Host | null>(null);
   let importBody = '',
     importGeneration = 0,
@@ -193,10 +199,18 @@
     closeDrawer();
     allTabs = false;
   }
-  function openFiles(host: Host) {
+  function openFiles(host: Host, startingFolder?: string) {
     const saved = hosts.find((h) => h.id === host.id);
     if (!saved) {
       error = 'Save this host before opening files.';
+      return;
+    }
+    if (
+      saved.address !== host.address ||
+      saved.port !== host.port ||
+      saved.username !== host.username
+    ) {
+      error = 'Host changed. Open Files from the updated profile.';
       return;
     }
     const id = `files-${host.id}`;
@@ -208,6 +222,7 @@
           kind: 'files',
           title: `Files · ${saved.name}`,
           host: { ...saved },
+          startingFolder,
         },
       ];
     active = id;
@@ -300,24 +315,30 @@
       busy = false;
     }
   }
-  function connect(host: Host, quick = false) {
+  function connect(host: Host, quick = false, directory?: string) {
     closeDrawer();
-    confirmation = { host, quick };
+    confirmation = { host, quick, directory };
   }
   function quick(host: NewHost) {
     connect({ ...host, id: `quick-${crypto.randomUUID()}` }, true);
   }
   function confirmConnect() {
     if (!confirmation) return;
-    const { host, quick } = confirmation;
+    const { host, quick, directory } = confirmation;
     const id = crypto.randomUUID();
     sessions = [
       ...sessions,
-      { id, host, quick, status: 'Requesting session…' },
+      { id, host, quick, directory, status: 'Requesting session…' },
     ];
     tabs = [
       ...tabs,
-      { id, kind: 'terminal', title: host.name || host.address },
+      {
+        id,
+        kind: 'terminal',
+        title: directory
+          ? `${host.name || host.address} · ${directory.split('/').filter(Boolean).at(-1) || '/'}`
+          : host.name || host.address,
+      },
     ];
     active = id;
     closeDrawer();
@@ -730,7 +751,8 @@
               {#if tab.kind === 'dashboard'}<LayoutGrid
                 />{:else if tab.kind === 'terminal'}<TerminalIcon
                 />{:else if tab.kind === 'manage'}<Settings2
-                />{:else if tab.kind === 'import'}<Import />{:else}<Bot
+                />{:else if tab.kind === 'import'}<Import
+                />{:else if tab.kind === 'files'}<FolderOpen />{:else}<Bot
                 />{/if}<span>{tab.title}</span>
             </button>{#if tab.id !== 'dashboard'}<button
                 class="close-tab"
@@ -822,24 +844,15 @@
           aria-label={tab.title}
         >
           {#if tab.host}<Files
+              onterminal={(host, directory) => connect(host, false, directory)}
               host={tab.host}
+              startingFolder={tab.startingFolder}
               {hosts}
               enabled={runtime?.terminalEnabled ?? false}
               {request}
             />{/if}
         </div>
       {/each}
-      {#if activeTab?.kind === 'terminal'}
-        <button
-          class="files-session"
-          onclick={() => {
-            const s = sessions.find((s) => s.id === active);
-            if (s) openFiles(s.host);
-          }}
-        >
-          Open session files
-        </button>
-      {/if}
       {#if tabs.some((t) => t.id === 'manage')}<div
           id="panel-manage"
           class={['workspace-panel', { hidden: active !== 'manage' }]}
@@ -1027,6 +1040,8 @@
           >
             <Terminal
               host={session.host}
+              onfiles={() => openFiles(session.host, session.directory)}
+              directory={session.directory}
               quick={session.quick}
               focused={active === session.id}
               {token}
@@ -1084,6 +1099,12 @@
           <dt>Username</dt>
           <dd>{confirmation.host.username}</dd>
         </div>
+        {#if confirmation.directory !== undefined}<div>
+            <dt>Starting folder</dt>
+            <dd style="white-space: pre-wrap; overflow-wrap: anywhere">
+              {confirmation.directory}
+            </dd>
+          </div>{/if}
       </dl>
       <p class="muted">
         Verify host fingerprints independently. Local SSH config is bypassed.

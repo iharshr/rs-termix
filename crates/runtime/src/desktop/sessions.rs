@@ -7,6 +7,7 @@ pub(super) struct Tab {
     id: String,
     host: Host,
     session: Option<terminal::Session>,
+    directory: Option<String>,
     status: &'static str,
     screen: Screen,
     dirty: bool,
@@ -49,7 +50,17 @@ impl Client {
             tabs.iter()
                 .map(|tab| SessionRow {
                     id: tab.id.as_str().into(),
-                    title: tab.host.name.chars().take(18).collect::<String>().into(),
+                    title: {
+                        let suffix = tab
+                            .directory
+                            .as_deref()
+                            .and_then(|path| path.trim_end_matches('/').rsplit('/').next())
+                            .filter(|name| !name.is_empty());
+                        let title = suffix
+                            .map(|name| format!("{} · {name}", tab.host.name))
+                            .unwrap_or_else(|| tab.host.name.clone());
+                        title.chars().take(28).collect::<String>().into()
+                    },
                     state: tab.status.into(),
                 })
                 .collect(),
@@ -61,6 +72,11 @@ impl Client {
                     "{}@{}:{}",
                     tab.host.username, tab.host.address, tab.host.port
                 );
+                let label = tab
+                    .directory
+                    .as_ref()
+                    .map(|path| format!("{label} · {path}"))
+                    .unwrap_or(label);
                 if pane == 0 {
                     ui.set_terminal_title(label.into());
                     ui.set_terminal_status(tab.status.into());
@@ -90,7 +106,13 @@ impl Client {
         ui.invoke_focus_terminal(i32::from(second));
         ui.window().request_redraw();
     }
-    fn connect(&self, ui: &MainWindow, host: Host, second: bool) {
+    pub(super) fn connect(
+        &self,
+        ui: &MainWindow,
+        host: Host,
+        second: bool,
+        directory: Option<String>,
+    ) {
         if self.sessions.borrow().len() >= 12 {
             ui.set_status("Close a terminal tab before starting another session.".into());
             return;
@@ -99,6 +121,7 @@ impl Client {
         self.sessions.borrow_mut().push(Tab {
             id: id.clone(),
             host: host.clone(),
+            directory: directory.clone(),
             session: None,
             status: "Starting SSH…",
             screen: Screen::new(),
@@ -112,10 +135,20 @@ impl Client {
             async move {
                 // Keep the destination tied to the profile shown on screen even
                 // when another local process edits the catalog before launch.
-                if !host.id.is_empty() && !store.list_hosts().await?.contains(&host) {
-                    anyhow::bail!("Profile changed");
+                if !host.id.is_empty() {
+                    let fresh = store
+                        .get_host(&host.id)
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("Profile removed"))?;
+                    anyhow::ensure!(
+                        fresh.address == host.address
+                            && fresh.username == host.username
+                            && fresh.port == host.port,
+                        "Profile changed"
+                    );
                 }
-                tokio::task::spawn_blocking(move || terminal::open(&host)).await?
+                tokio::task::spawn_blocking(move || terminal::open(&host, directory.as_deref()))
+                    .await?
             },
             move |this, ui, opened| {
                 let mut tabs = this.sessions.borrow_mut();
@@ -240,12 +273,12 @@ impl Client {
         match action {
             "connect" => {
                 if let Some(host) = self.host(arg) {
-                    self.connect(ui, host, false);
+                    self.connect(ui, host, false, None);
                 }
             }
             "quick-connect" => {
                 if let Some(host) = temp_host(ui) {
-                    self.connect(ui, host, false);
+                    self.connect(ui, host, false, None);
                 } else {
                     ui.set_status("Check hostname, username and port.".into());
                 }
@@ -276,6 +309,7 @@ impl Client {
                     return;
                 };
                 let target = active.host.clone();
+                let directory = active.directory.clone();
                 let other = tabs
                     .iter()
                     .rev()
@@ -285,7 +319,7 @@ impl Client {
                 if let Some(id) = other {
                     self.show_session(ui, &id, true);
                 } else {
-                    self.connect(ui, target, true);
+                    self.connect(ui, target, true, directory);
                 }
             }
             "copy-terminal" | "paste-terminal" => {

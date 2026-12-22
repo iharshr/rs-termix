@@ -75,6 +75,10 @@ fn validate(h: &NewHost) -> Result<()> {
     }
     Ok(())
 }
+/// A remote path is preserved exactly; interpretation belongs to the transport.
+pub fn valid_directory(path: &str) -> bool {
+    !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control)
+}
 pub fn valid_address(address: &str) -> bool {
     if address.parse::<std::net::IpAddr>().is_ok() {
         return true;
@@ -116,6 +120,27 @@ impl Store {
             .map_err(db_error)?;
         sqlx::query("CREATE TABLE IF NOT EXISTS hosts (id TEXT PRIMARY KEY, name TEXT NOT NULL, address TEXT NOT NULL COLLATE NOCASE, port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535), username TEXT NOT NULL, folder TEXT NOT NULL, tags TEXT NOT NULL, pinned INTEGER NOT NULL, UNIQUE(address,port,username))").execute(&pool).await.map_err(db_error)?;
         sqlx::query("CREATE TABLE IF NOT EXISTS sync_bases (repo TEXT PRIMARY KEY, ciphertext BLOB NOT NULL)").execute(&pool).await.map_err(db_error)?;
+        // Do not cascade profile deletion. Sync temporarily removes all hosts,
+        // then reconciles bookmarks against the final destinations in one transaction.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS directory_bookmarks (
+                host_id TEXT NOT NULL, address TEXT NOT NULL, port INTEGER NOT NULL,
+                username TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(host_id,path)
+            )",
+        )
+        .execute(&pool)
+        .await
+        .map_err(db_error)?;
+        sqlx::query(
+            "CREATE TRIGGER IF NOT EXISTS clear_changed_directory_bookmarks
+             AFTER UPDATE OF address,port,username ON hosts BEGIN
+                DELETE FROM directory_bookmarks WHERE host_id=NEW.id
+                    AND (address != NEW.address COLLATE BINARY OR port != NEW.port OR username != NEW.username);
+             END",
+        )
+        .execute(&pool)
+        .await
+        .map_err(db_error)?;
         Ok(Self { pool })
     }
     pub async fn list_hosts(&self) -> Result<Vec<Host>> {
@@ -123,22 +148,16 @@ impl Store {
             .fetch_all(&self.pool)
             .await
             .map_err(db_error)?;
-        rows.into_iter()
-            .map(|r| {
-                Ok(Host {
-                    id: r.try_get("id").map_err(db_error)?,
-                    name: r.try_get("name").map_err(db_error)?,
-                    address: r.try_get("address").map_err(db_error)?,
-                    port: u16::try_from(r.try_get::<i64, _>("port").map_err(db_error)?)
-                        .map_err(|_| anyhow!("Invalid stored profile"))?,
-                    username: r.try_get("username").map_err(db_error)?,
-                    folder: r.try_get("folder").map_err(db_error)?,
-                    tags: serde_json::from_str(&r.try_get::<String, _>("tags").map_err(db_error)?)
-                        .map_err(|_| anyhow!("Invalid stored profile"))?,
-                    pinned: r.try_get("pinned").map_err(db_error)?,
-                })
-            })
-            .collect()
+        rows.into_iter().map(host_from_row).collect()
+    }
+    pub async fn get_host(&self, id: &str) -> Result<Option<Host>> {
+        sqlx::query("SELECT * FROM hosts WHERE id=?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_error)?
+            .map(host_from_row)
+            .transpose()
     }
     pub async fn add_host(&self, host: NewHost) -> Result<Host> {
         validate(&host)?;
@@ -167,13 +186,97 @@ impl Store {
         })
     }
     pub async fn delete_host(&self, id: &str) -> Result<bool> {
-        Ok(sqlx::query("DELETE FROM hosts WHERE id=?")
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)?;
+        sqlx::query("DELETE FROM directory_bookmarks WHERE host_id=?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let deleted = sqlx::query("DELETE FROM hosts WHERE id=?")
+            .bind(id)
+            .execute(&mut *tx)
             .await
             .map_err(db_error)?
             .rows_affected()
-            != 0)
+            != 0;
+        tx.commit().await.map_err(db_error)?;
+        Ok(deleted)
+    }
+    pub async fn list_bookmarks(&self, host: &Host) -> Result<Vec<String>> {
+        self.bookmarks(host, None).await
+    }
+    pub async fn save_bookmark(&self, host: &Host, path: &str) -> Result<Vec<String>> {
+        self.bookmarks(host, Some((path, true))).await
+    }
+    pub async fn remove_bookmark(&self, host: &Host, path: &str) -> Result<Vec<String>> {
+        self.bookmarks(host, Some((path, false))).await
+    }
+    async fn bookmarks(&self, host: &Host, change: Option<(&str, bool)>) -> Result<Vec<String>> {
+        if change.is_some_and(|(path, _)| !valid_directory(path)) {
+            bail!("Invalid saved directory");
+        }
+        let mut tx = if change.is_some() {
+            self.pool.begin_with("BEGIN IMMEDIATE").await
+        } else {
+            self.pool.begin().await
+        }
+        .map_err(db_error)?;
+        let current: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM hosts
+             WHERE id=? AND address=? COLLATE BINARY AND port=? AND username=?",
+        )
+        .bind(&host.id)
+        .bind(&host.address)
+        .bind(i64::from(host.port))
+        .bind(&host.username)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if current != 1 {
+            bail!("Saved profile changed or no longer exists");
+        }
+        let mut paths: Vec<String> = sqlx::query_scalar(
+            "SELECT path FROM directory_bookmarks WHERE host_id=? ORDER BY path COLLATE BINARY",
+        )
+        .bind(&host.id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if let Some((path, save)) = change {
+            if save && !paths.iter().any(|p| p == path) {
+                if paths.len() >= 64 {
+                    bail!("Saved directory limit reached");
+                }
+                sqlx::query(
+                    "INSERT INTO directory_bookmarks (host_id,address,port,username,path)
+                     VALUES (?,?,?,?,?)",
+                )
+                .bind(&host.id)
+                .bind(&host.address)
+                .bind(i64::from(host.port))
+                .bind(&host.username)
+                .bind(path)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+                paths.push(path.to_owned());
+                paths.sort();
+            } else if !save {
+                sqlx::query("DELETE FROM directory_bookmarks WHERE host_id=? AND path=?")
+                    .bind(&host.id)
+                    .bind(path)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                paths.retain(|p| p != path);
+            }
+        }
+        tx.commit().await.map_err(db_error)?;
+        Ok(paths)
     }
     pub async fn sync_state(
         &self,
@@ -227,6 +330,17 @@ impl Store {
                 serde_json::to_string(&p.tags).map_err(|_| anyhow!("Invalid profile tags"))?;
             sqlx::query("INSERT INTO hosts (id,name,address,port,username,folder,tags,pinned) VALUES (?,?,?,?,?,?,?,?)").bind(&p.id).bind(&p.name).bind(&p.address).bind(i64::from(p.port)).bind(&p.username).bind(&p.folder).bind(tags).bind(p.pinned).execute(&mut *tx).await.map_err(db_error)?;
         }
+        // Sync replaces rows wholesale. Retain local paths only for identical destinations.
+        sqlx::query(
+            "DELETE FROM directory_bookmarks WHERE NOT EXISTS (
+                SELECT 1 FROM hosts WHERE hosts.id=directory_bookmarks.host_id
+                AND hosts.address=directory_bookmarks.address COLLATE BINARY
+                AND hosts.port=directory_bookmarks.port AND hosts.username=directory_bookmarks.username
+            )",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
         sqlx::query("INSERT INTO sync_bases (repo,ciphertext) VALUES (?,?) ON CONFLICT(repo) DO UPDATE SET ciphertext=excluded.ciphertext").bind(repo).bind(encrypted_base).execute(&mut *tx).await.map_err(db_error)?;
         tx.commit().await.map_err(db_error)?;
         Ok(())
@@ -320,6 +434,20 @@ impl Store {
         }
         Ok(report)
     }
+}
+fn host_from_row(r: sqlx::sqlite::SqliteRow) -> Result<Host> {
+    Ok(Host {
+        id: r.try_get("id").map_err(db_error)?,
+        name: r.try_get("name").map_err(db_error)?,
+        address: r.try_get("address").map_err(db_error)?,
+        port: u16::try_from(r.try_get::<i64, _>("port").map_err(db_error)?)
+            .map_err(|_| anyhow!("Invalid stored profile"))?,
+        username: r.try_get("username").map_err(db_error)?,
+        folder: r.try_get("folder").map_err(db_error)?,
+        tags: serde_json::from_str(&r.try_get::<String, _>("tags").map_err(db_error)?)
+            .map_err(|_| anyhow!("Invalid stored profile"))?,
+        pinned: r.try_get("pinned").map_err(db_error)?,
+    })
 }
 async fn insert(tx: &mut Transaction<'_, Sqlite>, h: NewHost) -> Result<Host> {
     let id = uuid::Uuid::new_v4().to_string();
@@ -574,6 +702,108 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("profiles.db")).await.unwrap();
         (dir, store)
+    }
+    #[tokio::test]
+    async fn bookmarks_are_exact_bounded_persistent_and_local() {
+        let (dir, s) = store().await;
+        let new: NewHost = serde_json::from_str(
+            r#"{"name":"Example","address":"demo.example","username":"user"}"#,
+        )
+        .unwrap();
+        let host = s.add_host(new.clone()).await.unwrap();
+        assert_eq!(s.get_host(&host.id).await.unwrap(), Some(host.clone()));
+        assert_eq!(s.get_host("missing").await.unwrap(), None);
+
+        let mut expected = vec![];
+        for path in ["/", " ../relative ", " /quote'\"/雪 ", " ", "/z"] {
+            expected.push(path.to_owned());
+            expected.sort();
+            assert_eq!(s.save_bookmark(&host, path).await.unwrap(), expected);
+            assert_eq!(s.save_bookmark(&host, path).await.unwrap(), expected);
+        }
+        for path in ["", "secret\n", "\0", "\u{85}"] {
+            assert!(!valid_directory(path));
+            let error = s.save_bookmark(&host, path).await.unwrap_err();
+            assert_eq!(error.to_string(), "Invalid saved directory");
+            assert!(s.remove_bookmark(&host, path).await.is_err());
+        }
+        assert!(valid_directory(&"雪".repeat(1365)));
+        assert!(!valid_directory(&"雪".repeat(1366)));
+        assert!(valid_directory(&"a".repeat(4096)));
+        assert!(!valid_directory(&"a".repeat(4097)));
+        let reopened = Store::open(&dir.path().join("profiles.db")).await.unwrap();
+        assert_eq!(reopened.list_bookmarks(&host).await.unwrap(), expected);
+        for i in expected.len()..64 {
+            s.save_bookmark(&host, &format!("/{i}")).await.unwrap();
+        }
+        assert_eq!(s.save_bookmark(&host, "/").await.unwrap().len(), 64);
+        assert!(s.save_bookmark(&host, "overflow").await.is_err());
+        assert_eq!(s.remove_bookmark(&host, "missing").await.unwrap().len(), 64);
+        assert_eq!(s.remove_bookmark(&host, "/").await.unwrap().len(), 63);
+        assert_eq!(s.remove_bookmark(&host, "/").await.unwrap().len(), 63);
+        let mut metadata = new.clone();
+        metadata.name = "Renamed".into();
+        let renamed = s.update_host(&host.id, metadata.clone()).await.unwrap();
+        assert_eq!(s.list_bookmarks(&renamed).await.unwrap().len(), 63);
+        metadata.port = 2222;
+        let changed = s.update_host(&host.id, metadata).await.unwrap();
+        assert!(s.list_bookmarks(&host).await.is_err());
+        assert!(s.save_bookmark(&host, "stale").await.is_err());
+        assert!(s.remove_bookmark(&host, "stale").await.is_err());
+        assert!(s.list_bookmarks(&changed).await.unwrap().is_empty());
+        let restored = s.update_host(&host.id, new).await.unwrap();
+        assert!(s.list_bookmarks(&restored).await.unwrap().is_empty());
+        s.save_bookmark(&restored, "/private").await.unwrap();
+        let (snapshot, _) = s.sync_state("repo").await.unwrap();
+        s.apply_sync("repo", &snapshot, None, &snapshot, b"base")
+            .await
+            .unwrap();
+        assert_eq!(s.list_bookmarks(&restored).await.unwrap(), ["/private"]);
+        let mut profiles = snapshot.profiles().to_vec();
+        profiles[0].username = "other".into();
+        let changed_snapshot = rs_termix_sync::Snapshot::new(profiles).unwrap();
+        s.apply_sync(
+            "repo",
+            &snapshot,
+            Some(b"base"),
+            &changed_snapshot,
+            b"new-base",
+        )
+        .await
+        .unwrap();
+        let synced = s.list_hosts().await.unwrap().remove(0);
+        assert!(s.list_bookmarks(&synced).await.unwrap().is_empty());
+        s.save_bookmark(&synced, "/again").await.unwrap();
+        let empty = rs_termix_sync::Snapshot::new(vec![]).unwrap();
+        s.apply_sync(
+            "repo",
+            &changed_snapshot,
+            Some(b"new-base"),
+            &empty,
+            b"deleted",
+        )
+        .await
+        .unwrap();
+        assert!(s.list_bookmarks(&synced).await.is_err());
+        // Reintroducing the same ID after sync deletion must not restore old paths.
+        s.apply_sync(
+            "repo",
+            &empty,
+            Some(b"deleted"),
+            &changed_snapshot,
+            b"restored",
+        )
+        .await
+        .unwrap();
+        assert!(s.list_bookmarks(&synced).await.unwrap().is_empty());
+        s.save_bookmark(&synced, "/last").await.unwrap();
+        s.delete_host(&synced.id).await.unwrap();
+        assert!(s.list_bookmarks(&synced).await.is_err());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM directory_bookmarks")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
     }
     #[tokio::test]
     async fn synthetic_v2_and_share_alias_imports() {

@@ -814,6 +814,9 @@ dd {
     display: block;
     position: fixed;
     inset: 0;
+    /* Keep the dismiss button's hit area outside the visible drawer. */
+    left: min(calc(40px + var(--sidebar-width)), calc(100vw - 24px));
+    padding: 0;
     background: #0008;
     z-index: 30;
   }

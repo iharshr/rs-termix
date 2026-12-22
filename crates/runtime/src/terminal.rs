@@ -61,7 +61,28 @@ fn ssh_binary() -> &'static str {
     r"C:\Windows\System32\OpenSSH\ssh.exe"
 }
 
-fn ssh_command(host: &Host) -> anyhow::Result<CommandBuilder> {
+/// OpenSSH joins its remote arguments and passes them through the account's
+/// login shell. Keep the path out of that shell's syntax entirely. POSIX printf
+/// decodes the UTF-8 bytes once inside /bin/sh. Never type into an auth prompt.
+fn directory_command(directory: &str) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
+    anyhow::ensure!(
+        rs_termix_core::valid_directory(directory),
+        "Invalid remote directory"
+    );
+    // A relative name such as "-P" must remain a path even for a shell
+    // without "cd --". Physical resolution follows SFTP symlink/.. semantics.
+    let prefix = if directory.starts_with('/') { "" } else { "./" };
+    let mut encoded = String::with_capacity(5 * (prefix.len() + directory.len()));
+    for byte in prefix.bytes().chain(directory.bytes()) {
+        write!(encoded, "\\0{byte:03o}")?;
+    }
+    Ok(format!(
+        r#"exec /bin/sh -c 'dir=$(printf "%b" "$1") && [ -n "$dir" ] && CDPATH= cd -P "$dir" && exec "${{SHELL:-/bin/sh}}" -i' rs-termix '{encoded}'"#
+    ))
+}
+
+fn ssh_command(host: &Host, directory: Option<&str>) -> anyhow::Result<CommandBuilder> {
     anyhow::ensure!(
         rs_termix_core::valid_address(&host.address)
             && rs_termix_core::valid_username(&host.username)
@@ -86,6 +107,10 @@ fn ssh_command(host: &Host) -> anyhow::Result<CommandBuilder> {
         cmd.env("PATH", r"C:\Windows\System32");
     }
     cmd.args(flags());
+    if directory.is_some() {
+        // OpenSSH normally disables PTYs when given a remote command.
+        cmd.arg("-t");
+    }
     cmd.args([
         "-F",
         "none",
@@ -106,6 +131,9 @@ fn ssh_command(host: &Host) -> anyhow::Result<CommandBuilder> {
         "--",
         &host.address,
     ]);
+    if let Some(path) = directory {
+        cmd.arg(directory_command(path)?);
+    }
     Ok(cmd)
 }
 #[derive(Deserialize)]
@@ -141,7 +169,11 @@ impl Session {
     }
 }
 
-pub(super) fn open(host: &Host) -> anyhow::Result<(Session, mpsc::Receiver<Vec<u8>>)> {
+pub(super) fn open(
+    host: &Host,
+    directory: Option<&str>,
+) -> anyhow::Result<(Session, mpsc::Receiver<Vec<u8>>)> {
+    let command = ssh_command(host, directory)?;
     let pair = native_pty_system().openpty(PtySize {
         rows: 24,
         cols: 80,
@@ -150,7 +182,7 @@ pub(super) fn open(host: &Host) -> anyhow::Result<(Session, mpsc::Receiver<Vec<u
     })?;
     let mut reader = pair.master.try_clone_reader()?;
     let mut writer = pair.master.take_writer()?;
-    let child = pair.slave.spawn_command(ssh_command(host)?)?;
+    let child = pair.slave.spawn_command(command)?;
     drop(pair.slave);
     let master = pair.master;
     let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(16);
@@ -195,8 +227,9 @@ pub(super) fn open(host: &Host) -> anyhow::Result<(Session, mpsc::Receiver<Vec<u
     ))
 }
 
-pub async fn run(mut socket: WebSocket, host: Host) {
-    let Ok(Ok((session, mut output_rx))) = tokio::task::spawn_blocking(move || open(&host)).await
+pub async fn run(mut socket: WebSocket, host: Host, directory: Option<String>) {
+    let Ok(Ok((session, mut output_rx))) =
+        tokio::task::spawn_blocking(move || open(&host, directory.as_deref())).await
     else {
         let _ = socket
             .send(Message::Binary(
@@ -244,6 +277,48 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     #[test]
+    fn starting_directory_preserves_literal_bytes_or_refuses_to_open() {
+        use std::process::{Command, Stdio};
+        let root = std::env::temp_dir().join(format!("termix-cd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let run = |path: &str| {
+            // Exercise the fixed command with a clean, local POSIX shell. No
+            // OpenSSH configuration, user shell profile or real host is used.
+            let mut shell = Command::new("/bin/sh")
+                .env_clear()
+                .env("SHELL", "/bin/sh")
+                .env("CDPATH", "/")
+                .current_dir(&root)
+                .arg("-c")
+                .arg(directory_command(path).unwrap())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let _ = shell.stdin.take().unwrap().write_all(b"pwd -P\nexit\n");
+            shell.wait_with_output().unwrap()
+        };
+        for leaf in ["  a'b$HOME; (雪) \"*\"  ", "-P", "-", r#"a\b $(echo hi)"#] {
+            let folder = root.join(leaf);
+            std::fs::create_dir(&folder).unwrap();
+            for path in [leaf, folder.to_str().unwrap()] {
+                let output = run(path);
+                assert!(output.status.success());
+                assert_eq!(
+                    String::from_utf8(output.stdout).unwrap(),
+                    format!("{}\n", folder.canonicalize().unwrap().display())
+                );
+            }
+        }
+        let missing = run("missing");
+        assert!(!missing.status.success());
+        assert!(missing.stdout.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn local_child_is_killed_and_reaped() {
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -271,7 +346,7 @@ mod tests {
             tags: vec![],
             pinned: false,
         };
-        let cmd = ssh_command(&h).unwrap();
+        let cmd = ssh_command(&h, None).unwrap();
         assert_eq!(
             cmd.get_env("TERM"),
             Some(std::ffi::OsStr::new("xterm-256color"))
@@ -280,8 +355,18 @@ mod tests {
         assert!(cmd.get_env("LD_PRELOAD").is_none());
         assert_eq!(cmd.get_argv()[0], ssh_binary());
         assert_eq!(cmd.get_argv().last().unwrap(), "example.invalid");
+        assert!(!cmd.get_argv().iter().any(|arg| arg == "-t"));
+        let in_folder = ssh_command(&h, Some("a folder")).unwrap();
+        let args = in_folder.get_argv();
+        assert!(args.iter().any(|arg| arg == "-t"));
+        assert_eq!(args[args.len() - 2], "example.invalid");
+        assert_eq!(
+            args.last().unwrap().to_string_lossy(),
+            directory_command("a folder").unwrap()
+        );
+        assert!(ssh_command(&h, Some("/bad\npath")).is_err());
         let mut invalid = h;
         invalid.address = "user@host".into();
-        assert!(ssh_command(&invalid).is_err());
+        assert!(ssh_command(&invalid, None).is_err());
     }
 }

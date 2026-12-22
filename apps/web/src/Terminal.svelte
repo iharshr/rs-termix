@@ -4,6 +4,7 @@
     Terminal as TerminalIcon,
     Unplug,
     RotateCw,
+    FolderOpen,
     Copy,
   } from '@lucide/svelte';
   import '@xterm/xterm/css/xterm.css';
@@ -11,6 +12,8 @@
   let {
     host,
     quick = false,
+    directory,
+    onfiles,
     token,
     visible = true,
     focused = true,
@@ -18,6 +21,8 @@
   }: {
     host: Host;
     quick?: boolean;
+    directory?: string;
+    onfiles: () => void;
     token: string;
     visible?: boolean;
     focused?: boolean;
@@ -89,6 +94,7 @@
                 }
               : {
                   hostId: host.id,
+                  ...(directory === undefined ? {} : { directory }),
                   expected: {
                     address: host.address,
                     port: host.port,
@@ -198,8 +204,12 @@
 
 <div class="terminal-header">
   <div class="terminal-name">
-    <TerminalIcon /><strong>{host.name || host.address}</strong><span>
-      {host.username}@{host.address}:{host.port}
+    <TerminalIcon /><strong>{host.name || host.address}</strong><span
+      title={directory ? `Starting folder: ${directory}` : undefined}
+    >
+      {host.username}@{host.address}:{host.port}{directory
+        ? ` · ${directory}`
+        : ''}
     </span>
   </div>
   <div class="terminal-actions">
@@ -210,7 +220,18 @@
       role="status"
     >
       {status}
-    </span><button
+    </span>
+    {#if !quick}
+      <button
+        class="icon-button"
+        title="Open session files"
+        aria-label="Open session files"
+        onclick={onfiles}
+      >
+        <FolderOpen />
+      </button>
+    {/if}
+    <button
       class="icon-button"
       title={copied ? 'Copied' : 'Copy SSH command'}
       aria-label="Copy SSH command"
