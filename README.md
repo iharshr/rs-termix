@@ -6,13 +6,16 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 
 [Architecture](docs/ARCHITECTURE.md) · [Roadmap and Codex tasks](docs/ROADMAP.md) · [Termix migration](docs/TERMIX-IMPORT.md) · [GitHub sync](docs/GITHUB-SYNC.md) · [Contributor checks](AGENTS.md)
 
+![The browser workspace with a synthetic host tree, dashboard, host actions and recent activity](docs/images/workspace.png)
+
 ## What works today
 
 | Capability | Current scope |
 | --- | --- |
-| Profiles | Create, edit, delete, search, pin and organize SSH destinations in SQLite. Copy a shell-quoted SSH command |
+| Workspace | Switch between Dashboard and Homepage. Keep the host tree, Quick Connect or Connections beside the current tab. Search hosts and actions from the command palette |
+| Profiles | Create, edit, delete, search, pin and organize SSH destinations in SQLite. Filter by tag, expand nested folders and copy a shell-quoted SSH command |
 | Termix migration | Preview a host JSON export or plaintext user export. Apply valid profiles in a transaction. Skip duplicates and unsupported routes. Leave credentials out |
-| Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Open multiple tabs, show two sessions side by side and disconnect individually |
+| Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Launch a saved host or a temporary Quick Connect destination, split two terminal tabs and disconnect individually |
 | MCP | Run a local stdio server exposing a single read-only `list_hosts` tool |
 | AI | Send a typed question to a configured HTTPS chat-completions provider. No automatic profile, terminal or file context |
 | GitHub sync | Manually preview or apply encrypted profile sync against a dedicated private repository. Conflicting edits stop the operation |
@@ -37,6 +40,21 @@ The release executable embeds the web assets at compile time. It can run outside
 The HTTP server binds to `127.0.0.1`. Use the exact printed address. Never forward or publicly expose this preview. Terminal access can use the privileges and default identity files of the account running rs-termix. The SSH adapter bypasses SSH config files, disables agent forwarding and local commands, and keeps host-key checking enabled. Verify fingerprints independently. Closing the socket ends that session. See [OpenSSH client options](https://man.openbsd.org/ssh).
 
 The CLI stores the database at `$XDG_DATA_HOME/rs-termix/hosts.sqlite3`, then under `%LOCALAPPDATA%` if defined, otherwise under `~/.local/share/rs-termix/`. Use `--db PATH` before the subcommand to select a different database. Protect this file and its backups. Profile metadata is plaintext locally.
+
+## Use the workspace
+
+The browser workspace follows the [Termix Classic layout](https://demo.termix.site/). The navigation rail changes the sidebar independently of the active tab. JetBrains Mono and Lucide icons ship with the app. See the [web dependency notices](apps/web/public/THIRD-PARTY-NOTICES.txt).
+
+| To do this | In the workspace |
+| --- | --- |
+| Find a saved host | Press `/` to search by name, address, username, folder or tag. A search reveals matching hosts inside folders |
+| Add or change a host | Choose **+** in Hosts or expand the actions beside a host and choose **Edit**. Use a folder path like `Lab/Build` for nested groups |
+| Start a one-off session | Choose **Quick Connect**, enter the destination and username, then review the connection. **Save as Host** opens an editor if you want to keep the profile |
+| Switch tasks | Open another tab. Return to a terminal using its tab or **Connections**. Switching tabs keeps the session running |
+| Compare two sessions | Open two terminals and choose the split control in the tab bar. Drag the divider or focus it and press an arrow key. Switch between rows and columns on desktop. Narrow screens stack the panes |
+| Reach a command from the keyboard | Press `Ctrl+K` or tap `Shift` twice outside a terminal. Press `Esc` to dismiss the palette |
+
+Dashboard activity lasts for the current page. Saved profiles and open tabs describe local state. The dashboard does not connect to hosts to test reachability. Closing a terminal tab ends that session. Reloading the page ends all the page's terminal sessions. If a saved destination changes, reopen the updated profile and review it before reconnecting.
 
 ## Migrate from Termix
 

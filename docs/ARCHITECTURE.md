@@ -72,6 +72,12 @@ Keep control messages and high-volume byte streams separate. Use backpressure an
 
 ### SSH and sessions
 
+The browser preview keeps the sidebar independent of the active workspace tab. Changing views hides an existing terminal and preserves its WebSocket. Showing or resizing the pane refits the terminal grid. Ending a session and closing its tab are separate actions. A disconnected tab can start a fresh session without replaying input.
+
+The browser submits a saved host ID with the address, port and username shown during review. The runtime compares those fields with SQLite before issuing a connection ticket. A changed destination requires a fresh review. Quick Connect sends only a temporary destination and skips the database. Both paths validate the destination and use a short-lived, one-use ticket tied to the selected host. Saving a temporary destination goes through the ordinary profile editor.
+
+The dashboard reads the runtime version, uptime and feature availability through the authenticated local API. Session counts describe open browser terminals. They provide no evidence of remote authentication or machine health. Recent activity stays in page memory and excludes terminal contents.
+
 The initial integration uses the operating system's OpenSSH client in a pseudoterminal. Validate the destination and pass separate arguments. Do not execute an interpolated local shell command. Keep host-key checking enabled and disable local commands and forwarding by default. A terminal gives its user the privileges of the remote account.
 
 Evaluate [russh](https://github.com/Eugeny/russh) and [russh-sftp](https://github.com/AspectUnk/russh-sftp) for the in-process engine. Test host keys, certificates, SSH agent, key passphrases, keyboard-interactive authentication, jump chains, PTY resizing, exit status and compatibility against OpenSSH. Retain an explicit OpenSSH adapter when necessary. Use portable-pty for local shells and subprocesses.

@@ -60,9 +60,43 @@ impl TerminalState {
     }
 }
 #[derive(Deserialize)]
-pub struct Ticket {
+#[serde(untagged)]
+pub enum Ticket {
+    Saved(SavedTicket),
+    Quick(QuickTicket),
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedTicket {
     #[serde(rename = "hostId")]
     host_id: String,
+    expected: Option<QuickHost>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuickTicket {
+    quick: QuickHost,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuickHost {
+    address: String,
+    port: u16,
+    username: String,
+}
+impl QuickHost {
+    fn snapshot(self) -> rs_termix_core::Host {
+        rs_termix_core::Host {
+            id: format!("quick-{}", uuid::Uuid::new_v4()),
+            name: "Quick Connect".into(),
+            address: self.address,
+            port: self.port,
+            username: self.username,
+            folder: String::new(),
+            tags: vec![],
+            pinned: false,
+        }
+    }
 }
 pub async fn ticket(State(app): State<App>, headers: HeaderMap, bytes: Bytes) -> Response {
     if !app.terminal.enabled() {
@@ -79,14 +113,34 @@ pub async fn ticket(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
     }
     let request: Ticket = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
-        Err(_) => return error(StatusCode::BAD_REQUEST, "Expected hostId"),
+        Err(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Supply a saved host ID or a Quick Connect destination.",
+            );
+        }
     };
-    let host = match app.store.list_hosts().await {
-        Ok(v) => v.into_iter().find(|h| h.id == request.host_id),
-        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read host"),
-    };
-    let Some(host) = host else {
-        return error(StatusCode::NOT_FOUND, "Host not found");
+    let host = match request {
+        Ticket::Quick(quick) => quick.quick.snapshot(),
+        Ticket::Saved(saved) => match app.store.list_hosts().await {
+            Ok(hosts) => match hosts.into_iter().find(|h| h.id == saved.host_id) {
+                Some(host) => {
+                    if saved.expected.as_ref().is_some_and(|expected| {
+                        expected.address != host.address
+                            || expected.port != host.port
+                            || expected.username != host.username
+                    }) {
+                        return error(
+                            StatusCode::CONFLICT,
+                            "Host changed. Reopen it from Hosts to review the destination.",
+                        );
+                    }
+                    host
+                }
+                None => return error(StatusCode::NOT_FOUND, "Host not found"),
+            },
+            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not read host"),
+        },
     };
     if !rs_termix_core::valid_address(&host.address)
         || !rs_termix_core::valid_username(&host.username)
@@ -94,13 +148,14 @@ pub async fn ticket(State(app): State<App>, headers: HeaderMap, bytes: Bytes) ->
     {
         return error(StatusCode::BAD_REQUEST, "Invalid terminal host profile");
     }
+    let host_id = host.id.clone();
     let Some(token) = app.terminal.issue(host).await else {
         return error(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many pending terminal requests",
         );
     };
-    Json(json!({"ticket":token})).into_response()
+    Json(json!({"hostId":host_id,"ticket":token})).into_response()
 }
 pub async fn upgrade(
     State(app): State<App>,

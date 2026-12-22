@@ -84,6 +84,7 @@ enum Command {
 struct App {
     store: Store,
     authority: String,
+    started: std::time::Instant,
     ai: Arc<Option<Ai>>,
     terminal: Arc<terminal_gateway::TerminalState>,
 }
@@ -151,6 +152,7 @@ async fn main() -> Result<()> {
             let app = App {
                 store,
                 authority: format!("127.0.0.1:{port}"),
+                started: std::time::Instant::now(),
                 ai: Arc::new(ai_config()?),
                 terminal: Arc::new(terminal_gateway::TerminalState::new(enable_terminal)),
             };
@@ -194,6 +196,7 @@ async fn main() -> Result<()> {
 }
 fn router(app: App) -> Router {
     let router = Router::new()
+        .route("/api/runtime", get(runtime_info))
         .route("/api/hosts", get(hosts).post(add_host))
         .route(
             "/api/hosts/{id}",
@@ -293,6 +296,15 @@ async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
         .insert("x-content-type-options", "nosniff".parse().unwrap());
     response.headers_mut().insert("content-security-policy","default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
     response
+}
+async fn runtime_info(State(app): State<App>) -> Response {
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptimeSeconds": app.started.elapsed().as_secs(),
+        "terminalEnabled": app.terminal.enabled(),
+        "aiConfigured": app.ai.is_some(),
+    }))
+    .into_response()
 }
 async fn hosts(State(app): State<App>) -> Response {
     match app.store.list_hosts().await {
@@ -443,14 +455,18 @@ mod tests {
     use super::*;
     use tower::ServiceExt;
     async fn app() -> (Router, String, PathBuf) {
+        app_enabled(false).await
+    }
+    async fn app_enabled(enabled: bool) -> (Router, String, PathBuf) {
         let path =
             std::env::temp_dir().join(format!("rs-termix-test-{}.sqlite", uuid::Uuid::new_v4()));
-        let terminal = Arc::new(terminal_gateway::TerminalState::new(false));
+        let terminal = Arc::new(terminal_gateway::TerminalState::new(enabled));
         let token = terminal.fragment().trim_start_matches("#token=").to_owned();
         (
             router(App {
                 store: Store::open(&path).await.unwrap(),
                 authority: "127.0.0.1:4317".into(),
+                started: std::time::Instant::now(),
                 ai: Arc::new(None),
                 terminal,
             }),
@@ -482,6 +498,113 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+    #[tokio::test]
+    async fn runtime_information_is_authenticated_and_true() {
+        let (app, token, path) = app().await;
+        assert_eq!(
+            call(&app, "wrong", "GET", "/api/runtime", Value::Null)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, info) = call(&app, &token, "GET", "/api/runtime", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(info["terminalEnabled"], false);
+        assert_eq!(info["aiConfigured"], false);
+        assert!(info["uptimeSeconds"].is_u64());
+        assert_eq!(info.as_object().unwrap().len(), 4);
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    #[tokio::test]
+    async fn quick_connect_is_ephemeral_validated_and_authorized() {
+        let (app, token, path) = app_enabled(true).await;
+        let quick = json!({"quick":{"address":"example.test","port":22,"username":"user"}});
+        assert_eq!(
+            call(&app, "wrong", "POST", "/api/terminal-ticket", quick.clone())
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, first) =
+            call(&app, &token, "POST", "/api/terminal-ticket", quick.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, second) = call(&app, &token, "POST", "/api/terminal-ticket", quick).await;
+        assert!(first["hostId"].as_str().unwrap().starts_with("quick-"));
+        assert_ne!(first["hostId"], second["hostId"]);
+        assert_ne!(first["ticket"], second["ticket"]);
+        assert_eq!(
+            call(&app, &token, "GET", "/api/hosts", Value::Null).await.1,
+            json!([])
+        );
+        for invalid in [
+            json!({"quick":{"address":"-oProxyCommand=bad","port":22,"username":"user"}}),
+            json!({"quick":{"address":"example.test","port":0,"username":"user"}}),
+            json!({"quick":{"address":"example.test","port":22,"username":"user@other"}}),
+            json!({"hostId":"x","quick":{"address":"example.test","port":22,"username":"user"}}),
+        ] {
+            assert_eq!(
+                call(&app, &token, "POST", "/api/terminal-ticket", invalid)
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let host = json!({"name":"Saved","address":"saved.test","port":22,"username":"user","folder":"","tags":[],"pinned":false});
+        let (_, saved) = call(&app, &token, "POST", "/api/hosts", host).await;
+        let (status, ticket) = call(
+            &app,
+            &token,
+            "POST",
+            "/api/terminal-ticket",
+            json!({"hostId":saved["id"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ticket["hostId"], saved["id"]);
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    #[tokio::test]
+    async fn saved_ticket_refuses_changed_destination_without_allocating() {
+        let (app, token, path) = app_enabled(true).await;
+        let host = json!({"name":"Saved","address":"saved.test","port":22,"username":"user","folder":"","tags":[],"pinned":false});
+        let (_, saved) = call(&app, &token, "POST", "/api/hosts", host.clone()).await;
+        let expected = json!({"address":"saved.test","port":22,"username":"user"});
+        let mut changed = host;
+        changed["address"] = json!("changed.test");
+        assert_eq!(
+            call(
+                &app,
+                &token,
+                "PUT",
+                &format!("/api/hosts/{}", saved["id"].as_str().unwrap()),
+                changed
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        for _ in 0..65 {
+            let (status, result) = call(
+                &app,
+                &token,
+                "POST",
+                "/api/terminal-ticket",
+                json!({"hostId":saved["id"],"expected":expected}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(
+                result["error"],
+                "Host changed. Reopen it from Hosts to review the destination."
+            );
+            assert!(result.get("ticket").is_none());
+        }
+        let(status,result)=call(&app,&token,"POST","/api/terminal-ticket",json!({"hostId":saved["id"],"expected":{"address":"changed.test","port":22,"username":"user"}})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(result["ticket"].is_string());
+        let _ = tokio::fs::remove_file(path).await;
     }
     #[tokio::test]
     async fn rest_lifecycle_and_authentication() {

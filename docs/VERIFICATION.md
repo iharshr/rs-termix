@@ -1,8 +1,24 @@
 # Linux preview verification
 
+## Classic workspace update
+
+The updated [workspace](images/workspace.png) was checked on Linux x86-64 using an optimized executable copied outside the checkout. The browser loaded its assets from the executable. The locked web install, formatting, type checking and production build passed. The browser tests used temporary SQLite catalogs and blocked off-device requests. All 44 Rust checks and strict Clippy passed. Three memory-intensive sync tests now run one at a time after one of them failed during concurrent runs.
+
+| Workflow | Coverage |
+| --- | --- |
+| Catalog | Add, edit, pin, copy SSH command, search folders, preview or cancel an import, apply an import and delete with confirmation |
+| Navigation | Command palette with keyboard selection, retained sidebar state, host editor and the Quick Connect save path |
+| Terminal | Two loopback OpenSSH clients, tab switching, keyboard resizing, stacked and side-by-side layouts, mobile grid fitting, independent socket cleanup and refusal to reconnect after a target change |
+| Temporary host | Cancel before connecting, connect through Quick Connect, then verify the saved host count stayed unchanged |
+| Additional visual checks | Reviewed empty, populated, editing, confirmation, import, assistant and phone views. A separate check loaded 1,000 synthetic hosts, searched nested folders and opened an editor. Checked page width at 320 through 1,920 pixels |
+
+The terminal tests stop at the SSH identification exchange. Authentication, remote command execution and access to a real host remain outside this check. The mobile views were tested in a desktop browser using smaller viewports.
+
+## Original preview baseline
+
 The first preview was exercised at revision [b776e18](https://github.com/iharshr/rs-termix/commit/b776e18ea388cc8fc0865f3aefe182a562d3edd9) on Linux x86-64 with Rust 1.100.1, Node 26, OpenSSH 10.6 and headless Chrome 159. A separate [Linux CI run](https://github.com/iharshr/rs-termix/actions/runs/51007371696) built the project on a clean runner.
 
-## Functional checks
+### Functional checks
 
 | Test | Observed result |
 | --- | --- |
@@ -16,7 +32,7 @@ The first preview was exercised at revision [b776e18](https://github.com/iharshr
 
 The release binary ran from outside the checkout with embedded web assets. It measured 15,470,736 bytes. The operating system's SSH client and the browser are separate programs.
 
-## Preliminary performance measurements
+### Preliminary performance measurements
 
 | Synthetic hosts | Rust process start to full host-list response | Rust process RSS after response | Warm browser navigation to rendered list |
 | ---: | ---: | ---: | ---: |

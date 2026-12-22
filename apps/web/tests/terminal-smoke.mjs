@@ -1,18 +1,13 @@
-// Only localhost test listeners are contacted. No authentication or real SSH host.
-import { chromium } from 'playwright-core';
+// Local OpenSSH identification only: no authentication or real SSH destination.
 import { createServer } from 'node:net';
-import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
-const scratch = await mkdtemp(join(tmpdir(), 'rs-termix-terminal-'));
+import { launchApp, until, assertNoOverflow } from './harness.mjs';
 const sockets = new Set();
 let identifications = 0;
 const listener = createServer((socket) => {
   sockets.add(socket);
-  let received = '';
-  let identified = false;
+  let received = '',
+    identified = false;
   socket.on('data', (chunk) => {
     received += chunk.toString();
     if (!identified && received.includes('\n')) {
@@ -21,108 +16,82 @@ const listener = createServer((socket) => {
       identifications++;
     }
   });
+  socket.on('error', () => {});
   socket.on('close', () => sockets.delete(socket));
 });
-await new Promise((resolve) => listener.listen(0, '127.0.0.1', resolve));
+await new Promise((done) => listener.listen(0, '127.0.0.1', done));
 const port = listener.address().port;
-const server = spawn(
-  process.env.RS_TERMIX_BINARY || resolve('../../target/debug/rs-termix'),
-  [
-    '--db',
-    join(scratch, 'test.db'),
-    'serve',
-    '--port',
-    '0',
-    '--enable-terminal',
-  ],
-  {
-    env: { ...process.env, RS_TERMIX_AI_API_KEY: '' },
-    stdio: ['ignore', 'ignore', 'pipe'],
-  },
-);
-let browser;
+let app;
 try {
-  const url = await new Promise((resolve, reject) => {
-    let log = '';
-    const timeout = setTimeout(
-      () => reject(new Error('Startup timed out')),
-      10000,
-    );
-    server.stderr.on('data', (chunk) => {
-      log += chunk;
-      const match = log.match(/http:\/\/127\.0\.0\.1:\d+#token=[^\s]+/);
-      if (match) {
-        clearTimeout(timeout);
-        resolve(match[0]);
-      }
-    });
-    server.on('exit', () => reject(new Error('Server exited')));
-  });
-  const base = new URL(url).origin;
-  const token = new URLSearchParams(new URL(url).hash.slice(1)).get('token');
-  browser = await chromium.launch({
-    executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome',
-    headless: true,
-    args: ['--no-sandbox', '--disable-dev-shm-usage'],
-  });
-  const context = await browser.newContext({
-    viewport: { width: 1440, height: 1000 },
-  });
-  await context.route('**/*', (route) =>
-    route.request().url().startsWith(base) ? route.continue() : route.abort(),
+  app = await launchApp({ terminal: true });
+  const { page, api, screenshot } = app;
+  const rail = page.getByRole('navigation', { name: 'Workspace navigation' }),
+    sidebar = page.locator('.host-sidebar');
+  assert.equal(
+    (await (await api('/api/runtime')).json()).terminalEnabled,
+    true,
   );
-  const page = await context.newPage();
-  await page.goto(url);
   for (const username of ['smokeone', 'smoketwo']) {
-    const response = await context.request.post(base + '/api/hosts', {
-      headers: { Authorization: `Bearer ${token}`, Origin: base },
-      data: {
-        name: username,
-        address: '127.0.0.1',
-        port,
-        username,
-        folder: 'Local smoke',
-        tags: [],
-        pinned: false,
-      },
+    const response = await api('/api/hosts', 'POST', {
+      name: username,
+      address: '127.0.0.1',
+      port,
+      username,
+      folder: 'Local smoke',
+      tags: [],
+      pinned: false,
     });
     assert.equal(response.status(), 201, await response.text());
   }
-  await page.reload();
+  await page.goto(app.url);
+  await sidebar
+    .getByRole('button', { name: 'Expand folder Local smoke', exact: true })
+    .click();
+  const consent = page.getByRole('dialog', {
+    name: 'Confirm connection',
+    exact: true,
+  });
   for (const username of ['smokeone', 'smoketwo']) {
-    await page.locator('.host-row').filter({ hasText: username }).click();
-    page.once('dialog', (dialog) => dialog.accept());
-    await page.getByRole('button', { name: 'Connect ↗', exact: true }).click();
+    await sidebar
+      .getByRole('button', { name: `Connect to ${username}`, exact: true })
+      .click();
+    assert.equal(
+      sockets.size,
+      username === 'smokeone' ? 0 : 1,
+      'Consent precedes socket creation',
+    );
+    await consent.getByRole('button', { name: 'Connect', exact: true }).click();
     await page
       .locator('.terminal-pane:not(.hidden)')
       .getByText('Terminal open', { exact: true })
       .waitFor();
+    await until(
+      () => identifications === (username === 'smokeone' ? 1 : 2),
+      'OpenSSH identification',
+    );
   }
-  await page.getByRole('button', { name: 'Split two sessions' }).click();
-  assert.equal(await page.locator('.terminal-pane:not(.hidden)').count(), 2);
-  const until = async (check) => {
-    const end = Date.now() + 5000;
-    while (!check()) {
-      if (Date.now() > end)
-        throw new Error('Local SSH lifecycle assertion timed out');
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-  };
-  await until(() => identifications === 2);
+  await page.getByRole('tab', { name: 'Dashboard', exact: true }).click();
+  assert.equal(await page.locator('.terminal-pane').count(), 2);
   assert.equal(sockets.size, 2);
-  await page.setViewportSize({ width: 390, height: 844 });
-  assert(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth,
-    ),
-    'Terminal viewport must contain the previous pixel grid during resize',
-  );
-  async function settledTerminalLayout() {
-    return page.evaluate(async () => {
-      // ResizeObserver fits the grid, then xterm paints its resized renderer.
-      await new Promise((resolve) =>
+  await rail.getByRole('button', { name: 'Add host', exact: true }).click();
+  await page.getByRole('form', { name: 'Host details' }).waitFor();
+  assert.equal(sockets.size, 2);
+  await page.getByRole('tab', { name: 'smokeone', exact: true }).click();
+  await page
+    .locator('.terminal-pane:not(.hidden)')
+    .getByText('Terminal open', { exact: true })
+    .waitFor();
+  assert.equal(identifications, 2);
+  await page
+    .getByRole('button', { name: 'Split two sessions', exact: true })
+    .click();
+  assert.equal(await page.locator('.terminal-pane:not(.hidden)').count(), 2);
+  await screenshot('terminal-split-1280');
+  async function assertFitted() {
+    const layout = await page.evaluate(async () => {
+      await new Promise((done) =>
         requestAnimationFrame(() =>
-          requestAnimationFrame(() => requestAnimationFrame(resolve)),
+          requestAnimationFrame(() => requestAnimationFrame(done)),
         ),
       );
       return {
@@ -132,20 +101,17 @@ try {
           ...document.querySelectorAll(
             '.terminal-pane:not(.hidden) .terminal-surface',
           ),
-        ].map((surface) => {
-          const grid = surface.querySelector('.xterm-screen');
-          const padding =
-            parseFloat(getComputedStyle(surface).paddingLeft) +
-            parseFloat(getComputedStyle(surface).paddingRight);
-          return {
-            available: surface.clientWidth - padding,
-            rendered: grid?.getBoundingClientRect().width || 0,
-          };
-        }),
+        ].map((surface) => ({
+          available:
+            surface.clientWidth -
+            parseFloat(getComputedStyle(surface).paddingLeft) -
+            parseFloat(getComputedStyle(surface).paddingRight),
+          rendered:
+            surface.querySelector('.xterm-screen')?.getBoundingClientRect()
+              .width || 0,
+        })),
       };
     });
-  }
-  function assertFitted(layout) {
     assert(layout.scroll <= layout.width, JSON.stringify(layout));
     assert.equal(layout.grids.length, 2);
     for (const grid of layout.grids) {
@@ -153,32 +119,156 @@ try {
         grid.rendered > 0 && grid.rendered <= grid.available,
         JSON.stringify(layout),
       );
-      // A fitted grid uses all but scrollbar and one partial character cell.
       assert(grid.available - grid.rendered < 35, JSON.stringify(layout));
     }
   }
-  assertFitted(await settledTerminalLayout());
-  await page.setViewportSize({ width: 1440, height: 1000 });
-  assertFitted(await settledTerminalLayout());
-  for (const button of await page
-    .getByRole('button', { name: 'Disconnect', exact: true })
-    .all())
-    await button.click();
-  await until(() => sockets.size === 0);
+  const panes = page.locator('.terminal-pane:not(.hidden)');
+  const before = (await panes.nth(0).boundingBox()).width;
+  const divider = page.getByRole('slider', {
+    name: 'Resize terminal split',
+    exact: true,
+  });
+  const initial = Number(await divider.getAttribute('aria-valuenow'));
+  await divider.focus();
+  await divider.press('ArrowRight');
   assert.equal(
-    await page.getByText('Disconnected', { exact: true }).count(),
-    2,
+    Number(await divider.getAttribute('aria-valuenow')),
+    initial + 5,
   );
-  await page.getByRole('button', { name: 'Close smokeone session' }).click();
-  await page.getByRole('button', { name: 'Close smoketwo session' }).click();
-  assert.equal(await page.locator('.terminal-workspace').count(), 0);
+  await assertFitted();
+  assert(
+    (await panes.nth(0).boundingBox()).width > before,
+    'ArrowRight must resize actual terminal panes',
+  );
+  await page
+    .getByRole('button', { name: 'Stack terminals', exact: true })
+    .click();
+  await assertFitted();
+  const stackedFirst = await panes.nth(0).boundingBox(),
+    stackedSecond = await panes.nth(1).boundingBox();
+  assert(
+    stackedSecond.y >= stackedFirst.y + stackedFirst.height - 1,
+    'Stacked second terminal must be below first',
+  );
+  await screenshot('terminal-stacked-1280');
+  await page
+    .getByRole('button', {
+      name: 'Arrange terminals side by side',
+      exact: true,
+    })
+    .click();
+  await assertFitted();
+  const sideFirst = await panes.nth(0).boundingBox(),
+    sideSecond = await panes.nth(1).boundingBox();
+  assert(
+    sideSecond.x >= sideFirst.x + sideFirst.width - 1,
+    'Side-by-side second terminal must be beside first',
+  );
+  assert.equal(
+    identifications,
+    2,
+    'Resizing and orientation must retain sessions',
+  );
+  assert.equal(sockets.size, 2);
+  await page.setViewportSize({ width: 390, height: 844 });
+  if (
+    await page
+      .getByRole('button', { name: 'Collapse sidebar', exact: true })
+      .isVisible()
+  )
+    await page
+      .getByRole('button', { name: 'Collapse sidebar', exact: true })
+      .click();
+  await assertNoOverflow(page);
+  await assertFitted();
+  await screenshot('terminal-split-mobile');
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await assertFitted();
+  await page
+    .getByRole('button', { name: 'Close smokeone tab', exact: true })
+    .click();
+  await until(() => sockets.size === 1, 'closed tab socket cleanup');
+  assert.equal(await page.locator('.terminal-pane').count(), 1);
+  await page
+    .locator('.terminal-pane:not(.hidden)')
+    .getByRole('button', { name: 'Disconnect', exact: true })
+    .click();
+  await until(() => sockets.size === 0, 'disconnect socket cleanup');
+  await page
+    .locator('.terminal-pane:not(.hidden)')
+    .getByText('Disconnected', { exact: true })
+    .waitFor();
+  const savedTwo = (await (await api('/api/hosts')).json()).find(
+    (host) => host.name === 'smoketwo',
+  );
+  const updated = await api(`/api/hosts/${savedTwo.id}`, 'PUT', {
+    ...savedTwo,
+    address: '127.0.0.2',
+  });
+  assert.equal(updated.status(), 200);
+  await page
+    .locator('.terminal-pane:not(.hidden)')
+    .getByRole('button', { name: 'Reconnect', exact: true })
+    .click();
+  await page
+    .locator('.terminal-pane:not(.hidden)')
+    .getByText(
+      'Host changed. Reopen it from Hosts to review the destination.',
+      { exact: true },
+    )
+    .waitFor();
+  assert.equal(sockets.size, 0);
+  assert.equal(
+    identifications,
+    2,
+    'Stale reconnect must not open another socket',
+  );
+  await page
+    .getByRole('button', { name: 'Close smoketwo tab', exact: true })
+    .click();
+  assert.equal(await page.locator('.terminal-pane').count(), 0);
+  await rail
+    .getByRole('button', { name: 'Quick Connect', exact: true })
+    .click();
+  await sidebar.locator('#quick-address').fill('127.0.0.1');
+  await sidebar.locator('#quick-username').fill('quicksmoke');
+  await sidebar.locator('#quick-port').fill(String(port));
+  await screenshot('terminal-quick-connect');
+  await sidebar
+    .getByRole('button', { name: 'Connect to Terminal', exact: true })
+    .click();
+  await consent.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert.equal(sockets.size, 0);
+  await sidebar
+    .getByRole('button', { name: 'Connect to Terminal', exact: true })
+    .click();
+  await consent.getByRole('button', { name: 'Connect', exact: true }).click();
+  await page
+    .locator('.terminal-pane:not(.hidden)')
+    .getByText('Terminal open', { exact: true })
+    .waitFor();
+  await until(
+    () => identifications === 3 && sockets.size === 1,
+    'ephemeral OpenSSH connection',
+  );
+  assert.equal(
+    (await (await api('/api/hosts')).json()).length,
+    2,
+    'Quick Connect must never persist',
+  );
+  await page.getByRole('tab', { name: 'Dashboard', exact: true }).click();
+  assert.equal(sockets.size, 1);
+  await page
+    .getByRole('button', { name: 'Close 127.0.0.1 tab', exact: true })
+    .click();
+  await until(() => sockets.size === 0, 'Quick Connect cleanup');
+  assert.equal((await (await api('/api/hosts')).json()).length, 2);
+  app.assertClean();
   console.log(
-    'Terminal smoke passed: two actual local OpenSSH identification lines, retained tabs, split/mobile layout, disconnect closes both TCP sockets, tabs dispose.',
+    'Terminal smoke passed: local OpenSSH, consent, retained tabs, split/mobile fitting, close/disconnect cleanup, ephemeral Quick Connect, no external requests.',
   );
 } finally {
-  await browser?.close();
-  server.kill('SIGTERM');
+  await app?.close();
   for (const socket of sockets) socket.destroy();
-  await new Promise((resolve) => listener.close(resolve));
-  await rm(scratch, { recursive: true, force: true });
+  await new Promise((done) => listener.close(done));
 }

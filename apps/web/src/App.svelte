@@ -1,289 +1,331 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import {
+    Search,
+    Server,
+    Plug,
+    Zap,
+    Settings2,
+    Import,
+    Bot,
+    CircleHelp,
+    PanelLeft,
+    LayoutGrid,
+    X,
+    ChevronDown,
+    Columns2,
+    Rows2,
+    Plus,
+    Terminal as TerminalIcon,
+    ShieldCheck,
+    LoaderCircle,
+  } from '@lucide/svelte';
+  import Sidebar from './Sidebar.svelte';
+  import Manage from './Manage.svelte';
+  import Dashboard from './Dashboard.svelte';
   import Terminal from './Terminal.svelte';
-  let token = $state('');
-  let sessions = $state<{ id: string; name: string; key: number }[]>([]),
-    activeSession = $state(0),
-    editing = $state<string | null>(null);
-  let counter = 0;
-  let split = $state(false);
-  let importGeneration = 0;
-  function clearImport() {
-    importGeneration++;
-    importBody = '';
-    preview = null;
-    importError = '';
-  }
-  let visibleSessions = $derived(
-    split
-      ? sessions.filter(
-          (s) =>
-            s.key === activeSession ||
-            s.key === sessions.find((x) => x.key !== activeSession)?.key,
-        )
-      : sessions.filter((s) => s.key === activeSession),
-  );
-  if (typeof window !== 'undefined') {
-    const fragment = new URLSearchParams(location.hash.slice(1));
-    const incoming = fragment.get('token');
-    if (incoming) {
-      token = incoming;
-      history.replaceState(null, '', location.pathname + location.search);
-      try {
-        sessionStorage.setItem('termix-token', incoming);
-      } catch {}
-    } else {
-      try {
-        token = sessionStorage.getItem('termix-token') || '';
-      } catch {}
-    }
-  }
-  function edit(h: Host) {
-    editing = h.id;
-    name = h.name;
-    address = h.address;
-    username = h.username;
-    port = h.port;
-    newFolder = h.folder;
-    tags = h.tags.join(', ');
-    pinned = h.pinned;
-    selected = null;
-    showForm = true;
-  }
-  async function remove(h: Host) {
-    if (
-      !confirm(
-        `Delete profile “${h.name}”? This does not affect the remote host.`,
-      )
-    )
-      return;
-    try {
-      const r = await fetch(`/api/hosts/${encodeURIComponent(h.id)}`, {
-        method: 'DELETE',
-        headers: {
-          'X-Rs-Termix-Request': '1',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-      });
-      if (!r.ok) {
-        const d = await r.json();
-        throw new Error(d.error || 'Delete failed');
-      }
-      hosts = hosts.filter((x) => x.id !== h.id);
-      selected = null;
-      notice = 'Profile deleted';
-    } catch (e) {
-      error = e instanceof Error ? e.message : 'Delete failed';
-      notice = error;
-    }
-  }
-  function connect(h: Host) {
-    if (
-      !confirm(
-        `Connect to ${h.username}@${h.address}:${h.port} using the server’s system OpenSSH?`,
-      )
-    )
-      return;
-    const key = ++counter;
-    sessions = [...sessions, { id: h.id, name: h.name, key }];
-    activeSession = key;
-    selected = null;
-  }
-  function closeSession(key: number) {
-    sessions = sessions.filter((s) => s.key !== key);
-    if (activeSession === key) activeSession = sessions.at(-1)?.key || 0;
-  }
-  function focusDialog(node: HTMLElement) {
-    const previous = document.activeElement as HTMLElement | null;
-    queueMicrotask(() =>
-      node.querySelector<HTMLElement>('input,button,textarea')?.focus(),
-    );
-    const onkey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && (!busy || importing)) {
-        selected = null;
-        showForm = false;
-        importing = false;
-        clearImport();
-      }
-      if (e.key === 'Tab') {
-        const items = [
-          ...node.querySelectorAll<HTMLElement>(
-            'button:not(:disabled),input,textarea,[tabindex="0"]',
-          ),
-        ];
-        const first = items[0],
-          last = items.at(-1);
-        if (e.shiftKey && document.activeElement === first) {
-          e.preventDefault();
-          last?.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first?.focus();
-        }
-      }
-    };
-    node.addEventListener('keydown', onkey);
-    return () => {
-      node.removeEventListener('keydown', onkey);
-      previous?.focus();
-    };
-  }
-  type Host = {
+  import type {
+    Host,
+    NewHost,
+    Session,
+    Activity,
+    RuntimeInfo,
+    SidebarMode,
+  } from './types';
+  type Tab = {
     id: string;
-    name: string;
-    address: string;
-    port: number;
-    username: string;
-    folder: string;
-    tags: string[];
-    pinned: boolean;
+    kind: 'dashboard' | 'manage' | 'import' | 'ai' | 'terminal';
+    title: string;
   };
-  type NewHost = Omit<Host, 'id'>;
   type Preview = {
     hosts: NewHost[];
     skipped: number;
     warnings: string[];
     applied: boolean;
   };
+  const emptyHost = (): NewHost => ({
+    name: '',
+    address: '',
+    port: 22,
+    username: '',
+    folder: '',
+    tags: [],
+    pinned: false,
+  });
+  let railSuppressed = $state(false);
+  function railInteraction(node: HTMLElement) {
+    const click = (e: MouseEvent) => {
+      if (e.detail > 0) railSuppressed = true;
+    };
+    const leave = () => (railSuppressed = false);
+    node.addEventListener('click', click);
+    node.addEventListener('pointerleave', leave);
+    return () => {
+      node.removeEventListener('click', click);
+      node.removeEventListener('pointerleave', leave);
+    };
+  }
+  let token = $state('');
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  const incoming = fragment.get('token');
+  if (incoming) {
+    token = incoming;
+    history.replaceState(null, '', location.pathname + location.search);
+    try {
+      sessionStorage.setItem('termix-token', incoming);
+    } catch {}
+  } else {
+    try {
+      token = sessionStorage.getItem('termix-token') || '';
+    } catch {}
+  }
   let hosts = $state<Host[]>([]),
+    runtime = $state<RuntimeInfo | null>(null),
+    sessions = $state<Session[]>([]),
+    activity = $state<Activity[]>([]);
+  let tabs = $state<Tab[]>([
+      { id: 'dashboard', kind: 'dashboard', title: 'Dashboard' },
+    ]),
+    active = $state('dashboard');
+  let mode = $state<SidebarMode>('hosts'),
+    sidebarOpen = $state(!matchMedia('(max-width: 700px)').matches),
+    sidebarWidth = $state(290),
+    busy = $state(false),
     loading = $state(true),
     error = $state(''),
-    search = $state(''),
-    folder = $state('All hosts'),
-    selected = $state<Host | null>(null);
-  let showForm = $state(false),
-    importing = $state(false),
-    busy = $state(false),
-    preview = $state<Preview | null>(null),
-    importBody = '',
-    importError = $state(''),
     notice = $state('');
-  let aiOpen = $state(false),
-    prompt = $state(''),
+  let draft = $state<NewHost>(emptyHost()),
+    editing = $state<string | null>(null),
+    draftVersion = $state(0);
+  let splitStacked = $state(false),
+    splitSize = $state(50);
+  let split = $state(false),
+    allTabs = $state(false),
+    palette = $state(false),
+    query = $state(''),
+    help = $state(false),
+    confirmation = $state<{ host: Host; quick: boolean } | null>(null),
+    deleting = $state<Host | null>(null);
+  let importBody = '',
+    importGeneration = 0,
+    importBusy = $state(false),
+    preview = $state<Preview | null>(null),
+    importError = $state('');
+  let prompt = $state(''),
     aiBusy = $state(false),
     aiError = $state(''),
     messages = $state<{ role: string; text: string }[]>([]);
-  let name = $state(''),
-    address = $state(''),
-    username = $state(''),
-    port = $state(22),
-    newFolder = $state(''),
-    tags = $state(''),
-    pinned = $state(false);
-  let folders = $derived(
-    [...new Set(hosts.map((h) => h.folder).filter(Boolean))].sort(),
+  const activeTab = $derived(tabs.find((t) => t.id === active));
+  const selectedSessions = $derived(
+    activeTab?.kind === 'terminal'
+      ? split
+        ? [
+            sessions.find((s) => s.id === active),
+            sessions.find((s) => s.id !== active),
+          ].filter((s): s is Session => !!s)
+        : sessions.filter((s) => s.id === active)
+      : [],
   );
-  let filtered = $derived(
+  const matches = $derived(
     hosts
-      .filter(
-        (h) =>
-          (folder === 'All hosts' ||
-            (folder === 'Pinned' && h.pinned) ||
-            h.folder === folder) &&
-          [h.name, h.address, h.username, h.folder, ...h.tags]
-            .join(' ')
-            .toLowerCase()
-            .includes(search.toLowerCase()),
+      .filter((h) =>
+        [h.name, h.address, h.username, h.folder, ...h.tags]
+          .join(' ')
+          .toLowerCase()
+          .includes(query.toLowerCase()),
       )
-      .sort(
-        (a, b) =>
-          Number(b.pinned) - Number(a.pinned) || a.name.localeCompare(b.name),
-      ),
+      .slice(0, 12),
   );
-  async function request<T>(url: string, options?: RequestInit): Promise<T> {
-    const r = await fetch(url, {
+  async function request<T>(
+    url: string,
+    options: RequestInit = {},
+  ): Promise<T> {
+    const response = await fetch(url, {
       ...options,
       headers: {
-        ...options?.headers,
+        'X-Rs-Termix-Request': '1',
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        ...options.headers,
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
     });
-    const data = await r.json();
-    if (!r.ok)
-      throw new Error(data.error || 'The request could not be completed.');
-    return data;
+    if (!response.ok) {
+      let message = 'Request failed';
+      try {
+        message = (await response.json()).error || message;
+      } catch {}
+      throw new Error(message);
+    }
+    return response.status === 204 ? (undefined as T) : response.json();
   }
   async function load() {
     loading = true;
     error = '';
     try {
-      hosts = await request<Host[]>('/api/hosts');
+      [hosts, runtime] = await Promise.all([
+        request<Host[]>('/api/hosts'),
+        request<RuntimeInfo>('/api/runtime'),
+      ]);
     } catch (e) {
-      error = e instanceof Error ? e.message : 'Could not load profiles';
+      error = message(e);
     } finally {
       loading = false;
     }
   }
-  onMount(load);
-  const quote = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'";
-  const command = (h: Host) =>
-    `ssh -p ${h.port} -l ${quote(h.username)} -- ${quote(h.address)}`;
-  async function copy(h: Host) {
-    try {
-      await navigator.clipboard.writeText(command(h));
-      notice = 'SSH command copied';
-    } catch {
-      notice = 'Clipboard unavailable. Select and copy the command below.';
-    }
+  const message = (e: unknown) =>
+    e instanceof Error ? e.message : 'The operation could not be completed.';
+  function record(name: string, action: string, hostId?: string) {
+    activity = [{ at: Date.now(), name, action, hostId }, ...activity].slice(
+      0,
+      50,
+    );
   }
-  async function save() {
+  function closeDrawer() {
+    if (matchMedia('(max-width:700px)').matches) sidebarOpen = false;
+  }
+  function open(kind: Tab['kind'], title: string) {
+    if (!tabs.some((t) => t.id === kind))
+      tabs = [...tabs, { id: kind, kind, title }];
+    else tabs = tabs.map((tab) => (tab.id === kind ? { ...tab, title } : tab));
+    active = kind;
+    closeDrawer();
+    allTabs = false;
+  }
+  function close(id: string) {
+    if (id === 'dashboard') return;
+    const index = tabs.findIndex((tab) => tab.id === id);
+    const partner =
+      split && sessions.some((session) => session.id === id)
+        ? sessions.find((session) => session.id !== id)?.id
+        : undefined;
+    if (id === 'import') clearImport();
+    tabs = tabs.filter((tab) => tab.id !== id);
+    sessions = sessions.filter((session) => session.id !== id);
+    if (active === id)
+      active =
+        partner ||
+        tabs[Math.max(0, index - 1)]?.id ||
+        tabs[0]?.id ||
+        'dashboard';
+    if (sessions.length < 2) split = false;
+  }
+  function add(seed?: NewHost) {
+    draft = seed ? { ...seed, tags: [...seed.tags] } : emptyHost();
+    editing = null;
+    draftVersion++;
+    open('manage', 'Add host');
+  }
+  function edit(host: Host) {
+    draft = { ...host, tags: [...host.tags] };
+    editing = host.id;
+    draftVersion++;
+    open('manage', 'Edit host');
+  }
+  async function save(host: NewHost) {
     busy = true;
     error = '';
     try {
-      const h = await request<Host>(
+      const result = await request<Host>(
         editing ? `/api/hosts/${encodeURIComponent(editing)}` : '/api/hosts',
-        {
-          method: editing ? 'PUT' : 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name,
-            address,
-            username,
-            port,
-            folder: newFolder,
-            tags: tags
-              .split(',')
-              .map((t) => t.trim())
-              .filter(Boolean),
-            pinned,
-          }),
-        },
+        { method: editing ? 'PUT' : 'POST', body: JSON.stringify(host) },
       );
       hosts = editing
-        ? hosts.map((x) => (x.id === editing ? h : x))
-        : [...hosts, h];
-      editing = null;
-      selected = h;
-      showForm = false;
-      name = '';
-      address = '';
-      username = '';
-      port = 22;
-      newFolder = '';
-      tags = '';
-      pinned = false;
-      notice = 'Profile saved';
+        ? hosts.map((h) => (h.id === editing ? result : h))
+        : [...hosts, result];
+      record(
+        result.name,
+        editing ? 'Profile updated' : 'Profile created',
+        result.id,
+      );
+      notice = editing ? 'Host updated' : 'Host added';
+      close('manage');
+      mode = 'hosts';
     } catch (e) {
-      error = e instanceof Error ? e.message : 'Could not create profile';
+      error = message(e);
     } finally {
       busy = false;
     }
   }
+  async function pin(host: Host) {
+    try {
+      const result = await request<Host>(
+        `/api/hosts/${encodeURIComponent(host.id)}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ ...host, pinned: !host.pinned }),
+        },
+      );
+      hosts = hosts.map((h) => (h.id === host.id ? result : h));
+    } catch (e) {
+      error = message(e);
+    }
+  }
+  async function remove() {
+    if (!deleting) return;
+    busy = true;
+    try {
+      const host = deleting;
+      await request(`/api/hosts/${encodeURIComponent(host.id)}`, {
+        method: 'DELETE',
+      });
+      hosts = hosts.filter((h) => h.id !== host.id);
+      record(host.name, 'Profile deleted', host.id);
+      deleting = null;
+      notice = 'Profile deleted';
+    } catch (e) {
+      error = message(e);
+    } finally {
+      busy = false;
+    }
+  }
+  function connect(host: Host, quick = false) {
+    closeDrawer();
+    confirmation = { host, quick };
+  }
+  function quick(host: NewHost) {
+    connect({ ...host, id: `quick-${crypto.randomUUID()}` }, true);
+  }
+  function confirmConnect() {
+    if (!confirmation) return;
+    const { host, quick } = confirmation;
+    const id = crypto.randomUUID();
+    sessions = [
+      ...sessions,
+      { id, host, quick, status: 'Requesting session…' },
+    ];
+    tabs = [
+      ...tabs,
+      { id, kind: 'terminal', title: host.name || host.address },
+    ];
+    active = id;
+    closeDrawer();
+    confirmation = null;
+    record(
+      host.name || host.address,
+      'Terminal requested',
+      quick ? undefined : host.id,
+    );
+  }
+  function clearImport() {
+    importGeneration++;
+    importBody = '';
+    preview = null;
+    importError = '';
+  }
   async function readImport(file?: File) {
-    if (busy) return;
+    if (importBusy) return;
     clearImport();
     if (!file) return;
-    const generation = importGeneration;
     if (file.size > 16 * 1024 * 1024) {
       importError = 'Choose a JSON export no larger than 16 MiB.';
       return;
     }
-    busy = true;
+    const generation = importGeneration;
+    importBusy = true;
     try {
       const body = await file.text();
       const result = await request<Preview>('/api/import/termix?apply=false', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body,
       });
       if (generation === importGeneration) {
@@ -291,579 +333,837 @@
         preview = result;
       }
     } catch (e) {
-      if (generation === importGeneration) {
-        importError =
-          e instanceof Error ? e.message : 'Could not read this export';
-        importBody = '';
-      }
+      if (generation === importGeneration) importError = message(e);
     } finally {
-      busy = false;
+      importBusy = false;
     }
   }
   async function applyImport() {
     const body = importBody;
-    importBody = '';
-    preview = null;
-    busy = true;
-    importError = '';
+    clearImport();
+    importBusy = true;
     try {
       const result = await request<Preview>('/api/import/termix?apply=true', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body,
       });
       if (!result.applied)
         throw new Error(
-          'The import was not applied. Please review the export and try again.',
+          'Import was not applied. Select your export to review it again.',
         );
-      importing = false;
-      clearImport();
       await load();
+      record('Termix import', `${result.hosts.length} profiles imported`);
       notice = 'Import complete';
+      close('import');
     } catch (e) {
-      importError = e instanceof Error ? e.message : 'Import failed';
+      importError = message(e);
     } finally {
-      busy = false;
+      importBusy = false;
     }
   }
   async function ask() {
-    if (!prompt.trim() || aiBusy) return;
-    const message = prompt.trim();
-    messages = [...messages, { role: 'You', text: message }];
+    if (aiBusy || !prompt.trim()) return;
+    const text = prompt.trim();
     prompt = '';
+    messages = [...messages, { role: 'You', text }];
     aiBusy = true;
     aiError = '';
     try {
-      const r = await request<{ reply: string }>('/api/ai', {
+      const result = await request<{ reply: string }>('/api/ai', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message }),
+        body: JSON.stringify({ message: text }),
       });
-      messages = [...messages, { role: 'Assistant', text: r.reply }];
+      messages = [...messages, { role: 'Assistant', text: result.reply }];
     } catch (e) {
-      aiError = e instanceof Error ? e.message : 'Assistant unavailable';
+      aiError = message(e);
     } finally {
       aiBusy = false;
     }
   }
+  function chooseMode(next: SidebarMode) {
+    mode = next;
+    sidebarOpen = true;
+  }
+  function searchHosts() {
+    chooseMode('hosts');
+    requestAnimationFrame(() =>
+      document.getElementById('host-search')?.focus(),
+    );
+  }
+  function resizeSplit(e: PointerEvent) {
+    const parent = (e.currentTarget as HTMLElement).parentElement!;
+    const bounds = parent.getBoundingClientRect();
+    const move = (event: PointerEvent) => {
+      splitSize = Math.max(
+        20,
+        Math.min(
+          80,
+          (100 *
+            (splitStacked
+              ? event.clientY - bounds.top
+              : event.clientX - bounds.left)) /
+            (splitStacked ? bounds.height : bounds.width),
+        ),
+      );
+    };
+    const stop = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', stop);
+      window.removeEventListener('pointercancel', stop);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', stop);
+    window.addEventListener('pointercancel', stop);
+  }
+  function resizeSidebar(e: PointerEvent) {
+    const start = e.clientX,
+      width = sidebarWidth;
+    const move = (event: PointerEvent) =>
+      (sidebarWidth = Math.max(
+        230,
+        Math.min(460, width + event.clientX - start),
+      ));
+    const stop = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', stop);
+      window.removeEventListener('pointercancel', stop);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', stop);
+    window.addEventListener('pointercancel', stop);
+  }
+  function focusDialog(node: HTMLElement) {
+    const previous = document.activeElement as HTMLElement;
+    queueMicrotask(() =>
+      node.querySelector<HTMLElement>('input,button,textarea')?.focus(),
+    );
+    const trap = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return;
+      const items = [
+        ...node.querySelectorAll<HTMLElement>(
+          'button:not(:disabled),input,textarea,[tabindex="0"]',
+        ),
+      ];
+      const first = items[0],
+        last = items.at(-1);
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last?.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first?.focus();
+      }
+    };
+    node.addEventListener('keydown', trap);
+    return () => {
+      node.removeEventListener('keydown', trap);
+      previous?.focus();
+    };
+  }
+  let paletteIndex = $state(0);
+  const actions = [
+    { name: 'Add host', run: () => add() },
+    { name: 'Quick Connect', run: () => chooseMode('quick') },
+    { name: 'Import from Termix', run: () => open('import', 'Import') },
+    { name: 'Ask assistant', run: () => open('ai', 'Assistant') },
+  ];
+  const paletteActions = $derived(
+    actions.filter((action) =>
+      action.name.toLowerCase().includes(query.toLowerCase()),
+    ),
+  );
+  $effect(() => {
+    query;
+    paletteIndex = 0;
+  });
+  $effect(() => {
+    if (notice) {
+      const timer = setTimeout(() => (notice = ''), 4500);
+      return () => clearTimeout(timer);
+    }
+  });
+  function choosePalette(index: number) {
+    palette = false;
+    if (index < matches.length) connect(matches[index]);
+    else paletteActions[index - matches.length]?.run();
+  }
+  function paletteKeyboard(e: KeyboardEvent) {
+    const count = matches.length + paletteActions.length;
+    if (!count) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      paletteIndex =
+        (paletteIndex + (e.key === 'ArrowDown' ? 1 : -1) + count) % count;
+      document
+        .querySelector(`[data-palette-index="${paletteIndex}"]`)
+        ?.scrollIntoView({ block: 'nearest' });
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      choosePalette(paletteIndex);
+    }
+  }
+  function tabKeyboard(e: KeyboardEvent) {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const index = tabs.findIndex((t) => t.id === active);
+    const next =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? tabs.length - 1
+          : (index + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) %
+            tabs.length;
+    active = tabs[next].id;
+    requestAnimationFrame(() =>
+      document
+        .querySelector<HTMLButtonElement>(`[data-tab="${active}"] [role="tab"]`)
+        ?.focus(),
+    );
+  }
+  onMount(() => {
+    load();
+    let shift = 0;
+    const keyboard = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      const terminal = target?.closest('.xterm');
+      const typing = target?.closest(
+        'input,textarea,[contenteditable="true"],.xterm',
+      );
+      const dialog = confirmation || deleting || help;
+      if (e.key === 'Escape') {
+        if (palette) {
+          palette = false;
+          return;
+        }
+        palette = false;
+        help = false;
+        confirmation = null;
+        deleting = null;
+        allTabs = false;
+        if (active === 'import') clearImport();
+        closeDrawer();
+        return;
+      }
+      if (dialog || terminal) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        palette = !palette;
+        query = '';
+      } else if (e.key === 'Shift' && !typing) {
+        if (Date.now() - shift < 350) {
+          palette = true;
+          query = '';
+        }
+        shift = Date.now();
+      } else if (e.key === '/' && !typing && !palette) {
+        e.preventDefault();
+        searchHosts();
+      }
+    };
+    window.addEventListener('keydown', keyboard);
+    return () => window.removeEventListener('keydown', keyboard);
+  });
 </script>
 
-<svelte:head>
-  <meta
-    name="description"
-    content="A considered workspace for your SSH connection profiles."
-  />
-</svelte:head>
-<div class="workspace">
-  <aside class="sidebar">
-    <div class="brand" aria-label="rs-termix">
-      <span class="brand-mark" aria-hidden="true">&gt;_</span>rs-termix
-    </div>
-    <div class="workspace-label">PERSONAL WORKSPACE</div>
-    <nav aria-label="Host filters">
-      <button
-        class={{ active: folder === 'All hosts' }}
-        onclick={() => (folder = 'All hosts')}
-      >
-        <span>▦</span> All hosts <small>{hosts.length}</small>
-      </button>
-      <button
-        class={{ active: folder === 'Pinned' }}
-        onclick={() => (folder = 'Pinned')}
-      >
-        <span>☆</span> Pinned
-        <small>{hosts.filter((h) => h.pinned).length}</small>
-      </button>
-      <div class="nav-label">FOLDERS</div>
-      {#each folders as f}<button
-          class={{ active: folder === f }}
-          onclick={() => (folder = f)}
-        >
-          <span>▱</span>{f}<small>
-            {hosts.filter((h) => h.folder === f).length}
-          </small>
-        </button>{/each}
-      {#if !folders.length}<p class="quiet folders-empty">
-          Folders appear when you add a profile.
-        </p>{/if}
-    </nav>
-    <div class="sidebar-bottom">
-      <span class="local-dot"></span>
-      <div>Local workspace<small>Your connections, organized.</small></div>
-    </div>
+<div
+  class="app-shell"
+  style={`--sidebar-width:${sidebarOpen ? sidebarWidth : 0}px`}
+>
+  <nav
+    class={['rail', { suppressed: railSuppressed }]}
+    aria-label="Workspace navigation"
+    {@attach railInteraction}
+  >
+    <button
+      title="Search hosts (/)"
+      aria-label="Search hosts"
+      onclick={searchHosts}
+    >
+      <Search /><span>Search hosts <kbd>/</kbd></span>
+    </button>
+    <div class="rail-divider"></div>
+    <button
+      class={{ active: mode === 'hosts' && sidebarOpen }}
+      aria-label="Hosts"
+      onclick={() => chooseMode('hosts')}
+    >
+      <Server /><span>Hosts</span>
+    </button>
+    <button
+      class={{ active: mode === 'connections' && sidebarOpen }}
+      aria-label="Connections"
+      onclick={() => chooseMode('connections')}
+    >
+      <Plug /><span>Connections</span>
+    </button>
+    <button
+      class={{ active: mode === 'quick' && sidebarOpen }}
+      aria-label="Quick Connect"
+      onclick={() => chooseMode('quick')}
+    >
+      <Zap /><span>Quick Connect</span>
+    </button>
+    <div class="rail-divider"></div>
+    <button aria-label="Add host" onclick={() => add()}>
+      <Settings2 /><span>Manage hosts</span>
+    </button><button
+      aria-label="Import"
+      onclick={() => open('import', 'Import')}
+    >
+      <Import /><span>Import from Termix</span>
+    </button><button
+      aria-label="Ask assistant"
+      onclick={() => open('ai', 'Assistant')}
+    >
+      <Bot /><span>Assistant</span>
+    </button>
+    <div class="rail-spacer"></div>
+    <button
+      aria-label="Command palette"
+      onclick={() => {
+        palette = true;
+        query = '';
+      }}
+    >
+      <Search /><span>Command palette <kbd>⌃K</kbd></span>
+    </button><button aria-label="Help" onclick={() => (help = true)}>
+      <CircleHelp /><span>Help & shortcuts</span>
+    </button>
+  </nav>
+  {#if sidebarOpen}<button
+      class="drawer-backdrop"
+      aria-label="Close sidebar"
+      onclick={() => (sidebarOpen = false)}
+    ></button>{/if}
+  <aside
+    class={['sidebar', { collapsed: !sidebarOpen }]}
+    aria-label="Connection sidebar"
+    inert={!sidebarOpen}
+    aria-hidden={!sidebarOpen}
+  >
+    <Sidebar
+      {mode}
+      {hosts}
+      {sessions}
+      busy={busy || loading}
+      oncollapse={() => (sidebarOpen = false)}
+      onreset={() => (sidebarWidth = 290)}
+      onadd={add}
+      onedit={edit}
+      onpin={pin}
+      ondelete={(h) => (deleting = h)}
+      onconnect={(h) => connect(h)}
+      onquick={quick}
+      onimport={() => open('import', 'Import')}
+      onselect={(id) => {
+        active = id;
+        closeDrawer();
+      }}
+      onclose={close}
+    />
   </aside>
-  <main>
-    <header>
-      <span class="breadcrumb">
-        Workspace <span>/</span> <strong>Connections</strong>
-      </span><button
-        class="assistant-toggle"
-        onclick={() => (aiOpen = !aiOpen)}
-        aria-expanded={aiOpen}
-      >
-        ✧ <span>Ask assistant</span>
-      </button>
-    </header>
-    <section class="page-heading">
-      <div class="eyebrow">CONNECTION PROFILES</div>
-      <div class="title-row">
-        <div>
-          <h1>{folder}</h1>
-          <p>Manage SSH profiles and open terminal sessions.</p>
-        </div>
-        <div class="actions">
-          <button
-            class="secondary"
-            onclick={() => {
-              clearImport();
-              importing = true;
-            }}
-          >
-            ↓ Import
-          </button><button
-            class="primary"
-            onclick={() => {
-              editing = null;
-              name = '';
-              address = '';
-              username = '';
-              port = 22;
-              newFolder = '';
-              tags = '';
-              pinned = false;
-              showForm = true;
-              error = '';
-            }}
-          >
-            + New host
-          </button>
-        </div>
-      </div>
-    </section>
-    <div class="toolbar">
-      <label class="search">
-        <span>⌕</span><input
-          aria-label="Search hosts, addresses, folders or tags"
-          bind:value={search}
-          placeholder="Search hosts, addresses, tags…"
-        />
-      </label><span class="result-count">
-        {filtered.length}
-        {filtered.length === 1 ? 'connection' : 'connections'}
-      </span>
-    </div>
-    {#if notice}<div class="notice" role="status">
-        {notice}<button
-          aria-label="Dismiss notification"
-          onclick={() => (notice = '')}
+  {#if sidebarOpen}<div
+      class="sidebar-resizer"
+      role="slider"
+      aria-valuemin="230"
+      aria-valuemax="460"
+      aria-valuenow={sidebarWidth}
+      aria-label="Resize sidebar"
+      aria-orientation="horizontal"
+      tabindex="0"
+      onpointerdown={resizeSidebar}
+      onkeydown={(e) => {
+        if (e.key === 'ArrowLeft')
+          sidebarWidth = Math.max(230, sidebarWidth - 10);
+        if (e.key === 'ArrowRight')
+          sidebarWidth = Math.min(460, sidebarWidth + 10);
+      }}
+    ></div>{/if}
+  <main class="main-workspace">
+    <div class="workspace-tabs" role="tablist" aria-label="Workspace tabs">
+      {#if !sidebarOpen}<button
+          class="icon-button sidebar-toggle"
+          aria-label="Open sidebar"
+          onclick={() => (sidebarOpen = true)}
         >
-          ×
-        </button>
-      </div>{/if}
-    {#if error && !showForm}<div class="error" role="alert">
-        {error} <button onclick={load}>Try again</button>
-      </div>{/if}
-    {#if loading}<div class="empty">
-        <span class="empty-symbol">◌</span>
-        <h2>Loading your workspace</h2>
-        <p>Retrieving connection profiles…</p>
-      </div>
-    {:else if !filtered.length}<div class="empty">
-        <div class="empty-art"><span>⌘</span><i></i><b>_</b></div>
-        <div class="eyebrow">GET STARTED</div>
-        <h2>
-          {search
-            ? 'No matching connections'
-            : folder === 'All hosts'
-              ? 'Your next connection starts here'
-              : 'Nothing here yet'}
-        </h2>
-        <p>
-          {search
-            ? 'Try a hostname, address, folder or tag.'
-            : 'Create a host profile or bring your connections over from Termix.'}
-        </p>
-        {#if search}<button class="secondary" onclick={() => (search = '')}>
-            Clear search
-          </button>{:else}<button
-            class="primary"
-            onclick={() => {
-              editing = null;
-              name = '';
-              address = '';
-              username = '';
-              port = 22;
-              newFolder = '';
-              tags = '';
-              pinned = false;
-              showForm = true;
-            }}
+          <PanelLeft />
+        </button>{/if}
+      <div class="tab-scroll">
+        {#each tabs as tab}<div
+            class={['workspace-tab', { selected: active === tab.id }]}
+            data-tab={tab.id}
           >
-            + Create a host
-          </button>{/if}
-      </div>
-    {:else}<div class="host-list">
-        <div class="list-heading">
-          <span>HOST / ADDRESS</span><span>ORGANIZATION</span><span>
-            CONNECTION
-          </span><span></span>
-        </div>
-        {#each filtered as host}<button
-            class="host-row"
-            onclick={() => (selected = host)}
-          >
-            <div class="host-identity">
-              <span class="host-icon">⌘</span>
-              <div>
-                <strong>
-                  {host.name}
-                  {#if host.pinned}<span class="pin" aria-label="Pinned">
-                      ✦
-                    </span>{/if}
-                </strong><small>{host.address}</small>
-              </div>
-            </div>
-            <div class="host-organization">
-              <span>{host.folder || 'Unfiled'}</span>
-              <div class="tags">
-                {#each host.tags as tag}<span>{tag}</span>{/each}
-              </div>
-            </div>
-            <div class="host-connection">
-              <span>{host.username}</span><small>Port {host.port}</small>
-            </div>
-            <span class="row-arrow">↗</span>
-          </button>{/each}
-      </div>{/if}
-    {#if sessions.length}<section
-        class="terminal-workspace"
-        aria-label="SSH sessions"
-      >
-        <button
-          class="secondary"
-          disabled={sessions.length < 2}
-          onclick={() => (split = !split)}
-        >
-          {split ? 'Single pane' : 'Split two sessions'}
-        </button>
-        <div class="session-tabs">
-          {#each sessions as s}<div
-              class={{ current: activeSession === s.key }}
-            >
-              <button onclick={() => (activeSession = s.key)}>
-                {s.name}
-              </button><button
-                aria-label={`Close ${s.name} session`}
-                onclick={() => closeSession(s.key)}
-              >
-                ×
-              </button>
-            </div>{/each}
-        </div>
-        <div class={['terminal-panes', { split }]}>
-          {#each sessions as s (s.key)}<div
-              class={{
-                hidden: !visibleSessions.some((v) => v.key === s.key),
-                'terminal-pane': true,
+            <button
+              role="tab"
+              aria-label={tab.title}
+              onkeydown={tabKeyboard}
+              aria-selected={active === tab.id}
+              aria-controls={`panel-${tab.id}`}
+              onclick={() => {
+                active = tab.id;
+                allTabs = false;
               }}
             >
-              <Terminal
-                hostId={s.id}
-                {token}
-                visible={visibleSessions.some((v) => v.key === s.key)}
+              {#if tab.kind === 'dashboard'}<LayoutGrid
+                />{:else if tab.kind === 'terminal'}<TerminalIcon
+                />{:else if tab.kind === 'manage'}<Settings2
+                />{:else if tab.kind === 'import'}<Import />{:else}<Bot
+                />{/if}<span>{tab.title}</span>
+            </button>{#if tab.id !== 'dashboard'}<button
+                class="close-tab"
+                aria-label={`Close ${tab.title} tab`}
+                onclick={() => close(tab.id)}
+              >
+                <X />
+              </button>{/if}
+          </div>{/each}
+      </div>
+      <div class="tab-tools">
+        <button
+          class="icon-button"
+          aria-label="Split two sessions"
+          aria-pressed={split}
+          disabled={sessions.length < 2 || activeTab?.kind !== 'terminal'}
+          onclick={() => (split = !split)}
+        >
+          <Columns2 />
+        </button>{#if split && activeTab?.kind === 'terminal'}<button
+            class="icon-button split-orientation"
+            aria-label={splitStacked
+              ? 'Arrange terminals side by side'
+              : 'Stack terminals'}
+            onclick={() => {
+              splitStacked = !splitStacked;
+              splitSize = 50;
+            }}
+          >
+            {#if splitStacked}<Columns2 />{:else}<Rows2 />{/if}
+          </button>{/if}<button
+          class="icon-button"
+          aria-label="All tabs"
+          aria-expanded={allTabs}
+          onclick={() => (allTabs = !allTabs)}
+        >
+          <ChevronDown />
+        </button>
+      </div>
+      {#if allTabs}<div class="all-tabs">
+          {#each tabs as tab}<button
+              onclick={() => {
+                active = tab.id;
+                allTabs = false;
+              }}
+            >
+              {tab.title}{#if active === tab.id}<span>Active</span>{/if}
+            </button>{/each}
+        </div>{/if}
+    </div>
+    {#if error}<div class="app-error" role="alert">
+        {error}<button onclick={() => (error = '')} aria-label="Dismiss error">
+          <X />
+        </button>
+      </div>{/if}
+    {#if notice}<div class="app-notice" role="status">
+        {notice}<button
+          onclick={() => (notice = '')}
+          aria-label="Dismiss notification"
+        >
+          <X />
+        </button>
+      </div>{/if}
+    <div class="workspace-content">
+      <div
+        id="panel-dashboard"
+        class={['workspace-panel', { hidden: active !== 'dashboard' }]}
+        role="tabpanel"
+        aria-label="Dashboard"
+      >
+        <Dashboard
+          {hosts}
+          {sessions}
+          {activity}
+          {runtime}
+          onadd={() => add()}
+          onimport={() => open('import', 'Import')}
+          onquick={() => chooseMode('quick')}
+          onconnect={(h) => connect(h)}
+          onedit={edit}
+          onclear={() => (activity = [])}
+          onhelp={() => (help = true)}
+        />
+      </div>
+      {#if tabs.some((t) => t.id === 'manage')}<div
+          id="panel-manage"
+          class={['workspace-panel', { hidden: active !== 'manage' }]}
+          role="tabpanel"
+          aria-label="Manage host"
+        >
+          {#key draftVersion}<Manage
+              {draft}
+              editing={!!editing}
+              {busy}
+              onsave={save}
+              oncancel={() => close('manage')}
+            />{/key}
+        </div>{/if}
+      {#if tabs.some((t) => t.id === 'import')}<div
+          id="panel-import"
+          class={[
+            'workspace-panel',
+            'flow-panel',
+            { hidden: active !== 'import' },
+          ]}
+          role="tabpanel"
+          aria-label="Import"
+        >
+          <div class="flow-heading">
+            <Import />
+            <div>
+              <h1>Import from Termix</h1>
+              <p>Review profiles before adding them to this workspace.</p>
+            </div>
+          </div>
+          <div class="flow-card">
+            <h2>Choose an export</h2>
+            <p>
+              Host JSON or a plaintext Termix user export. Up to 16 MiB.
+              Credentials and unsupported fields are excluded.
+            </p>
+            <label
+              class="drop-zone"
+              ondragover={(e) => e.preventDefault()}
+              ondrop={(e) => {
+                e.preventDefault();
+                readImport(e.dataTransfer?.files[0]);
+              }}
+            >
+              <Import /><strong>Drop a JSON export here</strong><span>
+                or select a file
+              </span><input
+                type="file"
+                accept=".json,application/json"
+                aria-label="Choose Termix JSON export"
+                disabled={importBusy}
+                onchange={(e) => readImport(e.currentTarget.files?.[0])}
               />
-            </div>{/each}
-        </div>
-      </section>{/if}
-    <footer>
-      <span>Profiles stored locally</span><span>
-        SSH profile workspace <b>↗</b>
-      </span>
-    </footer>
+            </label>{#if importBusy}<p class="inline-loading" role="status">
+                <LoaderCircle />Processing export…
+              </p>{/if}{#if importError}<div class="error" role="alert">
+                {importError}
+              </div>{/if}{#if preview}<div class="preview-summary">
+                <h2>
+                  {preview.hosts.length}
+                  {preview.hosts.length === 1 ? 'profile' : 'profiles'} ready
+                </h2>
+                <span>{preview.skipped} skipped</span>
+              </div>
+              {#each preview.warnings as warning}<p class="warning">
+                  {warning}
+                </p>{/each}
+              <div class="preview-list">
+                {#each preview.hosts as host}<div>
+                    <strong>{host.name}</strong><span>
+                      {host.username}@{host.address}:{host.port}
+                    </span>
+                  </div>{/each}
+              </div>
+              <button
+                class="primary"
+                disabled={importBusy || !preview.hosts.length}
+                onclick={applyImport}
+              >
+                Import {preview.hosts.length}
+                {preview.hosts.length === 1 ? 'profile' : 'profiles'}
+              </button><button class="secondary" onclick={clearImport}>
+                Cancel preview
+              </button>{/if}
+          </div>
+        </div>{/if}
+      {#if tabs.some((t) => t.id === 'ai')}<div
+          id="panel-ai"
+          class={['workspace-panel', 'flow-panel', { hidden: active !== 'ai' }]}
+          role="tabpanel"
+          aria-label="Assistant"
+        >
+          <div class="flow-heading">
+            <Bot />
+            <div>
+              <h1>Assistant</h1>
+              <p>SSH questions, commands and connection guidance.</p>
+            </div>
+          </div>
+          <div class="flow-card ai-chat">
+            <p class="warning">
+              <ShieldCheck />Only your typed prompt is sent to the configured
+              provider. No profiles or terminal content are included. Avoid
+              passwords and private keys. Review commands before running them.
+            </p>
+            {#if runtime && !runtime.aiConfigured}<div class="empty-inline">
+                <Bot />
+                <h2>Assistant is not configured</h2>
+                <p>
+                  Set RS_TERMIX_AI_API_KEY and restart the server to enable it.
+                  A compatible HTTPS provider can be configured in the runtime.
+                </p>
+              </div>{/if}{#each messages as m}<article class="message">
+                <strong>{m.role}</strong>
+                <p>{m.text}</p>
+              </article>{/each}{#if aiBusy}<p role="status">
+                Waiting for the provider…
+              </p>{/if}{#if aiError}<div class="error" role="alert">
+                {aiError}
+              </div>{/if}
+            <form
+              class="ai-compose"
+              onsubmit={(e) => {
+                e.preventDefault();
+                ask();
+              }}
+            >
+              <label for="ai-prompt">Your prompt</label><textarea
+                id="ai-prompt"
+                aria-label="Your question for the assistant"
+                bind:value={prompt}
+                placeholder="How do SSH aliases work?"
+                maxlength="8000"
+                required></textarea><button
+                class="primary"
+                disabled={aiBusy || !prompt.trim()}
+              >
+                Send prompt
+              </button>
+            </form>
+          </div>
+        </div>{/if}
+      <div
+        style={`--split-size:${splitSize}%`}
+        class={[
+          'terminal-workspace',
+          {
+            hidden: activeTab?.kind !== 'terminal',
+            split: split && selectedSessions.length > 1,
+            stacked: splitStacked,
+          },
+        ]}
+      >
+        {#if split && selectedSessions.length > 1}<div
+            class="split-divider"
+            role="slider"
+            aria-label="Resize terminal split"
+            aria-valuemin="20"
+            aria-valuemax="80"
+            aria-valuenow={splitSize}
+            aria-orientation={splitStacked ? 'vertical' : 'horizontal'}
+            tabindex="0"
+            onpointerdown={resizeSplit}
+            onkeydown={(e) => {
+              if (['ArrowLeft', 'ArrowUp'].includes(e.key)) {
+                e.preventDefault();
+                splitSize = Math.max(20, splitSize - 5);
+              }
+              if (['ArrowRight', 'ArrowDown'].includes(e.key)) {
+                e.preventDefault();
+                splitSize = Math.min(80, splitSize + 5);
+              }
+            }}
+          ></div>{/if}
+        {#each sessions as session (session.id)}<div
+            id={`panel-${session.id}`}
+            data-session={session.id}
+            class={[
+              'terminal-pane',
+              { hidden: !selectedSessions.some((s) => s.id === session.id) },
+            ]}
+            role="tabpanel"
+            aria-label={session.host.name}
+          >
+            <Terminal
+              host={session.host}
+              quick={session.quick}
+              focused={active === session.id}
+              {token}
+              visible={selectedSessions.some((s) => s.id === session.id)}
+              onstatus={(status) => {
+                const current = sessions.find((s) => s.id === session.id);
+                if (!current || current.status === status) return;
+                sessions = sessions.map((s) =>
+                  s.id === session.id ? { ...s, status } : s,
+                );
+                if (status === 'Disconnected')
+                  record(
+                    session.host.name,
+                    'Terminal disconnected',
+                    session.quick ? undefined : session.host.id,
+                  );
+              }}
+            />
+          </div>{/each}
+      </div>
+    </div>
   </main>
 </div>
-
-{#if selected}<div
-    class="overlay"
-    role="presentation"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) selected = null;
-    }}
-  >
+{#if confirmation}<div class="overlay">
     <div
-      {@attach focusDialog}
       class="dialog"
       role="dialog"
       aria-modal="true"
-      aria-labelledby="details-title"
+      aria-labelledby="confirm-title"
       tabindex="-1"
+      {@attach focusDialog}
     >
-      <button
-        class="close"
-        onclick={() => (selected = null)}
-        aria-label="Close host details"
-      >
-        ×
-      </button>
-      <div class="eyebrow">CONNECTION PROFILE</div>
-      <h2 id="details-title">{selected.name}</h2>
-      <p class="dialog-subtitle">
-        Ready when you are. Copy the command into your terminal.
-      </p>
-      <dl>
+      <div class="dialog-heading">
+        <TerminalIcon />
+        <h2 id="confirm-title">Confirm connection</h2>
+        <button
+          class="icon-button"
+          onclick={() => (confirmation = null)}
+          aria-label="Cancel connection"
+        >
+          <X />
+        </button>
+      </div>
+      <p>Open a terminal to this destination. This device runs OpenSSH.</p>
+      <dl class="destination">
         <div>
-          <dt>Address</dt>
-          <dd>{selected.address}</dd>
-        </div>
-        <div>
-          <dt>Username</dt>
-          <dd>{selected.username}</dd>
+          <dt>Host</dt>
+          <dd>{confirmation.host.address}</dd>
         </div>
         <div>
           <dt>Port</dt>
-          <dd>{selected.port}</dd>
+          <dd>{confirmation.host.port}</dd>
         </div>
         <div>
-          <dt>Folder</dt>
-          <dd>{selected.folder || 'Unfiled'}</dd>
+          <dt>Username</dt>
+          <dd>{confirmation.host.username}</dd>
         </div>
       </dl>
-      <div class="tags">
-        {#each selected.tags as tag}<span>{tag}</span>{/each}
-      </div>
-      <div class="detail-actions">
-        <button class="primary" onclick={() => selected && connect(selected)}>
-          Connect ↗
-        </button><button
-          class="secondary"
-          onclick={() => selected && edit(selected)}
-        >
-          Edit
-        </button><button
-          class="secondary"
-          onclick={() => selected && remove(selected)}
-        >
-          Delete
+      <p class="muted">
+        Verify host fingerprints independently. Local SSH config is bypassed.
+        Default identity files may be used.
+      </p>
+      {#if runtime && !runtime.terminalEnabled}<p class="warning">
+          Terminal access is disabled. Restart rs-termix with --enable-terminal
+          and open its new startup link.
+        </p>{/if}
+      <div class="dialog-actions">
+        <button class="secondary" onclick={() => (confirmation = null)}>
+          Cancel
+        </button><button class="primary" onclick={confirmConnect}>
+          Connect
         </button>
       </div>
-      <label class="command-label" for="ssh-command">
-        SSH COMMAND
-      </label><textarea
-        id="ssh-command"
-        class="command"
-        readonly
-        value={command(selected)}></textarea><button
-        class="primary full"
-        onclick={() => selected && copy(selected)}
-      >
-        Copy SSH command ↗
-      </button>
-      <p class="quiet">
-        Copy to your terminal, or connect using the server’s opt-in SSH service.
-        Credentials are not included in copied commands.
-      </p>
-      {#if notice}<p role="status">{notice}</p>{/if}
     </div>
   </div>{/if}
-{#if showForm}<div class="overlay">
+{#if deleting}<div class="overlay">
     <div
-      {@attach focusDialog}
       class="dialog"
       role="dialog"
       aria-modal="true"
-      aria-labelledby="new-title"
+      aria-labelledby="delete-title"
       tabindex="-1"
+      {@attach focusDialog}
     >
-      <button
-        class="close"
-        onclick={() => (showForm = false)}
-        aria-label="Close new host"
-      >
-        ×
-      </button>
-      <div class="eyebrow">CONNECTION DETAILS</div>
-      <h2 id="new-title">{editing ? 'Edit host' : 'New host'}</h2>
-      <p class="dialog-subtitle">The essentials for your next SSH session.</p>
-      <form
-        onsubmit={(e) => {
-          e.preventDefault();
-          save();
-        }}
-      >
-        <label>
-          Profile name<input
-            bind:value={name}
-            required
-            maxlength="160"
-            placeholder="Production server"
-          />
-        </label>
-        <div class="form-grid">
-          <label>
-            Address<input
-              bind:value={address}
-              required
-              placeholder="server.example.com"
-            />
-          </label><label>
-            Port<input
-              type="number"
-              bind:value={port}
-              required
-              min="1"
-              max="65535"
-            />
-          </label>
-        </div>
-        <label>
-          Username<input bind:value={username} required placeholder="deploy" />
-        </label><label>
-          Folder <span class="optional">optional</span><input
-            bind:value={newFolder}
-            placeholder="Production"
-            list="folders"
-          />
-        </label><datalist id="folders">
-          {#each folders as f}<option value={f}></option>{/each}
-        </datalist><label>
-          Tags <span class="optional">comma separated</span><input
-            bind:value={tags}
-            placeholder="web, europe"
-          />
-        </label><label class="checkbox">
-          <input type="checkbox" bind:checked={pinned} /> Pin this connection
-        </label>{#if error}<p class="error" role="alert">{error}</p>{/if}<button
-          class="primary full"
-          disabled={busy}
-        >
-          {busy ? 'Saving…' : editing ? 'Save changes ↗' : 'Create host ↗'}
+      <h2 id="delete-title">Delete host?</h2>
+      <p>
+        Delete “{deleting.name}” from this workspace? The remote host is
+        unaffected.
+      </p>
+      <div class="dialog-actions">
+        <button class="secondary" onclick={() => (deleting = null)}>
+          Cancel
+        </button><button class="danger" disabled={busy} onclick={remove}>
+          Delete host
         </button>
-      </form>
+      </div>
     </div>
   </div>{/if}
-{#if importing}<div class="overlay">
+{#if palette}<div class="overlay palette-overlay">
     <div
-      {@attach focusDialog}
-      class="dialog import-dialog"
+      class="dialog command-palette"
+      onkeydown={paletteKeyboard}
       role="dialog"
       aria-modal="true"
-      aria-labelledby="import-title"
+      aria-labelledby="palette-title"
       tabindex="-1"
+      {@attach focusDialog}
     >
-      <button
-        class="close"
-        disabled={busy}
-        onclick={() => {
-          importing = false;
-          clearImport();
-        }}
-        aria-label="Close import"
-      >
-        ×
-      </button>
-      <div class="eyebrow">TERMIX EXPORT</div>
-      <h2 id="import-title">Import from Termix</h2>
-      <p class="dialog-subtitle">
-        Review host profiles before adding them to your workspace. Credentials
-        are never shown.
-      </p>
-      <label
-        class="drop-zone"
-        ondragover={(e) => e.preventDefault()}
-        ondrop={(e) => {
-          e.preventDefault();
-          readImport(e.dataTransfer?.files[0]);
-        }}
-      >
-        <span>↓</span><strong>Drop a Termix JSON export here</strong><small>
-          or choose a file · up to 16 MiB
-        </small><input
-          aria-label="Choose Termix JSON export"
-          type="file"
-          accept=".json,application/json"
-          disabled={busy}
-          onchange={(e) => readImport(e.currentTarget.files?.[0])}
-        />
-      </label>{#if busy}<p role="status">
-          Processing import…
-        </p>{/if}{#if importError}<p class="error" role="alert">
-          {importError}
-        </p>{/if}{#if preview}<div class="preview-summary">
-          <strong>
-            {preview.hosts.length}
-            {preview.hosts.length === 1 ? 'profile' : 'profiles'} ready
-          </strong><span>
-            {preview.skipped} skipped
-          </span>
-        </div>
-        {#each preview.warnings as warning}<p class="warning">
-            {warning}
-          </p>{/each}
-        <div class="preview-list">
-          {#each preview.hosts as h}<div>
-              <strong>{h.name}</strong><small>
-                {h.username}@{h.address}:{h.port}
-              </small>
-            </div>{/each}
-        </div>
-        <button
-          class="primary full"
-          disabled={busy || !preview.hosts.length}
-          onclick={applyImport}
-        >
-          Import {preview.hosts.length}
-          {preview.hosts.length === 1 ? 'profile' : 'profiles'} ↗
-        </button>{/if}
+      <label id="palette-title" for="palette-query">
+        Search hosts and actions
+      </label>
+      <div class="palette-input">
+        <Search /><input
+          id="palette-query"
+          bind:value={query}
+          placeholder="Search hosts or choose an action…"
+        /><kbd>ESC</kbd>
+      </div>
+      <div class="palette-results">
+        {#each matches as host, index}<button
+            class={{ highlighted: paletteIndex === index }}
+            data-palette-index={index}
+            onfocus={() => (paletteIndex = index)}
+            onclick={() => choosePalette(index)}
+          >
+            <Server /><span>
+              {host.name}<small>{host.username}@{host.address}</small>
+            </span><kbd>SSH</kbd>
+          </button>{/each}{#each paletteActions as action, index}<button
+            class={{ highlighted: paletteIndex === matches.length + index }}
+            data-palette-index={matches.length + index}
+            onfocus={() => (paletteIndex = matches.length + index)}
+            onclick={() => choosePalette(matches.length + index)}
+          >
+            <Plus />{action.name}
+          </button>{/each}{#if !matches.length && !paletteActions.length}<p
+            class="muted"
+          >
+            No matching hosts or actions.
+          </p>{/if}
+      </div>
     </div>
   </div>{/if}
-{#if aiOpen}<aside class="ai-panel" aria-label="AI assistant">
-    <div class="ai-header">
-      <span>✧ &nbsp; Workspace assistant</span><button
-        class="close"
-        onclick={() => (aiOpen = false)}
-        aria-label="Close assistant"
-      >
-        ×
-      </button>
-    </div>
-    <div class="ai-content">
-      <div class="eyebrow">SSH HELP</div>
-      <h2>SSH assistant</h2>
-      <p class="quiet">
-        Ask about SSH commands or connection setup. Only the prompt you type is
-        sent. The assistant cannot see your profiles, access hosts, or run
-        commands.
-      </p>
-      <p class="warning">
-        Avoid sharing passwords, private keys, or other secrets. Check
-        suggestions before running them.
-      </p>
-      {#each messages as m}<div class="message">
-          <small>{m.role}</small>
-          <p>{m.text}</p>
-        </div>{/each}{#if aiBusy}<p role="status">
-          Thinking…
-        </p>{/if}{#if aiError}<div class="error" role="alert">
-          {aiError}
-        </div>{/if}
-    </div>
-    <form
-      class="ai-compose"
-      onsubmit={(e) => {
-        e.preventDefault();
-        ask();
-      }}
+{#if help}<div class="overlay">
+    <div
+      class="dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="help-title"
+      tabindex="-1"
+      {@attach focusDialog}
     >
-      <textarea
-        aria-label="Your question for the assistant"
-        bind:value={prompt}
-        placeholder="How do SSH aliases work?"
-        required
-        maxlength="8000"></textarea><button
-        class="primary"
-        disabled={aiBusy || !prompt.trim()}
-      >
-        Send prompt ↗
-      </button>
-    </form>
-  </aside>{/if}
+      <div class="dialog-heading">
+        <CircleHelp />
+        <h2 id="help-title">rs-termix</h2>
+        <button
+          class="icon-button"
+          aria-label="Close help"
+          onclick={() => (help = false)}
+        >
+          <X />
+        </button>
+      </div>
+      <p>Local SSH profiles and terminal sessions.</p>
+      <dl class="shortcuts">
+        <div>
+          <dt>Search hosts</dt>
+          <dd><kbd>/</kbd></dd>
+        </div>
+        <div>
+          <dt>Command palette</dt>
+          <dd><kbd>Ctrl K</kbd> or double <kbd>Shift</kbd></dd>
+        </div>
+        <div>
+          <dt>Dismiss dialog</dt>
+          <dd><kbd>Escape</kbd></dd>
+        </div>
+      </dl>
+      <p class="muted">
+        Open connections stay in their tabs while you navigate. Use split view
+        for two terminals. Close a tab to end its session.
+      </p>
+      <p class="muted">
+        Imports contain profile metadata only. The assistant receives only what
+        you type.
+      </p>
+    </div>
+  </div>{/if}

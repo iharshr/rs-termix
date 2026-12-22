@@ -13,6 +13,8 @@
     "test:terminal": "node tests/terminal-smoke.mjs"
   },
   "dependencies": {
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "@lucide/svelte": "^1.95.0",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "svelte": "^5.0.0"

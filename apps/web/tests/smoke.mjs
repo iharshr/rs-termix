@@ -1,133 +1,101 @@
-// Run after `npm run build && cargo build --manifest-path ../../Cargo.toml`.
-// CHROME_PATH=/usr/bin/google-chrome npm run test:smoke
-import { chromium } from 'playwright-core';
-import { spawn } from 'node:child_process';
-import { mkdtemp, rm, mkdir } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+// Synthetic-only CRUD and navigation; every browser request stays on loopback.
 import assert from 'node:assert/strict';
-const scratch = await mkdtemp(join(tmpdir(), 'rs-termix-smoke-'));
-const output = process.env.RS_TERMIX_SCREENSHOTS || scratch;
-await mkdir(output, { recursive: true });
-const server = spawn(
-  process.env.RS_TERMIX_BINARY || resolve('../../target/debug/rs-termix'),
-  ['--db', join(scratch, 'test.db'), 'serve', '--port', '0'],
-  {
-    env: { ...process.env, RS_TERMIX_AI_API_KEY: '' },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  },
-);
-let browser;
+import { launchApp, until, assertNoOverflow } from './harness.mjs';
+const app = await launchApp();
+const { page, api, screenshot } = app;
+const rail = page.getByRole('navigation', { name: 'Workspace navigation' });
+const sidebar = page.locator('.host-sidebar');
+async function actions(name) {
+  const button = sidebar.getByRole('button', {
+    name: `Actions for ${name}`,
+    exact: true,
+  });
+  if ((await button.getAttribute('aria-expanded')) !== 'true')
+    await button.click();
+}
 try {
-  const url = await new Promise((resolve, reject) => {
-    let logs = '';
-    const timer = setTimeout(
-      () => reject(new Error('Server did not start')),
-      10000,
-    );
-    server.stderr.on('data', (chunk) => {
-      logs += chunk;
-      const match = logs.match(/http:\/\/127\.0\.0\.1:\d+(?:#token=[^\s]+)?/);
-      if (match) {
-        clearTimeout(timer);
-        resolve(match[0]);
-      }
-    });
-    server.on('exit', () => reject(new Error('Server exited before startup')));
-  });
-  assert(
-    new URL(url).hash.startsWith('#token='),
-    'Server must issue a token on startup',
+  assert.equal(
+    (await app.context.request.get(app.base + '/api/hosts')).status(),
+    401,
   );
-  const base = new URL(url).origin;
-  browser = await chromium.launch({
-    executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome',
-    headless: true,
-    args: ['--no-sandbox', '--disable-dev-shm-usage'],
-  });
-  const context = await browser.newContext({
-    viewport: { width: 1440, height: 1000 },
-  });
-  const external = [];
-  await context.route('**/*', (route) => {
-    if (!route.request().url().startsWith(base)) {
-      external.push(route.request().url());
-      return route.abort();
-    }
-    return route.continue();
-  });
-  const page = await context.newPage();
-  const errors = [];
-  page.on('pageerror', (e) => errors.push(e.message));
-  const unauthenticated = await context.request.get(base + '/api/hosts');
-  assert(
-    [401, 403].includes(unauthenticated.status()),
-    'Host catalog requires a token',
+  assert.equal(
+    (await app.context.request.get(app.base + '/api/runtime')).status(),
+    401,
   );
-  await page.goto(url);
-  await page
-    .getByRole('heading', { name: 'Your next connection starts here' })
-    .waitFor();
+  await page.goto(app.url);
+  await page.getByRole('tab', { name: 'Dashboard', exact: true }).waitFor();
+  await sidebar.getByText('Your hosts, organized.', { exact: true }).waitFor();
   assert.equal(new URL(page.url()).hash, '');
-  await page.screenshot({
-    path: join(output, 'desktop-empty.png'),
-    fullPage: true,
+  const runtime = await (await api('/api/runtime')).json();
+  assert.equal(runtime.terminalEnabled, false);
+  assert.equal(runtime.aiConfigured, false);
+  assert.equal(typeof runtime.version, 'string');
+  assert.equal(typeof runtime.uptimeSeconds, 'number');
+  await screenshot('desktop-empty');
+  await rail.getByRole('button', { name: 'Add host', exact: true }).click();
+  const form = page.getByRole('form', { name: 'Host details' });
+  await form.locator('#host-name').fill('Smoke host');
+  await form.locator('#host-address').fill('smoke.example');
+  await form.locator('#host-username').fill('tester');
+  await form.locator('#host-folder').fill('Testing');
+  await form.locator('#host-tags').fill('smoke, test');
+  await screenshot('manage-host');
+  await form.getByRole('button', { name: 'Add Host', exact: true }).click();
+  await sidebar
+    .getByRole('button', { name: 'Expand folder Testing', exact: true })
+    .click();
+  await actions('Smoke host');
+  await sidebar
+    .getByRole('button', { name: 'Edit Smoke host', exact: true })
+    .click();
+  await form.locator('#host-name').fill('Edited host');
+  await form.getByRole('button', { name: 'Save Changes', exact: true }).click();
+  await actions('Edited host');
+  await sidebar
+    .getByRole('button', { name: 'Pin Edited host', exact: true })
+    .click();
+  await until(
+    async () => (await (await api('/api/hosts')).json())[0]?.pinned === true,
+    'pin persisted',
+  );
+  await sidebar
+    .getByRole('button', { name: 'Unpin Edited host', exact: true })
+    .click();
+  await until(
+    async () => (await (await api('/api/hosts')).json())[0]?.pinned === false,
+    'unpin persisted',
+  );
+  await app.context.grantPermissions(['clipboard-read', 'clipboard-write'], {
+    origin: app.base,
   });
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.screenshot({
-    path: join(output, 'mobile-empty.png'),
-    fullPage: true,
-  });
-  const noOverflow = () =>
-    page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
-  assert(await noOverflow());
-  await page.getByRole('button', { name: '+ New host', exact: true }).click();
-  await page.getByLabel('Profile name').fill('Smoke host');
-  await page.getByLabel('Address', { exact: true }).fill('smoke.example');
-  await page.getByLabel('Username', { exact: true }).fill('tester');
-  await page.getByLabel('Folder optional').fill('Testing');
-  await page.getByRole('button', { name: 'Create host ↗' }).click();
-  await page
-    .getByRole('heading', { name: 'Smoke host', exact: true })
-    .waitFor();
-  await page.getByRole('button', { name: 'Edit', exact: true }).click();
-  await page.getByLabel('Profile name').fill('Edited host');
-  await page.getByRole('button', { name: 'Save changes ↗' }).click();
-  await page
-    .getByRole('heading', { name: 'Edited host', exact: true })
-    .waitFor();
+  await sidebar
+    .getByRole('button', {
+      name: 'Copy SSH command for Edited host',
+      exact: true,
+    })
+    .click();
   assert(
-    (await page.locator('#ssh-command').inputValue()).includes(
+    (await page.evaluate(() => navigator.clipboard.readText())).includes(
       "'smoke.example'",
     ),
   );
-  await page.getByRole('button', { name: 'Close host details' }).click();
-  await page.screenshot({
-    path: join(output, 'mobile-populated.png'),
-    fullPage: true,
-  });
-  assert(await noOverflow());
-  await page.setViewportSize({ width: 1440, height: 1000 });
-  await page.screenshot({
-    path: join(output, 'desktop-populated.png'),
-    fullPage: true,
-  });
-  await page
-    .getByLabel('Search hosts, addresses, folders or tags')
-    .fill('missing');
-  await page
-    .getByRole('heading', { name: 'No matching connections' })
+  await page.locator('#host-search').fill('missing');
+  await sidebar
+    .getByRole('heading', { name: 'No matching hosts', exact: true })
     .waitFor();
-  await page.getByRole('button', { name: 'Clear search' }).click();
-  await page.getByRole('button', { name: '↓ Import', exact: true }).click();
-  const file = page.getByLabel('Choose Termix JSON export');
+  await sidebar
+    .getByRole('button', { name: 'Clear search', exact: true })
+    .click();
+  await rail.getByRole('button', { name: 'Import', exact: true }).click();
+  const importer = page.getByRole('tabpanel', { name: 'Import', exact: true });
+  const file = importer.getByLabel('Choose Termix JSON export');
   await file.setInputFiles({
     name: 'bad.json',
     mimeType: 'application/json',
     buffer: Buffer.from('invalid'),
   });
-  await page.getByRole('alert').waitFor();
-  await file.setInputFiles({
+  await importer.getByRole('alert').waitFor();
+  const fixture = {
     name: 'hosts.json',
     mimeType: 'application/json',
     buffer: Buffer.from(
@@ -141,52 +109,197 @@ try {
         },
       ]),
     ),
-  });
-  await page.getByText('1 profile ready', { exact: true }).waitFor();
+  };
+  await file.setInputFiles(fixture);
+  await importer
+    .getByRole('heading', { name: '1 profile ready', exact: true })
+    .waitFor();
   assert(
     !(await page.locator('body').innerText()).includes('SYNTHETIC_SECRET'),
   );
-  await page.getByRole('button', { name: 'Import 1 profile ↗' }).click();
-  await page.getByRole('button').filter({ hasText: 'Imported host' }).waitFor();
-  await page.getByRole('button', { name: 'Ask assistant' }).click();
-  await page
+  assert.equal(
+    (await (await api('/api/hosts')).json()).length,
+    1,
+    'Preview must not persist',
+  );
+  await importer
+    .getByRole('button', { name: 'Cancel preview', exact: true })
+    .click();
+  assert.equal((await (await api('/api/hosts')).json()).length, 1);
+  await file.setInputFiles(fixture);
+  await importer
+    .getByRole('button', { name: 'Import 1 profile', exact: true })
+    .click();
+  await until(
+    async () => (await (await api('/api/hosts')).json()).length === 2,
+    'import applied',
+  );
+  await rail
+    .getByRole('button', { name: 'Ask assistant', exact: true })
+    .click();
+  const assistant = page.getByRole('tabpanel', {
+    name: 'Assistant',
+    exact: true,
+  });
+  await assistant
+    .getByRole('heading', { name: 'Assistant is not configured' })
+    .waitFor();
+  await assistant
     .getByLabel('Your question for the assistant')
     .fill('Explain SSH aliases');
-  await page.getByRole('button', { name: 'Send prompt ↗' }).click();
-  await page.locator('.ai-panel .error').waitFor();
-  await page.getByRole('button', { name: 'Close assistant' }).click();
-  await page.getByRole('button').filter({ hasText: 'Edited host' }).click();
-  page.once('dialog', (d) => d.accept());
-  await page.getByRole('button', { name: 'Connect ↗', exact: true }).click();
-  await page.locator('.terminal-workspace .error').waitFor();
+  await assistant
+    .getByRole('button', { name: 'Send prompt', exact: true })
+    .click();
+  await assistant.getByRole('alert').waitFor();
+  await page
+    .getByRole('button', { name: 'Close Assistant tab', exact: true })
+    .click();
+  // Opening the consent dialog does not allocate a ticket or a session.
+  let tickets = 0;
+  page.on('request', (request) => {
+    if (request.url().endsWith('/api/terminal-ticket')) tickets++;
+  });
+  await sidebar
+    .getByRole('button', { name: 'Connect to Edited host', exact: true })
+    .click();
+  const consent = page.getByRole('dialog', {
+    name: 'Confirm connection',
+    exact: true,
+  });
+  await consent.getByText(/Terminal access is disabled/).waitFor();
+  await consent.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert.equal(tickets, 0);
+  assert.equal(await page.locator('.terminal-pane').count(), 0);
+  await page.keyboard.press('Control+k');
+  await page.locator('#palette-query').fill('Edited host');
+  await page.locator('#palette-query').press('Enter');
+  await consent.waitFor();
+  await page.keyboard.press('Escape');
+  await consent.waitFor({ state: 'hidden' });
+  assert.equal(
+    tickets,
+    0,
+    'Palette Enter must still require connection consent',
+  );
+  assert.equal(await page.locator('.terminal-pane').count(), 0);
+
+  await sidebar
+    .getByRole('button', { name: 'Connect to Edited host', exact: true })
+    .click();
+  await consent.getByRole('button', { name: 'Connect', exact: true }).click();
+  await page
+    .locator('.terminal-pane:not(.hidden)')
+    .getByRole('alert')
+    .waitFor();
   assert(
-    (await page.locator('.terminal-workspace .error').innerText()).includes(
+    (await page.locator('.terminal-pane:not(.hidden)').innerText()).includes(
       '--enable-terminal',
     ),
   );
   await page
-    .getByRole('button')
-    .filter({ hasText: 'Edited host' })
-    .first()
+    .getByRole('button', { name: 'Close Edited host tab', exact: true })
     .click();
-  page.once('dialog', (d) => d.accept());
-  const deleted = page.waitForResponse(
-    (r) => r.request().method() === 'DELETE',
+  await page.getByRole('tab', { name: 'Dashboard', exact: true }).click();
+  // Populate a denser synthetic workspace for the optional visual comparison.
+  for (const [name, address, folder, pinned] of [
+    ['Production API', 'api.example', 'Production', true],
+    ['Production Database', 'db.example', 'Production', false],
+    ['Staging Worker', 'worker.example', 'Staging', false],
+    ['Home Server', 'home.example', '', true],
+  ]) {
+    const response = await api('/api/hosts', 'POST', {
+      name,
+      address,
+      port: 22,
+      username: 'deploy',
+      folder,
+      tags: ['synthetic'],
+      pinned,
+    });
+    assert.equal(response.status(), 201);
+  }
+  await page.reload();
+  await sidebar
+    .getByRole('button', { name: 'Expand folder Production', exact: true })
+    .click();
+  await sidebar
+    .getByRole('button', { name: 'Expand folder Staging', exact: true })
+    .click();
+  await screenshot('desktop-populated-1280');
+  await assertNoOverflow(page);
+  await rail
+    .getByRole('button', { name: 'Quick Connect', exact: true })
+    .click();
+  await sidebar.locator('#quick-address').fill('quick.example');
+  await sidebar.locator('#quick-username').fill('guest');
+  await screenshot('quick-connect');
+  const savedBefore = (await (await api('/api/hosts')).json()).length;
+  await sidebar.locator('#quick-port').fill('2200');
+  await sidebar
+    .getByRole('button', { name: 'Save as Host', exact: true })
+    .click();
+  assert.equal(
+    await form.locator('#host-address').inputValue(),
+    'quick.example',
   );
-  await page.getByRole('button', { name: 'Delete', exact: true }).click();
-  const deletedResponse = await deleted;
-  assert.equal(deletedResponse.status(), 204, await deletedResponse.text());
+  assert.equal(await form.locator('#host-username').inputValue(), 'guest');
+  assert.equal(await form.locator('#host-port').inputValue(), '2200');
+  assert.equal(
+    (await (await api('/api/hosts')).json()).length,
+    savedBefore,
+    'Save as Host must only prefill the form',
+  );
+  await form.getByRole('button', { name: 'Cancel', exact: true }).click();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await assertNoOverflow(page);
+  await screenshot('mobile-quick-connect');
   await page
-    .getByRole('status')
-    .filter({ hasText: 'Profile deleted' })
-    .waitFor();
-  assert.deepEqual(external, []);
-  assert.deepEqual(errors, []);
+    .getByRole('button', { name: 'Collapse sidebar', exact: true })
+    .click();
+  await page.getByRole('button', { name: 'Open sidebar', exact: true }).click();
+  await sidebar.locator('#quick-address').waitFor();
+  await page
+    .getByRole('button', { name: 'Collapse sidebar', exact: true })
+    .click();
+  await screenshot('mobile-dashboard');
+  await assertNoOverflow(page);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await rail.getByRole('button', { name: 'Hosts', exact: true }).click();
+  await sidebar
+    .getByRole('button', { name: 'Expand folder Testing', exact: true })
+    .click();
+  await actions('Edited host');
+  await sidebar
+    .getByRole('button', { name: 'Delete Edited host', exact: true })
+    .click();
+  const deletion = page.getByRole('dialog', {
+    name: 'Delete host?',
+    exact: true,
+  });
+  await deletion.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert(
+    (await (await api('/api/hosts')).json()).some(
+      (h) => h.name === 'Edited host',
+    ),
+  );
+  await sidebar
+    .getByRole('button', { name: 'Delete Edited host', exact: true })
+    .click();
+  await deletion
+    .getByRole('button', { name: 'Delete host', exact: true })
+    .click();
+  await until(
+    async () =>
+      !(await (await api('/api/hosts')).json()).some(
+        (h) => h.name === 'Edited host',
+      ),
+    'profile deleted',
+  );
+  app.assertClean();
   console.log(
-    'Browser smoke passed: CRUD, import preview/apply, search, AI/terminal errors, mobile, token removal, no external requests.',
+    'Browser smoke passed: CRUD, pin, copy, tree/search, import preview/apply, authenticated runtime, disabled AI/terminal consent, responsive shell, no external requests.',
   );
 } finally {
-  await browser?.close();
-  server.kill('SIGTERM');
-  await rm(scratch, { recursive: true, force: true });
+  await app.close();
 }
