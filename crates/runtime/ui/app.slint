@@ -28,6 +28,7 @@ component Btn inherits Rectangle {
     in property <bool> accent:false;
     in property <bool> flat:false;
     in property <image> icon;
+    in property <length> icon-left:(self.width - 16px)/2;
     callback clicked;
     accessible-role:button;
     accessible-label:root.label;
@@ -46,14 +47,21 @@ component Btn inherits Rectangle {
         padding-right:root.flat ? 4px : 10px;
         Label { text:root.text; color:root.accent ? #ff9838 : #bfc0ba; horizontal-alignment:center; }
     }
-    Image { source:root.icon; width:16px; height:16px; x:(parent.width - self.width)/2; y:(parent.height - self.height)/2; }
+    Image { source:root.icon; width:16px; height:16px; x:root.icon-left; y:(parent.height - self.height)/2; }
     touch := TouchArea { mouse-cursor:pointer; clicked=>{button-focus.focus();root.clicked();} }
 }
 component RailButton inherits Btn {
     flat:true;
     height:38px;
+    icon-left:12px;
     background:self.accent ? #201b15 : touch.has-hover ? #212121 : transparent;
     Rectangle { x:0; width:2px; background:root.accent ? #ff9633 : transparent; }
+    if root.width>60px: Label {
+        x:42px; width:parent.width - 50px; height:parent.height;
+        text:root.label;
+        color:root.accent ? #ff9633 : #e4e5df;
+        overflow:elide;
+    }
     touch := TouchArea {mouse-cursor:pointer;clicked=>{root.clicked();}}
 }
 component Metric inherits Rectangle {
@@ -177,6 +185,18 @@ export component MainWindow inherits Window {
     in-out property <bool> bookmarks-open:false;
     in-out property <string> view:"dashboard";
     in-out property <string> sidebar:"hosts";
+    private property <bool> sidebar-open:true;
+    private property <bool> rail-hover:false;
+    private property <bool> rail-pinned:false;
+    private property <bool> wide-rail:root.width>=1100px && root.rail-pinned;
+    private property <length> rail-dock:root.wide-rail ? 210px : 40px;
+    private property <length> panel-width:root.width < 950px ? 235px : 289px;
+    private property <length> dock-width:root.rail-dock + (root.sidebar-open ? root.panel-width : 0px);
+    function show-sidebar(mode:string) {
+        root.sidebar=mode;
+        root.sidebar-open=true;
+        root.rail-hover=false;
+    }
     in-out property <string> search;
     in-out property <string> selected-host;
     in-out property <string> status:"Ready";
@@ -255,266 +275,309 @@ export component MainWindow inherits Window {
         running:root.view=="network" && root.network-active;
         triggered=>{root.action("network-refresh","");}
     }
-    HorizontalLayout {
+    Rectangle {
         x:0px; y:0px; width:root.width; height:root.height;
-        spacing:0px;
-        Rectangle {
-            width:40px;
-            background:#11120f;
-            border-width:1px;
-            border-color:#2c2d29;
-            VerticalLayout {
-                padding:0px;
-                spacing:0px;
-                RailButton{
-                    icon:@image-url("search.svg");
-                    height:54px;
-                    label:"Search hosts";
-                    clicked=>{
-                        root.sidebar="hosts";
-                        search-box.focus();
-                    }
-                }
-                RailButton{
-                    icon:@image-url("hosts.svg");
-                    label:"Saved hosts";
-                    accent:root.sidebar=="hosts" && (root.view=="dashboard" || root.view=="terminal");
-                    clicked=>{
-                        root.sidebar="hosts";
-                    }
-                }
-                RailButton{
-                    icon:@image-url("quick.svg");
-                    label:"Quick connect";
-                    accent:root.sidebar=="quick" && (root.view=="dashboard" || root.view=="terminal");
-                    clicked=>{
-                        root.sidebar="quick";
-                    }
+        // Hover floats above the workspace. Only docking changes terminal geometry.
+        sidebar-zone := TouchArea {
+            x:0; y:0;
+            z:1;
+            width:!root.sidebar-open && root.rail-hover ? 210px + root.panel-width : root.dock-width;
+            height:parent.height;
+            changed has-hover => { if !self.has-hover { root.rail-hover=false; } }
+            rail-touch := TouchArea {
+                x:0; y:0;
+                z:1;
+                width:root.rail-hover ? 210px : root.rail-dock;
+                height:parent.height;
+                changed has-hover => {
+                    if self.has-hover { root.rail-hover=true; }
+                    else if root.sidebar-open { root.rail-hover=false; }
                 }
                 Rectangle {
-                    height:1px;
-                    background:#2c2d29;
-                }
-                RailButton{
-                    icon:@image-url("files.svg");
-                    label:"File manager";
-                    accent:root.view=="files" || root.view=="destinations";
-                    clicked=>{
-                        root.action("files",root.selected-host);
+                    background:#11120f;
+                    border-width:1px;
+                    border-color:#2c2d29;
+                    VerticalLayout {
+                        padding:0px;
+                        spacing:0px;
+                        RailButton{
+                            icon:@image-url("search.svg");
+                            height:54px;
+                            label:"Search hosts";
+                            clicked=>{
+                                root.show-sidebar("hosts");
+                                search-box.focus();
+                            }
+                        }
+                        RailButton{
+                            icon:@image-url("hosts.svg");
+                            label:"Saved hosts";
+                            accent:root.sidebar=="hosts" && (root.view=="dashboard" || root.view=="terminal");
+                            clicked=>{
+                                root.show-sidebar("hosts");
+                            }
+                        }
+                        RailButton{
+                            icon:@image-url("quick.svg");
+                            label:"Quick connect";
+                            accent:root.sidebar=="quick" && (root.view=="dashboard" || root.view=="terminal");
+                            clicked=>{
+                                root.show-sidebar("quick");
+                            }
+                        }
+                        Rectangle {
+                            height:1px;
+                            background:#2c2d29;
+                        }
+                        RailButton{
+                            icon:@image-url("files.svg");
+                            label:"File manager";
+                            accent:root.view=="files" || root.view=="destinations";
+                            clicked=>{
+                                root.rail-hover=false;
+                                root.action("files",root.selected-host);
+                            }
+                        }
+                        RailButton {
+                            icon:@image-url("scripts.svg"); label:"Scripts";
+                            accent:root.view=="scripts";
+                            clicked=>{root.rail-hover=false;root.action("scripts",root.selected-host);}
+                        }
+                        RailButton{
+                            icon:@image-url("ai.svg");
+                            label:"AI assistant";
+                            accent:root.view=="ai";
+                            clicked=>{
+                                root.rail-hover=false;
+                                root.view="ai";
+                            }
+                        }
+                        RailButton{
+                            icon:@image-url("mcp.svg");
+                            label:"MCP setup";
+                            accent:root.view=="mcp";
+                            clicked=>{
+                                root.rail-hover=false;
+                                root.view="mcp";
+                            }
+                        }
+                        RailButton {
+                            icon:@image-url("network.svg"); label:"Network"; accent:root.view=="network";
+                            clicked=>{root.rail-hover=false;root.action("network-open","");}
+                        }
+                        Rectangle {
+                        }
+                        if root.width>=1100px: RailButton {
+                            icon:@image-url("pin.svg");
+                            label:root.rail-pinned ? "Unpin navigation" : "Pin navigation";
+                            accent:root.rail-pinned;
+                            clicked=>{
+                                root.rail-hover=false;
+                                root.rail-pinned=!root.rail-pinned;
+                            }
+                        }
+                        Muted{
+                            text:"RS";
+                            horizontal-alignment:center;
+                            height:25px;
+                        }
                     }
-                }
-                RailButton {
-                    icon:@image-url("scripts.svg"); label:"Scripts";
-                    accent:root.view=="scripts";
-                    clicked=>{root.action("scripts",root.selected-host);}
-                }
-                RailButton{
-                    icon:@image-url("ai.svg");
-                    label:"AI assistant";
-                    accent:root.view=="ai";
-                    clicked=>{
-                        root.view="ai";
-                    }
-                }
-                RailButton{
-                    icon:@image-url("mcp.svg");
-                    label:"MCP setup";
-                    accent:root.view=="mcp";
-                    clicked=>{
-                        root.view="mcp";
-                    }
-                }
-                RailButton {
-                    icon:@image-url("network.svg"); label:"Network"; accent:root.view=="network";
-                    clicked=>{root.action("network-open","");}
-                }
-                Rectangle {
-                }
-                Muted{
-                    text:"RS";
-                    horizontal-alignment:center;
-                    height:25px;
                 }
             }
-        }
-        Rectangle {
-            width:root.width < 950px ? 235px : 289px;
-            background:#191a17;
-            border-width:1px;
-            border-color:#2d2e2a;
-            VerticalLayout {
-                spacing:0px;
-                Rectangle{
-                    height:44px;
-                    HorizontalLayout{
-                        padding:12px;
-                        Label{
-                            text:root.sidebar=="quick" ? "Quick Connect" : "Hosts";
-                            font-weight:700;
-                        }
-                        Btn{
-                            text:"+";
-                            width:28px;
-                            accent:true;
-                            clicked=>{
-                                root.action("new-host","");
-                            }
-                        }
-                    }
-                }
+            Rectangle {
+                x:root.sidebar-open ? root.rail-dock : 210px;
+                width:root.panel-width;
+                height:parent.height;
+                visible:root.sidebar-open || root.rail-hover;
+                background:#191a17;
+                border-width:1px;
+                border-color:#2d2e2a;
                 VerticalLayout {
-                    visible:root.sidebar=="hosts";
-                    max-height:root.sidebar=="hosts" ? 100000px : 0px;
                     spacing:0px;
-                    HorizontalLayout{
-                        padding:8px;
-                        search-box := LineEdit{
-                            placeholder-text:"Search hosts…";
-                            text<=>root.search;
-                            edited=>{
-                                root.action("search",self.text);
+                    Rectangle{
+                        height:44px;
+                        HorizontalLayout{
+                            padding:12px;
+                            Label{
+                                text:root.sidebar=="quick" ? "Quick Connect" : "Hosts";
+                                font-weight:700;
+                            }
+                            Btn {
+                                width:28px;
+                                text:root.sidebar-open ? "‹" : "›";
+                                label:root.sidebar-open ? "Collapse sidebar" : "Keep sidebar open";
+                                clicked=>{
+                                    root.rail-hover=false;
+                                    root.sidebar-open=!root.sidebar-open;
+                                }
+                            }
+                            Btn{
+                                text:"+";
+                                width:28px;
+                                accent:true;
+                                clicked=>{
+                                    root.action("new-host","");
+                                }
                             }
                         }
                     }
-                    ScrollView {
-                        VerticalLayout {
-                            spacing:0px;
-                            for h in root.hosts: VerticalLayout {
+                    VerticalLayout {
+                        visible:root.sidebar=="hosts";
+                        max-height:root.sidebar=="hosts" ? 100000px : 0px;
+                        spacing:0px;
+                        HorizontalLayout{
+                            padding:8px;
+                            search-box := LineEdit{
+                                placeholder-text:"Search hosts…";
+                                text<=>root.search;
+                                edited=>{
+                                    root.action("search",self.text);
+                                }
+                            }
+                        }
+                        ScrollView {
+                            VerticalLayout {
                                 spacing:0px;
-                                if h.group!="": Rectangle { height:31px; background:#161715; HorizontalLayout {padding-left:15px;padding-right:12px;Label {text:"⌄  ▱  "+h.group; font-weight:700;} } }
-                            Rectangle {
-                                height:root.selected-host==h.id ? 112px : 78px;
-                                background:root.selected-host==h.id ? #22231e : #191a17;
-                                border-width:0px;
-                                border-color:#2b2c28;
-                                HorizontalLayout {
+                                for h in root.hosts: VerticalLayout {
                                     spacing:0px;
-                                    Rectangle{
-                                        width:3px;
-                                        background:h.pinned || root.selected-host==h.id ? #ff9633 : #33352e;
-                                    }
-                                    VerticalLayout{
-                                        padding:10px;
-                                        spacing:4px;
-                                        HorizontalLayout{
-                                            Label{
-                                                text:h.name;
-                                                color:#e7e7e1;
-                                                font-weight:700;
-                                                TouchArea{
-                                                    clicked=>{
-                                                        root.selected-host=root.selected-host==h.id ? "" : h.id;
+                                    if h.group!="": Rectangle { height:31px; background:#161715; HorizontalLayout {padding-left:15px;padding-right:12px;Label {text:"⌄  ▱  "+h.group; font-weight:700;} } }
+                                Rectangle {
+                                    height:root.selected-host==h.id ? 112px : 78px;
+                                    background:root.selected-host==h.id ? #22231e : #191a17;
+                                    border-width:0px;
+                                    border-color:#2b2c28;
+                                    HorizontalLayout {
+                                        spacing:0px;
+                                        Rectangle{
+                                            width:3px;
+                                            background:h.pinned || root.selected-host==h.id ? #ff9633 : #33352e;
+                                        }
+                                        VerticalLayout{
+                                            padding:10px;
+                                            spacing:4px;
+                                            HorizontalLayout{
+                                                Label{
+                                                    text:h.name;
+                                                    color:#e7e7e1;
+                                                    font-weight:700;
+                                                    TouchArea{
+                                                        clicked=>{
+                                                            root.selected-host=root.selected-host==h.id ? "" : h.id;
+                                                        }
                                                     }
+                                                }
+                                                Muted{
+                                                    text:h.pinned ? "◆" : "";
+                                                    horizontal-alignment:right;
+                                                    width:18px;
                                                 }
                                             }
                                             Muted{
-                                                text:h.pinned ? "◆" : "";
-                                                horizontal-alignment:right;
-                                                width:18px;
+                                                text:h.username+"@"+h.address+":"+h.port;
+                                                overflow:elide;
                                             }
-                                        }
-                                        Muted{
-                                            text:h.username+"@"+h.address+":"+h.port;
-                                            overflow:elide;
-                                        }
-                                        Muted{
-                                            text:h.tags;
-                                            overflow:elide;
-                                        }
-                                        if root.selected-host==h.id: HorizontalLayout{
-                                            spacing:5px;
-                                            Btn{
-                                                text:">_";
-                                                accent:true;
-                                                clicked=>{
-                                                    root.action("connect",h.id);
+                                            Muted{
+                                                text:h.tags;
+                                                overflow:elide;
+                                            }
+                                            if root.selected-host==h.id: HorizontalLayout{
+                                                spacing:5px;
+                                                Btn{
+                                                    text:">_";
+                                                    accent:true;
+                                                    clicked=>{
+                                                        root.action("connect",h.id);
+                                                    }
                                                 }
-                                            }
-                                            Btn { text:"Scripts"; clicked=>{root.action("scripts",h.id);} }
-                                            Btn{
-                                                text:"Edit";
-                                                clicked=>{
-                                                    root.action("edit",h.id);
+                                                Btn { text:"Scripts"; clicked=>{root.action("scripts",h.id);} }
+                                                Btn{
+                                                    text:"Edit";
+                                                    clicked=>{
+                                                        root.action("edit",h.id);
+                                                    }
                                                 }
-                                            }
-                                            Btn{
-                                                text:h.pinned ? "Unpin" : "Pin";
-                                                clicked=>{
-                                                    root.action("pin",h.id);
+                                                Btn{
+                                                    text:h.pinned ? "Unpin" : "Pin";
+                                                    clicked=>{
+                                                        root.action("pin",h.id);
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
-                            }                            }
+                                }                            }
 
-                            if root.host-count==0: Muted{
-                                text:"No hosts yet. Add your first host.";
-                                wrap:word-wrap;
-                                height:75px;
+                                if root.host-count==0: Muted{
+                                    text:"No hosts yet. Add your first host.";
+                                    wrap:word-wrap;
+                                    height:75px;
+                                }
+                                Rectangle{
+                                }
                             }
-                            Rectangle{
+                        }
+                    }
+                    if root.sidebar=="quick": VerticalLayout{
+                        padding:15px;
+                        spacing:15px;
+                        Muted{
+                            text:"ONE-OFF SSH CONNECTION";
+                            height:25px;
+                        }
+                        Field{
+                            label:"Hostname / IP address";
+                            value<=>root.quick-address;
+                        }
+                        Field{
+                            label:"Username";
+                            value<=>root.quick-user;
+                        }
+                        Field{
+                            label:"Port";
+                            value<=>root.quick-port;
+                        }
+                        Btn{
+                            text:"Connect →";
+                            accent:true;
+                            clicked=>{
+                                root.action("quick-connect","");
                             }
                         }
-                    }
-                }
-                if root.sidebar=="quick": VerticalLayout{
-                    padding:15px;
-                    spacing:15px;
-                    Muted{
-                        text:"ONE-OFF SSH CONNECTION";
-                        height:25px;
-                    }
-                    Field{
-                        label:"Hostname / IP address";
-                        value<=>root.quick-address;
-                    }
-                    Field{
-                        label:"Username";
-                        value<=>root.quick-user;
-                    }
-                    Field{
-                        label:"Port";
-                        value<=>root.quick-port;
-                    }
-                    Btn{
-                        text:"Connect →";
-                        accent:true;
-                        clicked=>{
-                            root.action("quick-connect","");
+                        Btn{
+                            text:"Save as Host";
+                            clicked=>{
+                                root.action("quick-save","");
+                            }
+                        }
+                        Muted{
+                            text:"SSH authenticates with your local agent or configured identity.";
+                            wrap:word-wrap;
+                        }
+                        Rectangle{
                         }
                     }
-                    Btn{
-                        text:"Save as Host";
-                        clicked=>{
-                            root.action("quick-save","");
-                        }
-                    }
-                    Muted{
-                        text:"SSH authenticates with your local agent or configured identity.";
-                        wrap:word-wrap;
+                    if root.host-pages > 1: HorizontalLayout {
+                        padding:6px; spacing:5px; height:42px;
+                        Btn { text:"←"; clicked=>{root.action("hosts-prev","");} }
+                        Muted { text:(root.host-page+1)+" / "+root.host-pages; horizontal-alignment:center; }
+                        Btn { text:"→"; clicked=>{root.action("hosts-next","");} }
                     }
                     Rectangle{
-                    }
-                }
-                if root.host-pages > 1: HorizontalLayout {
-                    padding:6px; spacing:5px; height:42px;
-                    Btn { text:"←"; clicked=>{root.action("hosts-prev","");} }
-                    Muted { text:(root.host-page+1)+" / "+root.host-pages; horizontal-alignment:center; }
-                    Btn { text:"→"; clicked=>{root.action("hosts-next","");} }
-                }
-                Rectangle{
-                    height:27px;
-                    border-width:1px;
-                    border-color:#2c2d29;
-                    Muted{
-                        x:11px;
-                        text:root.host-count+" hosts · SQLite";
+                        height:27px;
+                        border-width:1px;
+                        border-color:#2c2d29;
+                        Muted{
+                            x:11px;
+                            text:root.host-count+" hosts · SQLite";
+                        }
                     }
                 }
             }
         }
         VerticalLayout {
+            x:root.dock-width;
+            width:root.width - root.dock-width;
+            height:root.height;
             spacing:0px;
             Rectangle{
                 height:44px;
@@ -524,6 +587,12 @@ export component MainWindow inherits Window {
                 HorizontalLayout{
                     padding:6px;
                     spacing:5px;
+                    if !root.sidebar-open: Btn {
+                        label:"Open sidebar";
+                        text:"›";
+                        width:28px;
+                        clicked=>{root.show-sidebar(root.sidebar);}
+                    }
                     Btn{
                         text:"▦ Dashboard";
                         accent:root.view=="dashboard";
@@ -809,7 +878,7 @@ export component MainWindow inherits Window {
                                     Btn{
                                         text:"ϟ Quick Connect";
                                         clicked=>{
-                                            root.sidebar="quick";
+                                            root.show-sidebar("quick");
                                         }
                                     }
                                     Rectangle{

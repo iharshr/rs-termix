@@ -171,7 +171,7 @@ pub async fn run(store: &Store, repo: &str, apply: bool) -> Result<String> {
     }
     let passphrase = Passphrase::from(secret);
     let client = reqwest::Client::builder()
-        .user_agent("rs-termix/0.1")
+        .user_agent(concat!("rs-termix/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .build()?;

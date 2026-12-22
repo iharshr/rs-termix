@@ -124,13 +124,15 @@ kbd {
 }
 .app-shell {
   display: grid;
-  grid-template-columns: 40px var(--sidebar-width) minmax(0, 1fr);
+  --rail-width: 40px;
+  grid-template-columns: var(--rail-width) var(--sidebar-width) minmax(0, 1fr);
   height: 100dvh;
   overflow: hidden;
   background: var(--bg);
 }
 .rail {
   grid-column: 1;
+  width: var(--rail-width);
   background: var(--rail);
   border-right: 1px solid var(--line);
   display: flex;
@@ -157,23 +159,7 @@ kbd {
 }
 .rail > button > span {
   display: none;
-  position: absolute;
-  z-index: 45;
-  left: 38px;
-  top: -1px;
-  height: 38px;
-  padding: 0 13px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  align-items: center;
-  gap: 18px;
-  white-space: nowrap;
-  box-shadow: 4px 3px 12px #0006;
-  color: var(--text);
-}
-.rail > button:hover > span,
-.rail > button:focus-visible > span {
-  display: flex;
+  pointer-events: none;
 }
 .rail-divider {
   height: 1px;
@@ -191,11 +177,20 @@ kbd {
   border-right: 1px solid var(--line);
 }
 .sidebar.collapsed {
-  border: 0;
+  display: none;
+}
+.sidebar.preview {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 210px;
+  width: min(var(--panel-width), calc(100vw - 234px));
+  z-index: 35;
+  box-shadow: 10px 0 28px #0006;
 }
 .sidebar-resizer {
   position: absolute;
-  left: calc(40px + var(--sidebar-width) - 3px);
+  left: calc(var(--rail-width) + var(--sidebar-width) - 3px);
   top: 0;
   bottom: 0;
   width: 5px;
@@ -804,9 +799,6 @@ dd {
     border-right: 1px solid #484841;
     box-shadow: 10px 0 40px #0008;
   }
-  .sidebar.collapsed {
-    display: none;
-  }
   .sidebar-resizer {
     display: none;
   }
@@ -882,9 +874,6 @@ dd {
     padding: 7px 10px;
   }
 }
-.rail > button > span {
-  pointer-events: none;
-}
 .palette-results > button.highlighted {
   background: #f5914515;
   color: var(--accent);
@@ -900,65 +889,44 @@ dd {
   height: 15px;
 }
 
-/* The rail expands above the sidebar. Its grid column stays forty pixels. */
-.rail {
-  width: 40px;
-  overflow: visible;
+/* Hover and keyboard focus overlay the workspace. Pinning reserves a column. */
+@media (min-width: 1100px) {
+  .app-shell.rail-pinned {
+    --rail-width: 210px;
+  }
+  .rail-pinned .rail > .rail-pin {
+    color: var(--accent);
+  }
 }
-@media (hover: hover) {
-  .rail:not(.suppressed):hover {
+@media (max-width: 1099px) {
+  .rail > .rail-pin {
+    display: none;
+  }
+}
+@media (min-width: 701px) {
+  .rail.expanded,
+  .rail:has(button:focus-visible) {
     width: 210px;
     box-shadow: 8px 0 22px #0006;
   }
-  .rail:not(.suppressed):hover > button {
+  .rail {
+    container-type: inline-size;
+  }
+}
+@container (min-width: 180px) {
+  .rail > button {
     width: 100%;
     justify-content: flex-start;
     padding-left: 10px;
     gap: 13px;
   }
-  .rail:not(.suppressed):hover > button > span {
+  .rail > button > span {
     display: flex;
-    position: static;
-    flex: 1;
-    height: auto;
-    min-width: 0;
-    padding: 0 10px 0 0;
-    border: 0;
-    box-shadow: none;
-    background: none;
+    align-items: center;
+    white-space: nowrap;
     gap: 10px;
     font-size: 10px;
   }
-  .rail:not(.suppressed):hover .rail-divider {
-    margin-inline: 9px;
-  }
-}
-.rail:has(button:focus-visible) {
-  width: 210px;
-  box-shadow: 8px 0 22px #0006;
-}
-.rail:has(button:focus-visible) > button {
-  width: 100%;
-  justify-content: flex-start;
-  padding-left: 10px;
-  gap: 13px;
-}
-.rail:has(button:focus-visible) > button > span {
-  display: flex;
-  position: static;
-  flex: 1;
-  height: auto;
-  min-width: 0;
-  padding: 0 10px 0 0;
-  border: 0;
-  box-shadow: none;
-  background: none;
-  gap: 10px;
-  font-size: 10px;
-}
-
-.rail.suppressed > button > span {
-  display: none;
 }
 .terminal-pane:focus-within > .terminal-header {
   background: #302216;

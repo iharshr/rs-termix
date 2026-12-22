@@ -15,6 +15,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | Capability | Current scope |
 | --- | --- |
 | Browser workspace | Switch between Dashboard and Homepage. Keep the host tree, Quick Connect or Connections beside the current tab. Search hosts and actions from the command palette |
+| Sidebar | Hover over the left icons to reveal labels. Collapse the host list for more terminal space and preview it by hovering. Pin the navigation labels on wide windows |
 | Profiles | Create, edit, delete, search, pin and organize SSH destinations in SQLite. Filter by tag, expand nested folders and copy a shell-quoted SSH command |
 | Termix migration | Preview a host JSON export or plaintext user export. Apply valid profiles in a transaction. Skip duplicates and unsupported routes. Leave credentials out |
 | Native workspace | Slint software rendering, profile editing and search, Quick Connect, OpenSSH tabs, adjustable horizontal and vertical splits, scrollback, clipboard, AI chat and MCP setup |
@@ -56,6 +57,12 @@ The release executable embeds the web assets at compile time. It can run outside
 The HTTP server binds to `127.0.0.1`. Use the exact printed address. Never forward or publicly expose this preview. Terminal access can use the privileges and default identity files of the account running rs-termix. The SSH adapter bypasses SSH config files, disables agent forwarding and local commands, and keeps host-key checking enabled. Verify fingerprints independently. Closing the socket ends that session. See [OpenSSH client options](https://man.openbsd.org/ssh).
 
 The CLI stores the database at `$XDG_DATA_HOME/rs-termix/hosts.sqlite3`, then under `%LOCALAPPDATA%` if defined, otherwise under `~/.local/share/rs-termix/`. Use `--db PATH` before the subcommand to select a different database. Protect this file and its backups. Profile metadata is plaintext locally.
+
+## Expand or collapse the sidebar
+
+On desktop and web, hover over the left icon strip to see the action names. Click the **‹** chevron beside Hosts or Quick Connect to give that space to the workspace. Hover over the icon strip again to preview the collapsed sidebar. Move into the preview to use it, or move away to dismiss it. The preview leaves the terminal size unchanged.
+
+To keep the panel open, use the **›** chevron inside the preview or the sidebar button beside the tabs. In windows at least 1,100 pixels wide, the pin near the bottom of the strip keeps navigation labels visible. Select it again to return to compact icons. These choices last for the current window. On phones, tap a navigation icon to open the drawer.
 
 ## Use the native workspace
 

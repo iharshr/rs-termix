@@ -131,6 +131,41 @@ async def until(predicate, proc, timeout=15):
             await asyncio.sleep(.025)
 
 
+async def verify_sidebar(x, proc, output):
+    # Compare background strips below the single host on our private 1280x800
+    # display. This distinguishes an overlay from a docked panel without OCR.
+    def strips():
+        frame = x.read()
+        return tuple(frame.getpixel((column, 533)) for column in (8, 110, 260, 385))
+
+    rail, hosts, _, workspace = strips()
+    assert len({rail, hosts, workspace}) == 3
+
+    async def check(point, expected, click=False):
+        (x.click if click else x.move)(point)
+        await until(lambda: strips() == expected, proc, timeout=5)
+
+    full = (rail, hosts, hosts, workspace)
+    collapsed = (rail, workspace, workspace, workspace)
+    wide = (rail, rail, hosts, hosts)
+    await check((18, 80), (rail, rail, hosts, workspace))
+    await check((860, 74), full)
+    await check((270, 26), collapsed, click=True)
+    await check((18, 70), wide)
+    x.move((315, 160))
+    await asyncio.sleep(.25)
+    assert strips() == wide
+    x.read().save(output / "sidebar-preview.png")
+    await check((750, 200), collapsed)
+    await check((60, 20), full, click=True)
+    await check((20, 754), wide, click=True)
+    x.move((750, 200))
+    await asyncio.sleep(.25)
+    assert strips() == wide
+    await check((20, 754), full, click=True)
+    await check((750, 200), full)
+
+
 async def verify(binary, output, x):
     # All cryptographic keys and profile state disappear after this context exits.
     with tempfile.TemporaryDirectory(prefix="rs-termix-native-auth-") as tmp:
@@ -206,6 +241,8 @@ async def verify(binary, output, x):
                 await until(lambda: GUI.meaningful(x.read(), [(50,90,260,75),(400,130,420,350)]), proc)
                 await asyncio.sleep(.6)
                 x.read().save(output / "dashboard.png")
+                await verify_sidebar(x, proc, output)
+                assert counts["shells"] == 0
                 inputs = Input(x)
                 # Reviewed first-host connect and split controls from the existing plan.
                 x.click(plan[0]["click"])
@@ -380,7 +417,8 @@ async def verify(binary, output, x):
                     assert profiles()[0]["gateway"] == "vpn.invalid"
                     assert counts["shells"] == 5 and not local_busy()
                 result = {"result":"passed", "authenticated_shells":counts["shells"],
-                          "sftp_listings":counts["listings"], "checks":["two encrypted authenticated native PTYs",
+                          "sftp_listings":counts["listings"], "checks":["navigation hover, collapse, preview and pin",
+                          "two encrypted authenticated native PTYs",
                           "per-pane printable input and Return", "application Up arrow", "Ctrl+L", "Alt+X",
                           "per-pane native VT output via actual clipboard action", "native SFTP list",
                           "save, browse and remove directory bookmark", "create, cancel, review and run a script once", "current and saved folder SSH",

@@ -28,6 +28,7 @@
     hosts,
     sessions,
     busy,
+    preview,
     oncollapse,
     onreset,
     onadd,
@@ -46,6 +47,7 @@
     hosts: Host[];
     sessions: Session[];
     busy: boolean;
+    preview: boolean;
     oncollapse: () => void;
     onreset: () => void;
     onadd: (seed?: NewHost) => void;
@@ -190,11 +192,13 @@
         <RotateCcw size={13} />
       </button><button
         class="icon"
-        aria-label="Collapse sidebar"
-        title="Collapse sidebar"
+        aria-label={preview ? 'Keep sidebar open' : 'Collapse sidebar'}
+        title={preview ? 'Keep sidebar open' : 'Collapse sidebar'}
         onclick={oncollapse}
       >
-        <ChevronLeft size={16} />
+        {#if preview}<ChevronRight size={16} />{:else}<ChevronLeft
+            size={16}
+          />{/if}
       </button>
     </div>
   </header>

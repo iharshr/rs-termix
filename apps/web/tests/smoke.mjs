@@ -5,6 +5,56 @@ const app = await launchApp();
 const { page, api, screenshot } = app;
 const rail = page.getByRole('navigation', { name: 'Workspace navigation' });
 const sidebar = page.locator('.host-sidebar');
+async function testSidebar() {
+  const panel = page.locator('#connection-sidebar');
+  const main = page.locator('.main-workspace');
+  const button = (name) => page.getByRole('button', { name, exact: true });
+  const x = async () => (await main.boundingBox()).x;
+  const width = async () => (await rail.boundingBox()).width;
+  const original = await x();
+  await page.mouse.move(19, 75);
+  await until(
+    async () => (await width()) === 210,
+    'navigation labels on hover',
+  );
+  await rail.getByText('Quick Connect', { exact: true }).waitFor();
+  assert.equal(
+    await x(),
+    original,
+    'hover must leave the terminal width alone',
+  );
+  await page.mouse.move(850, 80);
+  await until(async () => (await width()) === 40, 'compact navigation');
+  await button('Collapse sidebar').click();
+  await until(async () => (await x()) === 40, 'collapsed host list');
+  assert.equal(await panel.isVisible(), false);
+  await page.mouse.move(18, 70);
+  await button('Keep sidebar open').waitFor();
+  await page.mouse.move(280, 115, { steps: 8 });
+  assert.equal(await x(), 40, 'preview leaves workspace at full width');
+  assert.equal(await panel.isVisible(), true);
+  await screenshot('sidebar-preview');
+  await page.mouse.move(850, 80);
+  await panel.waitFor({ state: 'hidden' });
+  await page.mouse.move(20, 90);
+  await button('Keep sidebar open').click();
+  await page.mouse.move(850, 80);
+  assert.equal(await x(), original);
+  await button('Pin navigation').click();
+  await page.mouse.move(850, 80);
+  await until(async () => (await x()) === original + 170, 'pinned labels');
+  await button('Unpin navigation').click();
+  await page.mouse.move(850, 80);
+  await until(async () => (await x()) === original, 'unpinned navigation');
+  await button('Collapse sidebar').click();
+  await page.keyboard.press('/');
+  await until(
+    async () => await page.locator('#host-search:focus').count(),
+    'search reopens hosts',
+  );
+  assert.equal(await x(), original);
+  await page.mouse.click(850, 80);
+}
 async function actions(name) {
   const button = sidebar.getByRole('button', {
     name: `Actions for ${name}`,
@@ -32,6 +82,7 @@ try {
   assert.equal(typeof runtime.version, 'string');
   assert.equal(typeof runtime.uptimeSeconds, 'number');
   await screenshot('desktop-empty');
+  await testSidebar();
   await rail.getByRole('button', { name: 'Add host', exact: true }).click();
   const form = page.getByRole('form', { name: 'Host details' });
   await form.locator('#host-name').fill('Smoke host');

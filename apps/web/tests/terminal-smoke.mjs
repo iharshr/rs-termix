@@ -160,6 +160,26 @@ try {
   await assertFitted();
   const sideFirst = await panes.nth(0).boundingBox(),
     sideSecond = await panes.nth(1).boundingBox();
+  await page.mouse.move(20, 72);
+  await rail.getByText('Quick Connect', { exact: true }).waitFor();
+  assert.deepEqual(await panes.nth(0).boundingBox(), sideFirst);
+  assert.deepEqual(await panes.nth(1).boundingBox(), sideSecond);
+  await page.mouse.move(900, 80);
+  await page
+    .getByRole('button', { name: 'Collapse sidebar', exact: true })
+    .click();
+  await assertFitted();
+  const wide = await panes.nth(0).boundingBox();
+  assert(
+    wide.width > sideFirst.width,
+    'collapsed sidebar gives space to split terminals',
+  );
+  await page.mouse.move(20, 72);
+  await page
+    .getByRole('button', { name: 'Keep sidebar open', exact: true })
+    .click();
+  await assertFitted();
+  assert.deepEqual(await panes.nth(0).boundingBox(), sideFirst);
   assert(
     sideSecond.x >= sideFirst.x + sideFirst.width - 1,
     'Side-by-side second terminal must be beside first',

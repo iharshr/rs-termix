@@ -106,11 +106,11 @@ class X11:
         finally:
             self.x.XDestroyImage(ptr)
 
-    def click(self, xy):
+    def move(self, xy):
         display_guard()  # Recheck for every input operation.
         x, y = xy
         if not (0 <= x < self.width and 0 <= y < self.height):
-            raise ValueError("Click is outside the private display")
+            raise ValueError("Pointer is outside the private display")
         if self.xt is None:
             self.xt = C.CDLL("libXtst.so.6")
             self.xt.XTestFakeMotionEvent.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_ulong]
@@ -118,6 +118,10 @@ class X11:
             self.xt.XTestFakeMotionEvent.restype = C.c_int
             self.xt.XTestFakeButtonEvent.restype = C.c_int
         self.xt.XTestFakeMotionEvent(self.d, -1, x, y, 0)
+        self.x.XSync(self.d, False)
+
+    def click(self, xy):
+        self.move(xy)
         self.xt.XTestFakeButtonEvent(self.d, 1, True, 0)
         self.xt.XTestFakeButtonEvent(self.d, 1, False, 0)
         self.x.XSync(self.d, False)

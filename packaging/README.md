@@ -15,7 +15,7 @@ and pull requests still run CI tests.
 | `publish` | Publish a regular release immediately after all builds and checksum checks succeed. |
 
 The version comes from `crates/runtime/Cargo.toml`. Both `draft` and `publish`
-use `v<version>`, currently `v0.1.0`. Each run targets the exact commit selected
+use `v<version>`, currently `v0.2.0`. Each run targets the exact commit selected
 when the run starts. An existing tag, release or draft with the same name
 stops creation. To finish a draft, publish that draft in GitHub. For the
 next stable version, update the runtime version and commit the corresponding

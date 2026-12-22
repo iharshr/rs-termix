@@ -74,7 +74,7 @@ Keep control messages and high-volume byte streams separate. Use backpressure an
 
 ### SSH and sessions
 
-The browser preview keeps the sidebar independent of the active workspace tab. Changing views hides an existing terminal and preserves its WebSocket. Showing or resizing the pane refits the terminal grid. Ending a session and closing its tab are separate actions. A disconnected tab can start a fresh session without replaying input.
+Both UIs keep the sidebar independent of the active tab. Hover reveals an overlay that preserves the workspace dimensions. Docking the host panel or pinning navigation labels changes the available width and refits the terminal grid. The drawer on narrow browser screens remains tap-driven. In the browser, changing views hides an existing terminal and preserves its WebSocket. Ending a session and closing its tab are separate actions. A disconnected tab can start a fresh session without replaying input.
 
 The browser submits a saved host ID with the address, port and username shown during review. The runtime compares those fields with SQLite before issuing a connection ticket and again when consuming it. A changed destination requires a fresh review. Quick Connect sends only a temporary destination and skips the database. Both paths validate the destination and use a short-lived, one-use ticket tied to the selected host. Saving a temporary destination goes through the ordinary profile editor.
 

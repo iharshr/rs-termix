@@ -11,6 +11,8 @@
     Bot,
     CircleHelp,
     PanelLeft,
+    Pin,
+    PinOff,
     LayoutGrid,
     FolderOpen,
     X,
@@ -68,18 +70,25 @@
     tags: [],
     pinned: false,
   });
-  let railSuppressed = $state(false);
-  function railInteraction(node: HTMLElement) {
-    const click = (e: MouseEvent) => {
-      if (e.detail > 0) railSuppressed = true;
-    };
-    const leave = () => (railSuppressed = false);
-    node.addEventListener('click', click);
-    node.addEventListener('pointerleave', leave);
-    return () => {
-      node.removeEventListener('click', click);
-      node.removeEventListener('pointerleave', leave);
-    };
+  let railHover = $state(false);
+  let railPinned = $state(false);
+  const narrow = matchMedia('(max-width: 700px)');
+  function enterRail(event: PointerEvent) {
+    if (!narrow.matches && event.pointerType === 'mouse') railHover = true;
+  }
+  function leaveRail(event: PointerEvent) {
+    const next = event.relatedTarget;
+    if (
+      !sidebarOpen &&
+      next instanceof Element &&
+      next.closest('.rail, .sidebar.preview')
+    )
+      return;
+    railHover = false;
+  }
+  function setSidebar(open: boolean) {
+    railHover = false;
+    sidebarOpen = open;
   }
   let token = $state('');
   const fragment = new URLSearchParams(location.hash.slice(1));
@@ -104,12 +113,14 @@
     ]),
     active = $state('dashboard');
   let mode = $state<SidebarMode>('hosts'),
-    sidebarOpen = $state(!matchMedia('(max-width: 700px)').matches),
+    sidebarOpen = $state(!narrow.matches),
     sidebarWidth = $state(290),
     busy = $state(false),
     loading = $state(true),
     error = $state(''),
     notice = $state('');
+  const sidebarPreview = $derived(!sidebarOpen && railHover);
+  const sidebarVisible = $derived(sidebarOpen || sidebarPreview);
   let draft = $state<NewHost>(emptyHost()),
     editing = $state<string | null>(null),
     draftVersion = $state(0);
@@ -201,7 +212,8 @@
     );
   }
   function closeDrawer() {
-    if (matchMedia('(max-width:700px)').matches) sidebarOpen = false;
+    railHover = false;
+    if (narrow.matches) sidebarOpen = false;
   }
   function open(kind: Tab['kind'], title: string) {
     if (!tabs.some((t) => t.id === kind))
@@ -474,7 +486,7 @@
   }
   function chooseMode(next: SidebarMode) {
     mode = next;
-    sidebarOpen = true;
+    setSidebar(true);
   }
   function searchHosts() {
     chooseMode('hosts');
@@ -627,6 +639,7 @@
       );
       const dialog = confirmation || deleting || help;
       if (e.key === 'Escape') {
+        railHover = false;
         if (palette) {
           palette = false;
           return;
@@ -656,19 +669,27 @@
         searchHosts();
       }
     };
+    const dismissPreview = () => (railHover = false);
     window.addEventListener('keydown', keyboard);
-    return () => window.removeEventListener('keydown', keyboard);
+    window.addEventListener('blur', dismissPreview);
+    narrow.addEventListener('change', dismissPreview);
+    return () => {
+      window.removeEventListener('keydown', keyboard);
+      window.removeEventListener('blur', dismissPreview);
+      narrow.removeEventListener('change', dismissPreview);
+    };
   });
 </script>
 
 <div
-  class="app-shell"
-  style={`--sidebar-width:${sidebarOpen ? sidebarWidth : 0}px`}
+  class={['app-shell', { 'rail-pinned': railPinned }]}
+  style={`--sidebar-width:${sidebarOpen ? sidebarWidth : 0}px; --panel-width:${sidebarWidth}px`}
 >
   <nav
-    class={['rail', { suppressed: railSuppressed }]}
+    class={['rail', { expanded: railHover }]}
     aria-label="Workspace navigation"
-    {@attach railInteraction}
+    onpointerenter={enterRail}
+    onpointerleave={leaveRail}
   >
     <button
       title="Search hosts (/)"
@@ -679,21 +700,21 @@
     </button>
     <div class="rail-divider"></div>
     <button
-      class={{ active: mode === 'hosts' && sidebarOpen }}
+      class={{ active: mode === 'hosts' && sidebarVisible }}
       aria-label="Hosts"
       onclick={() => chooseMode('hosts')}
     >
       <Server /><span>Hosts</span>
     </button>
     <button
-      class={{ active: mode === 'connections' && sidebarOpen }}
+      class={{ active: mode === 'connections' && sidebarVisible }}
       aria-label="Connections"
       onclick={() => chooseMode('connections')}
     >
       <Plug /><span>Connections</span>
     </button>
     <button
-      class={{ active: mode === 'quick' && sidebarOpen }}
+      class={{ active: mode === 'quick' && sidebarVisible }}
       aria-label="Quick Connect"
       onclick={() => chooseMode('quick')}
     >
@@ -722,6 +743,18 @@
     </button>
     <div class="rail-spacer"></div>
     <button
+      class="rail-pin"
+      aria-label={railPinned ? 'Unpin navigation' : 'Pin navigation'}
+      aria-pressed={railPinned}
+      onclick={() => {
+        railPinned = !railPinned;
+        railHover = false;
+      }}
+    >
+      {#if railPinned}<PinOff />{:else}<Pin />{/if}
+      <span>{railPinned ? 'Unpin navigation' : 'Pin navigation'}</span>
+    </button>
+    <button
       aria-label="Command palette"
       onclick={() => {
         palette = true;
@@ -739,17 +772,20 @@
       onclick={() => (sidebarOpen = false)}
     ></button>{/if}
   <aside
-    class={['sidebar', { collapsed: !sidebarOpen }]}
+    class={['sidebar', { collapsed: !sidebarVisible, preview: sidebarPreview }]}
+    id="connection-sidebar"
+    onpointerleave={leaveRail}
     aria-label="Connection sidebar"
-    inert={!sidebarOpen}
-    aria-hidden={!sidebarOpen}
+    inert={!sidebarVisible}
+    aria-hidden={!sidebarVisible}
   >
     <Sidebar
       {mode}
       {hosts}
       {sessions}
       busy={busy || loading}
-      oncollapse={() => (sidebarOpen = false)}
+      preview={sidebarPreview}
+      oncollapse={() => setSidebar(!sidebarOpen)}
       onreset={() => (sidebarWidth = 290)}
       onadd={add}
       onedit={edit}
@@ -789,7 +825,9 @@
       {#if !sidebarOpen}<button
           class="icon-button sidebar-toggle"
           aria-label="Open sidebar"
-          onclick={() => (sidebarOpen = true)}
+          aria-controls="connection-sidebar"
+          aria-expanded={sidebarVisible}
+          onclick={() => setSidebar(true)}
         >
           <PanelLeft />
         </button>{/if}
