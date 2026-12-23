@@ -45,10 +45,20 @@ jobs:
           python -m pip install -r scripts/requirements-test.txt
           python -B scripts/test-network.py target/debug/rs-termix --browser
           python -B scripts/test-docker.py target/debug/rs-termix
+          python -B scripts/test-compose-ssh.py target/debug/rs-termix
+          python -B scripts/test-volume-ssh.py target/debug/rs-termix
       - name: Verify a disposable Docker Engine image backup and restore
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: '"$RUNNER_TEMP/forwarding/bin/python" -B scripts/test-docker-engine.py target/debug/rs-termix'
+      - name: Verify disposable volume backups and fresh-volume recovery
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: '"$RUNNER_TEMP/forwarding/bin/python" -B scripts/test-docker-volumes.py target/debug/rs-termix'
+      - name: Verify Compose deployment, health failure and rollback
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: '"$RUNNER_TEMP/forwarding/bin/python" -B scripts/test-docker-compose.py target/debug/rs-termix'
       - run: npm run test:docker
         working-directory: apps/web
         env:

@@ -7,6 +7,8 @@
     name: string;
     image: string;
     status: string;
+    file?: string;
+    recovery?: boolean;
   };
   type Reply = {
     rows: Row[];
@@ -23,6 +25,8 @@
     remote?: boolean;
     file?: string;
     job?: string;
+    name?: string;
+    live?: boolean;
   };
   let {
     hosts,
@@ -45,7 +49,12 @@
     busy = $state(false),
     image = $state(''),
     local = $state(true),
-    remote = $state(false);
+    remote = $state(false),
+    serviceRows = $state<Row[]>([]),
+    volumeRows = $state<Row[]>([]),
+    trusted = $state<Record<string, boolean>>({}),
+    restoreNames = $state<Record<string, string>>({}),
+    live = $state(false);
   let review = $state<{ op: Op; ticket: string; detail: string } | null>(null),
     job = $state<string | null>(null);
   let generation = 0,
@@ -95,6 +104,10 @@
   }
   async function load() {
     if (loading) return;
+    trusted = {};
+    serviceRows = [];
+    volumeRows = [];
+    live = false;
     loading = true;
     const current = generation,
       sequence = ++loadGeneration;
@@ -107,6 +120,14 @@
       const saved = await api({ action: 'backups' });
       if (current !== generation || sequence !== loadGeneration) return;
       backups = saved.rows;
+      if (section === 'compose' || section === 'volumes') {
+        const extra = await api({ action: section });
+        if (current !== generation || sequence !== loadGeneration) return;
+        if (section === 'compose') {
+          serviceRows = extra.rows;
+          trusted = {};
+        } else volumeRows = extra.rows;
+      }
     } catch (e) {
       if (current === generation && sequence === loadGeneration)
         error = e instanceof Error ? e.message : 'Could not load Docker.';
@@ -211,6 +232,11 @@
       job = null;
       busy = false;
       remote = false;
+      serviceRows = [];
+      volumeRows = [];
+      trusted = {};
+      restoreNames = {};
+      live = false;
     });
   });
   $effect(() => {
@@ -234,7 +260,7 @@
   <header>
     <div>
       <h1>Docker</h1>
-      <p>Containers, images and image backups</p>
+      <p>Containers, images, Compose services and backups</p>
     </div>
     <button
       class="secondary"
@@ -267,28 +293,53 @@
   </p>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   <nav class="sections" aria-label="Docker sections">
-    {#each ['containers', 'images', 'backups'] as name}<button
+    {#each ['containers', 'images', 'compose', 'volumes', 'backups'] as name}<button
         class={{ chosen: section === name }}
+        disabled={busy || loading || !!job}
         aria-pressed={section === name}
         onclick={() => {
           if (review) cancelReview();
           section = name;
+          if (name === 'compose' || name === 'volumes') void load();
         }}
       >
         {name === 'containers'
           ? 'Containers'
           : name === 'images'
             ? 'Images'
-            : 'Image backups'}<span>
+            : name === 'compose'
+              ? 'Compose'
+              : name === 'volumes'
+                ? 'Volumes'
+                : 'Backups'}<span>
           {name === 'backups'
             ? backups.length
-            : rows.filter(
-                (r) => r.kind === (name === 'images' ? 'image' : 'container'),
-              ).length}
+            : name === 'compose'
+              ? serviceRows.length
+              : name === 'volumes'
+                ? volumeRows.length
+                : rows.filter(
+                    (r) =>
+                      r.kind === (name === 'images' ? 'image' : 'container'),
+                  ).length}
         </span>
       </button>{/each}
   </nav>
   {#if loading}<p role="status">Refreshing Docker…</p>{/if}
+  {#if ['images', 'compose', 'volumes'].includes(section)}
+    <fieldset disabled={busy || loading || !!job}>
+      <legend>Save backups to</legend><label>
+        <input type="checkbox" bind:checked={local} onchange={cancelReview} /> Runtime
+        machine
+      </label>{#if host}<label>
+          <input
+            type="checkbox"
+            bind:checked={remote}
+            onchange={cancelReview}
+          /> Selected SSH server
+        </label>{/if}
+    </fieldset>
+  {/if}
   <div class={['section-card', { hidden: section !== 'images' }]}>
     <div class="pull">
       <label for={`${uid}-image`}>Image reference</label><input
@@ -354,18 +405,6 @@
       tag. It never deploys a container.
     </p>
 
-    <fieldset disabled={busy || loading || !!job}>
-      <legend>Save image backups to</legend><label>
-        <input type="checkbox" bind:checked={local} onchange={cancelReview} /> Runtime
-        machine
-      </label>{#if host}<label>
-          <input
-            type="checkbox"
-            bind:checked={remote}
-            onchange={cancelReview}
-          /> Selected SSH server
-        </label>{/if}
-    </fieldset>
     <p class="muted">
       Image archives contain image layers only. Container writable files,
       volumes and application data need separate backups.
@@ -396,38 +435,164 @@
           </button>{/if}
       </article>{:else}<p class="muted">No images listed.</p>{/each}
   </div>
+  <div class={['section-card', { hidden: section !== 'compose' }]}>
+    <h2>Compose services</h2>
+    <p class="muted">
+      Back up &amp; update pulls the reviewed digest, recreates this service and
+      checks Docker health. If verification fails, rs-termix attempts to restore
+      the previous image. Volume data stays separate. Without a health check,
+      only running state is checked.
+    </p>
+    <p class="muted">
+      Review only Compose files you trust. They can run code and mount host
+      files.
+    </p>
+    {#each serviceRows as row (row.id)}
+      <article>
+        <div>
+          <strong>{row.name}</strong><small>{row.image} · {row.status}</small>
+        </div>
+        <p>
+          Compose file: <strong>
+            {row.file || 'No single Compose file reported'}
+          </strong>
+        </p>
+        <label>
+          <input
+            type="checkbox"
+            bind:checked={trusted[row.id]}
+            onchange={cancelReview}
+            disabled={busy || loading || !!job}
+          />
+          I trust this exact Compose file for {row.name}
+        </label>
+        <button
+          class="primary"
+          disabled={busy ||
+            loading ||
+            !!job ||
+            !trusted[row.id] ||
+            !row.file ||
+            (!local && !remote)}
+          onclick={() =>
+            act({
+              action: 'deploy',
+              id: row.id,
+              file: row.file,
+              local,
+              remote,
+            })}
+        >
+          Back up &amp; update
+        </button>
+        {#if row.recovery}<button
+            class="secondary"
+            disabled={busy || loading || !!job || !trusted[row.id] || !row.file}
+            onclick={() =>
+              act({ action: 'rollback', id: row.id, file: row.file })}
+          >
+            Roll back
+          </button>{/if}
+      </article>
+    {:else}<p class="muted">No Compose services listed.</p>{/each}
+  </div>
+  <div class={['section-card', { hidden: section !== 'volumes' }]}>
+    <h2>Named volumes</h2>
+    <p class="muted">
+      Stop writers before backup for consistency. Live archives may be
+      inconsistent; databases need application-aware backups. Restore creates a
+      new named volume and does not attach it to a container.
+    </p>
+    <label>
+      <input
+        type="checkbox"
+        bind:checked={live}
+        onchange={cancelReview}
+        disabled={busy || loading || !!job}
+      /> Allow live volume backup
+    </label>
+    {#each volumeRows as row (row.id)}<article>
+        <div>
+          <strong>{row.name}</strong><small>{row.image} · {row.status}</small>
+        </div>
+        <button
+          class="primary"
+          disabled={busy || loading || !!job || (!local && !remote)}
+          onclick={() =>
+            act({
+              action: 'volumebackup',
+              name: row.name,
+              local,
+              remote,
+              live,
+            })}
+        >
+          Back up volume
+        </button>
+      </article>{:else}<p class="muted">No named volumes listed.</p>{/each}
+  </div>
   <div class={['section-card', { hidden: section !== 'backups' }]}>
-    <h2>Image backups</h2>
+    <h2>Image and volume backups</h2>
     {#each backups as row (`${row.kind}-${row.id}`)}<article>
         <div>
           <strong>{row.name || row.id}</strong><small>
-            {row.kind === 'remote' ? 'Selected SSH server' : 'Runtime machine'} ·
+            {row.kind === 'remote' || row.kind === 'vol_remote'
+              ? 'Selected SSH server'
+              : 'Runtime machine'} ·
             {row.status} · {row.id}
           </small>
         </div>
-        {#if row.kind === 'local' && ondownload}<button
+        {#if (row.kind === 'local' || row.kind === 'vol_local') && ondownload}<button
             class="secondary"
             disabled={busy || loading || !!job}
             onclick={() => download(row.id)}
           >
             Download archive
           </button>{/if}
-        <button
-          class="secondary"
-          disabled={busy || loading || !!job}
-          onclick={() =>
-            act({
-              action: 'restore',
-              file: row.id,
-              remote: row.kind === 'remote',
-            })}
-        >
-          Restore image
-        </button>
-      </article>{:else}<p class="muted">No saved image archives.</p>{/each}
+        {#if row.kind === 'vol_local' || row.kind === 'vol_remote'}
+          <label>
+            New volume name for {row.id}<input
+              bind:value={restoreNames[`${row.kind}-${row.id}`]}
+              oninput={cancelReview}
+              disabled={busy || loading || !!job}
+              placeholder="New volume name"
+            />
+          </label>
+          <button
+            class="secondary"
+            disabled={busy ||
+              loading ||
+              !!job ||
+              !restoreNames[`${row.kind}-${row.id}`]?.trim()}
+            onclick={() =>
+              act({
+                action: 'volumerestore',
+                file: row.id,
+                remote: row.kind === 'vol_remote',
+                name: restoreNames[`${row.kind}-${row.id}`].trim(),
+              })}
+          >
+            Restore to new volume
+          </button>
+        {:else}
+          <button
+            class="secondary"
+            disabled={busy || loading || !!job}
+            onclick={() =>
+              act({
+                action: 'restore',
+                file: row.id,
+                remote: row.kind === 'remote',
+              })}
+          >
+            Restore image
+          </button>
+        {/if}
+      </article>{:else}<p class="muted">No saved archives.</p>{/each}
     <p class="muted">
-      Restore loads an image into the selected Docker runtime. It does not
-      recreate containers or restore application data.
+      Restore image loads an image into the selected Docker runtime without
+      recreating containers. Volume restore extracts into a new named volume; it
+      never overwrites an existing volume. Load only trusted archives.
     </p>
   </div>
   {#if review}<section

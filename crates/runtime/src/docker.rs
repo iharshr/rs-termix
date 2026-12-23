@@ -1,7 +1,9 @@
 //! On-demand access to a local Docker CLI or the one on a trusted SSH server.
 //! The browser has a separate permission because Docker can control its host.
 mod backup;
+mod compose;
 mod engine;
+mod volume;
 
 use super::{App, Bytes, IntoResponse, Json, Response, State, StatusCode, error, header};
 use anyhow::{Context, Result, bail, ensure};
@@ -32,6 +34,29 @@ pub struct Request {
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Op {
     List,
+    Compose,
+    Volumes,
+    Deploy {
+        id: String,
+        file: String,
+        local: bool,
+        remote: bool,
+    },
+    Rollback {
+        id: String,
+        file: String,
+    },
+    VolumeBackup {
+        name: String,
+        local: bool,
+        remote: bool,
+        live: bool,
+    },
+    VolumeRestore {
+        file: String,
+        remote: bool,
+        name: String,
+    },
     Backups,
     Logs {
         id: String,
@@ -74,13 +99,15 @@ pub enum Op {
     },
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct Row {
     pub kind: String,
     pub id: String,
     pub name: String,
     pub image: String,
     pub status: String,
+    pub file: String,
+    pub recovery: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -104,6 +131,7 @@ impl Target {
             Some(h) => format!("{}@{} on port {}", h.username, h.address, h.port),
         };
         let action = match op {
+            Op::VolumeBackup { .. } | Op::VolumeRestore { .. } => volume::review(self, op)?,
             Op::Start { id } | Op::Stop { id } | Op::Restart { id } => {
                 engine::valid_container(id)?;
                 let verb = match op {
@@ -206,11 +234,13 @@ struct Pending {
     created: Instant,
     host: Option<Endpoint>,
     op: Op,
+    plan: Option<compose::Plan>,
 }
 struct Job {
     host: Option<Endpoint>,
     stop: Option<oneshot::Sender<()>>,
     result: watch::Receiver<Option<String>>,
+    phase: watch::Receiver<&'static str>,
 }
 #[derive(Default)]
 struct Registry {
@@ -254,22 +284,25 @@ impl Manager {
         Ok(Reply {
             running: result.is_none(),
             job: Some(id.to_string()),
-            detail: result.unwrap_or_else(|| {
-                if job.stop.is_none() {
-                    "Stopping Docker operation…".into()
-                } else {
-                    "Docker operation running…".into()
-                }
-            }),
+            detail: result.unwrap_or_else(|| (*job.phase.borrow()).to_owned()),
             ..Reply::default()
         })
     }
 
-    fn modify(&self, target: Target, op: Op, ticket: Option<String>) -> Result<Reply> {
-        let detail = target.review(&op)?;
+    fn modify(
+        &self,
+        target: Target,
+        op: Op,
+        ticket: Option<String>,
+        plan: Option<compose::Plan>,
+    ) -> Result<Reply> {
         let mut registry = self.registry.lock().unwrap();
         registry.pending.retain(|_, p| p.created.elapsed() < TTL);
         let Some(key) = ticket else {
+            let detail = match &plan {
+                Some(plan) => plan.review(&target),
+                None => target.review(&op)?,
+            };
             ensure!(
                 registry.pending.len() < 64,
                 "Too many pending reviews. Try again in 90 seconds."
@@ -281,6 +314,7 @@ impl Manager {
                     created: Instant::now(),
                     host: target.host,
                     op,
+                    plan,
                 },
             );
             return Ok(Reply {
@@ -312,21 +346,27 @@ impl Manager {
         let id = Uuid::new_v4().to_string();
         let (stop, cancel) = oneshot::channel();
         let (done, result) = watch::channel(None);
+        let (progress, phase) = watch::channel("Docker operation running…");
         registry.jobs.insert(
             id.clone(),
             Job {
                 host: target.host.clone(),
                 stop: Some(stop),
                 result,
+                phase,
             },
         );
         tokio::spawn(async move {
-            let message = tokio::select! {
-                _=cancel=>format!("Cancelled. {UNKNOWN}"),
-                result=timeout(Duration::from_secs(7200),target.execute(op))=>match result{
-                    Ok(Ok(detail))=>format!("Completed. {detail}"),
-                    Ok(Err(e))=>format!("Failed. {e} {UNKNOWN}"),
-                    Err(_)=>format!("Timed out. {UNKNOWN}"),
+            let message = if let Some(plan) = review.plan {
+                plan.run(&target, cancel, progress).await
+            } else {
+                tokio::select! {
+                    _=cancel=>format!("Cancelled. {UNKNOWN}"),
+                    result=timeout(Duration::from_secs(7200),target.execute(op))=>match result{
+                        Ok(Ok(detail))=>format!("Completed. {detail}"),
+                        Ok(Err(e))=>format!("Failed. {e} {UNKNOWN}"),
+                        Err(_)=>format!("Timed out. {UNKNOWN}"),
+                    }
                 }
             };
             let _ = done.send(Some(message));
@@ -365,7 +405,12 @@ impl Manager {
         };
         if matches!(
             op,
-            Op::List | Op::Backups | Op::Logs { .. } | Op::Diagnose { .. }
+            Op::List
+                | Op::Backups
+                | Op::Logs { .. }
+                | Op::Diagnose { .. }
+                | Op::Volumes
+                | Op::Compose
         ) {
             ensure!(ticket.is_none(), "Unexpected review ticket");
             let _permit = self
@@ -376,7 +421,20 @@ impl Manager {
                 .await
                 .context("Docker inspection timed out")?;
         }
-        self.modify(target, op, ticket)
+        let plan = if ticket.is_none() && matches!(op, Op::Deploy { .. } | Op::Rollback { .. }) {
+            let _permit = self
+                .readers
+                .try_acquire()
+                .context("Too many Docker requests")?;
+            Some(
+                timeout(Duration::from_secs(45), compose::Plan::new(&target, &op))
+                    .await
+                    .context("Compose preview timed out")??,
+            )
+        } else {
+            None
+        };
+        self.modify(target, op, ticket, plan)
     }
 }
 
@@ -500,7 +558,10 @@ mod tests {
         let op = Op::Pull {
             image: "synthetic:stable".into(),
         };
-        let ticket = manager.modify(target(), op.clone(), None).unwrap().ticket;
+        let ticket = manager
+            .modify(target(), op.clone(), None, None)
+            .unwrap()
+            .ticket;
         assert!(
             manager
                 .modify(
@@ -508,12 +569,16 @@ mod tests {
                     Op::Pull {
                         image: "changed:tag".into()
                     },
-                    ticket.clone()
+                    ticket.clone(),
+                    None
                 )
                 .is_err()
         );
-        assert!(manager.modify(target(), op.clone(), ticket).is_err());
-        let ticket = manager.modify(target(), op.clone(), None).unwrap().ticket;
+        assert!(manager.modify(target(), op.clone(), ticket, None).is_err());
+        let ticket = manager
+            .modify(target(), op.clone(), None, None)
+            .unwrap()
+            .ticket;
         let mut other = target();
         other.host = Some(Endpoint {
             id: "fixture".into(),
@@ -521,9 +586,9 @@ mod tests {
             username: "demo".into(),
             port: 22,
         });
-        assert!(manager.modify(other, op.clone(), ticket).is_err());
+        assert!(manager.modify(other, op.clone(), ticket, None).is_err());
         let ticket = manager
-            .modify(target(), op.clone(), None)
+            .modify(target(), op.clone(), None, None)
             .unwrap()
             .ticket
             .unwrap();
@@ -535,6 +600,6 @@ mod tests {
             .get_mut(&ticket)
             .unwrap()
             .created -= TTL;
-        assert!(manager.modify(target(), op, Some(ticket)).is_err());
+        assert!(manager.modify(target(), op, Some(ticket), None).is_err());
     }
 }

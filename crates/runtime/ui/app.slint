@@ -3,7 +3,7 @@ import {
     Palette, ScrollView, LineEdit, TextEdit, CheckBox, ComboBox
 }
 from "std-widgets.slint";
-export struct DockerRow { kind:string, id:string, name:string, image:string, status:string, can-update:bool }
+export struct DockerRow { kind:string, id:string, name:string, image:string, status:string, file:string, recovery:bool, can-update:bool }
 export struct NetworkRow { id:string, name:string, state:string, detail:string, active:bool, can-start:bool }
 export struct HostRow {
     id:string, name:string, address:string, username:string, port:string, folder:string, tags:string, pinned:bool, group:string
@@ -259,6 +259,9 @@ export component MainWindow inherits Window {
     in-out property <[string]> docker-hosts;
     in-out property <int> docker-host-index:0;
     in-out property <string> docker-image;
+    in-out property <string> docker-volume-name;
+    in-out property <bool> docker-live:false;
+    in-out property <string> docker-trusted-id;
     in-out property <string> docker-detail;
     in-out property <string> docker-review;
     in-out property <bool> docker-local:true;
@@ -676,19 +679,33 @@ export component MainWindow inherits Window {
                     }
                     Btn { text:"Refresh"; clicked=>{root.action("docker-refresh","");} }
                 }
-                Muted { text:"Manage Docker here or on a saved SSH host. Backups include images only. Volumes and container changes need a separate backup."; wrap:word-wrap; height:30px; }
+                Muted { text:"Manage Docker here or on a saved SSH host. Image and volume archives are separate backups."; wrap:word-wrap; height:30px; }
                 HorizontalLayout { height:30px; spacing:8px;
                     Btn { text:"Containers"; accent:root.docker-tab=="containers"; clicked=>{root.action("docker-containers","");} }
                     Btn { text:"Images"; accent:root.docker-tab=="images"; clicked=>{root.action("docker-images","");} }
+                    Btn { text:"Compose"; accent:root.docker-tab=="compose"; clicked=>{root.action("docker-compose","");} }
+                    Btn { text:"Volumes"; accent:root.docker-tab=="volumes"; clicked=>{root.action("docker-volumes","");} }
                     Btn { text:"Backups"; accent:root.docker-tab=="backups"; clicked=>{root.action("docker-backups","");} }
                 }
                 if root.docker-tab=="images": HorizontalLayout { height:32px; spacing:8px;
                     LineEdit { text<=>root.docker-image; placeholder-text:"Image reference (registry/name:tag)"; edited=>{root.action("docker-options","");} }
                     Btn { text:"Review pull"; clicked=>{root.action("docker-pull","");} }
                 }
-                if root.docker-tab=="images": HorizontalLayout { height:30px; spacing:12px;
+                if root.docker-tab=="images" || root.docker-tab=="compose" || root.docker-tab=="volumes": HorizontalLayout { height:30px; spacing:12px;
                     CheckBox { text:"On workstation"; checked<=>root.docker-local; toggled=>{root.action("docker-options","");} }
                     if root.docker-host-index>0: CheckBox { text:"On remote server"; checked<=>root.docker-remote; toggled=>{root.action("docker-options","");} }
+                }
+                if root.docker-tab=="compose": Muted {
+                    text:"Only trust files you know. An update recreates one service, checks Docker health and attempts image rollback on failure. Volume data stays separate.";
+                    wrap:word-wrap; height:36px;
+                }
+                if root.docker-tab=="volumes": VerticalLayout { spacing:4px;
+                    CheckBox { text:"Allow live volume backup"; checked<=>root.docker-live; toggled=>{root.action("docker-options","");} }
+                    Muted { text:"Live archives may be inconsistent. Stop writers or use a database-aware backup."; wrap:word-wrap; height:36px; }
+                }
+                if root.docker-tab=="backups": LineEdit {
+                    text<=>root.docker-volume-name; placeholder-text:"New volume name for volume restore (must not exist)";
+                    edited=>{root.action("docker-options","");}
                 }
                 if root.docker-review!="": Rectangle {
                     height:135px; background:#251d14; border-color:#65401d; border-width:1px;
@@ -703,11 +720,17 @@ export component MainWindow inherits Window {
                 ScrollView { VerticalLayout { spacing:7px;
                     if root.docker-rows.length==0: Muted { text:"No items. Refresh to inspect this Docker engine."; height:35px; }
                     for d in root.docker-rows: Rectangle {
-                        height:d.kind=="local" || d.kind=="remote" ? 110px : 92px; background:#1b1c18; border-color:#34352e; border-width:1px;
+                        height:d.kind=="service" ? 136px : d.kind=="local" || d.kind=="remote" || d.kind=="vol_local" || d.kind=="vol_remote" ? 110px : 92px; background:#1b1c18; border-color:#34352e; border-width:1px;
                         VerticalLayout { padding:8px; spacing:5px;
-                            Label { text:(d.kind=="local" ? "Workstation · " : d.kind=="remote" ? "Remote server · " : "")+d.name+"  ·  "+d.status; overflow:elide; }
-                            Muted { text:d.kind=="local" || d.kind=="remote" ? "Archive: "+d.id : d.image; wrap:word-wrap; height:d.kind=="local" || d.kind=="remote" ? 32px : 16px; overflow:elide; }
+                            Label { text:((d.kind=="local" || d.kind=="vol_local") ? "Workstation · " : (d.kind=="remote" || d.kind=="vol_remote") ? "Remote server · " : "")+d.name+"  ·  "+d.status; overflow:elide; }
+                            Muted { text:d.kind=="local" || d.kind=="remote" || d.kind=="vol_local" || d.kind=="vol_remote" ? "Archive: "+d.id : d.image; wrap:word-wrap; height:d.kind=="local" || d.kind=="remote" || d.kind=="vol_local" || d.kind=="vol_remote" ? 32px : 16px; overflow:elide; }
+                            if d.kind=="service": Muted { text:"Compose file: "+d.file; wrap:word-wrap; height:36px; overflow:elide; }
                             HorizontalLayout { spacing:6px;
+                                if d.kind=="service": CheckBox { text:"I trust this file"; checked:root.docker-trusted-id==d.id; toggled=>{root.docker-trusted-id=self.checked ? d.id : ""; root.action("docker-options","");} }
+                                if d.kind=="service" && root.docker-trusted-id==d.id: Btn { text:"Back up & update"; clicked=>{root.action("docker-deploy",d.id);} }
+                                if d.kind=="service" && d.recovery && root.docker-trusted-id==d.id: Btn { text:"Review rollback"; clicked=>{root.action("docker-rollback",d.id);} }
+                                if d.kind=="volume": Btn { text:"Review volume backup"; clicked=>{root.action("docker-volume-backup",d.id);} }
+                                if d.kind=="vol_local" || d.kind=="vol_remote": Btn { text:"Review volume restore"; clicked=>{root.action("docker-volume-restore",d.kind+":"+d.id);} }
                                 if d.kind=="container": Btn { text:"Start"; clicked=>{root.action("docker-start",d.id);} }
                                 if d.kind=="container": Btn { text:"Stop"; clicked=>{root.action("docker-stop",d.id);} }
                                 if d.kind=="container": Btn { text:"Restart"; clicked=>{root.action("docker-restart",d.id);} }

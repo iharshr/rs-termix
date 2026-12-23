@@ -57,7 +57,29 @@ try {
       calls.push(input);
       const action = input.op.action;
       body = { rows: [], detail: '', ticket: null, job: null, running: false };
-      if (action === 'list') body.rows = rows;
+      if (action === 'compose')
+        body.rows = [
+          {
+            kind: 'service',
+            id: 'a'.repeat(64),
+            name: 'fixture / web',
+            image: 'fixture:latest',
+            status: 'healthy',
+            file: '/srv/fixture/compose.yaml',
+            recovery: true,
+          },
+        ];
+      else if (action === 'volumes')
+        body.rows = [
+          {
+            kind: 'volume',
+            id: 'fixture-data',
+            name: 'fixture-data',
+            image: 'local',
+            status: 'unused',
+          },
+        ];
+      else if (action === 'list') body.rows = rows;
       else if (action === 'backups')
         body.rows = [
           {
@@ -66,6 +88,20 @@ try {
             name: 'fixture.tar',
             image: '',
             status: '',
+          },
+          {
+            kind: 'vol_local',
+            id: 'volume-fixture.tar',
+            name: 'fixture-data backup',
+            image: 'local',
+            status: 'verified',
+          },
+          {
+            kind: 'vol_remote',
+            id: 'volume-remote.tar',
+            name: 'fixture-data server backup',
+            image: 'local',
+            status: 'verified',
           },
         ];
       else if (action === 'diagnose')
@@ -158,7 +194,7 @@ try {
     0,
     'cancel clears stale review details',
   );
-  await view.getByRole('button', { name: /^Image backups/ }).click();
+  await view.getByRole('button', { name: /^Backups/ }).click();
   await view
     .getByRole('button', { name: 'Restore image', exact: true })
     .click();
@@ -170,6 +206,108 @@ try {
   await view
     .getByRole('button', { name: 'Cancel review', exact: true })
     .click();
+  assert.equal(
+    calls.some((c) => ['compose', 'volumes'].includes(c.op.action)),
+    false,
+    'extra inventory is on demand',
+  );
+  await view.getByRole('button', { name: /^Compose/ }).click();
+  await view.getByText('fixture / web', { exact: true }).waitFor();
+  const deploy = view.getByRole('button', {
+    name: 'Back up & update',
+    exact: true,
+  });
+  assert.equal(await deploy.isDisabled(), true);
+  await view
+    .getByLabel('I trust this exact Compose file for fixture / web', {
+      exact: true,
+    })
+    .check();
+  await deploy.click();
+  assert.deepEqual(calls.at(-1).op, {
+    action: 'deploy',
+    id: 'a'.repeat(64),
+    file: '/srv/fixture/compose.yaml',
+    local: true,
+    remote: true,
+  });
+  await view.getByLabel('Runtime machine', { exact: true }).uncheck();
+  assert.equal(
+    await view.getByRole('button', { name: 'Confirm operation' }).count(),
+    0,
+  );
+  await view.getByLabel('Runtime machine', { exact: true }).check();
+  await view.getByRole('button', { name: 'Roll back', exact: true }).click();
+  assert.deepEqual(calls.at(-1).op, {
+    action: 'rollback',
+    id: 'a'.repeat(64),
+    file: '/srv/fixture/compose.yaml',
+  });
+  await view.getByRole('button', { name: /^Volumes/ }).click();
+  await view
+    .getByRole('button', { name: 'Back up volume', exact: true })
+    .click();
+  assert.deepEqual(calls.at(-1).op, {
+    action: 'volumebackup',
+    name: 'fixture-data',
+    local: true,
+    remote: true,
+    live: false,
+  });
+  await view.getByLabel('Allow live volume backup', { exact: true }).check();
+  assert.equal(
+    await view.getByRole('button', { name: 'Confirm operation' }).count(),
+    0,
+  );
+  await view
+    .getByRole('button', { name: 'Back up volume', exact: true })
+    .click();
+  assert.equal(calls.at(-1).op.live, true);
+  await view.getByRole('button', { name: /^Backups/ }).click();
+  const volumeBackup = view
+    .locator('article')
+    .filter({ hasText: 'fixture-data backup' });
+  assert.equal(
+    await volumeBackup
+      .getByRole('button', { name: 'Restore to new volume' })
+      .isDisabled(),
+    true,
+  );
+  await volumeBackup.getByRole('textbox').fill('restored-data');
+  await volumeBackup
+    .getByRole('button', { name: 'Restore to new volume' })
+    .click();
+  assert.deepEqual(calls.at(-1).op, {
+    action: 'volumerestore',
+    file: 'volume-fixture.tar',
+    remote: false,
+    name: 'restored-data',
+  });
+  await volumeBackup.getByRole('textbox').fill('another-new-volume');
+  assert.equal(
+    await view.getByRole('button', { name: 'Confirm operation' }).count(),
+    0,
+  );
+  const remoteVolumeBackup = view
+    .locator('article')
+    .filter({ hasText: 'fixture-data server backup' });
+  await remoteVolumeBackup.getByRole('textbox').fill('restored-remote');
+  await remoteVolumeBackup
+    .getByRole('button', { name: 'Restore to new volume' })
+    .click();
+  assert.deepEqual(calls.at(-1).op, {
+    action: 'volumerestore',
+    file: 'volume-remote.tar',
+    remote: true,
+    name: 'restored-remote',
+  });
+  await view.getByLabel('Docker runtime', { exact: true }).selectOption('');
+  await view.getByRole('button', { name: 'Refresh', exact: true }).waitFor();
+  assert.equal(
+    await view.getByRole('button', { name: 'Confirm operation' }).count(),
+    0,
+    'target switch invalidates volume restore review',
+  );
   await view.getByRole('button', { name: /^Containers/ }).click();
   await view.getByRole('button', { name: 'Logs', exact: true }).click();
   await view.getByText('Synthetic container logs', { exact: true }).waitFor();

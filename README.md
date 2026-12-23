@@ -23,7 +23,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | One-click scripts | Review a saved command, optionally fill in inputs and run once in a separate SSH tab. Start a new script from an SFTP folder |
 | SSH tunnels | Save, review, start and stop local, reverse and dynamic SOCKS forwarding in Network. The listening address requested is always 127.0.0.1 |
 | OpenConnect | Manage VPN profiles on desktop and web. Linux activation uses NetworkManager and its OpenConnect plugin. Credentials stay with the OS |
-| Docker on main | Inspect containers and images locally or over SSH. Review start, stop, restart and pull. Save and restore image archives on the runtime machine or server, with both destinations available for SSH |
+| Docker on main | Manage containers, deploy one Compose service with health checks and image rollback, and back up images or named volumes locally, on an SSH server or both |
 | File manager | Browse folders, create directories, download files and stage uploads. Keep both copies of an SFTP file when names collide. Filter and page through large listings in the browser. Transfers allow up to 8 MiB per file |
 | Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Launch a saved host or a temporary Quick Connect destination, split two terminal tabs and disconnect individually |
 | MCP | Run a local stdio server exposing a single read-only `list_hosts` tool |
@@ -77,7 +77,9 @@ Use **AI assistant** for a typed message and **MCP integration** to copy the std
 
 Build from `main` for this preview. Open **Docker** in the native sidebar or start the browser with `rs-termix serve --enable-docker`. Choose this device or a saved SSH profile. The selected machine needs access to the Docker CLI and its default engine. Docker access is privileged. Keep the browser URL private.
 
-In **Images**, select the backup destinations, then use **Back up & pull** on a single tagged image. The pull waits for the selected copies and leaves running containers alone. The archives contain Docker images only. Back up application data and volumes separately. In **Containers**, open the AI diagnosis to review the draft before sharing it. See the [Docker guide and screenshots](docs/DOCKER.md) and the [infrastructure roadmap](docs/INFRASTRUCTURE.md).
+In **Compose**, choose a trusted service and select **Back up & update**. Review the pinned digest and destinations. Approval starts backup, replacement and verification. A failed health check triggers an attempt to restore the previous image. Use **Volumes** for a separate data backup. Restore into a new volume, then check the result before reconnecting an application.
+
+**Images → Back up & pull** leaves running containers alone. In **Containers**, review the AI diagnosis draft before sharing it. See the [Docker guide and screenshots](docs/DOCKER.md) and the [infrastructure roadmap](docs/INFRASTRUCTURE.md).
 
 ## Manage tunnels and VPNs
 

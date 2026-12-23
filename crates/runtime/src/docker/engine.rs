@@ -74,6 +74,9 @@ impl Target {
         let mut script = String::from(
             "unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH; docker --context default",
         );
+        if args.first() == Some(&"compose") {
+            script.insert_str(0, "export COMPOSE_REMOVE_ORPHANS=0; ");
+        }
         for arg in args {
             script.push_str(" '");
             script.push_str(&arg.replace('\'', "'\\''"));
@@ -87,6 +90,9 @@ impl Target {
             return self.ssh(&self.remote_command(args)?);
         }
         let mut cmd = clean_command("docker");
+        if args.first() == Some(&"compose") {
+            cmd.env("COMPOSE_REMOVE_ORPHANS", "0");
+        }
         // Allow credential helpers, never inherit provider keys, alternate
         // Docker endpoints, or the SSH agent of the application process.
         for key in [
@@ -115,7 +121,7 @@ impl Target {
         if self.remote() { REMOTE } else { ENGINE }
     }
 
-    async fn read(&self, args: &[&str], logs: bool) -> Result<String> {
+    pub(super) async fn read(&self, args: &[&str], logs: bool) -> Result<String> {
         let mut command = self.docker(args)?;
         command.stdout(Stdio::piped());
         if logs {
@@ -164,6 +170,14 @@ impl Target {
     pub(super) async fn query(&self, op: &Op) -> Result<Reply> {
         let mut response = Reply::default();
         match op {
+            Op::Compose => {
+                response.rows = super::compose::list(self).await?;
+                response.detail = "Compose services · Review only definitions you trust. Updates can interrupt the selected service.".into();
+            }
+            Op::Volumes => {
+                response.rows = super::volume::list(self).await?;
+                response.detail = "Stop writers before backing up. Use a database-aware dump for a live database.".into();
+            }
             Op::List => {
                 let containers = self
                     .read(
@@ -196,7 +210,7 @@ impl Target {
             }
             Op::Backups => {
                 response.rows = backup::list(self).await?;
-                response.detail = "Checked archives load images only. Volumes and running containers are separate.".into();
+                response.detail = "Image archives load images. Volume archives restore to a new volume. Neither starts your services.".into();
             }
             Op::Logs { id } => {
                 valid_container(id)?;
@@ -232,6 +246,9 @@ impl Target {
     pub(super) async fn execute(&self, op: Op) -> Result<String> {
         let mut saved = None;
         let (kind, verb, arg) = match op {
+            Op::VolumeBackup { .. } | Op::VolumeRestore { .. } => {
+                return super::volume::execute(self, op).await;
+            }
             Op::Start { id } => ("container", "start", id),
             Op::Stop { id } => ("container", "stop", id),
             Op::Restart { id } => ("container", "restart", id),
@@ -310,6 +327,7 @@ fn inventory(containers: &str, images: &str) -> Result<Vec<Row>> {
             name: name.to_string(),
             image: image.to_string(),
             status: status.to_string(),
+            ..Row::default()
         });
     }
     for line in images.lines() {
@@ -340,6 +358,7 @@ fn inventory(containers: &str, images: &str) -> Result<Vec<Row>> {
             name: name.to_string(),
             image: id.to_string(),
             status: status.to_string(),
+            ..Row::default()
         });
     }
     Ok(rows)

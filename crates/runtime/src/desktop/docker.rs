@@ -8,7 +8,7 @@ pub(super) struct State {
     target: i32,
     hosts: Vec<rs_termix_core::Host>,
     pending: Option<Request>,
-    review_options: Option<(String, bool, bool)>,
+    review_options: Option<(String, String, bool, bool, bool)>,
     job: Option<String>,
     items: Vec<Row>,
 }
@@ -91,9 +91,13 @@ impl Client {
             ui.set_docker_review("".into());
             ui.set_docker_detail("".into());
             ui.set_docker_remote(false);
+            ui.set_docker_live(false);
+            ui.set_docker_volume_name("".into());
         }
-        if matches!(action, "docker-backup" | "docker-update")
-            && !ui.get_docker_local()
+        if matches!(
+            action,
+            "docker-backup" | "docker-update" | "docker-deploy" | "docker-volume-backup"
+        ) && !ui.get_docker_local()
             && !(host.is_some() && ui.get_docker_remote())
         {
             ui.set_docker_detail("Select at least one backup destination.".into());
@@ -108,17 +112,19 @@ impl Client {
                 ui.set_docker_tab("images".into());
                 Op::List
             }
+            "docker-compose" => {
+                ui.set_docker_tab("compose".into());
+                Op::Compose
+            }
+            "docker-volumes" => {
+                ui.set_docker_tab("volumes".into());
+                Op::Volumes
+            }
             "docker-backups" => {
                 ui.set_docker_tab("backups".into());
                 Op::Backups
             }
-            "docker-open" | "docker-refresh" | "docker-target" => {
-                if ui.get_docker_tab() == "backups" {
-                    Op::Backups
-                } else {
-                    Op::List
-                }
-            }
+            "docker-open" | "docker-refresh" | "docker-target" => listing_op(ui),
             "docker-pull" => Op::Pull {
                 image: ui.get_docker_image().to_string(),
             },
@@ -160,6 +166,51 @@ impl Client {
                     remote: kind == "remote",
                 }
             }
+            "docker-deploy" | "docker-rollback" => {
+                let state = self.docker_state.borrow();
+                let Some(row) = state
+                    .items
+                    .iter()
+                    .find(|row| row.id == id && row.kind == "service")
+                else {
+                    return;
+                };
+                if action == "docker-rollback" {
+                    if !row.recovery {
+                        return;
+                    }
+                    Op::Rollback {
+                        id: id.into(),
+                        file: row.file.clone(),
+                    }
+                } else {
+                    Op::Deploy {
+                        id: id.into(),
+                        file: row.file.clone(),
+                        local: ui.get_docker_local(),
+                        remote: host.is_some() && ui.get_docker_remote(),
+                    }
+                }
+            }
+            "docker-volume-backup" => Op::VolumeBackup {
+                name: id.into(),
+                local: ui.get_docker_local(),
+                remote: host.is_some() && ui.get_docker_remote(),
+                live: ui.get_docker_live(),
+            },
+            "docker-volume-restore" => {
+                let Some((kind, file)) = id.split_once(':') else {
+                    return;
+                };
+                if !matches!(kind, "vol_local" | "vol_remote") {
+                    return;
+                }
+                Op::VolumeRestore {
+                    file: file.into(),
+                    remote: kind == "vol_remote",
+                    name: ui.get_docker_volume_name().to_string(),
+                }
+            }
             "docker-cancel" => {
                 let Some(job) = self.docker_state.borrow().job.clone() else {
                     return;
@@ -199,9 +250,14 @@ impl Client {
         );
     }
     fn docker_request(&self, ui: &MainWindow, request: Request, diagnose: bool) {
-        let listing = matches!(request.op, Op::List | Op::Backups);
+        let listing = matches!(
+            request.op,
+            Op::List | Op::Backups | Op::Compose | Op::Volumes
+        );
         if listing {
             ui.set_docker_rows(rows(Vec::new()));
+            ui.set_docker_trusted_id("".into());
+            ui.set_docker_live(false);
         }
         let epoch = self.docker_state.borrow().epoch;
         let target = ui.get_docker_host_index();
@@ -260,12 +316,19 @@ impl Client {
     }
 
     fn docker_show_rows(&self, ui: &MainWindow, items: Vec<Row>) {
+        ui.set_docker_trusted_id("".into());
+        ui.set_docker_live(false);
         let tab = ui.get_docker_tab();
         let visible = items
             .iter()
             .filter(|row| match tab.as_str() {
                 "images" => row.kind == "image",
-                "backups" => row.kind == "local" || row.kind == "remote",
+                "backups" => matches!(
+                    row.kind.as_str(),
+                    "local" | "remote" | "vol_local" | "vol_remote"
+                ),
+                "compose" => row.kind == "service",
+                "volumes" => row.kind == "volume",
                 _ => row.kind == "container",
             })
             .map(|row| DockerRow {
@@ -274,6 +337,8 @@ impl Client {
                 name: row.name.as_str().into(),
                 image: row.image.as_str().into(),
                 status: row.status.as_str().into(),
+                file: row.file.as_str().into(),
+                recovery: row.recovery,
                 can_update: row.kind == "image" && tagged(&row.name),
             })
             .collect();
@@ -282,11 +347,7 @@ impl Client {
     }
 
     fn docker_refresh_rows(&self, ui: &MainWindow, host: Option<Endpoint>) {
-        let op = if ui.get_docker_tab() == "backups" {
-            Op::Backups
-        } else {
-            Op::List
-        };
+        let op = listing_op(ui);
         let manager = self.docker.clone();
         let store = self.store.clone();
         let epoch = self.docker_state.borrow().epoch;
@@ -320,9 +381,11 @@ impl Client {
     }
 }
 
-fn options(ui: &MainWindow) -> (String, bool, bool) {
+fn options(ui: &MainWindow) -> (String, String, bool, bool, bool) {
     (
         ui.get_docker_image().to_string(),
+        ui.get_docker_volume_name().to_string(),
+        ui.get_docker_live(),
         ui.get_docker_local(),
         ui.get_docker_remote(),
     )
@@ -333,4 +396,13 @@ fn tagged(name: &str) -> bool {
         && !name.contains(',')
         && !name.contains("<none>")
         && name.rsplit('/').next().is_some_and(|tag| tag.contains(':'))
+}
+
+fn listing_op(ui: &MainWindow) -> Op {
+    match ui.get_docker_tab().as_str() {
+        "backups" => Op::Backups,
+        "compose" => Op::Compose,
+        "volumes" => Op::Volumes,
+        _ => Op::List,
+    }
 }

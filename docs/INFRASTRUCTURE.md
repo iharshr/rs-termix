@@ -2,7 +2,7 @@
 
 **Design and implementation plan after v0.2.0**
 
-The [Docker guide](DOCKER.md) describes the first working features on `main`. Desktop and web support local and SSH inspection, container actions, image backups and loads, pulls and editable AI diagnoses. Compose deployment, volume recovery, Terraform and Ansible remain planned. All servers, revisions, sizes and results in the examples below are illustrative.
+The [Docker guide](DOCKER.md) covers the implementation on `main`. Desktop and web support local and SSH inspection, container actions, image and named volume archives, single-service Compose updates with health checks and image rollback, and editable AI diagnoses. Multi-service rollouts, application-specific recovery, Terraform and Ansible remain planned. All servers, revisions, sizes and results in the examples below are illustrative.
 
 ## What to build first
 

@@ -12,9 +12,9 @@ use tokio::{
     process::Command,
 };
 
-const REMOTE_DIR: &str = "\"$HOME/.local/share/rs-termix/docker-backups\"";
+pub(super) const REMOTE_DIR: &str = "\"$HOME/.local/share/rs-termix/docker-backups\"";
 
-struct Temporary(PathBuf);
+pub(super) struct Temporary(pub(super) PathBuf);
 impl Drop for Temporary {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -31,7 +31,7 @@ fn parts(file: &str) -> Result<(&str, &str)> {
     let p: Vec<_> = file.split('.').collect();
     ensure!(
         p.len() == 4
-            && hex(p[0])
+            && (hex(p[0]) || volume_label(p[0]).is_some())
             && hex(p[1])
             && p[2].len() == 32
             && p[2].bytes().all(|c| c.is_ascii_hexdigit())
@@ -39,6 +39,31 @@ fn parts(file: &str) -> Result<(&str, &str)> {
         "Invalid Docker backup name"
     );
     Ok((p[0], p[1]))
+}
+
+pub(super) fn volume_prefix(name: &str) -> String {
+    format!(
+        "vol-{}",
+        name.bytes().map(|b| format!("{b:02x}")).collect::<String>()
+    )
+}
+fn volume_label(prefix: &str) -> Option<String> {
+    let encoded = prefix.strip_prefix("vol-")?;
+    if !encoded.is_ascii() || encoded.len() % 2 != 0 || encoded.len() > 256 {
+        return None;
+    }
+    let bytes = (0..encoded.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&encoded[i..i + 2], 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let name = String::from_utf8(bytes).ok()?;
+    super::volume::valid(&name).ok()?;
+    Some(name)
+}
+pub(super) fn volume_digest(file: &str) -> Result<&str> {
+    let (prefix, digest) = parts(file)?;
+    ensure!(volume_label(prefix).is_some(), "Choose a volume archive");
+    Ok(digest)
 }
 
 async fn directory(dir: &Path) -> Result<()> {
@@ -62,7 +87,7 @@ async fn directory(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn temporary(dir: &Path) -> Result<(Temporary, File)> {
+pub(super) async fn temporary(dir: &Path) -> Result<(Temporary, File)> {
     directory(dir).await?;
     let path = dir.join(format!(".{}.partial", uuid::Uuid::new_v4().simple()));
     let mut opts = OpenOptions::new();
@@ -76,7 +101,10 @@ async fn temporary(dir: &Path) -> Result<(Temporary, File)> {
     Ok((Temporary(path), f))
 }
 
-async fn stream<R: AsyncRead + Unpin>(reader: &mut R, file: &mut File) -> Result<(String, u64)> {
+pub(super) async fn stream<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    file: &mut File,
+) -> Result<(String, u64)> {
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 65536];
     let mut size = 0;
@@ -98,7 +126,7 @@ async fn stream<R: AsyncRead + Unpin>(reader: &mut R, file: &mut File) -> Result
     Ok((format!("{:x}", digest.finalize()), size))
 }
 
-async fn verify(file: &mut File, expected: &str) -> Result<()> {
+pub(super) async fn verify(file: &mut File, expected: &str) -> Result<()> {
     file.rewind().await.context("Cannot read Docker backup")?;
     let mut hash = Sha256::new();
     let mut buf = vec![0u8; 65536];
@@ -120,12 +148,12 @@ async fn verify(file: &mut File, expected: &str) -> Result<()> {
     Ok(())
 }
 
-fn quiet(command: &mut Command) {
+pub(super) fn quiet(command: &mut Command) {
     command.stderr(Stdio::null()).kill_on_drop(true);
 }
 
 pub(super) fn valid_name(name: &str) -> bool {
-    parts(name).is_ok()
+    parts(name).is_ok_and(|(prefix, _)| hex(prefix))
 }
 
 pub(super) async fn verified_file(dir: &Path, name: &str) -> Result<File> {
@@ -150,7 +178,7 @@ pub(super) async fn verified_file(dir: &Path, name: &str) -> Result<File> {
     Ok(file)
 }
 
-async fn remote_output(target: &Target, script: &str, limit: u64) -> Result<Vec<u8>> {
+pub(super) async fn remote_output(target: &Target, script: &str, limit: u64) -> Result<Vec<u8>> {
     let mut cmd = target.ssh(script)?;
     quiet(&mut cmd);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped());
@@ -181,13 +209,17 @@ async fn remote_output(target: &Target, script: &str, limit: u64) -> Result<Vec<
     Ok(data)
 }
 
-async fn save_remote(target: &Target, image: &str, id: &str, local: bool) -> Result<String> {
+pub(super) async fn save_remote_command(
+    target: &Target,
+    image: &str,
+    docker: &str,
+    local: bool,
+) -> Result<String> {
     let token = uuid::Uuid::new_v4().simple().to_string();
-    let docker = target.remote_command(&["image", "save", id])?;
     let script = format!(
         "set -eu; umask 077; d={REMOTE_DIR}; mkdir -p \"$d\"; test ! -L \"$d\"; chmod 700 \"$d\"; p=\"$d/.{token}.partial\"; (set -C; : > \"$p\"); trap 'rm -f -- \"$p\"' EXIT HUP INT TERM; {docker} > \"$p\"; test -s \"$p\"; h=$(sha256sum \"$p\"); h=${{h%% *}}; n=\"{image}.$h.{token}.tar\"; ln \"$p\" \"$d/$n\"; printf '%s' \"$n\""
     );
-    let output = remote_output(target, &script, 256).await?;
+    let output = remote_output(target, &script, 1024).await?;
     let name = std::str::from_utf8(&output).context("Invalid remote backup result")?;
     let (saved_image, digest) = parts(name)?;
     ensure!(
@@ -229,7 +261,7 @@ async fn save_remote(target: &Target, image: &str, id: &str, local: bool) -> Res
             .await
             .context("Cannot publish backup without overwriting")?;
     }
-    Ok(format!("Saved Docker image; SHA-256 {digest}"))
+    Ok(format!("Saved Docker archive; SHA-256 {digest}"))
 }
 
 pub(super) async fn save(target: &Target, id: &str, local: bool, remote: bool) -> Result<String> {
@@ -243,7 +275,13 @@ pub(super) async fn save(target: &Target, id: &str, local: bool, remote: bool) -
         "Remote backup requires an SSH target"
     );
     if remote {
-        return save_remote(target, image, id, local).await;
+        return save_remote_command(
+            target,
+            image,
+            &target.remote_command(&["image", "save", id])?,
+            local,
+        )
+        .await;
     }
     let (temp, mut file) = temporary(&target.dir).await?;
     let mut command = target.docker(&["image", "save", id])?;
@@ -281,6 +319,7 @@ pub(super) async fn save(target: &Target, id: &str, local: bool, remote: bool) -
 }
 
 pub(super) async fn load(target: &Target, name: &str, remote: bool) -> Result<String> {
+    ensure!(valid_name(name), "Choose an image archive");
     let (_, expected) = parts(name)?;
     if remote {
         ensure!(target.remote(), "Remote backup requires an SSH target");
@@ -318,12 +357,23 @@ pub(super) async fn load(target: &Target, name: &str, remote: bool) -> Result<St
 
 fn row(name: &str, remote: bool) -> Option<Row> {
     let (image, _) = parts(name).ok()?;
+    if let Some(volume) = volume_label(image) {
+        return Some(Row {
+            kind: if remote { "vol_remote" } else { "vol_local" }.into(),
+            id: name.into(),
+            name: format!("Volume {volume}"),
+            image: volume,
+            status: "SHA-256 checked before restore".into(),
+            ..Row::default()
+        });
+    }
     Some(Row {
         kind: if remote { "remote" } else { "local" }.into(),
         id: name.into(),
         name: format!("Image {} · copy {}", &image[..12], &name[130..138]),
         image: format!("sha256:{image}"),
         status: "SHA-256 checked before load".into(),
+        ..Row::default()
     })
 }
 
@@ -400,6 +450,54 @@ pub(super) async fn list(target: &Target) -> Result<Vec<Row>> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn volume_archive_is_verified_but_never_loaded_as_image() {
+        let dir =
+            std::env::temp_dir().join(format!("rs-termix-volume-test-{}", uuid::Uuid::new_v4()));
+        let (temp, mut file) = temporary(&dir).await.unwrap();
+        let (digest, _) = stream(&mut b"synthetic volume archive".as_slice(), &mut file)
+            .await
+            .unwrap();
+        let name = format!(
+            "{}.{}.{}.tar",
+            volume_prefix("test.data-1"),
+            digest,
+            uuid::Uuid::new_v4().simple()
+        );
+        fs::hard_link(&temp.0, dir.join(&name)).await.unwrap();
+        assert!(!valid_name(&name));
+        assert_eq!(volume_digest(&name).unwrap(), digest);
+        assert_eq!(row(&name, false).unwrap().kind, "vol_local");
+        assert_eq!(row(&name, true).unwrap().kind, "vol_remote");
+        verified_file(&dir, &name).await.unwrap();
+        let target = Target {
+            host: None,
+            dir: dir.clone(),
+        };
+        assert!(load(&target, &name, false).await.is_err());
+        assert!(load(&target, &name, true).await.is_err());
+        file.write_all(b"corruption").await.unwrap();
+        assert!(verified_file(&dir, &name).await.is_err());
+        drop(file);
+        drop(temp);
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[test]
+    fn volume_names_are_bounded_and_cannot_inject_paths() {
+        for prefix in ["vol-", "vol-ff", "vol-2f", "vol-2428696429", "vol-éé"] {
+            assert!(volume_label(prefix).is_none());
+        }
+        let name = format!(
+            "{}.{}.{}.tar",
+            volume_prefix(&"a".repeat(64)),
+            "b".repeat(64),
+            "c".repeat(32)
+        );
+        assert!(name.len() <= 255);
+        assert!(volume_digest(&name).is_ok());
+    }
+
     #[test]
     fn filenames_reject_paths_and_shell_input() {
         let good = format!(
@@ -422,7 +520,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streaming_large_archive_verifies_and_detects_corruption() {
+    pub(super) async fn streaming_large_archive_verifies_and_detects_corruption() {
         let dir =
             std::env::temp_dir().join(format!("rs-termix-backup-test-{}", uuid::Uuid::new_v4()));
         let (temp, mut file) = temporary(&dir).await.unwrap();
