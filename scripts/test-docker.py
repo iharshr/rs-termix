@@ -3,6 +3,7 @@
 
 Run with scripts/requirements-test.txt in a throwaway venv:
   python -B scripts/test-docker.py BINARY
+Add --stream-probe on Linux to record runtime peak RSS across a 128 MiB save.
 SSH requests are interpreted by a closed fixture grammar, never by a shell.
 Only loopback listeners, ephemeral keys and temporary files are used.
 """
@@ -25,6 +26,8 @@ _spec = importlib.util.spec_from_file_location('loopback_fixture', Path(__file__
 loopback = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(loopback)
 IMAGE = 'sha256:' + 'a' * 64
+BLOCKED = 'sha256:' + 'c' * 64
+LARGE = 'sha256:' + 'd' * 64
 CONTAINER = 'b' * 64
 CHUNK = b'synthetic-docker-archive\n' * 4096
 ARCHIVE = CHUNK * 100  # >8 MiB, deliberately beyond the SFTP transfer limit.
@@ -57,7 +60,7 @@ def docker_result(args):
     raise ValueError('Unexpected synthetic Docker command')
 
 
-async def verify(binary, root):
+async def verify(binary, root, stream_probe):
     home, remote_home, bindir = (root / name for name in ('home', 'remote-home', 'bin'))
     for directory in (home, remote_home, bindir):
         directory.mkdir()
@@ -69,7 +72,12 @@ async def verify(binary, root):
                           f's=importlib.util.spec_from_file_location("fixture", {str(fixture)!r}); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)\n'
                           f'with open({str(events)!r}, "a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\n'
                           'try:\n'
-                          ' if sys.argv[1:] == ["--context","default","image","load"]:\n'
+                          ' if sys.argv[1:] == ["--context","default","image","save",m.BLOCKED]:\n'
+                          '  import time\n'
+                          '  sys.stdout.buffer.write(m.CHUNK); sys.stdout.buffer.flush(); time.sleep(20)\n'
+                          ' elif sys.argv[1:] == ["--context","default","image","save",m.LARGE]:\n'
+                          '  for _ in range(2048): sys.stdout.buffer.write(m.CHUNK[:65536])\n'
+                          ' elif sys.argv[1:] == ["--context","default","image","load"]:\n'
                           '  assert hashlib.sha256(sys.stdin.buffer.read()).digest() == hashlib.sha256(m.ARCHIVE).digest()\n'
                           '  sys.stdout.write("synthetic image loaded\\n")\n'
                           ' else: sys.stdout.buffer.write(m.docker_result(sys.argv[1:]))\n'
@@ -218,6 +226,24 @@ async def verify(binary, root):
                 while replay_job.get('running'):
                     await asyncio.sleep(0.05)
                     replay_job = await docker('status', job=replay_job['job'])
+            # Interrupt a save after the first real bytes reach the partial file.
+            output_dir = root / 'docker-backups'
+            blocked = dict(id=BLOCKED, local=True, remote=False)
+            consent = await docker('backup', **blocked)
+            active = await docker('backup', ticket=consent['ticket'], **blocked)
+            async with asyncio.timeout(10):
+                while not any(p.stat().st_size for p in output_dir.glob('*.partial')):
+                    await asyncio.sleep(.05)
+                second = await docker('backup', **blocked)
+                denied = await post('/api/docker', {'host': None, 'op': {'action': 'backup', **blocked},
+                                   'ticket': second['ticket']}, reject=True)
+                assert 'already running' in denied['error']
+                result = await docker('cancel', job=active['job'])
+                while result['running']:
+                    await asyncio.sleep(.05)
+                    result = await docker('status', job=active['job'])
+                assert result['detail'].startswith('Cancelled.'), result
+                assert not list(output_dir.iterdir()), 'Cancelled backup left a file behind'
             await run('backup', id=IMAGE, local=True, remote=False)
             backups = (await docker('backups'))['rows']
             local = next(r for r in backups if r['kind'] == 'local')
@@ -232,10 +258,12 @@ async def verify(binary, root):
             failed = await run('restore', file=local['id'], remote=False, failure=True)
             assert 'checksum' in failed['detail'].lower(), failed
             assert events.read_text().count('"load"') == calls_before
+            await post('/api/docker/download', {'file': local['id']}, reject=True)
             await post('/api/docker/download', {'file': '../synthetic.sqlite3'}, reject=True)
             host = await post('/api/hosts', dict(name='Synthetic Docker SSH', address='127.0.0.1',
                     port=ssh.get_port(), username='synthetic', folder='', tags=[], pinned=False))
             endpoint = {key: host[key] for key in ('id', 'address', 'port', 'username')}
+            await post('/api/docker', {'host': {**endpoint, 'username': 'other'}, 'op': {'action': 'list'}}, reject=True)
             assert any(r['id'] == CONTAINER for r in (await docker('list', host=endpoint))['rows'])
             before_local_only = len(list((root / 'docker-backups').glob('*.tar')))
             await run('backup', host=endpoint, id=IMAGE, local=True, remote=False)
@@ -255,6 +283,8 @@ async def verify(binary, root):
             copied = next(p for p in (root / 'docker-backups').glob('*.tar') if (remote_backups / p.name).is_file())
             assert copied.read_bytes() == ARCHIVE
             assert (remote_backups / copied.name).read_bytes() == ARCHIVE
+            await run('restore', host=endpoint, file=copied.name, remote=False)
+            assert counters['remote_loads'] == 2
             # A failed second copy must stop the pull. The valid remote copy remains.
             corrupt_download = True
             await run('update', failure=True, **update)
@@ -269,8 +299,20 @@ async def verify(binary, root):
             assert len(list(remote_backups.glob('*.tar'))) == 3
             (remote_backups / remote_row['id']).write_bytes(b'corrupt remote archive')
             await run('restore', host=endpoint, file=remote_row['id'], remote=True, failure=True)
-            assert counters['remote_loads'] == 1
+            assert counters['remote_loads'] == 2
             assert counters['key_validations'] > 0 and counters['rejected'] == 0, counters
+            if stream_probe:
+                def peak_rss():
+                    status = Path(f'/proc/{proc.pid}/status').read_text()
+                    return int(re.search(r'^VmHWM:\s+(\d+)', status, re.MULTILINE)[1]) * 1024
+
+                before = peak_rss()
+                await run('backup', id=LARGE, local=True, remote=False)
+                after = peak_rss()
+                saved, = output_dir.glob(LARGE[7:] + '.*.tar')
+                assert saved.stat().st_size == 128 * 1024 * 1024
+                print(json.dumps(dict(archive_bytes=saved.stat().st_size,
+                                      runtime_peak_before_bytes=before, runtime_peak_after_bytes=after)))
     finally:
         if proc and proc.returncode is None:
             proc.terminate()
@@ -285,9 +327,10 @@ async def verify(binary, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
+    parser.add_argument('--stream-probe', action='store_true')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='rs-termix-docker-') as directory:
-        asyncio.run(verify(args.binary.resolve(strict=True), Path(directory)))
+        asyncio.run(verify(args.binary.resolve(strict=True), Path(directory), args.stream_probe))
     print('Synthetic Docker local/SSH listing, logs, diagnostics, reviewed jobs, large backup, checksum refusal and download passed')
 
 

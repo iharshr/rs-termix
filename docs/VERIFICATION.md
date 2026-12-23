@@ -1,5 +1,35 @@
 # Linux preview verification
 
+## Docker inspection, image backups and AI
+
+Tested the optimized Linux build of [69307da](https://github.com/iharshr/rs-termix/commit/69307da) on Fedora 45 x86-64 with a Ryzen 5 3600. See the [Docker guide](DOCKER.md) for setup and recovery limits. The tested scope is M7.2a.1, M7.2b.1 and M7.2c.1.
+
+### Startup and idle measurements
+
+The stripped executable including the embedded web UI weighs **29,532,584 bytes**, 293,760 bytes above the local pre-Docker copy. Over **65 seconds** the desktop used **42.35 MB RSS**, **0.0308% of one logical core** and no child processes. Docker was unopened. No server or Docker CLI runs in this idle measurement.
+
+The [102 raw samples](benchmarks/fedora-69307da.csv) include an earlier working build labeled `pre-final`, the final build, two long idle samples and a paired comparison. All runs used a fresh 1,000-host SQLite catalog and a private 1280 × 800 Xvfb display. Each cold launch evicted only the installed test copy and verified zero resident executable pages. Other OS caches could stay warm. Interactive time measures process launch through a click on the first host and visible actions. The 95th percentile uses nearest rank.
+
+| Condition | Launches | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Earlier working build, cold | 30 | 209 ms | 225 ms | 266 ms | 776 ms | 29/30 |
+| Earlier working build, warm | 10 | 99 ms | 116 ms | 139 ms | 139 ms | 10/10 |
+| 69307da, cold | 30 | 221 ms | 238 ms | 409 ms | 763 ms | 29/30 |
+| 69307da, warm | 10 | 98 ms | 116 ms | 136 ms | 136 ms | 10/10 |
+| Alternating, previous local executable | 10 | 238 ms | 255 ms | 701 ms | 701 ms | 9/10 |
+| Alternating, 69307da | 10 | 235 ms | 251 ms | 295 ms | 295 ms | 10/10 |
+
+**The 500 ms target is still missed occasionally.** On final cold trial 15 the first frame took 744 ms and the host actions took another 18 ms. The earlier working build missed on trial 30, and the previous local executable missed on trial 20 of the alternating series. In both cases almost all the delay occurred before the first frame. The [paired comparison](benchmarks/paired.py) reverses order on the same filesystem. These samples do not isolate the cause. M0.8b remains open for storage and cross-platform testing.
+
+### Workflow checks
+
+- The [GitHub-hosted engine test](https://github.com/iharshr/rs-termix/actions/runs/51309836157) used the real Docker CLI and daemon. It imported a new disposable image containing 9 MiB of random data, saved it through the rs-termix API, removed its unique tag, confirmed the image was absent, restored from the archive and confirmed the original image ID. The [test](../scripts/test-docker-engine.py) starts no containers and contacts no registry.
+- The [loopback Docker fixture](../scripts/test-docker.py) ran the optimized binary with a synthetic CLI, temporary database and real OpenSSH authentication to an isolated SSH test server. It tested inventory, logs, diagnostic fields, start, stop, restart, pull, local and remote image saves, both destinations together, restore from either copy, and a streamed browser download. The SSH peer accepted only the expected command formats.
+- The test rejected an edited endpoint, a reused approval, a competing operation, a corrupted download or restore, and unsafe filenames. Cancelling after the first bytes reached disk left no temporary file. A failed second copy and a moved tag prevented the combined pull. The verified first copy survived a second-copy failure.
+- The optional Linux stream probe saved **134,217,728 bytes**. The Rust server's lifetime peak RSS went from 15,622,144 to 15,659,008 bytes across that save. This single run excludes the separate fixture, SSH client, browser and Docker daemon. Reproduce in the [isolated test environment](#reproduce-the-checked-in-linux-tests) with `python -B scripts/test-docker.py "$BINARY" --stream-probe`.
+- [Browser tests](../apps/web/tests/docker.mjs) covered runtime choice, editing and cancelling reviews, job completion, both backup checkboxes, restore, logs, an unsent AI draft, lazy loading and a phone viewport. The embedded browser showed Docker as disabled without its opt-in flag. On a private display the native app saved an image, pulled its tag, loaded the archive and prepared a diagnostic message with a synthetic CLI.
+- Rust formatting, 90 Rust tests including doctests, strict Clippy, the headless build, 15 packaging checks, Svelte checks, all six browser suites, authenticated native and browser SSH/SFTP and forwarding tests passed locally. No personal Docker daemon, registry, server or external AI account was used. Windows, macOS and real remote production engines remain unverified.
+
 ## SSH forwarding and OpenConnect profiles
 
 Tested [2de3d5c](https://github.com/iharshr/rs-termix/commit/2de3d5c) on Fedora 45 x86-64 with a Ryzen 5 3600. See the [Network plan](NETWORK.md) for setup, operating system support and limitations.
