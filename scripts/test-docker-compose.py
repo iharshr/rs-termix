@@ -71,7 +71,9 @@ async def exercise(binary, directory):
                 "LABEL rs-termix.version=" + version + "\nCOPY marker /marker\n"
             )
             (context / "marker").write_text(marker + "\n")
-            docker("build", "-t", tag, str(context))
+            # This runner also acts as the publisher. Keep a versioned reference
+            # so moving the registry's test tag cannot prune the running build.
+            docker("build", "-t", tag, "-t", tag.rsplit(":", 1)[0] + ":" + version, str(context))
             image = docker("image", "inspect", "--format", "{{.Id}}", tag)
             docker("push", tag)
             return image
@@ -81,13 +83,15 @@ async def exercise(binary, directory):
             "services:\n"
             "  app:\n"
             f"    image: {tag}\n"
-            "    command: ['sh', '-c', 'while :; do sleep 1; done']\n"
+            "    command: ['sleep', '1200']\n"
+            "    stop_grace_period: 1s\n"
             "    healthcheck:\n"
             "      test: ['CMD-SHELL', 'test \"$(cat /marker)\" = healthy']\n"
             "      interval: 1s\n      timeout: 1s\n      retries: 2\n"
             "  sentinel:\n"
             "    image: alpine:3.22\n"
-            "    command: ['sh', '-c', 'while :; do sleep 1; done']\n"
+            "    command: ['sleep', '1200']\n"
+            "    stop_grace_period: 1s\n"
         )
         original_file = compose.read_text()
         print("Starting disposable Compose project on the runner",flush=True)
@@ -145,9 +149,16 @@ async def exercise(binary, directory):
                 assert identity("sentinel") == sentinel, "Unselected service changed"
 
             row = await service()
-            print("Verified discovery of the running service",flush=True)
+            print("Discovered the running service", identity("app"), "built image", first, flush=True)
             second = publish("two")
             assert second != first
+            original = inspect("app")
+            print("Original service image and active platform", original["Image"],
+                  original.get("ImageManifestDescriptor"), flush=True)
+            print("Current config files and service hash", row["file"],
+                  original["Config"]["Labels"]["com.docker.compose.config-hash"], flush=True)
+            print("Resolved updated digest", docker("buildx", "imagetools", "inspect", tag).splitlines()[:3], flush=True)
+            print("Runner image inventory",docker("image","ls","--no-trunc","--format","{{.ID}} {{.Repository}}:{{.Tag}}",tag.rsplit(":",1)[0]),flush=True)
             await reviewed(deploy(row))
             healthy(second)
             row = await service()

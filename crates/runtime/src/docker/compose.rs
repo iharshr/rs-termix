@@ -386,23 +386,25 @@ impl Plan {
     async fn prepare(&self, t: &Target, progress: &watch::Sender<&'static str>) -> Result<String> {
         let s = &self.service;
         self.check(t).await?;
-        if let Some((local, remote)) = self.backup {
+        if self.backup.is_some() {
             ensure!(
                 registry(t, &s.track).await? == self.destination,
                 "Registry tag changed. Review the new digest."
             );
-            progress.send_replace("Saving and verifying the running image…");
-            backup::save(t, &s.image, local, remote).await?;
         }
+        // A registry update can leave this exact image dangling. Give it a
+        // recovery reference before export, even if the tracked tag has moved.
         let keep = recovery(&s.image);
         ensure!(
             t.docker(&["image", "tag", &s.image, &keep])?
                 .status()
                 .await?
                 .success(),
-            "Could not retain the original image for rollback"
+            "The running image could not be pinned. Check that it is still present in the engine and can be tagged."
         );
-        if self.backup.is_some() {
+        if let Some((local, remote)) = self.backup {
+            progress.send_replace("Saving and verifying the running image…");
+            backup::save(t, &s.image, local, remote).await?;
             progress.send_replace("Pulling the approved digest…");
             ensure!(
                 t.docker(&["image", "pull", &self.destination])?
