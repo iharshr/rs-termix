@@ -8,6 +8,8 @@ rs-termix serve --enable-sync
 
 The browser controls the local runtime and its database. Keep the launch URL private. Closing a browser tab leaves the Rust worker running until you pause sync, sign out or stop the runtime. The desktop app starts no web server. Use one active sync runtime per SQLite file.
 
+[Desktop setup screen](images/desktop-account.png) · [Browser setup screen](images/web-account.png)
+
 ## Connect your first device
 
 1. Back up the local database with the app closed. Update every device before enabling workspace sync. Older builds cannot read version 3 snapshots.

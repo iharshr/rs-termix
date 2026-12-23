@@ -149,6 +149,16 @@ def cpu(pid):
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
+def system_io_pressure_us():
+    """System-wide time with at least one task stalled on IO, when Linux exposes PSI."""
+    try:
+        summary = Path("/proc/pressure/io").read_text()
+    except OSError:
+        return None
+    match = re.search(r"^some .*\btotal=(\d+)", summary, re.M)
+    return int(match[1]) if match else None
+
+
 def desktop_children(pid):
     return sorted({int(child) for directory in Path(f"/proc/{pid}/task").iterdir()
                    for child in (directory / "children").read_text().split()
@@ -298,6 +308,7 @@ def measure(args, x, run_id, root, executable, smoke_plan):
             baseline.save(root / "occupied-display.png")
             raise RuntimeError("Private display contains another visible app; use an empty isolated display")
         with (root / "desktop.log").open("wb") as log:
+            pressure_before = system_io_pressure_us()
             started = NOW()
             proc = subprocess.Popen([str(executable), "--db", str(db), "desktop"], env=env,
                                     stdout=log, stderr=log, start_new_session=True)
@@ -314,6 +325,11 @@ def measure(args, x, run_id, root, executable, smoke_plan):
                         image.save(root / "render-timeout.png")
                         raise RuntimeError("Meaningful render timed out; inspect screenshot and calibrate ready regions")
                     time.sleep(args.poll)
+                pressure_after = system_io_pressure_us()
+                pressure_ms = None
+                if pressure_before is not None and pressure_after is not None and pressure_after >= pressure_before:
+                    pressure_ms = round((pressure_after - pressure_before) / 1000, 3)
+                first_cpu_ms = round(cpu(proc.pid) * 1000, 2)
                 first_memory = memory(proc.pid)
                 interactive_ms = test_interaction(x, proc, started, args.timeout, root) if args.interact else None
                 image.save(root / "first-meaningful.png")
@@ -336,6 +352,7 @@ def measure(args, x, run_id, root, executable, smoke_plan):
                 result = dict(run=run_id, hosts=2 if fake else args.hosts, first_meaningful_frame_ms=round(first_ms, 2),
                               frame_detection="two-region dark-background glyph contrast; verify screenshots",
                               ready_regions=regions, first_frame_memory=first_memory, idle_memory=idle_memory,
+                              first_frame_process_cpu_ms=first_cpu_ms, first_frame_system_io_pressure_ms=pressure_ms,
                               sampled_peak_Pss_bytes=peak_pss, idle_seconds=round(elapsed, 3),
                               idle_cpu_percent_one_core=round(cpu_elapsed / elapsed * 100, 4) if elapsed > 0 else None,
                               binary_bytes=executable.stat().st_size, display=os.environ["DISPLAY"],

@@ -1,5 +1,34 @@
 # Linux preview verification
 
+## GitHub login and encrypted workspace sync
+
+The [Account & sync guide](GITHUB-SYNC.md) covers setup and recovery for M4.2a and M4.2b. These checks used [94706b5](https://github.com/iharshr/rs-termix/commit/94706b5) with synthetic records.
+
+### Workflow checks
+
+- The [Rust test service](../crates/runtime/src/account/tests.rs) simulated GitHub on loopback. The runtime handled device authorization, polling delays, cancellation and token refresh. Two independent SQLite databases exchanged age-encrypted settings, SSH profiles, bookmarks, scripts, SSH tunnels and OpenConnect definitions. Editing a bookmark triggered automatic publication and a scheduled pull. The test also exercised pause, remembered startup and sign-out.
+- Tests covered a public repository, a wrong passphrase, a changed local database, a changed remote revision, concurrent edits and a missing or downgraded snapshot. The published fixture contained age ciphertext. The SQLite files contained no test access token or sync passphrase. Local profile and script records remain readable.
+- The [browser test](../apps/web/tests/account.mjs) checked simulated sign-in, preview, approval, conflicts, pause, sign-out and narrow screens. The [embedded browser test](../apps/web/tests/account-live.mjs) exercised the real permission switch, settings validation and reload. A separate native walkthrough on a private X display opened **Account & sync**, increased the sidebar from 290 to 300 pixels and verified both SQLite and the rendered width after a restart.
+- The two-device test used an in-memory credential store. A separate Linux probe compiled the production [credential adapter](../crates/runtime/src/account/credentials.rs) and exercised storage, lookup, replacement and deletion of synthetic values through `secret-tool` in a disposable GNOME Keyring with a private D-Bus session and temporary home. Live GitHub authorization, a real configuration repository, Windows and macOS remain unverified.
+
+### Startup and idle measurements
+
+The optimized desktop ran signed out on Fedora 45 x86-64 with a Ryzen 5 3600, Slint software rendering, a private 1280 × 800 Xvfb display and 1,000 synthetic SQLite hosts. Interactive time includes clicking a host and seeing its actions. Each cold launch verified zero resident pages for a private executable copy. Shared libraries and fonts could stay cached. The p95 uses nearest rank. This measures the cost of having the feature available. Network transfers and passphrase work are outside the idle sample.
+
+| Build and condition | Launches | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 94706b5, cold | 30 | 235 ms | 251 ms | 538 ms | 1,898 ms | 28/30 |
+| 94706b5, warm | 10 | 98 ms | 116 ms | 128 ms | 128 ms | 10/10 |
+| Alternating, 08c0215 before Account | 10 | 214 ms | 229 ms | 256 ms | 256 ms | 10/10 |
+| Alternating, 94706b5 | 10 | 214 ms | 232 ms | 419 ms | 419 ms | 10/10 |
+| 94706b5, cold repeat | 30 | 225 ms | 242 ms | 797 ms | 1,995 ms | 27/30 |
+
+The stripped binary including the browser UI grew from 27,870,888 to **29,433,384 bytes**. Over 65 seconds idle, the desktop used **42,422,272 bytes RSS**, **0.0462% of one logical CPU** and zero children.
+
+The [91 raw samples](benchmarks/fedora-94706b5.csv) include two slow initial cold launches. First frames took 519 and 1,874 ms. The click and visible response added 19 and 24 ms respectively. The alternating and repeat probes also measured process CPU time and system-wide Linux I/O pressure during startup. Empty cells indicate unavailable measurements. System pressure alone cannot establish which process was waiting.
+
+**Cold launch remains over budget in the tail.** Across both standalone cold runs, 55 of 60 launches took less than 500 ms. The median was 245 ms and p95 was 571 ms. The three slow repeat launches used 140–160 ms of process CPU to first frame and overlapped 129–430 ms of system I/O pressure. Faster repeat launches had medians of 130 ms CPU and 21 ms pressure. The delay again preceded the first frame. M0.8b remains open.
+
 ## Terraform and Ansible projects
 
 The [Projects guide](PROJECTS.md) describes the M7.5 workflow, its trust boundary and prerequisites.
