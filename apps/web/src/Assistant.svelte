@@ -309,24 +309,26 @@
 
 <style>
   .assistant {
-    max-width: 960px;
+    container-type: inline-size;
     width: 100%;
     padding: 16px;
     border: 1px solid var(--line);
-    background: #171a16;
-    border-radius: 8px;
-    color: #d3d8cb;
+    border-radius: 5px;
+    box-sizing: border-box;
+    background: var(--panel);
+    color: var(--text);
+    max-width: 1120px;
   }
   p {
-    line-height: 1.65;
+    line-height: 1.55;
     overflow-wrap: anywhere;
     margin: 8px 0;
   }
   small,
   .muted {
-    color: #a5ae9c;
     font-size: 11px;
-    line-height: 1.7;
+    line-height: 1.55;
+    color: var(--muted);
   }
   .notice {
     padding: 12px;
@@ -335,20 +337,22 @@
     font-size: 12px;
   }
   .providers {
-    display: flex;
-    flex-wrap: wrap;
     gap: 8px;
     margin: 12px 0 8px;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
   .providers button {
-    flex: 1 1 130px;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
+    text-align: left;
+    overflow-wrap: anywhere;
     gap: 4px;
-    padding: 12px;
     height: auto;
     border-color: var(--line);
+    min-width: 0;
+    padding: 8px 10px;
   }
   .providers button.chosen {
     border-color: var(--accent);
@@ -384,7 +388,7 @@
     overflow: auto;
   }
   article {
-    padding: 16px 0;
+    padding: 10px 0;
     border-bottom: 1px solid var(--line);
     font-size: 12px;
   }
@@ -392,15 +396,17 @@
     white-space: pre-wrap;
   }
   form {
-    margin-top: 14px;
+    margin-top: 10px;
   }
   textarea {
     display: block;
     width: 100%;
-    min-height: 110px;
     resize: vertical;
     margin: 8px 0;
     line-height: 1.6;
+    box-sizing: border-box;
+    min-height: 76px;
+    max-height: 40vh;
   }
   .actions {
     display: flex;
@@ -412,7 +418,7 @@
   .actions button:not(.primary),
   .mcp button {
     border-color: var(--line);
-    padding: 7px 10px;
+    padding: 5px 9px;
   }
   .actions label {
     display: flex;
@@ -421,7 +427,7 @@
   }
   h2 {
     font-size: 15px;
-    margin: 18px 0;
+    margin: 12px 0;
   }
   @media (max-width: 600px) {
     .assistant {
@@ -429,6 +435,11 @@
     }
     .actions button {
       flex-grow: 1;
+    }
+  }
+  @container (max-width: 560px) {
+    .providers {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }
 </style>

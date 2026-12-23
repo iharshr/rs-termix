@@ -821,7 +821,9 @@
 <style>
   .file-manager {
     --faint: #a6a8a1;
-    padding: 20px 24px;
+    padding: 16px;
+    font-size: 12px;
+    box-sizing: border-box;
     height: 100%;
     min-width: 0;
     overflow: auto;
@@ -846,7 +848,7 @@
     flex-wrap: wrap;
   }
   .heading {
-    padding-bottom: 15px;
+    padding-bottom: 12px;
     gap: 12px;
     border-bottom: 1px solid var(--line);
   }
@@ -871,10 +873,11 @@
     margin-top: 3px;
   }
   .identity h1 {
-    font-size: 15px;
+    font-size: 16px;
+    margin: 0;
   }
   .protocol {
-    font-size: 10px;
+    font-size: 11px;
     letter-spacing: 0.06em;
     color: var(--accent);
   }
@@ -888,16 +891,16 @@
   .connection,
   .review,
   .bookmarks {
-    margin: 14px 0;
-    padding: 14px 16px;
+    margin: 12px 0;
+    padding: 12px;
     background: var(--panel);
     border: 1px solid var(--line);
   }
   .connection {
-    padding: 20px;
+    padding: 12px;
   }
   .connection .form-row {
-    margin-top: 16px;
+    margin-top: 12px;
   }
   .connection label {
     display: grid;
@@ -989,7 +992,7 @@
   .bookmark-row button,
   .download {
     min-height: 27px;
-    font-size: 10px;
+    font-size: 11px;
     padding: 4px 8px;
   }
   .location {
@@ -1034,14 +1037,14 @@
     gap: 10px;
     border: 1px dashed #494b42;
     background: #131411;
-    margin: 14px 0;
-    padding: 14px 16px;
+    margin: 12px 0;
+    padding: 12px;
   }
   .file-drop h2 {
     font-size: 11px;
   }
   .file-drop p {
-    font-size: 10px;
+    font-size: 11px;
   }
   .review {
     border-left: 2px solid var(--accent);
@@ -1093,7 +1096,7 @@
     margin: 10px 0;
   }
   .pages span {
-    font-size: 10px;
+    font-size: 11px;
     color: var(--muted);
   }
   table {
@@ -1106,12 +1109,12 @@
   th {
     padding: 6px 10px;
     border-bottom: 1px solid var(--line);
-    height: 38px;
+    height: 34px;
   }
   th {
     background: var(--sidebar);
     color: var(--muted);
-    font-size: 10px;
+    font-size: 11px;
   }
   th:nth-child(2) {
     width: 116px;
@@ -1184,7 +1187,7 @@
     .file-toolbar > button,
     .picker {
       flex-grow: 1;
-      font-size: 10px;
+      font-size: 11px;
     }
     .listing-tools .grow {
       flex-basis: 70px;

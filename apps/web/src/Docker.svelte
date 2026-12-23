@@ -635,14 +635,14 @@
   .sections {
     display: flex;
     gap: 8px;
-    margin: 22px 0 16px;
+    margin: 12px 0;
     border-bottom: 1px solid var(--line);
-    padding-bottom: 12px;
+    padding-bottom: 8px;
     flex-wrap: wrap;
   }
   .sections button {
     display: flex;
-    gap: 10px;
+    gap: 8px;
     align-items: center;
     background: transparent;
     text-transform: capitalize;
@@ -654,15 +654,15 @@
   }
   .sections span {
     font-size: 11px;
-    border-radius: 12px;
+    border-radius: 5px;
     padding: 2px 7px;
     background: #ffffff0c;
   }
   .section-card {
     border: 1px solid var(--line);
-    border-radius: 12px;
-    padding: 18px;
-    margin-bottom: 16px;
+    border-radius: 5px;
+    padding: 12px;
+    margin-bottom: 12px;
     background: var(--panel, #171916);
   }
   .section-card h2 {
@@ -675,10 +675,12 @@
     font-weight: 600;
   }
   .docker-view {
-    padding: 28px;
+    padding: 16px;
     height: 100%;
     overflow: auto;
     min-width: 0;
+    box-sizing: border-box;
+    font-size: 12px;
   }
   header,
   article,
@@ -686,7 +688,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px;
     flex-wrap: wrap;
   }
   header p,
@@ -696,16 +698,18 @@
   }
   h1 {
     margin: 0;
+    font-size: 18px;
   }
   h2 {
-    font-size: 16px;
-    margin-top: 26px;
+    font-size: 14px;
+    margin-top: 16px;
+    margin-bottom: 8px;
   }
   article {
-    padding: 14px;
+    padding: 10px;
     border: 1px solid var(--line);
     margin: 8px 0;
-    border-radius: 8px;
+    border-radius: 5px;
   }
   article div {
     min-width: 0;
@@ -725,16 +729,22 @@
   }
   fieldset {
     border: 1px solid var(--line);
-    border-radius: 8px;
+    border-radius: 5px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 20px;
+    padding: 6px 12px;
+    margin: 0 0 12px;
   }
   fieldset label {
     display: flex;
     gap: 8px;
     align-items: center;
+    margin: 4px 0;
   }
   .pull {
     display: flex;
-    gap: 10px;
+    gap: 8px;
     align-items: center;
     flex-wrap: wrap;
   }
@@ -750,62 +760,51 @@
     padding: 16px;
     border: 1px solid var(--line);
     background: #0c0d0b;
+    max-height: 42vh;
+    overflow: auto;
+    line-height: 1.55;
   }
   .review {
     border-top: 1px solid var(--line);
-    margin-top: 24px;
+    margin-top: 12px;
+    padding-top: 8px;
   }
   .review button {
     margin-right: 8px;
   }
+  p {
+    line-height: 1.55;
+    margin: 8px 0;
+  }
+  small {
+    font-size: 11px;
+    margin-top: 4px;
+  }
+  article > div:first-child {
+    flex: 1 1 220px;
+  }
+  .actions {
+    justify-content: flex-start;
+  }
+  .pull input {
+    flex: 1 1 180px;
+  }
   @media (max-width: 600px) {
-    .hidden {
-      display: none;
-    }
     .sections {
-      display: flex;
-      gap: 8px;
-      margin: 22px 0 16px;
-      border-bottom: 1px solid var(--line);
-      padding-bottom: 12px;
-      flex-wrap: wrap;
+      gap: 6px;
     }
     .sections button {
-      display: flex;
-      gap: 10px;
-      align-items: center;
-      background: transparent;
-      text-transform: capitalize;
-    }
-    .sections button.chosen {
-      background: var(--accent-dim, #293023);
-      border-color: var(--accent, #b1c59b);
-      color: var(--text);
-    }
-    .sections span {
-      font-size: 11px;
-      border-radius: 12px;
-      padding: 2px 7px;
-      background: #ffffff0c;
-    }
-    .section-card {
-      border: 1px solid var(--line);
-      border-radius: 12px;
-      padding: 18px;
-      margin-bottom: 16px;
-      background: var(--panel, #171916);
-    }
-    .section-card h2 {
-      margin-top: 0;
-    }
-    .primary {
-      background: var(--accent, #b1c59b);
-      color: #11150e;
-      border-color: transparent;
-      font-weight: 600;
+      padding: 5px 8px;
     }
     .docker-view {
-      padding: 16px;
+      padding: 12px;
+    }
+    article .actions {
+      width: 100%;
+    }
+    .pull label {
+      flex-basis: 100%;
+      margin: 0;
     }
   }
 </style>

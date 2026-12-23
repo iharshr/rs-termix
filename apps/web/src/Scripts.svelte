@@ -193,30 +193,25 @@
       access to run them.
     </p>{/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
-  <div class="scripts-layout">
-    <aside class="script-list" aria-label="Saved scripts">
-      {#if !scripts.length}<div class="empty-inline">
-          <Code />
-          <h2>Your commands, ready to run</h2>
-          <p>Save a multiline script for this host.</p>
-        </div>{/if}
-      {#each scripts as script (script.id)}<button
-          class={{ chosen: selected?.id === script.id }}
-          disabled={busy}
-          onclick={() => {
-            reset(script);
-            if (!script.parameters.length && enabled) review();
-          }}
-        >
-          <Code size={18} /><span>
-            <strong>{script.name}</strong><small>
-              {script.parameters.length}
-              {script.parameters.length === 1 ? 'parameter' : 'parameters'} · {script.directory ||
-                'Home directory'}
-            </small>
-          </span>
-        </button>{/each}
-    </aside>
+  <div class={['scripts-layout', { 'no-scripts': !scripts.length }]}>
+    {#if scripts.length}<aside class="script-list" aria-label="Saved scripts">
+        {#each scripts as script (script.id)}<button
+            class={{ chosen: selected?.id === script.id }}
+            disabled={busy}
+            onclick={() => {
+              reset(script);
+              if (!script.parameters.length && enabled) review();
+            }}
+          >
+            <Code size={18} /><span>
+              <strong>{script.name}</strong><small>
+                {script.parameters.length}
+                {script.parameters.length === 1 ? 'parameter' : 'parameters'} · {script.directory ||
+                  'Home directory'}
+              </small>
+            </span>
+          </button>{/each}
+      </aside>{/if}
     <div class="flow-card script-detail">
       {#if editing}
         <h2>{selected ? 'Edit script' : 'New script'}</h2>
@@ -385,10 +380,17 @@
               </div>
             </section>{/if}
         {/if}
-      {:else}<div class="empty-inline">
+      {:else if scripts.length}<div class="empty-inline">
           <Terminal />
           <h2>Choose a script</h2>
           <p>Review the destination and exact command before every run.</p>
+        </div>{:else}<div class="empty-inline">
+          <Code />
+          <h2>Your commands, ready to run</h2>
+          <p>
+            Choose New script to save a command for this host. Review the
+            destination and command before each run.
+          </p>
         </div>{/if}
     </div>
   </div>
@@ -396,27 +398,36 @@
 
 <style>
   .scripts-view {
-    padding: 32px;
+    padding: 16px;
     overflow: auto;
     height: 100%;
+    box-sizing: border-box;
+    font-size: 12px;
   }
   header {
     display: flex;
-    gap: 16px;
+    gap: 10px;
     align-items: center;
   }
   header div {
     flex: 1;
   }
   .destination-line {
-    font-family: monospace;
+    font-family: inherit;
     color: var(--muted);
-    margin-bottom: 16px;
+    margin-bottom: 12px;
   }
   .scripts-layout {
     display: grid;
-    grid-template-columns: minmax(200px, 280px) minmax(0, 1fr);
-    gap: 24px;
+    grid-template-columns: minmax(190px, 230px) minmax(0, 1fr);
+    gap: 12px;
+  }
+  .scripts-layout.no-scripts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .script-detail .empty-inline {
+    border: 0;
+    padding: 12px;
   }
   .script-list {
     max-height: max(210px, calc(100dvh - 245px));
@@ -431,11 +442,11 @@
     align-items: center;
     gap: 12px;
     text-align: left;
-    padding: 14px;
+    padding: 10px;
     flex-shrink: 0;
-    border: 1px solid var(--border);
-    border-radius: 2px;
-    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--panel);
   }
   .scripts-view,
   .script-list span,
@@ -445,53 +456,110 @@
   }
   .script-list small {
     display: block;
-    margin-top: 6px;
-    opacity: 0.65;
+    margin-top: 4px;
     overflow-wrap: anywhere;
+    font-size: 11px;
+    line-height: 1.5;
+    opacity: 1;
+    color: var(--muted);
   }
   .chosen {
     outline: 1px solid #f59145;
   }
   form {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
+    display: grid;
+    grid-template-columns: 140px minmax(0, 1fr);
+    gap: 10px 12px;
+    align-items: center;
   }
   pre {
     padding: 16px;
     background: #0c0d0b;
     border: 1px solid #30312f;
-    border-radius: 2px;
+    border-radius: 4px;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     color: #fafafa;
   }
   textarea {
-    font-family: monospace;
+    font-family: inherit;
+    min-height: 140px;
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+    line-height: 1.55;
   }
   .script-detail {
     min-width: 0;
+    padding: 12px;
   }
   .script-preview {
-    margin-top: 15px;
+    margin-top: 10px;
+    border-top: 1px solid var(--line);
+    padding-top: 8px;
   }
   .script-preview pre,
   .script-detail > pre {
     max-height: 32vh;
     overflow-y: auto;
   }
+  h1 {
+    font-size: 18px;
+    margin: 0 0 4px;
+  }
+  h2 {
+    font-size: 15px;
+    margin: 0 0 8px;
+  }
+  h3 {
+    font-size: 13px;
+  }
+  p {
+    line-height: 1.55;
+    margin: 8px 0;
+  }
+  form > label {
+    line-height: 1.5;
+  }
+  form > p,
+  form > .dialog-actions,
+  form > button {
+    grid-column: 1 / -1;
+  }
+  form > button {
+    justify-self: start;
+  }
+  form > input {
+    min-width: 0;
+    width: 100%;
+  }
+  .warning {
+    line-height: 1.55;
+  }
   @media (max-width: 870px) {
     .script-list {
       max-height: 23vh;
-    }
-    .scripts-view {
-      padding: 16px;
     }
     .scripts-layout {
       grid-template-columns: 1fr;
     }
     header {
       flex-wrap: wrap;
+    }
+  }
+  @media (max-width: 600px) {
+    .scripts-view {
+      padding: 12px;
+    }
+    form {
+      grid-template-columns: 1fr;
+      gap: 6px;
+    }
+    form > label {
+      margin-top: 6px;
+    }
+    .script-detail {
+      padding: 10px;
     }
   }
 </style>

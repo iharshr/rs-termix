@@ -511,7 +511,26 @@
           }}
         >
           <strong>{h.name}</strong>
-        </button>{#if h.pinned}<Pin class="pin-icon" size={12} />{/if}<button
+        </button>
+        <div class="host-shortcuts">
+          <button
+            aria-label={`Open terminal for ${h.name}`}
+            title="Connect to Terminal"
+            disabled={busy}
+            onclick={() => onconnect(h)}
+          >
+            <Terminal size={14} />
+          </button><button
+            aria-label={`Copy SSH command for ${h.name}`}
+            title={copied === h.id ? 'Copied' : 'Copy SSH command'}
+            onclick={() => copy(h)}
+          >
+            {#if copied === h.id}<Check size={13} />{:else}<Copy
+                size={13}
+              />{/if}
+          </button>
+        </div>
+        {#if h.pinned}<Pin class="pin-icon" size={12} />{/if}<button
           class="expand-host"
           aria-label={`Actions for ${h.name}`}
           aria-expanded={expanded === h.id}
@@ -536,24 +555,6 @@
                   +{h.tags.length - 3}
                 </span>{/if}
             </div>{/if}
-        </div>
-        <div class="host-shortcuts">
-          <button
-            aria-label={`Open terminal for ${h.name}`}
-            title="Connect to Terminal"
-            disabled={busy}
-            onclick={() => onconnect(h)}
-          >
-            <Terminal size={14} />
-          </button><button
-            aria-label={`Copy SSH command for ${h.name}`}
-            title={copied === h.id ? 'Copied' : 'Copy SSH command'}
-            onclick={() => copy(h)}
-          >
-            {#if copied === h.id}<Check size={13} />{:else}<Copy
-                size={13}
-              />{/if}
-          </button>
         </div>
       </div>
       {#if expanded === h.id}<div class="host-actions">
@@ -635,8 +636,8 @@
     outline-offset: 2px;
   }
   .sidebar-heading {
-    height: 44px;
-    min-height: 44px;
+    height: 38px;
+    min-height: 38px;
     padding: 0 12px 0 16px;
     border-bottom: 1px solid var(--line, #2b2c29);
     display: flex;
@@ -654,8 +655,8 @@
     gap: 4px;
   }
   .icon {
-    height: 25px;
-    width: 23px;
+    height: 28px;
+    width: 28px;
     color: var(--muted, #a4a4a4);
   }
   .tools {
@@ -686,7 +687,7 @@
     padding: 0;
     color: var(--text);
     background: transparent;
-    font-size: 10px;
+    font-size: 11px;
     height: 24px;
     outline: none;
   }
@@ -738,7 +739,7 @@
   }
   .folder-row span {
     margin-left: auto;
-    font-size: 10px;
+    font-size: 11px;
     color: #8f908a;
   }
   .host-card {
@@ -746,8 +747,9 @@
     border-left: 3px solid var(--accent, #f59145);
     border-bottom: 1px solid #252622;
     background: var(--panel, #181917);
-    padding: 10px 8px 9px 12px;
-    min-height: 65px;
+    padding: 6px 8px 6px 10px;
+    min-height: 54px;
+    box-sizing: border-box;
   }
   .host-card:hover {
     background: #1c1d1a;
@@ -756,9 +758,10 @@
     display: flex;
     align-items: center;
     gap: 5px;
-    height: 19px;
+    height: 28px;
   }
   .host-main {
+    min-height: 28px;
     flex: 1;
     min-width: 0;
     justify-content: flex-start;
@@ -771,26 +774,33 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  :global(.pin-icon) {
+  .host-top :global(.pin-icon) {
     color: #b8a889;
   }
   .expand-host {
-    height: 20px;
-    width: 18px;
+    height: 28px;
+    width: 28px;
     color: #b4b5ae;
   }
   .host-bottom {
     display: flex;
     gap: 4px;
     align-items: flex-start;
-    margin-top: 4px;
+    margin-top: 0;
   }
   .host-meta {
     min-width: 0;
     flex: 1;
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 3px 6px;
   }
   .destination {
-    font-size: 10px;
+    flex: 1 1 120px;
+    min-width: 0;
+    max-width: 100%;
+    font-size: 11px;
     color: #a4a59e;
     display: block;
     text-overflow: ellipsis;
@@ -800,15 +810,15 @@
   .tags {
     display: flex;
     gap: 4px;
-    margin-top: 6px;
-    overflow: hidden;
+    margin: 0;
+    flex-wrap: wrap;
   }
   .tags span {
-    font-size: 9px;
+    font-size: 11px;
     color: #b8b9b3;
     border: 1px solid #383932;
-    padding: 1px 4px;
-    max-width: 85px;
+    padding: 0 3px;
+    max-width: 100%;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -819,8 +829,8 @@
     padding-top: 0;
   }
   .host-shortcuts button {
-    height: 20px;
-    width: 19px;
+    height: 28px;
+    width: 26px;
     color: #a2a49a;
   }
   .host-shortcuts button:first-child {
@@ -836,7 +846,8 @@
     padding-top: 8px;
   }
   .host-actions button {
-    font-size: 10px;
+    min-height: 28px;
+    font-size: 11px;
     padding: 3px;
     color: #bcbdb5;
   }
@@ -851,12 +862,12 @@
     align-items: center;
     justify-content: space-between;
     padding: 0 12px;
-    font-size: 9px;
+    font-size: 11px;
     color: #83857c;
     letter-spacing: 0.3px;
   }
   .empty {
-    padding: 42px 20px;
+    padding: 24px 16px;
     text-align: center;
     display: flex;
     align-items: center;
@@ -866,13 +877,13 @@
   .empty h3 {
     color: #d1d3cb;
     font-size: 12px;
-    margin: 17px 0 8px;
+    margin: 12px 0 6px;
     font-weight: 500;
   }
   .empty p {
     font-size: 11px;
     line-height: 1.7;
-    margin: 0 0 21px;
+    margin: 0 0 14px;
     color: #898c82;
     max-width: 235px;
   }
@@ -884,7 +895,7 @@
     font-size: 11px;
   }
   .text-action {
-    font-size: 10px;
+    font-size: 11px;
     margin-top: 15px;
     color: #b1a18b;
   }
@@ -912,7 +923,7 @@
     background: #1a1b18;
     display: grid;
     gap: 12px;
-    font-size: 10px;
+    font-size: 11px;
   }
   .check {
     display: flex;
@@ -939,12 +950,12 @@
   .reset-filter {
     justify-self: start;
     color: var(--accent);
-    font-size: 10px;
+    font-size: 11px;
   }
   .copy-fallback {
     padding: 10px 12px;
     border-top: 1px solid var(--line);
-    font-size: 10px;
+    font-size: 11px;
     color: #c7b89d;
   }
   .copy-fallback p {
@@ -958,7 +969,7 @@
     color: var(--text);
     border: 1px solid var(--line);
     padding: 6px;
-    font-size: 10px;
+    font-size: 11px;
   }
   .copy-fallback label {
     display: block;
@@ -980,14 +991,14 @@
   }
 
   .quick-form {
-    padding: 22px 16px;
+    padding: 16px 12px;
     overflow: auto;
     display: flex;
     flex-direction: column;
-    gap: 15px;
+    gap: 12px;
   }
   .section-label {
-    font-size: 10px;
+    font-size: 11px;
     letter-spacing: 1.4px;
     font-weight: 600;
     color: #c1c2b9;
@@ -997,13 +1008,13 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    font-size: 9px;
+    font-size: 11px;
     letter-spacing: 1px;
     color: #92958b;
   }
   .quick-form input,
   .fixed-value {
-    height: 35px;
+    height: 32px;
     border: 1px solid var(--line);
     background: var(--field);
     padding: 0 10px;
@@ -1034,8 +1045,8 @@
   }
   .auth-hint {
     color: #85887e;
-    line-height: 1.8;
-    font-size: 10px;
+    line-height: 1.6;
+    font-size: 11px;
     margin: 0;
   }
   .connect-quick {
@@ -1045,7 +1056,7 @@
   }
   .save-quick {
     color: #b2b4a9;
-    font-size: 10px;
+    font-size: 11px;
     height: 25px;
   }
   .connection-row {
@@ -1053,8 +1064,8 @@
     display: flex;
     gap: 9px;
     align-items: center;
-    padding: 13px 10px 13px 14px;
-    min-height: 67px;
+    padding: 8px 10px 8px 12px;
+    min-height: 60px;
   }
   .connection-dot {
     width: 5px;
@@ -1080,7 +1091,7 @@
     white-space: nowrap;
   }
   .connection-select span {
-    font-size: 10px;
+    font-size: 11px;
     color: #91948a;
     max-width: 100%;
     overflow: hidden;

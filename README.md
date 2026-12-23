@@ -8,12 +8,13 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 
 ![Slint desktop dashboard showing grouped synthetic SQLite profiles and host actions](docs/images/desktop.png)
 
-[Split SSH terminals](docs/images/desktop-split.png) · [File drop review](docs/images/desktop-files.png) · [Browser workspace](docs/images/workspace.png) · [Docker guide](docs/DOCKER.md) · [Linux measurements](docs/VERIFICATION.md)
+[Browser workspace](docs/images/workspace.png) · [Phone layout](docs/images/workspace-mobile.png) · [Split SSH terminals](docs/images/desktop-split.png) · [File drop review](docs/images/desktop-files.png) · [Docker guide](docs/DOCKER.md) · [Linux measurements](docs/VERIFICATION.md)
 
 ## What works today
 
 | Capability | Current scope |
 | --- | --- |
+| Dashboard | Connect, browse files, open saved scripts or edit a profile from its row. On narrow desktop windows, select a host in the sidebar to reach Scripts. Opening Scripts leaves commands waiting for review |
 | Browser workspace | Switch between Dashboard and Homepage. Keep the host tree, Quick Connect or Connections beside the current tab. Search hosts and actions from the command palette |
 | Sidebar | Hover over the left icons to reveal labels. Collapse the host list for more terminal space and preview it by hovering. Pin the navigation labels on wide windows |
 | Profiles | Create, edit, delete, search, pin and organize SSH destinations in SQLite. Filter by tag, expand nested folders and copy a shell-quoted SSH command |

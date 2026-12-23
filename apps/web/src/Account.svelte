@@ -493,15 +493,17 @@
 
 <style>
   .account-panel {
-    max-width: 920px;
-    margin: 0 auto;
     width: 100%;
     box-sizing: border-box;
+    padding: 16px;
+    font-size: 12px;
+    max-width: 1080px;
+    margin: 0;
   }
   .flow-card {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 10px;
     min-width: 0;
   }
   form,
@@ -511,7 +513,8 @@
     gap: 8px;
   }
   form {
-    gap: 16px;
+    gap: 10px;
+    max-width: 680px;
   }
   input {
     width: 100%;
@@ -520,7 +523,7 @@
   }
   p {
     margin: 0;
-    line-height: 1.6;
+    line-height: 1.55;
     overflow-wrap: anywhere;
   }
   a {
@@ -531,11 +534,11 @@
   }
   .device-code,
   .account-review {
-    padding: 16px;
+    padding: 12px;
     border: 1px solid var(--border, #35394a);
-    border-radius: 10px;
+    border-radius: 5px;
     display: grid;
-    gap: 14px;
+    gap: 10px;
   }
   .device-code strong {
     font-size: 24px;
@@ -570,5 +573,38 @@
   summary {
     cursor: pointer;
     padding: 10px 0;
+  }
+  h1 {
+    font-size: 18px;
+    margin: 0 0 4px;
+  }
+  h2 {
+    font-size: 15px;
+    margin: 0;
+  }
+  h3 {
+    font-size: 13px;
+    margin: 0;
+  }
+  .account-panel > .flow-heading {
+    margin-bottom: 12px;
+  }
+  form > button {
+    align-self: start;
+  }
+  .account-review {
+    border-color: var(--accent);
+    background: var(--panel);
+  }
+  @media (max-width: 600px) {
+    .account-panel {
+      padding: 12px;
+    }
+    .account-actions button {
+      flex: 1 1 130px;
+    }
+    .login-methods {
+      grid-template-columns: 1fr;
+    }
   }
 </style>

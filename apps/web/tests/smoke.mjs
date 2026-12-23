@@ -321,6 +321,64 @@ try {
     .click();
   await screenshot('mobile-dashboard');
   await assertNoOverflow(page);
+  const dashboard = page.getByRole('tabpanel', { name: 'Dashboard' });
+  assert(
+    await dashboard
+      .locator('.host-row')
+      .first()
+      .evaluate((row) => {
+        const name = row.querySelector('.host-name').getBoundingClientRect();
+        const destination = row
+          .querySelector('.host-address')
+          .getBoundingClientRect();
+        return (
+          Math.abs(name.left - destination.left) < 1 &&
+          name.bottom <= destination.top + 1
+        );
+      }),
+    'The mobile destination belongs directly below the host name',
+  );
+  const previousTickets = tickets;
+  for (const [action, tab] of [
+    ['Browse files on Production Database', 'Files · Production Database'],
+    ['View scripts on Production Database', 'Scripts · Production Database'],
+  ]) {
+    await dashboard.getByRole('button', { name: action, exact: true }).click();
+    await page.getByRole('tabpanel', { name: tab, exact: true }).waitFor();
+    const selected = page.getByRole('tab', { name: tab, exact: true });
+    assert.equal(await selected.getAttribute('aria-selected'), 'true');
+    assert(
+      await selected.evaluate((node) => {
+        const strip = node.closest('.tab-scroll').getBoundingClientRect();
+        const rect = node.closest('.workspace-tab').getBoundingClientRect();
+        return rect.x >= strip.x - 1 && rect.right <= strip.right + 1;
+      }),
+      'A new tab and its close control must be visible on a phone',
+    );
+    await page.getByRole('button', { name: 'All tabs', exact: true }).click();
+    const picker = page.getByRole('group', { name: 'Open tabs' });
+    await picker
+      .getByRole('button', { name: 'Dashboard', exact: true })
+      .click();
+    await picker.waitFor({ state: 'hidden' });
+  }
+  assert.equal(
+    tickets,
+    previousTickets,
+    'Browsing host tools must not open a terminal',
+  );
+  for (const width of [390, 768, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    assert(
+      await dashboard.evaluate((node) =>
+        [
+          node,
+          ...node.querySelectorAll('.host-row, .host-toolbar, .metric'),
+        ].every((element) => element.scrollWidth <= element.clientWidth + 1),
+      ),
+      `Dashboard controls fit at ${width}px`,
+    );
+  }
   await page.setViewportSize({ width: 1280, height: 900 });
   await rail.getByRole('button', { name: 'Hosts', exact: true }).click();
   await sidebar

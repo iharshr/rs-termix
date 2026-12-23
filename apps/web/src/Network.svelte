@@ -488,21 +488,23 @@
 
 <style>
   .network-view {
-    padding: 28px;
+    padding: 16px;
     height: 100%;
     overflow: auto;
     font-size: 12px;
+    box-sizing: border-box;
+    min-width: 0;
   }
   header {
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 10px;
   }
   header div {
     flex: 1;
   }
   h1 {
-    font-size: 20px;
+    font-size: 18px;
     margin: 0 0 5px;
   }
   header p {
@@ -510,14 +512,14 @@
     color: var(--muted);
   }
   .network-view > p {
-    line-height: 1.8;
+    line-height: 1.55;
     max-width: 850px;
-    margin: 20px 0;
+    margin: 12px 0;
   }
   .network-layout {
     display: grid;
-    grid-template-columns: 240px minmax(0, 1fr);
-    gap: 22px;
+    grid-template-columns: 210px minmax(0, 1fr);
+    gap: 12px;
   }
   aside {
     display: flex;
@@ -526,7 +528,7 @@
     gap: 7px;
   }
   .group {
-    font-size: 10px;
+    font-size: 11px;
     letter-spacing: 1.2px;
     text-transform: uppercase;
     color: var(--muted);
@@ -538,13 +540,14 @@
     align-items: flex-start;
     text-align: left;
     gap: 8px;
-    padding: 13px;
+    padding: 9px 10px;
     background: var(--panel);
     border: 1px solid var(--line);
     overflow-wrap: anywhere;
+    border-radius: 5px;
   }
   .profile span {
-    font-size: 10px;
+    font-size: 11px;
     color: var(--muted);
   }
   .profile:hover {
@@ -562,14 +565,18 @@
     min-width: 0;
     align-self: start;
     overflow-wrap: anywhere;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
   }
   h2 {
     font-size: 15px;
   }
   form {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
+    display: grid;
+    grid-template-columns: 150px minmax(0, 1fr);
+    align-items: center;
+    gap: 10px 12px;
   }
   form input,
   form select {
@@ -586,7 +593,7 @@
   }
   .empty-detail {
     text-align: center;
-    padding: 42px 15px;
+    padding: 24px 12px;
     color: var(--muted);
   }
   .empty-detail h2 {
@@ -595,10 +602,10 @@
   .connection-summary {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    line-height: 1.8;
+    line-height: 1.55;
   }
   .review {
-    margin-top: 22px;
+    margin-top: 12px;
     border-top: 1px solid var(--line);
     padding-top: 12px;
   }
@@ -613,21 +620,31 @@
     padding: 16px;
     background: #0c0d0b;
     border: 1px solid var(--line);
-    line-height: 1.8;
+    line-height: 1.55;
+    max-height: 40vh;
+    overflow: auto;
   }
   .warning {
-    line-height: 1.8;
+    line-height: 1.55;
   }
   .dialog-actions {
     flex-wrap: wrap;
   }
+  form > label {
+    margin: 0;
+    line-height: 1.5;
+  }
+  form > p,
+  form > .dialog-actions {
+    grid-column: 1 / -1;
+    margin: 2px 0;
+  }
+  .detail > h2 {
+    margin: 0 0 10px;
+  }
   @media (max-width: 870px) {
-    .network-view {
-      padding: 16px;
-    }
     .network-layout {
       grid-template-columns: 1fr;
-      gap: 12px;
     }
     header {
       flex-wrap: wrap;
@@ -638,6 +655,21 @@
     }
     .detail {
       padding: 16px;
+    }
+  }
+  @media (max-width: 600px) {
+    .network-view {
+      padding: 12px;
+    }
+    form {
+      grid-template-columns: 1fr;
+      gap: 6px;
+    }
+    form > label {
+      margin-top: 6px;
+    }
+    .detail {
+      padding: 10px;
     }
   }
 </style>

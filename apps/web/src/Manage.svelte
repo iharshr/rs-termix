@@ -83,34 +83,39 @@
     </span>
   </header>
   <div class="manage-body">
-    <nav class="section-nav" aria-label="Host settings sections">
-      <div class="nav-heading">HOST</div>
-      <button
-        class={{ current: active === 'general' }}
-        onclick={() => jump('general')}
-      >
-        <Settings2 size={14} />General
-      </button>
-      <div class="nav-heading ssh-label">SSH</div>
-      <button class={{ current: active === 'ssh' }} onclick={() => jump('ssh')}>
-        <Terminal size={14} />SSH connection
-      </button>
-    </nav>
     <form aria-label="Host details" novalidate onsubmit={submit}>
       <div class="editor-scroll">
         <div class="editor-content">
-          <div class="settings-search">
-            <Search size={14} /><input
-              aria-label="Search settings"
-              placeholder="Search settings…"
-              bind:value={search}
-            />{#if search}<button
+          <div class="editor-tools">
+            <nav class="section-nav" aria-label="Host settings sections">
+              <button
                 type="button"
-                aria-label="Clear settings search"
-                onclick={() => (search = '')}
+                class={{ current: active === 'general' }}
+                onclick={() => jump('general')}
               >
-                <X size={13} />
-              </button>{/if}
+                <Settings2 size={14} />General
+              </button>
+              <button
+                type="button"
+                class={{ current: active === 'ssh' }}
+                onclick={() => jump('ssh')}
+              >
+                <Terminal size={14} />SSH connection
+              </button>
+            </nav>
+            <div class="settings-search">
+              <Search size={14} /><input
+                aria-label="Search settings"
+                placeholder="Search settings…"
+                bind:value={search}
+              />{#if search}<button
+                  type="button"
+                  aria-label="Clear settings search"
+                  onclick={() => (search = '')}
+                >
+                  <X size={13} />
+                </button>{/if}
+            </div>
           </div>
           <section
             class={{ hidden: !showGeneral }}
@@ -118,32 +123,38 @@
             aria-labelledby="general-heading"
           >
             <h2 id="general-heading"><Server size={13} />CONNECTION DETAILS</h2>
-            <label for="host-address">
-              ADDRESS / IP <span class="required">*</span>
-            </label><input
-              id="host-address"
-              aria-label="Address / IP"
-              autocomplete="off"
-              placeholder="e.g. 192.168.1.100 or server.example.com"
-              required
-              maxlength="253"
-              bind:value={address}
-            />
-            <p class="hint">The hostname or IP address of your server.</p>
-            <label for="host-name">
-              FRIENDLY NAME <span class="optional">OPTIONAL</span>
-            </label><input
-              id="host-name"
-              aria-label="Friendly name"
-              autocomplete="off"
-              placeholder="e.g. Production server"
-              maxlength="256"
-              bind:value={name}
-            />
-            <p class="hint">
-              A recognizable name for this host. Uses the address when left
-              blank.
-            </p>
+            <div class="field-grid identity-grid">
+              <div>
+                <label for="host-address">
+                  ADDRESS / IP <span class="required">*</span>
+                </label><input
+                  id="host-address"
+                  aria-label="Address / IP"
+                  autocomplete="off"
+                  placeholder="e.g. 192.168.1.100 or server.example.com"
+                  required
+                  maxlength="253"
+                  bind:value={address}
+                />
+                <p class="hint">The hostname or IP address of your server.</p>
+              </div>
+              <div>
+                <label for="host-name">
+                  FRIENDLY NAME <span class="optional">OPTIONAL</span>
+                </label><input
+                  id="host-name"
+                  aria-label="Friendly name"
+                  autocomplete="off"
+                  placeholder="e.g. Production server"
+                  maxlength="256"
+                  bind:value={name}
+                />
+                <p class="hint">
+                  A recognizable name for this host. Uses the address when left
+                  blank.
+                </p>
+              </div>
+            </div>
             <div class="field-grid organization">
               <div>
                 <label for="host-folder">
@@ -194,6 +205,19 @@
             <h2 id="ssh-heading"><Terminal size={13} />SSH CONNECTION</h2>
             <div class="field-grid protocol-grid">
               <div>
+                <label for="host-username">
+                  USERNAME <span class="required">*</span>
+                </label><input
+                  id="host-username"
+                  aria-label="Username"
+                  autocomplete="off"
+                  placeholder="e.g. root"
+                  required
+                  maxlength="128"
+                  bind:value={username}
+                />
+              </div>
+              <div>
                 <label for="host-protocol">PROTOCOL</label>
                 <div class="protocol-field" id="host-protocol">
                   <Terminal size={14} /><span>SSH</span>
@@ -213,17 +237,6 @@
                 />
               </div>
             </div>
-            <label for="host-username">
-              USERNAME <span class="required">*</span>
-            </label><input
-              id="host-username"
-              aria-label="Username"
-              autocomplete="off"
-              placeholder="e.g. root"
-              required
-              maxlength="128"
-              bind:value={username}
-            />
             <p class="hint">The user account used to connect to this server.</p>
             <div class="authentication">
               <Terminal size={15} />
@@ -279,21 +292,22 @@
     background: var(--bg, #0c0d0b);
     color: var(--text, #fafafa);
     font-size: 12px;
+    container: host-editor / inline-size;
   }
   .manage-heading {
-    height: 45px;
-    min-height: 45px;
+    height: 38px;
+    min-height: 38px;
     display: flex;
     align-items: center;
     gap: 10px;
     border-bottom: 1px solid var(--line, #2b2c29);
-    padding: 0 19px;
+    padding: 0 16px;
   }
   .manage-heading :global(svg) {
     color: var(--accent, #f59145);
   }
   h1 {
-    font-size: 14px;
+    font-size: 16px;
     font-weight: 600;
     margin: 0;
   }
@@ -304,7 +318,7 @@
     margin: 0 2px;
   }
   .editing-label {
-    font-size: 10px;
+    font-size: 11px;
     color: #9b9e92;
     letter-spacing: 1.3px;
   }
@@ -313,32 +327,25 @@
     flex: 1;
     min-height: 0;
   }
+  .editor-tools {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    margin-bottom: 16px;
+  }
   .section-nav {
-    width: 183px;
+    display: flex;
     flex-shrink: 0;
-    border-right: 1px solid var(--line);
-    padding: 22px 0;
-    background: #10110e;
-  }
-  .nav-heading {
-    font-size: 9px;
-    letter-spacing: 1.4px;
-    color: #72766b;
-    margin: 0 17px 9px;
-    font-weight: 600;
-  }
-  .ssh-label {
-    margin-top: 26px;
+    gap: 2px;
   }
   .section-nav button {
-    height: 34px;
-    width: 100%;
-    padding: 0 17px;
+    height: 32px;
+    padding: 0 10px;
     display: flex;
     align-items: center;
     gap: 9px;
     border: 0;
-    border-left: 2px solid transparent;
+    border-bottom: 2px solid transparent;
     background: none;
     color: #a5a99b;
     font: inherit;
@@ -350,7 +357,7 @@
   .section-nav button.current {
     color: var(--accent);
     background: #a3602015;
-    border-left-color: var(--accent);
+    border-bottom-color: var(--accent);
   }
   .section-nav button:hover {
     background: #ffffff07;
@@ -371,8 +378,8 @@
     scroll-behavior: smooth;
   }
   .editor-content {
-    max-width: 820px;
-    padding: 23px 32px 42px;
+    max-width: 1024px;
+    padding: 16px 16px 24px;
   }
   .settings-search {
     display: flex;
@@ -382,7 +389,9 @@
     background: var(--field, #1d1e1c);
     border: 1px solid var(--line);
     color: #969a8c;
-    margin-bottom: 30px;
+    margin-bottom: 0;
+    flex: 1;
+    min-width: 100px;
     padding: 0 10px;
   }
   .settings-search input {
@@ -411,42 +420,42 @@
     display: none;
   }
   section + section {
-    margin-top: 33px;
+    margin-top: 16px;
   }
   h2 {
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 600;
-    letter-spacing: 1.25px;
+    letter-spacing: 0.7px;
     color: #b8bcad;
     display: flex;
     align-items: center;
     gap: 8px;
-    margin: 0 0 23px;
-    padding-bottom: 12px;
+    margin: 0 0 12px;
+    padding-bottom: 9px;
     border-bottom: 1px solid var(--line);
   }
   label {
-    font-size: 9px;
-    letter-spacing: 1px;
+    font-size: 11px;
+    letter-spacing: 0.5px;
     font-weight: 500;
     color: #b7bbad;
     display: block;
-    margin-bottom: 8px;
+    margin-bottom: 6px;
   }
   .required {
     color: var(--accent);
     font-size: 11px;
   }
   .optional {
-    font-size: 8px;
-    color: #62685b;
+    font-size: 11px;
+    color: #9da298;
     letter-spacing: 0.8px;
     margin-left: 8px;
   }
   input {
     box-sizing: border-box;
     width: 100%;
-    height: 36px;
+    height: 32px;
     min-width: 0;
     border: 1px solid var(--line);
     background: var(--field);
@@ -469,15 +478,15 @@
     border-color: #855b36;
   }
   .hint {
-    font-size: 10px;
-    color: #7b8172;
-    margin: 7px 0 22px;
+    font-size: 11px;
+    color: #a0a599;
+    margin: 5px 0 12px;
     line-height: 1.6;
   }
   .field-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 18px;
+    gap: 12px;
   }
   .field-grid > div {
     min-width: 0;
@@ -489,8 +498,8 @@
     gap: 15px;
     letter-spacing: 0;
     border: 1px solid var(--line);
-    padding: 12px;
-    margin-top: 3px;
+    padding: 8px 10px;
+    margin-top: 0;
     background: #151611;
   }
   .pin-toggle > span {
@@ -501,8 +510,8 @@
   }
   .pin-copy {
     display: flex;
-    flex-direction: column;
-    gap: 5px;
+    flex-wrap: wrap;
+    gap: 4px 10px;
   }
   .pin-copy strong {
     font-size: 11px;
@@ -510,7 +519,7 @@
     color: #c6cbbd;
   }
   .pin-copy small {
-    font-size: 9px;
+    font-size: 11px;
     font-weight: 400;
     color: #7f8775;
     line-height: 1.6;
@@ -523,14 +532,13 @@
     flex-shrink: 0;
   }
   .protocol-grid {
-    grid-template-columns: 1fr 132px;
-    margin-bottom: 23px;
+    grid-template-columns: minmax(0, 1fr) 112px 100px;
   }
   .protocol-field {
     display: flex;
     align-items: center;
     gap: 9px;
-    height: 36px;
+    height: 32px;
     box-sizing: border-box;
     border: 1px solid var(--line);
     background: var(--field);
@@ -544,10 +552,10 @@
     align-items: flex-start;
     border: 1px solid var(--line);
     border-left: 2px solid #786344;
-    padding: 14px;
+    padding: 10px;
     background: #141610;
     color: #a4ad95;
-    margin-top: 25px;
+    margin-top: 12px;
   }
   .authentication :global(svg) {
     flex-shrink: 0;
@@ -555,23 +563,23 @@
     color: #b49975;
   }
   .authentication strong {
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 500;
   }
   .authentication p {
-    font-size: 10px;
-    line-height: 1.8;
+    font-size: 11px;
+    line-height: 1.6;
     margin: 7px 0 0;
-    color: #79846b;
+    color: #a0a599;
   }
   .editor-footer {
-    min-height: 62px;
+    min-height: 52px;
     border-top: 1px solid var(--line);
     display: flex;
     align-items: center;
     justify-content: flex-end;
     gap: 10px;
-    padding: 12px 26px;
+    padding: 10px 16px;
     background: var(--sidebar, #151614);
     box-sizing: border-box;
   }
@@ -585,7 +593,7 @@
   }
   .required-note {
     margin-right: auto;
-    font-size: 9px;
+    font-size: 11px;
     color: #7e8672;
   }
   .required-note span {
@@ -629,45 +637,52 @@
     font-size: 11px;
     cursor: pointer;
   }
-  @media (max-width: 800px) {
-    .section-nav {
-      width: 145px;
-    }
-    .section-nav button {
-      padding: 0 11px;
-      font-size: 10px;
-    }
+  @container host-editor (max-width: 600px) {
     .editor-content {
-      padding: 22px 22px 35px;
+      padding: 12px;
     }
-    .field-grid.organization {
+    .editor-tools {
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .section-nav {
+      flex: 1 0 100%;
+    }
+    .settings-search {
+      flex: 1 0 100%;
+    }
+    .identity-grid {
       grid-template-columns: 1fr;
       gap: 0;
     }
-  }
-  @media (max-width: 620px) {
-    .section-nav {
-      display: none;
-    }
-    .editor-content {
-      padding: 20px 18px 30px;
+    .protocol-grid {
+      grid-template-columns: minmax(0, 1fr) 78px 70px;
+      gap: 8px;
     }
     .manage-heading {
-      padding-left: 18px;
+      padding: 0 12px;
     }
     .editor-footer {
-      padding: 12px 16px;
+      padding: 10px 12px;
       gap: 8px;
     }
     .editor-footer button {
-      padding: 0 13px;
+      padding: 0 12px;
+      flex-shrink: 0;
     }
-    .required-note {
-      font-size: 8px;
+    .optional {
+      margin-left: 3px;
+      letter-spacing: 0;
     }
-    .protocol-grid {
-      grid-template-columns: 1fr 95px;
-      gap: 12px;
+    .pin-copy {
+      flex-direction: column;
+    }
+  }
+  @container host-editor (max-width: 390px) {
+    .organization {
+      grid-template-columns: 1fr;
+      gap: 0;
     }
   }
 </style>

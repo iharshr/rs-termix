@@ -4,9 +4,9 @@
     Activity as ActivityIcon,
     ArrowDownAZ,
     ArrowRight,
-    Check,
     CircleHelp,
     Clock3,
+    FileTerminal,
     Folder,
     HeartPulse,
     LayoutDashboard,
@@ -14,7 +14,6 @@
     Pencil,
     Plus,
     Server,
-    ShieldCheck,
     SquareTerminal,
     Star,
     Upload,
@@ -31,6 +30,8 @@
     onimport,
     onquick,
     onconnect,
+    onfiles,
+    onscripts,
     onedit,
     onclear,
     onhelp,
@@ -43,6 +44,8 @@
     onimport: () => void;
     onquick: () => void;
     onconnect: (h: Host) => void;
+    onfiles: (h: Host) => void;
+    onscripts: (h: Host) => void;
     onedit: (h: Host) => void;
     onclear: () => void;
     onhelp: () => void;
@@ -198,80 +201,55 @@
     </div>
   </div>
 
-  <div class="workspace">
+  <div class={['workspace', { quiet: !recent.length }]}>
     <div class="main-column">
       {#if view === 'dashboard'}
-        <section class="attention">
-          <div class="panel-heading">
-            <h2><ShieldCheck size={14} />Needs attention</h2>
-          </div>
-          <div class="attention-body">
-            {#if !runtime}
-              <div class="status-message">
-                <Clock3 size={20} />
-                <div>
-                  <h3>Waiting for runtime information</h3>
-                  <p>Your saved hosts are ready to browse.</p>
-                </div>
-              </div>
-            {:else if !terminalsEnabled}
-              <div class="status-message warning">
-                <SquareTerminal size={20} />
-                <div>
-                  <h3>Terminal access is disabled</h3>
-                  <p>
-                    Start the runtime with <code>--enable-terminal</code> to connect.
-                  </p>
-                </div>
-              </div>
-            {:else}
-              <div class="status-message healthy">
-                <Check size={21} />
-                <div>
-                  <h3>Nothing needs a look right now</h3>
-                  <p>
-                    {hosts.length
-                      ? 'Your workspace is ready. Choose a host to get started.'
-                      : 'Add a host or import a Termix export. Then connect from your host list.'}
-                  </p>
-                </div>
-              </div>
-            {/if}
-            <div class="quick-actions" aria-label="Workspace quick actions">
-              <button class="primary" onclick={onadd}>
-                <Plus size={13} />Add Host
-              </button>
-              <button onclick={onimport}>
-                <Upload size={13} />Import Termix
-              </button>
-              <button onclick={onquick}><Zap size={13} />Quick Connect</button>
-            </div>
-            {#if !hosts.length}<p class="first-steps">
-                Save a destination, connect, and keep terminals in tabs. <span>
-                  <kbd>/</kbd> Search hosts <span class="tip-divider">·</span>
-                  <kbd>Ctrl / ⌘ K</kbd> Commands
-                </span>
-              </p>{/if}
-          </div>
-        </section>
         <section class="host-panel">
-          <div class="panel-heading">
+          {#if !runtime}
+            <p class="access-notice" role="status">
+              <Clock3 size={13} />Waiting for runtime information…
+            </p>
+          {:else if !terminalsEnabled}
+            <p class="access-notice disabled">
+              <SquareTerminal size={13} /><span>
+                Terminal access is disabled. Start with <code>
+                  --enable-terminal
+                </code> to connect.
+              </span>
+            </p>
+          {/if}
+          <div class="panel-heading host-toolbar">
             <h2>
               <HeartPulse size={14} />Host status
               <span class="count">{hosts.length}</span>
             </h2>
-            <label class="sort">
-              <ArrowDownAZ size={12} /><select
-                aria-label="Host sort order"
-                bind:value={sort}
-              >
-                <option value="default">Default Order</option><option
-                  value="name"
+            {#if hosts.length}<label class="sort">
+                <ArrowDownAZ size={12} /><select
+                  aria-label="Host sort order"
+                  bind:value={sort}
                 >
-                  Name A–Z
-                </option><option value="open">Open first</option>
-              </select>
-            </label>
+                  <option value="default">Default Order</option><option
+                    value="name"
+                  >
+                    Name A–Z
+                  </option><option value="open">Open first</option>
+                </select>
+              </label>{/if}
+            <div
+              class="quick-actions"
+              role="group"
+              aria-label="Workspace quick actions"
+            >
+              <button onclick={onquick} aria-label="Quick Connect">
+                <Zap size={13} />Quick<span>Connect</span>
+              </button>
+              <button onclick={onimport} aria-label="Import Termix">
+                <Upload size={13} />Import<span>Termix</span>
+              </button>
+              <button class="primary" onclick={onadd}>
+                <Plus size={13} />Add Host
+              </button>
+            </div>
           </div>
           <div class="host-list">
             {#each orderedHosts as host (host.id)}
@@ -293,6 +271,9 @@
                       :{host.port}
                     </span>{/if}
                 </span>
+                {#if host.folder}<span class="host-folder" title={host.folder}>
+                    {host.folder}
+                  </span>{:else}<span class="host-folder">—</span>{/if}
                 <span class={['badge', { open: openHostIds.has(host.id) }]}>
                   {openHostIds.has(host.id) ? 'Open' : 'Saved'}
                 </span>
@@ -305,7 +286,23 @@
                     : 'Terminal access is unavailable'}
                   onclick={() => onconnect(host)}
                 >
-                  <SquareTerminal size={14} />
+                  <SquareTerminal size={14} /><span>Connect</span>
+                </button>
+                <button
+                  class="icon-button"
+                  aria-label={`Browse files on ${host.name}`}
+                  title="Open files"
+                  onclick={() => onfiles(host)}
+                >
+                  <Folder size={14} />
+                </button>
+                <button
+                  class="icon-button"
+                  aria-label={`View scripts on ${host.name}`}
+                  title="Review scripts"
+                  onclick={() => onscripts(host)}
+                >
+                  <FileTerminal size={14} />
                 </button>
                 <button
                   class="icon-button"
@@ -320,9 +317,11 @@
               <div class="empty-state">
                 <Server size={25} strokeWidth={1.25} />
                 <h3>No hosts yet</h3>
-                <p>
-                  Your saved destinations and terminal shortcuts appear here.
-                </p>
+                <p>Add a host or import your Termix profiles to get started.</p>
+                <div class="first-steps">
+                  <kbd>/</kbd> Search hosts <span class="tip-divider">·</span>
+                  <kbd>Ctrl / ⌘ K</kbd> Commands
+                </div>
               </div>
             {/each}
           </div>
@@ -425,16 +424,16 @@
       {/if}
     </div>
     <section class="activity-panel">
-      <div class="panel-heading">
-        <h2><ActivityIcon size={14} />Recent activity</h2>
-        <button
-          class="text-button clear"
-          onclick={onclear}
-          disabled={activity.length === 0}
-        >
-          Clear
-        </button>
-      </div>
+      {#if recent.length}<div class="panel-heading">
+          <h2><ActivityIcon size={14} />Recent activity</h2>
+          <button
+            class="text-button clear"
+            onclick={onclear}
+            disabled={activity.length === 0}
+          >
+            Clear
+          </button>
+        </div>{/if}
       <div class="activity-list" aria-label="Recent workspace activity">
         {#each recent as item}
           <div class="activity-row">
@@ -463,13 +462,10 @@
             </time>
           </div>
         {:else}
-          <div class="empty-state activity-empty">
-            <ActivityIcon size={25} strokeWidth={1.25} />
-            <h3>All quiet here</h3>
-            <p>
-              Your workspace activity will appear as you add hosts and open
-              terminals.
-            </p>
+          <div class="activity-empty">
+            <ActivityIcon size={14} /><span>
+              Recent activity will appear here.
+            </span>
           </div>
         {/each}
       </div>
@@ -501,7 +497,7 @@
     justify-content: center;
     gap: 6px;
     border: 1px solid var(--line, #2b2c29);
-    border-radius: 0;
+    border-radius: 3px;
     color: var(--text, #fafafa);
     background: var(--field, #1d1e1c);
     cursor: pointer;
@@ -531,7 +527,7 @@
     flex-shrink: 0;
     align-items: center;
     gap: 12px;
-    height: 44px;
+    height: 38px;
     padding: 0 15px;
     border-bottom: 1px solid var(--line, #2b2c29);
     background: var(--sidebar, #151614);
@@ -564,8 +560,8 @@
     letter-spacing: 1px;
   }
   .icon-button {
-    width: 26px;
-    height: 26px;
+    width: 28px;
+    height: 28px;
     padding: 0;
     flex-shrink: 0;
     border-color: transparent;
@@ -583,19 +579,21 @@
     background: var(--panel, #181917);
   }
   .metric {
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    gap: 5px;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-content: center;
+    align-items: baseline;
+    gap: 4px 10px;
     min-width: 0;
-    min-height: 79px;
-    padding: 9px 16px;
+    min-height: 58px;
+    padding: 8px 16px;
     border-right: 1px solid var(--line, #2b2c29);
   }
   .metric:last-child {
     border-right: 0;
   }
   .metric-label {
+    grid-column: 1 / -1;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -606,12 +604,12 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 22px;
+    font-size: 20px;
     font-weight: 700;
     line-height: 1.2;
   }
   .metric .version {
-    font-size: 22px;
+    font-size: 20px;
   }
   .metric-note {
     color: #a1a39a;
@@ -666,29 +664,20 @@
     font-size: 11px;
     letter-spacing: 0;
   }
-  .attention {
-    flex-shrink: 0;
-    border-bottom: 1px solid var(--line, #2b2c29);
-  }
-  .attention-body {
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    gap: 20px;
-    min-height: 130px;
-    padding: 17px 20px;
-  }
-  .status-message {
+  .access-notice {
+    padding: 7px 14px;
+    background: #f5914509;
+    border-bottom: 1px solid var(--line);
     display: flex;
     align-items: center;
-    gap: 12px;
-    color: var(--muted, #a4a4a4);
+    gap: 7px;
+    line-height: 1.5;
   }
-  .healthy > :global(svg) {
-    color: #89b879;
+  .access-notice :global(svg) {
+    flex-shrink: 0;
   }
-  .warning > :global(svg) {
-    color: var(--accent, #f59145);
+  .access-notice.disabled {
+    color: var(--accent);
   }
   h3 {
     margin: 0 0 6px;
@@ -708,18 +697,55 @@
   }
   .quick-actions {
     display: flex;
-    gap: 7px;
-    flex-wrap: wrap;
+    gap: 6px;
+    margin-left: auto;
   }
   .quick-actions button {
     height: 30px;
     padding: 0 9px;
     font-size: 11px;
+    gap: 0;
+    white-space: nowrap;
+  }
+  .quick-actions button span {
+    margin-inline-start: 1ch;
+  }
+  .quick-actions button :global(svg) {
+    margin-right: 5px;
   }
   .quick-actions .primary {
-    color: var(--accent, #f59145);
-    border-color: #f591454d;
-    background: #f5914510;
+    background: var(--accent);
+    color: #19130e;
+    border-color: var(--accent);
+  }
+  .quick-actions .primary:not(:disabled):hover {
+    background: #ffac6d;
+    color: #19130e;
+  }
+  .host-panel {
+    container-type: inline-size;
+    container-name: hosts;
+  }
+  .host-toolbar {
+    height: auto;
+    padding-block: 6px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+  .host-folder {
+    flex: 0.65;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--muted);
+  }
+  .host-row .connect {
+    width: auto;
+    padding-inline: 5px;
+  }
+  .host-row .connect span {
+    font-size: 11px;
   }
   .host-panel,
   .activity-panel {
@@ -755,7 +781,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    min-height: 37px;
+    min-height: 34px;
     padding: 2px 10px 2px 15px;
     border-bottom: 1px solid #23251f;
   }
@@ -816,9 +842,9 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    min-height: 190px;
+    min-height: 124px;
     height: 100%;
-    padding: 24px;
+    padding: 20px 16px;
     text-align: center;
     color: #565b4d;
   }
@@ -912,8 +938,31 @@
     line-height: 15px;
   }
   .activity-empty {
-    justify-content: flex-start;
-    padding-top: 62px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 16px;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .workspace.quiet {
+    display: flex;
+    flex-direction: column;
+  }
+  .quiet .main-column {
+    flex: 1;
+    border-right: 0;
+  }
+  .quiet .activity-panel {
+    flex: 0 0 auto;
+    min-height: 0;
+    border-top: 1px solid var(--line);
+  }
+  .quiet .activity-list {
+    flex: 0 0 auto;
+  }
+  .quiet .activity-panel .panel-footer {
+    display: none;
   }
   .launch-panel {
     flex: 1;
@@ -928,7 +977,7 @@
   .launch-actions button {
     justify-content: flex-start;
     gap: 10px;
-    padding: 18px 15px;
+    padding: 12px 16px;
     border: 0;
     border-bottom: 1px solid var(--line, #2b2c29);
     background: transparent;
@@ -960,7 +1009,7 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 10px 15px;
+    padding: 8px 12px;
     border-bottom: 1px solid #23251f;
     color: #a0a596;
   }
@@ -985,7 +1034,7 @@
     flex-direction: column;
     align-items: center;
     gap: 8px;
-    padding: 28px 20px;
+    padding: 18px 16px;
     color: #565b4d;
     text-align: center;
   }
@@ -994,7 +1043,7 @@
     width: 100%;
     justify-content: flex-start;
     gap: 10px;
-    min-height: 37px;
+    min-height: 34px;
     padding: 8px 15px;
     border: 0;
     border-bottom: 1px solid #23251f;
@@ -1041,14 +1090,10 @@
     color: #c1c4b8;
   }
   .first-steps {
+    margin-top: 12px;
     font-size: 11px;
     color: #b3b7aa;
     line-height: 1.8;
-  }
-  .first-steps > span {
-    display: block;
-    margin-top: 6px;
-    color: #969e87;
   }
   kbd {
     font: inherit;
@@ -1072,27 +1117,23 @@
       display: flex;
       flex-direction: column;
       flex: 1 0 auto;
-      min-height: 500px;
+      min-height: 0;
     }
     .main-column {
       border-right: 0;
-      min-height: 380px;
+      min-height: 0;
       flex: 1 0 auto;
     }
     .host-list {
-      max-height: 400px;
+      max-height: max(290px, calc(100dvh - 275px));
     }
     .activity-panel {
       border-top: 1px solid var(--line);
-      min-height: 230px;
+      min-height: 150px;
       flex-shrink: 0;
     }
     .activity-list {
       max-height: 300px;
-    }
-    .activity-empty {
-      min-height: 170px;
-      padding-top: 30px;
     }
     .metrics {
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1107,23 +1148,21 @@
       display: none;
     }
   }
-  @media (max-width: 850px) {
-    .date {
-      font-size: 11px;
-      letter-spacing: 1px;
-    }
-    .metric {
-      padding-left: 12px;
-      padding-right: 8px;
+  @container dashboard (max-width: 600px) {
+    .dashboard-header {
+      padding: 0 12px;
     }
     .metric-note {
-      font-size: 11px;
+      font-size: 10px;
     }
-    .host-row {
-      gap: 5px;
+    .metric strong,
+    .metric .version {
+      font-size: 16px;
     }
-    .workspace {
-      grid-template-columns: minmax(0, 1.8fr) minmax(200px, 1fr);
+    .metric {
+      gap: 4px 6px;
+      padding: 6px 9px;
+      min-height: 52px;
     }
     .launch-actions {
       grid-template-columns: 1fr;
@@ -1131,73 +1170,101 @@
     .launch-actions button:first-child {
       border-right: 0;
     }
-  }
-  @media (max-width: 600px) {
-    .date {
-      display: none;
-    }
-    .dashboard-header {
-      padding: 0 12px;
-    }
-    .metrics {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-    .metric {
-      min-height: 79px;
-      padding: 10px 15px;
-    }
-    .metric:nth-child(2) {
-      border-right: 0;
-    }
-    .metric:nth-child(-n + 2) {
-      border-bottom: 1px solid var(--line, #2b2c29);
-    }
-    .workspace {
-      display: flex;
-      flex-direction: column;
-      flex: 1 0 auto;
-      min-height: 480px;
-    }
-    .main-column {
-      border-right: 0;
-      min-height: 360px;
-      flex: 1 0 auto;
-    }
-    .host-panel {
-      min-height: 220px;
-    }
-    .host-list {
-      max-height: 330px;
-    }
-    .activity-panel {
-      border-top: 1px solid var(--line, #2b2c29);
-      min-height: 220px;
-      flex-shrink: 0;
-    }
-    .activity-list {
-      max-height: 320px;
-    }
-    .attention-body {
-      padding: 18px 15px;
-    }
-    .status-message {
-      align-items: flex-start;
-    }
-    .activity-empty {
-      min-height: 150px;
-      padding-top: 28px;
-    }
     .launch-panel {
       overflow: visible;
     }
   }
+  @container dashboard (max-width: 325px) {
+    .metric-note {
+      display: none;
+    }
+    .dashboard-header {
+      gap: 6px;
+      padding-inline: 6px;
+    }
+    .view-switch button {
+      padding-inline: 8px;
+    }
+  }
+  @container dashboard (max-width:760px) {
+    .workspace.quiet {
+      flex: 1 1 auto;
+      min-height: 315px;
+    }
+    .quiet .host-list {
+      max-height: none;
+    }
+  }
+  @container hosts (max-width:740px) {
+    .host-folder,
+    .host-row .connect span {
+      display: none;
+    }
+  }
+  @container hosts (max-width:625px) {
+    .sort {
+      margin-left: auto;
+    }
+    .quick-actions {
+      flex-basis: 100%;
+      margin-left: 0;
+    }
+    .quick-actions button {
+      flex: 1;
+    }
+    .badge {
+      display: none;
+    }
+    .host-row {
+      gap: 3px;
+      padding-inline: 8px;
+    }
+  }
+  @container hosts (max-width:430px) {
+    .host-toolbar {
+      padding-inline: 9px;
+      gap: 4px;
+    }
+    .quick-actions button span {
+      display: none;
+    }
+    .quick-actions button {
+      padding-inline: 4px;
+      min-height: 34px;
+    }
+    .host-row {
+      min-height: 44px;
+      display: grid;
+      grid-template-columns: 6px minmax(0, 1fr) repeat(4, 30px);
+      gap: 0 4px;
+    }
+    .host-row .status-dot,
+    .host-row .icon-button {
+      grid-row: 1 / span 2;
+    }
+    .host-row .host-name {
+      min-width: 0;
+      grid-column: 2;
+      grid-row: 1;
+      align-self: end;
+    }
+    .host-row .host-address {
+      grid-column: 2;
+      grid-row: 2;
+      align-self: start;
+    }
+    .host-row .icon-button {
+      height: 34px;
+      width: 30px;
+    }
+  }
   @media (max-height: 600px) and (min-width: 851px) {
     .workspace {
-      flex: 1 0 400px;
-      min-height: 400px;
+      flex: 1 0 280px;
+      min-height: 280px;
     }
     .host-panel {
-      min-height: 170px;
+      min-height: 124px;
     }
     .host-list {
       min-height: 100px;

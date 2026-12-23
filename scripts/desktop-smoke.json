@@ -1,8 +1,8 @@
 [
   {
     "click": [
-      878,
-      400
+      1132,
+      186
     ],
     "wait": 0.45,
     "expect_ssh": 1,
@@ -10,7 +10,7 @@
   },
   {
     "click": [
-      1225,
+      1226,
       20
     ],
     "wait": 0.55,
@@ -28,7 +28,7 @@
   {
     "click": [
       20,
-      147
+      135
     ],
     "wait": 0.3,
     "screenshot": "files"
@@ -36,7 +36,7 @@
   {
     "click": [
       20,
-      187
+      174
     ],
     "wait": 0.3,
     "screenshot": "scripts"
@@ -44,7 +44,7 @@
   {
     "click": [
       20,
-      225
+      211
     ],
     "wait": 0.3,
     "screenshot": "ai"
@@ -52,7 +52,7 @@
   {
     "click": [
       20,
-      263
+      249
     ],
     "wait": 0.3,
     "screenshot": "mcp"

@@ -7,12 +7,24 @@ strip = true
 opt-level = "s"
 lto = "thin"
 
-# Keep the embedded UI and the on-demand project tools within the desktop
-# size budget. Leave dependencies at the existing optimization level.
+# Keep the native controls, embedded web app and CLI within the desktop
+# size budget without changing the release settings for the entire graph.
 [profile.release.package.rs-termix]
 opt-level = "z"
 codegen-units = 1
 strip = true
+
+[profile.release.package.i-slint-core]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.clap_builder]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.rmcp]
+opt-level = "z"
+codegen-units = 1
 
 [profile.dev]
 debug = 0

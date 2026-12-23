@@ -22,6 +22,7 @@
     ChevronDown,
     Columns2,
     Rows2,
+    Command,
     Plus,
     Terminal as TerminalIcon,
     ShieldCheck,
@@ -156,6 +157,18 @@
     importError = $state('');
   let prompt = $state('');
   const activeTab = $derived(tabs.find((t) => t.id === active));
+  let tabStrip: HTMLDivElement;
+  // A new terminal or file tab can land outside a narrow strip. Reveal its
+  // title and close button without moving focus away from the current panel.
+  $effect(() => {
+    active;
+    sidebarOpen;
+    railPinned;
+    tabStrip?.querySelector('.selected')?.scrollIntoView({
+      block: 'nearest',
+      inline: 'nearest',
+    });
+  });
   const selectedSessions = $derived(
     activeTab?.kind === 'terminal'
       ? split
@@ -653,20 +666,32 @@
   let paletteIndex = $state(0);
   const actions = [
     {
+      icon: FolderGit2,
       name: 'Projects · Terraform & Ansible',
       run: () => open('projects', 'Projects'),
     },
-    { name: 'Add host', run: () => add() },
-    { name: 'Quick Connect', run: () => chooseMode('quick') },
-    { name: 'Import from Termix', run: () => open('import', 'Import') },
+    { icon: Plus, name: 'Add host', run: () => add() },
+    { icon: Zap, name: 'Quick Connect', run: () => chooseMode('quick') },
     {
+      icon: Import,
+      name: 'Import from Termix',
+      run: () => open('import', 'Import'),
+    },
+    {
+      icon: Container,
       name: 'Docker · Containers, images & backups',
       run: () => open('docker', 'Docker'),
     },
-    { name: 'Ask assistant', run: () => open('ai', 'Assistant') },
+    { icon: Bot, name: 'Ask assistant', run: () => open('ai', 'Assistant') },
     {
+      icon: NetworkIcon,
       name: 'Network · SSH tunnels & OpenConnect VPN',
       run: () => open('network', 'Network'),
+    },
+    {
+      icon: ShieldCheck,
+      name: 'GitHub account & sync',
+      run: () => open('account', 'Account & sync'),
     },
   ];
   const paletteActions = $derived(
@@ -774,6 +799,14 @@
       }
     };
     const dismissPreview = () => (railHover = false);
+    const dismissTabs = (event: PointerEvent | FocusEvent) => {
+      if (
+        allTabs &&
+        event.target instanceof Element &&
+        !event.target.closest('.all-tabs, .tab-picker')
+      )
+        allTabs = false;
+    };
     let wideSidebar: boolean | undefined;
     const resizeLayout = () => {
       dismissPreview();
@@ -789,11 +822,15 @@
     };
     window.addEventListener('keydown', keyboard);
     window.addEventListener('blur', dismissPreview);
+    window.addEventListener('pointerdown', dismissTabs);
+    window.addEventListener('focusin', dismissTabs);
     narrow.addEventListener('change', resizeLayout);
     return () => {
       clearInterval(accountTimer);
       window.removeEventListener('keydown', keyboard);
       window.removeEventListener('blur', dismissPreview);
+      window.removeEventListener('pointerdown', dismissTabs);
+      window.removeEventListener('focusin', dismissTabs);
       narrow.removeEventListener('change', resizeLayout);
     };
   });
@@ -839,15 +876,21 @@
       <Zap /><span>Quick Connect</span>
     </button>
     <div class="rail-divider"></div>
-    <button aria-label="Add host" onclick={() => add()}>
+    <button
+      class={{ active: active === 'manage' }}
+      aria-label="Add host"
+      onclick={() => add()}
+    >
       <Settings2 /><span>Manage hosts</span>
     </button><button
       aria-label="Import"
+      class={{ active: active === 'import' }}
       onclick={() => open('import', 'Import')}
     >
       <Import /><span>Import from Termix</span>
     </button><button
       aria-label="Ask assistant"
+      class={{ active: active === 'ai' }}
       onclick={() => open('ai', 'Assistant')}
     >
       <Bot /><span>Assistant</span>
@@ -864,7 +907,7 @@
       class={{ active: active === 'projects' }}
       onclick={() => open('projects', 'Projects')}
     >
-      <FolderOpen /><span>Projects</span>
+      <FolderGit2 /><span>Projects</span>
     </button>
     <button
       aria-label="Docker"
@@ -904,7 +947,7 @@
         query = '';
       }}
     >
-      <Search /><span>Command palette <kbd>⌃K</kbd></span>
+      <Command /><span>Command palette <kbd>⌃K</kbd></span>
     </button><button aria-label="Help" onclick={() => (help = true)}>
       <CircleHelp /><span>Help & shortcuts</span>
     </button>
@@ -972,19 +1015,21 @@
       {#if !sidebarOpen}<button
           class="icon-button sidebar-toggle"
           aria-label="Open sidebar"
+          title="Open sidebar"
           aria-controls="connection-sidebar"
           aria-expanded={sidebarVisible}
           onclick={() => setSidebar(true)}
         >
           <PanelLeft />
         </button>{/if}
-      <div class="tab-scroll">
-        {#each tabs as tab}<div
+      <div class="tab-scroll" bind:this={tabStrip}>
+        {#each tabs as tab (tab.id)}<div
             class={['workspace-tab', { selected: active === tab.id }]}
             data-tab={tab.id}
           >
             <button
               role="tab"
+              title={tab.title}
               aria-label={tab.title}
               onkeydown={tabKeyboard}
               aria-selected={active === tab.id}
@@ -1006,6 +1051,7 @@
                 />{/if}<span>{tab.title}</span>
             </button>{#if tab.id !== 'dashboard'}<button
                 class="close-tab"
+                title={`Close ${tab.title}`}
                 aria-label={`Close ${tab.title} tab`}
                 onclick={() => close(tab.id)}
               >
@@ -1017,6 +1063,13 @@
         <button
           class="icon-button"
           aria-label="Split two sessions"
+          title={sessions.length < 2
+            ? 'Open two terminals to split'
+            : activeTab?.kind !== 'terminal'
+              ? 'Select a terminal to split'
+              : split
+                ? 'Exit split view'
+                : 'Split two sessions'}
           aria-pressed={split}
           disabled={sessions.length < 2 || activeTab?.kind !== 'terminal'}
           onclick={() => (split = !split)}
@@ -1024,6 +1077,7 @@
           <Columns2 />
         </button>{#if split && activeTab?.kind === 'terminal'}<button
             class="icon-button split-orientation"
+            title={splitStacked ? 'Arrange side by side' : 'Stack terminals'}
             aria-label={splitStacked
               ? 'Arrange terminals side by side'
               : 'Stack terminals'}
@@ -1035,7 +1089,8 @@
           >
             {#if splitStacked}<Columns2 />{:else}<Rows2 />{/if}
           </button>{/if}<button
-          class="icon-button"
+          class="icon-button tab-picker"
+          title="All tabs"
           aria-label="All tabs"
           aria-expanded={allTabs}
           onclick={() => (allTabs = !allTabs)}
@@ -1043,14 +1098,17 @@
           <ChevronDown />
         </button>
       </div>
-      {#if allTabs}<div class="all-tabs">
+      {#if allTabs}<div class="all-tabs" role="group" aria-label="Open tabs">
           {#each tabs as tab}<button
+              aria-current={active === tab.id ? 'page' : undefined}
               onclick={() => {
                 active = tab.id;
                 allTabs = false;
               }}
             >
-              {tab.title}{#if active === tab.id}<span>Active</span>{/if}
+              <span>{tab.title}</span>{#if active === tab.id}<small>
+                  Active
+                </small>{/if}
             </button>{/each}
         </div>{/if}
     </div>
@@ -1105,6 +1163,8 @@
           onimport={() => open('import', 'Import')}
           onquick={() => chooseMode('quick')}
           onconnect={(h) => connect(h)}
+          onfiles={openFiles}
+          onscripts={openScripts}
           onedit={edit}
           onclear={() => (activity = [])}
           onhelp={() => (help = true)}
@@ -1208,6 +1268,7 @@
       {/each}
       {#each tabs.filter((t) => t.kind === 'files') as tab (tab.id)}
         <div
+          id={`panel-${tab.id}`}
           class={['workspace-panel', { hidden: active !== tab.id }]}
           role="tabpanel"
           aria-label={tab.title}
@@ -1258,7 +1319,7 @@
           <div class="flow-card">
             <h2>Choose an export</h2>
             <p>
-              Host JSON or a plaintext Termix user export. Up to 16 MiB.
+              Use host JSON or a plaintext Termix user export up to 16 MiB.
               Credentials and unsupported fields are excluded.
             </p>
             <label
@@ -1270,7 +1331,7 @@
               }}
             >
               <Import /><strong>Drop a JSON export here</strong><span>
-                or select a file
+                Browse files
               </span><input
                 type="file"
                 accept=".json,application/json"
@@ -1299,16 +1360,18 @@
                     </span>
                   </div>{/each}
               </div>
-              <button
-                class="primary"
-                disabled={importBusy || !preview.hosts.length}
-                onclick={applyImport}
-              >
-                Import {preview.hosts.length}
-                {preview.hosts.length === 1 ? 'profile' : 'profiles'}
-              </button><button class="secondary" onclick={clearImport}>
-                Cancel preview
-              </button>{/if}
+              <div class="import-actions">
+                <button
+                  class="primary"
+                  disabled={importBusy || !preview.hosts.length}
+                  onclick={applyImport}
+                >
+                  Import {preview.hosts.length}
+                  {preview.hosts.length === 1 ? 'profile' : 'profiles'}
+                </button><button class="secondary" onclick={clearImport}>
+                  Cancel preview
+                </button>
+              </div>{/if}
           </div>
         </div>{/if}
       {#if tabs.some((t) => t.id === 'ai')}<div
@@ -1513,7 +1576,7 @@
             onfocus={() => (paletteIndex = matches.length + index)}
             onclick={() => choosePalette(matches.length + index)}
           >
-            <Plus />{action.name}
+            <action.icon />{action.name}
           </button>{/each}{#if !matches.length && !paletteActions.length}<p
             class="muted"
           >

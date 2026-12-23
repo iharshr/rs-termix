@@ -211,8 +211,10 @@
 
 <div class="terminal-header">
   <div class="terminal-name">
-    <TerminalIcon /><strong>{host.name || host.address}</strong><span
-      title={directory ? `Starting folder: ${directory}` : undefined}
+    <TerminalIcon /><strong title={host.name || host.address}>
+      {host.name || host.address}
+    </strong><span
+      title={`${host.username}@${host.address}:${host.port}${directory ? ' · ' + directory : ''}`}
     >
       {host.username}@{host.address}:{host.port}{directory
         ? ` · ${directory}`

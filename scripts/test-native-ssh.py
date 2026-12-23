@@ -6,7 +6,7 @@ The caller provisions Xvfb/Xwayland; this script NEVER starts an X server.
   RS_TERMIX_TEST_DISPLAY=$DISPLAY /tmp/rs-termix-native/loopback-venv/bin/python \
     scripts/test-native-ssh.py /absolute/rs-termix /tmp/empty-native-ssh-output
 
-Uses reviewed coordinates from desktop-smoke.json and smoke3 1280x800 captures.
+Uses reviewed coordinates from desktop-smoke.json and the compact 1280x800 layout.
 No real profiles/keys, production desktop, external SSH, shell execution or daemon.
 Native terminal contents are verified through its actual Ctrl+Shift+C action and
 an X11 clipboard request, alongside server-side authenticated input assertions.
@@ -278,12 +278,12 @@ async def verify(binary, output, x):
                 # File rail opens the selected authenticated saved host through shared SFTP.
                 x.click(next(step["click"] for step in plan if step.get("screenshot") == "files"))
                 await asyncio.sleep(.25)
-                x.click((1207,120))  # Explicit Refresh after reviewing host/path/transport.
+                x.click((1224,69))  # Explicit Refresh after reviewing host/path/transport.
                 await until(lambda: counts["listings"] > 0, proc)
                 await asyncio.sleep(.5)
                 x.read().save(output / "authenticated-sftp-list.png")
                 assert commands == [None, None]
-                x.click((525, 254))  # Only directory in the synthetic root.
+                x.click((520, 190))  # Only directory in the synthetic root.
                 await until(lambda: counts["listings"] >= 2, proc)
                 await asyncio.sleep(.4)
                 with sqlite3.connect(db) as check:
@@ -291,70 +291,70 @@ async def verify(binary, output, x):
                         return [r[0] for r in check.execute("SELECT path FROM directory_bookmarks")]
 
                     assert bookmarks() == []
-                    x.click((400, 204))  # Save folder
+                    x.click((391, 146))  # Save folder
                     await until(lambda: bookmarks() == ["./" + directory], proc)
                     await asyncio.sleep(.4)
                     x.read().save(output / "saved-folder.png")
                     # Create a script through the native editor using the saved directory.
-                    x.click((705,206))  # Open Scripts from the SFTP folder
+                    x.click((698,146))  # Open Scripts from the SFTP folder
                     await asyncio.sleep(.35)
-                    x.click((1170,123))  # New script
+                    x.click((1205,68))  # New script
                     await asyncio.sleep(.25)
-                    await inputs.focus((725,246))
+                    await inputs.focus((725,156))
                     await inputs.text("location")
-                    await inputs.focus((695,350))
+                    await inputs.focus((695,260))
                     await inputs.text("pwd")
                     # New script inherits the folder from Files. Opening it must not run anything.
                     await asyncio.sleep(.25)
                     x.read().save(output / "new-script.png")
-                    x.click((638,680))  # Save
+                    x.click((614,551))  # Save
                     def saved_scripts():
                         return list(check.execute("SELECT name,command,directory FROM host_scripts"))
                     await until(lambda: len(saved_scripts()) == 1, proc)
                     assert saved_scripts() == [("location", "pwd", "./" + directory)]
                     await asyncio.sleep(.4)
-                    x.click((456,232))
+                    x.click((448,156))
                     await asyncio.sleep(.3)
                     x.read().save(output / "review-script.png")
-                    x.click((722,610))  # Cancel preview
+                    x.click((699,429))  # Cancel preview
                     await asyncio.sleep(.25)
-                    x.click((632,610))  # The former Run button must now be absent
+                    x.click((610,429))  # The former Run button must now be absent
                     await asyncio.sleep(.15)
                     assert counts["shells"] == 2
-                    x.click((456,232))
+                    x.click((448,156))
                     await asyncio.sleep(.25)
-                    x.click((632,610))  # Run once
+                    x.click((610,429))  # Run once
                     await until(lambda: counts["shells"] == 3, proc)
                     literal = ("./" + directory).replace("'", "'\\''")
                     LOOP.verify_script_command(commands[-1], f"CDPATH= cd -P '{literal}' || exit 1\npwd")
                     assert not streams[-1]  # Never send script bytes as keyboard input
-                    x.click((20,147))
+                    x.click((20,135))
                     await asyncio.sleep(.4)
-                    x.click((388, 162))  # Go to the parent
+                    x.click((385, 106))  # Go to the parent
                     await until(lambda: counts["listings"] >= 3, proc)
                     await asyncio.sleep(.4)
-                    x.click((1105, 253))  # Reopen bookmark in Files
+                    x.click((1107, 191))  # Reopen bookmark in Files
                     await until(lambda: counts["listings"] >= 4, proc)
                     await asyncio.sleep(.4)
-                    x.click((604, 206))  # Terminal here, using the reopened path
+                    x.click((602, 146))  # Terminal here, using the reopened path
                     await until(lambda: counts["shells"] == 4, proc)
                     LOOP.verify_directory_command(commands[-1], "./" + directory)
-                    x.click((20, 147))
+                    x.click((20, 135))
                     await asyncio.sleep(.4)
-                    x.click((1176, 254))  # Open another shell directly from the saved row
+                    x.click((1177, 191))  # Open another shell directly from the saved row
                     await until(lambda: counts["shells"] == 5, proc)
                     LOOP.verify_directory_command(commands[-1], "./" + directory)
-                    x.click((20, 147))
+                    x.click((20, 135))
                     await asyncio.sleep(.4)
-                    x.click((1242, 254))  # Remove only the bookmark
+                    x.click((1242, 191))  # Remove only the bookmark
                     await until(lambda: bookmarks() == [], proc)
                     assert (remote / directory / "native-sftp-proof.txt").is_file()
 
                     # Exercise the network editor without starting a real VPN. This SSH
                     # fixture denies every forwarding request to external destinations.
-                    x.click((20,302))  # Network
+                    x.click((20,286))  # Network
                     await asyncio.sleep(.4)
-                    x.click((1180,123))  # New profile
+                    x.click((1191,69))  # New profile
                     await asyncio.sleep(.35)
                     with socket.socket() as probe:
                         probe.bind(("127.0.0.1",0))
@@ -371,47 +371,47 @@ async def verify(binary, output, x):
                     def profiles():
                         return [json.loads(spec) for spec, in check.execute("SELECT spec FROM network_profiles ORDER BY name")]
 
-                    await inputs.focus((428,259))
+                    await inputs.focus((431,186))
                     await inputs.text("work")
-                    await inputs.focus((1194,298))
+                    await inputs.focus((1194,226))
                     inputs.key(ord("a"),(0xffe3,))
                     await inputs.text(str(local_port))
-                    await inputs.focus((444,341))
+                    await inputs.focus((444,266))
                     await inputs.text("localhost")
-                    x.click((1191,380))  # Save
+                    x.click((1191,306))  # Save
                     await until(lambda: len(profiles()) == 1, proc)
                     assert profiles()[0]["listenPort"] == local_port
                     await asyncio.sleep(.45)
-                    x.click((1064,270))  # Review
+                    x.click((1086,193))  # Review
                     await asyncio.sleep(.35)
                     x.read().save(output / "network-review.png")
                     assert not local_busy()
-                    x.click((500,380))  # Cancel
+                    x.click((1072,307))  # Cancel
                     await asyncio.sleep(.25)
                     assert not local_busy()
-                    x.click((1064,270))
+                    x.click((1086,193))
                     await asyncio.sleep(.25)
-                    x.click((990,380))  # Approve
+                    x.click((1185,307))  # Approve
                     await until(local_busy,proc)
                     await asyncio.sleep(2.25)
                     x.read().save(output / "network-active.png")
-                    x.click((1180,270))  # Stop
+                    x.click((1195,193))  # Stop
                     await until(lambda: not local_busy(),proc)
                     await asyncio.sleep(.45)
-                    x.click((1202,120))  # New VPN definition
+                    x.click((1202,69))  # New VPN definition
                     await asyncio.sleep(.3)
-                    x.click((1242,258))
+                    x.click((1243,186))
                     await asyncio.sleep(.3)
-                    x.click((1143,380))  # OpenConnect VPN
+                    x.click((1143,308))  # OpenConnect VPN
                     await asyncio.sleep(.3)
-                    await inputs.focus((428,259))
+                    await inputs.focus((431,186))
                     await inputs.text("office")
-                    await inputs.focus((440,300))
+                    await inputs.focus((440,225))
                     await inputs.text("vpn")
                     inputs.key(ord("."))
                     await inputs.text("invalid")
                     x.read().save(output / "network-vpn.png")
-                    x.click((1191,380))  # Save only
+                    x.click((1191,306))  # Save only
                     await until(lambda: len(profiles()) == 2, proc)
                     assert profiles()[0]["kind"] == "openconnect"
                     assert profiles()[0]["gateway"] == "vpn.invalid"

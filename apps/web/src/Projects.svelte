@@ -330,7 +330,7 @@
       />
     </label>
     <label class="branch">
-      Git branch <span>(optional)</span><input
+      <span>Git branch <small>(optional)</small></span><input
         placeholder="Repository default"
         bind:value={branch}
         disabled={busy || running}
@@ -603,7 +603,7 @@
     margin: 14px 0;
   }
   .total {
-    padding: 8px 11px;
+    padding: 5px 9px;
     border: 1px solid #ffffff20;
     border-radius: 5px;
     font-size: 12px;
@@ -647,10 +647,12 @@
     outline-offset: 3px;
   }
   .projects {
-    padding: 24px;
+    padding: 16px;
     max-width: 1600px;
     margin: auto;
     color: var(--text, #eee);
+    min-width: 0;
+    box-sizing: border-box;
   }
   header,
   .heading,
@@ -666,10 +668,10 @@
   }
   header {
     justify-content: space-between;
-    margin-bottom: 22px;
+    margin-bottom: 12px;
   }
   h1 {
-    font-size: 21px;
+    font-size: 18px;
     margin: 0;
   }
   h2 {
@@ -700,7 +702,7 @@
     padding: 16px;
     background: #ffffff04;
     border: 1px solid #ffffff13;
-    border-radius: 8px;
+    border-radius: 5px;
   }
   .connect label:first-child {
     flex: 1;
@@ -713,7 +715,6 @@
   .branch {
     width: 180px;
   }
-  label span,
   .run-heading > span {
     color: #999;
   }
@@ -723,7 +724,7 @@
     border: 1px solid #ffffff20;
     color: inherit;
     border-radius: 5px;
-    padding: 9px;
+    padding: 6px 8px;
     width: 100%;
     box-sizing: border-box;
     font: inherit;
@@ -736,7 +737,7 @@
     background: #ffffff07;
     border: 1px solid #ffffff18;
     border-radius: 5px;
-    padding: 8px 11px;
+    padding: 5px 9px;
     color: inherit;
     font-size: 12px;
     cursor: pointer;
@@ -755,7 +756,7 @@
   }
   .welcome {
     text-align: center;
-    padding: 55px 25px;
+    padding: 24px 16px;
     max-width: 650px;
     margin: auto;
   }
@@ -765,8 +766,8 @@
   .steps {
     display: flex;
     justify-content: center;
-    gap: 24px;
-    margin: 26px 0;
+    gap: 16px;
+    margin: 16px 0;
     font-size: 12px;
     color: var(--muted);
   }
@@ -777,14 +778,14 @@
   .project-path {
     font-size: 12px;
     color: #aaa;
-    margin: 18px 0;
+    margin: 12px 0;
     overflow-wrap: anywhere;
   }
   .editor-layout {
     display: grid;
-    grid-template-columns: 220px minmax(0, 1fr);
+    grid-template-columns: 190px minmax(0, 1fr);
     border: 1px solid #ffffff18;
-    border-radius: 8px;
+    border-radius: 5px;
     overflow: hidden;
   }
   aside {
@@ -793,7 +794,7 @@
     padding: 12px 8px;
   }
   aside h2 {
-    font-size: 10px;
+    font-size: 11px;
     letter-spacing: 1px;
     color: #aaa;
     display: flex;
@@ -820,9 +821,15 @@
     color: var(--accent) !important;
   }
   .filebar {
-    justify-content: space-between;
-    padding: 12px;
     border-bottom: 1px solid #ffffff14;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+  }
+  .filebar > span {
+    margin-right: auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .filebar small {
     color: #d9ad62;
@@ -835,13 +842,13 @@
     margin-left: auto;
   }
   .visual {
-    padding: 20px;
-    min-height: 230px;
+    padding: 12px;
+    min-height: 150px;
   }
   .visual-note {
     font-size: 11px;
     color: #999;
-    margin-bottom: 22px;
+    margin-bottom: 12px;
   }
   .block {
     display: flex;
@@ -878,12 +885,13 @@
   .source {
     display: block;
     width: 100%;
-    min-height: 340px;
+    min-height: 240px;
     resize: vertical;
     border: 0;
     border-radius: 0;
-    line-height: 1.8;
-    padding: 18px;
+    line-height: 1.6;
+    padding: 12px;
+    max-height: 60vh;
   }
   .diff {
     display: grid;
@@ -921,10 +929,10 @@
   }
   .run-heading {
     font-size: 12px;
-    margin-bottom: 14px;
+    margin-bottom: 10px;
   }
   .run-heading > span {
-    font-size: 10px;
+    font-size: 11px;
     margin-left: auto;
   }
   .trust {
@@ -952,8 +960,8 @@
   .review,
   .result {
     border: 1px solid #ffffff20;
-    border-radius: 7px;
-    margin-top: 18px;
+    border-radius: 5px;
+    margin-top: 12px;
     padding: 16px;
   }
   .review {
@@ -989,64 +997,19 @@
     transform: translateX(-50%);
     background: #232329;
     box-shadow: 0 0 0 100vmax #0009;
-    padding: 28px;
-    border: 1px solid #66528a;
-    border-radius: 9px;
+    padding: 18px;
+    border: 1px solid var(--accent);
+    border-radius: 5px;
+    width: min(420px, calc(100vw - 32px));
+    box-sizing: border-box;
   }
   .discard button {
     margin-right: 8px;
   }
+  .connect label {
+    min-width: 0;
+  }
   @media (max-width: 800px) {
-    .plan-totals {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin: 14px 0;
-    }
-    .total {
-      padding: 8px 11px;
-      border: 1px solid #ffffff20;
-      border-radius: 5px;
-      font-size: 12px;
-      background: #ffffff07;
-    }
-    .total strong {
-      font-size: 17px;
-      margin-right: 4px;
-    }
-    .create {
-      color: #86d9a1;
-    }
-    .update {
-      color: #a1c7ff;
-    }
-    .replace {
-      color: #ffd183;
-      border-color: #d6943a65;
-    }
-    .failed,
-    .unreachable {
-      color: #ff9d9d;
-      border-color: #e0707065;
-    }
-    .changed {
-      color: #ffd183;
-    }
-    .ok {
-      color: #86d9a1;
-    }
-    .delete {
-      color: #ff9d9d;
-      border-color: #e0707065;
-    }
-    .change.replace span,
-    .change.delete span {
-      color: inherit;
-    }
-    .review:focus {
-      outline: 1px solid var(--accent);
-      outline-offset: 3px;
-    }
     .projects {
       padding: 14px;
     }
@@ -1099,9 +1062,34 @@
     .steps {
       gap: 12px;
     }
-    .filebar > span {
-      overflow-wrap: anywhere;
-      min-width: 0;
+  }
+  @media (max-width: 600px) {
+    .projects {
+      padding: 12px;
+    }
+    header {
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .connect {
+      padding: 10px;
+    }
+    .steps {
+      flex-wrap: wrap;
+      gap: 8px 16px;
+    }
+    .options {
+      flex-direction: column;
+    }
+    .project-path,
+    .change {
+      flex-wrap: wrap;
+    }
+    .change {
+      gap: 8px;
+    }
+    .runbar {
+      padding: 10px;
     }
   }
 </style>
