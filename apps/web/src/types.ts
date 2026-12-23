@@ -13,6 +13,7 @@ export type RuntimeInfo = {
   version: string;
   uptimeSeconds: number;
   terminalEnabled: boolean;
+  dockerEnabled: boolean;
   aiConfigured: boolean;
 };
 export type Session = {

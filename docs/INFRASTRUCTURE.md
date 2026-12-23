@@ -1,7 +1,8 @@
 # rs-termix · Docker, Terraform and Ansible
 
-**Design proposal for the next milestones after v0.2.0**
-For review only. All servers, revisions, sizes and results in the examples are illustrative.
+**Design and implementation plan after v0.2.0**
+
+The [Docker guide](DOCKER.md) describes the first working features on `main`. Desktop and web support local and SSH inspection, container actions, image backups and loads, pulls and editable AI diagnoses. Compose deployment, volume recovery, Terraform and Ansible remain planned. All servers, revisions, sizes and results in the examples below are illustrative.
 
 ## What to build first
 
@@ -184,7 +185,7 @@ MCP begins with opt-in, scoped operations for listing containers, viewing a reda
 
 ## 5 · Implementation order and acceptance checks
 
-These are proposed milestones. Nothing in this checklist has been implemented by this plan.
+These are the full milestone goals. The [task list](ROADMAP.md#m7--optional-extensions) tracks the smaller implemented steps and remaining checks.
 
 | Milestone | Codex tasks | Acceptance check |
 | --- | --- | --- |

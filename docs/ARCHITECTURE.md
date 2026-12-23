@@ -72,6 +72,16 @@ The native view loads the local SQLite catalog before opening a window. It group
 
 Keep control messages and high-volume byte streams separate. Use backpressure and bounded scrollback. Never write every keystroke into SQLite. The first prototype has explicit endpoints. Move these checks into a common operation layer before granting agents any write capability.
 
+### Docker operations
+
+Slint calls the Rust Docker manager directly. The browser loads its Docker view on demand and uses authenticated POST requests to `/api/docker` and `/api/docker/download`. Browser Docker access requires its own `--enable-docker` flag. The executable stores compressed browser assets and inflates only the requested asset up to its build-time length. Desktop startup launches no Docker process and loads no browser assets.
+
+The manager checks the SQLite profile against the submitted SSH endpoint. Typed operations select fixed CLI arguments on the default context, locally or through a noninteractive, host-key-checked OpenSSH process. The manager issues a single-use 90-second review for a specific endpoint and action, including all destination choices. Up to four modifications can run in one runtime, one per selected endpoint. Job state is bounded and in memory. Cancellation and timeouts cannot undo work already accepted by an engine.
+
+Image transfers use streams separate from the interactive file manager. Temporary files, unique names and hard links avoid replacing an existing backup. Metadata and SHA-256 travel in the archive name. A dual backup copies the same archive from the server and compares checksums. The combined action checks the tag before saving and again before pulling. Independent Docker clients can still race the final pull. [Recovery and trust limits](DOCKER.md) apply.
+
+The AI draft is constructed from validated container state fields. Log text, environment variables, user and host identities, and arbitrary inspection JSON stay outside the draft. The user can edit the message before sending it. MCP exposes no Docker commands.
+
 ### SSH and sessions
 
 Both UIs keep the sidebar independent of the active tab. Hover reveals an overlay that preserves the workspace dimensions. Docking the host panel or pinning navigation labels changes the available width and refits the terminal grid. The drawer on narrow browser screens remains tap-driven. In the browser, changing views hides an existing terminal and preserves its WebSocket. Ending a session and closing its tab are separate actions. A disconnected tab can start a fresh session without replaying input.

@@ -8,7 +8,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 
 ![Slint desktop dashboard showing grouped synthetic SQLite profiles and host actions](docs/images/desktop.png)
 
-[Split SSH terminals](docs/images/desktop-split.png) · [File drop review](docs/images/desktop-files.png) · [Browser workspace](docs/images/workspace.png) · [Linux measurements](docs/VERIFICATION.md)
+[Split SSH terminals](docs/images/desktop-split.png) · [File drop review](docs/images/desktop-files.png) · [Browser workspace](docs/images/workspace.png) · [Docker guide](docs/DOCKER.md) · [Linux measurements](docs/VERIFICATION.md)
 
 ## What works today
 
@@ -23,10 +23,11 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | One-click scripts | Review a saved command, optionally fill in inputs and run once in a separate SSH tab. Start a new script from an SFTP folder |
 | SSH tunnels | Save, review, start and stop local, reverse and dynamic SOCKS forwarding in Network. The listening address requested is always 127.0.0.1 |
 | OpenConnect | Manage VPN profiles on desktop and web. Linux activation uses NetworkManager and its OpenConnect plugin. Credentials stay with the OS |
+| Docker on main | Inspect containers and images locally or over SSH. Review start, stop, restart and pull. Save and restore image archives on the runtime machine or server, with both destinations available for SSH |
 | File manager | Browse folders, create directories, download files and stage uploads. Keep both copies of an SFTP file when names collide. Filter and page through large listings in the browser. Transfers allow up to 8 MiB per file |
 | Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Launch a saved host or a temporary Quick Connect destination, split two terminal tabs and disconnect individually |
 | MCP | Run a local stdio server exposing a single read-only `list_hosts` tool |
-| AI | Send a typed question to a configured HTTPS chat-completions provider. No automatic profile, terminal or file context |
+| AI | Send a question or edit a Docker health summary before sharing it with a configured HTTPS chat-completions provider. No automatic profile, log, terminal or file attachments |
 | GitHub sync | Preview and apply encrypted profile and bookmark sync with a dedicated private repository. Independent folder changes merge across devices |
 
 Download a standalone executable from [Releases](https://github.com/iharshr/rs-termix/releases). Run the Windows x64 `.exe` directly. On Linux x64 and Mac (Intel or Apple Silicon), give the downloaded file execute permission with `chmod +x` before launching it. The same release offers Fedora and Debian packages, portable archives and Mac `.app` bundles. See the [package guide](packaging/README.md) for launch instructions and the [manual release workflow](https://github.com/iharshr/rs-termix/actions/workflows/desktop.yml).
@@ -50,7 +51,7 @@ Launching the binary without a subcommand opens the same native window. Local de
 ./target/release/rs-termix serve --enable-terminal
 ```
 
-Open the **complete URL printed by the process**, including its temporary token fragment. The UI removes the fragment from the address bar and retains the token in the tab's session storage. Treat the startup link as a secret. Restarting the process changes it. Omit `--enable-terminal` for catalog-only use. Add `--port 0` to choose a free local port.
+Open the **complete URL printed by the process**, including its temporary token fragment. The UI removes the fragment from the address bar and retains the token in the tab's session storage. Treat the startup link as a secret. Restarting the process changes it. Use plain `serve` to keep terminals, VPN activation and Docker disabled. Add `--port 0` to choose a free local port.
 
 The release executable embeds the web assets at compile time. It can run outside the checkout without Node or a separate web server. A Rust-only development build without `apps/web/dist` shows a minimal fallback page. Rebuild the web assets and then the Rust binary after UI changes.
 
@@ -71,6 +72,12 @@ Click **+ Add Host**, **Import Termix** or **Quick Connect**. Search by host, us
 The split button in the top right reuses a second open tab, or opens a second SSH connection when only one tab exists. The adjacent button changes orientation. Drag the divider and click a pane to focus it. Use `Ctrl+Shift+C` for the visible screen and `Ctrl+Shift+V` to paste. A closed connection leaves a readable tab. Closing a tab ends its session. The native preview supports twelve tabs and two visible panes.
 
 Use **AI assistant** for a typed message and **MCP integration** to copy the stdio client configuration for this executable and database.
+
+## Manage Docker
+
+Build from `main` for this preview. Open **Docker** in the native sidebar or start the browser with `rs-termix serve --enable-docker`. Choose this device or a saved SSH profile. The selected machine needs access to the Docker CLI and its default engine. Docker access is privileged. Keep the browser URL private.
+
+In **Images**, select the backup destinations, then use **Back up & pull** on a single tagged image. The pull waits for the selected copies and leaves running containers alone. The archives contain Docker images only. Back up application data and volumes separately. In **Containers**, open the AI diagnosis to review the draft before sharing it. See the [Docker guide and screenshots](docs/DOCKER.md) and the [infrastructure roadmap](docs/INFRASTRUCTURE.md).
 
 ## Manage tunnels and VPNs
 

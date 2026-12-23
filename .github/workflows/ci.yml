@@ -38,12 +38,21 @@ jobs:
       - run: cargo test --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo build --locked -p rs-termix
-      - name: Test authenticated SSH forwarding on loopback
+      - name: Test SSH forwarding and Docker on loopback
         run: |
           python3 -m venv "$RUNNER_TEMP/forwarding"
           source "$RUNNER_TEMP/forwarding/bin/activate"
           python -m pip install -r scripts/requirements-test.txt
           python -B scripts/test-network.py target/debug/rs-termix --browser
+          python -B scripts/test-docker.py target/debug/rs-termix
+      - name: Verify a disposable Docker Engine image backup and restore
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: '"$RUNNER_TEMP/forwarding/bin/python" -B scripts/test-docker-engine.py target/debug/rs-termix'
+      - run: npm run test:docker
+        working-directory: apps/web
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
       - run: npm run test:network
         working-directory: apps/web
         env:

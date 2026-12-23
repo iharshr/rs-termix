@@ -1,6 +1,7 @@
 //! The desktop entry point owns the window and calls services directly.
 //! Launching this mode never starts the HTTP server.
 mod catalog;
+mod docker;
 mod manager;
 mod network;
 mod screen;
@@ -45,6 +46,8 @@ struct Client {
     clipboard: Rc<RefCell<Option<arboard::Clipboard>>>,
     chat_epoch: Rc<Cell<u64>>,
     scripts: Rc<RefCell<scripts::Scripts>>,
+    docker: crate::docker::Manager,
+    docker_state: Rc<RefCell<docker::State>>,
     network: crate::network::Manager,
     network_state: Rc<RefCell<network::State>>,
 }
@@ -101,6 +104,7 @@ impl Client {
             | "split" | "split-direction" | "copy-terminal" | "paste-terminal" => {
                 self.session_action(ui, action, arg)
             }
+            a if a.starts_with("docker-") => self.docker_action(ui, action, arg),
             a if a.starts_with("network-") => self.network_action(ui, action, arg),
             a if a.starts_with("script") => self.script_action(ui, action, arg),
             "copy-mcp" => self.copy(ui, ui.get_mcp_command().to_string()),
@@ -193,6 +197,8 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         clipboard: Default::default(),
         chat_epoch: Default::default(),
         scripts: Default::default(),
+        docker: crate::docker::Manager::new(&db, true),
+        docker_state: Default::default(),
         network: crate::network::Manager::new(true, true),
         network_state: Default::default(),
     };

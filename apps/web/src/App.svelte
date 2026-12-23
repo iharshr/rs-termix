@@ -5,6 +5,7 @@
     Server,
     Plug,
     Network as NetworkIcon,
+    Container,
     Zap,
     Settings2,
     Import,
@@ -31,6 +32,7 @@
   import Files from './Files.svelte';
   import Scripts from './Scripts.svelte';
   import Network from './Network.svelte';
+  const dockerComponent = () => import('./Docker.svelte');
   import type { ScriptRun } from './types';
   import type {
     Host,
@@ -50,7 +52,8 @@
       | 'terminal'
       | 'files'
       | 'scripts'
-      | 'network';
+      | 'network'
+      | 'docker';
     host?: Host;
     startingFolder?: string;
     title: string;
@@ -188,6 +191,30 @@
       throw Object.assign(new Error(message), { status: response.status });
     }
     return response.status === 204 ? (undefined as T) : response.json();
+  }
+  const downloadSupported =
+    typeof window !== 'undefined' && 'showSaveFilePicker' in window;
+  async function downloadDocker(file: string) {
+    const picker = (
+      window as unknown as {
+        showSaveFilePicker: (options: {
+          suggestedName: string;
+        }) => Promise<{ createWritable: () => Promise<WritableStream> }>;
+      }
+    ).showSaveFilePicker;
+    const handle = await picker.call(window, { suggestedName: file });
+    const response = await fetch('/api/docker/download', {
+      method: 'POST',
+      headers: {
+        'X-Rs-Termix-Request': '1',
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ file }),
+    });
+    if (!response.ok || !response.body)
+      throw new Error('Could not download image backup.');
+    await response.body.pipeTo(await handle.createWritable());
   }
   async function load() {
     loading = true;
@@ -569,6 +596,10 @@
     { name: 'Add host', run: () => add() },
     { name: 'Quick Connect', run: () => chooseMode('quick') },
     { name: 'Import from Termix', run: () => open('import', 'Import') },
+    {
+      name: 'Docker · Containers, images & backups',
+      run: () => open('docker', 'Docker'),
+    },
     { name: 'Ask assistant', run: () => open('ai', 'Assistant') },
     {
       name: 'Network · SSH tunnels & OpenConnect VPN',
@@ -741,6 +772,13 @@
     >
       <NetworkIcon /><span>Network · Tunnels & VPN</span>
     </button>
+    <button
+      aria-label="Docker"
+      class={{ active: active === 'docker' }}
+      onclick={() => open('docker', 'Docker')}
+    >
+      <Container /><span>Docker</span>
+    </button>
     <div class="rail-spacer"></div>
     <button
       class="rail-pin"
@@ -852,6 +890,7 @@
                 />{:else if tab.kind === 'manage'}<Settings2
                 />{:else if tab.kind === 'import'}<Import
                 />{:else if tab.kind === 'network'}<NetworkIcon
+                />{:else if tab.kind === 'docker'}<Container
                 />{:else if tab.kind === 'files'}<FolderOpen />{:else}<Bot
                 />{/if}<span>{tab.title}</span>
             </button>{#if tab.id !== 'dashboard'}<button
@@ -937,6 +976,41 @@
           onhelp={() => (help = true)}
         />
       </div>
+      {#each tabs.filter((t) => t.kind === 'docker') as tab (tab.id)}
+        <div
+          id={`panel-${tab.id}`}
+          class={['workspace-panel', { hidden: active !== tab.id }]}
+          role="tabpanel"
+          aria-label="Docker"
+        >
+          {#if !runtime?.dockerEnabled}
+            <section class="flow-card">
+              <h1>Docker access is off</h1>
+              <p>
+                Docker can control this machine and saved SSH servers. To enable
+                it, start the local runtime with <code>
+                  rs-termix serve --enable-docker
+                </code> and open the new private link.
+              </p>
+            </section>
+          {:else}
+            {#await dockerComponent()}<p role="status">
+                Loading Docker…
+              </p>{:then module}<module.default
+                ondownload={downloadSupported ? downloadDocker : undefined}
+                {hosts}
+                {request}
+                visible={active === tab.id}
+                onprepare={(draft: string) => {
+                  prompt = draft;
+                  open('ai', 'Assistant');
+                }}
+              />{:catch}<p role="alert">
+                Could not load Docker. Reopen the tab to retry.
+              </p>{/await}
+          {/if}
+        </div>
+      {/each}
       {#each tabs.filter((t) => t.kind === 'network') as tab (tab.id)}<div
           id={`panel-${tab.id}`}
           class={['workspace-panel', { hidden: active !== tab.id }]}
@@ -1082,8 +1156,8 @@
           </div>
           <div class="flow-card ai-chat">
             <p class="warning">
-              <ShieldCheck />Only your typed prompt is sent to the configured
-              provider. No profiles or terminal content are included. Avoid
+              <ShieldCheck />Review the prompt before sending it to your
+              provider. No profiles or terminal content are attached. Avoid
               passwords and private keys. Review commands before running them.
             </p>
             {#if runtime && !runtime.aiConfigured}<div class="empty-inline">

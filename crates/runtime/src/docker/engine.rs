@@ -1,0 +1,435 @@
+//! No privileged helper. Only the selected machine's default engine is eligible.
+use super::{Op, Reply, Row, Target, backup};
+use crate::terminal;
+use anyhow::{Context, Result, bail, ensure};
+use std::process::Stdio;
+use tokio::{io::AsyncReadExt, process::Command};
+
+const ENGINE: &str = "Docker is unavailable. Check the Docker CLI, default engine and permissions.";
+const REMOTE: &str =
+    "SSH or Docker failed. Check host trust, key access and Docker permissions on the server.";
+const INVENTORY_LIMIT: u64 = 1024 * 1024;
+const LOG_LIMIT: u64 = 32 * 1024;
+const MAX_ROWS: usize = 1000;
+
+fn clean_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::null())
+        .env_clear()
+        .env("LC_ALL", "C");
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    cmd
+}
+
+impl Target {
+    pub(super) fn remote(&self) -> bool {
+        self.host.is_some()
+    }
+
+    pub(super) fn ssh(&self, script: &str) -> Result<Command> {
+        let host = self.host.as_ref().context("Select a saved SSH host")?;
+        let mut cmd = clean_command(terminal::ssh_binary());
+        for key in ["SSH_AUTH_SOCK", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        #[cfg(unix)]
+        cmd.env("PATH", "/usr/bin:/bin");
+        #[cfg(windows)]
+        cmd.env("PATH", r"C:\Windows\System32");
+        cmd.args(terminal::flags()).args([
+            "-F",
+            "none",
+            "-T",
+            "-oBatchMode=yes",
+            "-oStrictHostKeyChecking=yes",
+            "-oUpdateHostKeys=no",
+            "-oForwardAgent=no",
+            "-oPermitLocalCommand=no",
+            "-oClearAllForwardings=yes",
+            "-oEscapeChar=none",
+            "-oConnectTimeout=12",
+            "-oServerAliveInterval=15",
+            "-oServerAliveCountMax=3",
+            "-p",
+            &host.port.to_string(),
+            "-l",
+            &host.username,
+            "--",
+            &host.address,
+            script,
+        ]);
+        Ok(cmd)
+    }
+
+    pub(super) fn remote_command(&self, args: &[&str]) -> Result<String> {
+        ensure!(self.remote(), "Select a saved SSH host");
+        // POSIX login shells interpret the single remote argument. Quote even
+        // fixed format strings and preserve the literal Docker template text.
+        let mut script = String::from(
+            "unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH; docker --context default",
+        );
+        for arg in args {
+            script.push_str(" '");
+            script.push_str(&arg.replace('\'', "'\\''"));
+            script.push('\'');
+        }
+        Ok(script)
+    }
+
+    pub(super) fn docker(&self, args: &[&str]) -> Result<Command> {
+        if self.remote() {
+            return self.ssh(&self.remote_command(args)?);
+        }
+        let mut cmd = clean_command("docker");
+        // Allow credential helpers, never inherit provider keys, alternate
+        // Docker endpoints, or the SSH agent of the application process.
+        for key in [
+            "PATH",
+            "HOME",
+            "USER",
+            "SystemRoot",
+            "WINDIR",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.args(["--context", "default"]).args(args);
+        Ok(cmd)
+    }
+
+    fn unavailable(&self) -> &'static str {
+        if self.remote() { REMOTE } else { ENGINE }
+    }
+
+    async fn read(&self, args: &[&str], logs: bool) -> Result<String> {
+        let mut command = self.docker(args)?;
+        command.stdout(Stdio::piped());
+        if logs {
+            command.stderr(Stdio::piped());
+        }
+        let mut child = command.spawn().context(self.unavailable())?;
+        let limit = if logs { LOG_LIMIT } else { INVENTORY_LIMIT };
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let read = async {
+            stdout.take(limit + 1).read_to_end(&mut out).await?;
+            Ok::<_, std::io::Error>(())
+        };
+        let read_err = async {
+            if let Some(stderr) = stderr {
+                stderr.take(LOG_LIMIT + 1).read_to_end(&mut err).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        tokio::try_join!(read, read_err).context(self.unavailable())?;
+        let truncated = out.len() > limit as usize || err.len() > LOG_LIMIT as usize;
+        if truncated {
+            ensure!(logs, "Docker inventory exceeds the display limit");
+            let _ = child.kill().await;
+        } else {
+            ensure!(
+                child.wait().await.context(self.unavailable())?.success(),
+                "{}",
+                self.unavailable()
+            );
+        }
+        if !err.is_empty() {
+            out.push(b'\n');
+            out.extend(err);
+        }
+        let mut text = String::from_utf8_lossy(&out).into_owned();
+        text.retain(|c| !c.is_control() || c == '\n' || c == '\t');
+        if truncated {
+            text.push_str("\n[Output truncated]");
+        }
+        Ok(text)
+    }
+
+    pub(super) async fn query(&self, op: &Op) -> Result<Reply> {
+        let mut response = Reply::default();
+        match op {
+            Op::List => {
+                let containers = self
+                    .read(
+                        &[
+                            "container",
+                            "ls",
+                            "--all",
+                            "--no-trunc",
+                            "--format",
+                            "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Status}}",
+                        ],
+                        false,
+                    )
+                    .await?;
+                let images = self
+                    .read(
+                        &[
+                            "image",
+                            "ls",
+                            "--no-trunc",
+                            "--format",
+                            "{{.ID}}\t{{.Repository}}:{{.Tag}}\t{{.Size}}",
+                        ],
+                        false,
+                    )
+                    .await?;
+                response.rows = inventory(&containers, &images)?;
+                response.detail =
+                    format!("Default Docker engine · {} entries", response.rows.len());
+            }
+            Op::Backups => {
+                response.rows = backup::list(self).await?;
+                response.detail = "Checked archives load images only. Volumes and running containers are separate.".into();
+            }
+            Op::Logs { id } => {
+                valid_container(id)?;
+                response.detail = self
+                    .read(&["container", "logs", "--tail", "100", id], true)
+                    .await?;
+                if response.detail.is_empty() {
+                    response.detail = "No recent log output.".into();
+                }
+            }
+            Op::Diagnose { id } => {
+                valid_container(id)?;
+                let status = self.read(&["container","inspect","--format",
+                    "{{.State.Status}}\t{{.State.ExitCode}}\t{{.RestartCount}}\t{{.State.OOMKilled}}\t{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",id],false).await?;
+                response.detail = diagnosis(&status)?;
+            }
+            _ => bail!("Unknown inspection"),
+        }
+        Ok(response)
+    }
+
+    async fn check_tag(&self, image: &str, expected: &str) -> Result<()> {
+        let current = self
+            .read(&["image", "inspect", "--format", "{{.Id}}", image], false)
+            .await?;
+        ensure!(
+            current.trim_end() == expected,
+            "The local tag changed. Pull skipped. Refresh before retrying."
+        );
+        Ok(())
+    }
+
+    pub(super) async fn execute(&self, op: Op) -> Result<String> {
+        let mut saved = None;
+        let (kind, verb, arg) = match op {
+            Op::Start { id } => ("container", "start", id),
+            Op::Stop { id } => ("container", "stop", id),
+            Op::Restart { id } => ("container", "restart", id),
+            Op::Pull { image } => ("image", "pull", image),
+            Op::Update {
+                id,
+                image,
+                local,
+                remote,
+            } => {
+                self.check_tag(&image, &id).await?;
+                saved = Some(backup::save(self, &id, local, remote).await?);
+                self.check_tag(&image, &id).await?;
+                ("image", "pull", image)
+            }
+            Op::Backup { id, local, remote } => {
+                return backup::save(self, &id, local, remote).await;
+            }
+            Op::Restore { file, remote } => return backup::load(self, &file, remote).await,
+            _ => bail!("No Docker action selected"),
+        };
+        let exit = self
+            .docker(&[kind, verb, &arg])?
+            .status()
+            .await
+            .context(self.unavailable())?;
+        ensure!(
+            exit.success(),
+            "Docker {verb} failed. Check permissions and the current {kind} on the selected engine."
+        );
+        Ok(if verb == "pull" {
+            let result = "Image pulled. Running containers are unchanged.";
+            if let Some(archive) = saved {
+                format!("{archive}\n{result}")
+            } else {
+                result.into()
+            }
+        } else {
+            format!("Docker {verb} finished. Refresh to see the current status.")
+        })
+    }
+}
+
+fn hex(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub(super) fn valid_container(id: &str) -> Result<()> {
+    ensure!(hex(id), "Select a container by its full ID");
+    Ok(())
+}
+
+pub(super) fn valid_image(id: &str) -> bool {
+    id.strip_prefix("sha256:").is_some_and(hex)
+}
+
+fn inventory(containers: &str, images: &str) -> Result<Vec<Row>> {
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashMap::<&str, usize>::new();
+    for line in containers.lines() {
+        let fields: Vec<_> = line.split('\t').collect();
+        let [id, name, image, status] = fields.as_slice() else {
+            bail!("Unexpected Docker container listing")
+        };
+        valid_container(id)?;
+        ensure!(
+            rows.len() < MAX_ROWS && line.len() <= 4096,
+            "Docker inventory exceeds the display limit"
+        );
+        rows.push(Row {
+            kind: "container".into(),
+            id: id.to_string(),
+            name: name.to_string(),
+            image: image.to_string(),
+            status: status.to_string(),
+        });
+    }
+    for line in images.lines() {
+        let fields: Vec<_> = line.split('\t').collect();
+        let [id, name, status] = fields.as_slice() else {
+            bail!("Unexpected Docker image listing")
+        };
+        ensure!(
+            valid_image(id) && line.len() <= 4096,
+            "Unexpected Docker image identifier"
+        );
+        if let Some(&index) = seen.get(id) {
+            let label = &mut rows[index].name;
+            if label.len() < 512 {
+                label.push_str(", ");
+                label.push_str(name);
+            }
+            continue;
+        }
+        ensure!(
+            rows.len() < MAX_ROWS,
+            "Docker inventory exceeds the display limit"
+        );
+        seen.insert(id, rows.len());
+        rows.push(Row {
+            kind: "image".into(),
+            id: id.to_string(),
+            name: name.to_string(),
+            image: id.to_string(),
+            status: status.to_string(),
+        });
+    }
+    Ok(rows)
+}
+
+// Only a small allowlist of structured state crosses into the editable AI
+// composer. Arbitrary daemon output, logs, names and environment stay local.
+fn diagnosis(text: &str) -> Result<String> {
+    let fields: Vec<_> = text.trim_end_matches(['\r', '\n']).split('\t').collect();
+    let invalid = "Unexpected Docker state. No data was shared.";
+    let [state, exit, restarts, oom, health] = fields.as_slice() else {
+        bail!(invalid)
+    };
+    ensure!(
+        matches!(
+            *state,
+            "created" | "restarting" | "running" | "removing" | "paused" | "exited" | "dead"
+        ) && matches!(*health, "none" | "starting" | "healthy" | "unhealthy")
+            && matches!(*oom, "true" | "false"),
+        invalid
+    );
+    let exit = exit.parse::<i32>().context(invalid)?;
+    let restarts = restarts.parse::<u64>().context(invalid)?;
+    Ok(format!(
+        "Explain this Docker container snapshot. State {state}, exit code {exit}, restarts {restarts}, out-of-memory kill {oom}, health {health}. Identify what is known, likely causes and safe checks. No logs or environment variables were supplied."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rs_termix_core::Endpoint;
+
+    #[test]
+    fn docker_ai_only_accepts_allowlisted_state_and_counts() {
+        let text = diagnosis("exited\t137\t3\ttrue\tunhealthy\n").unwrap();
+        assert_eq!(
+            text,
+            diagnosis("exited\t137\t3\ttrue\tunhealthy\r\n").unwrap()
+        );
+        assert!(text.contains("exit code 137") && text.contains("restarts 3"));
+        for line in [
+            "exited\t137\t3\ttrue\tsecret",
+            "running\t0\tread a secret\tfalse\tnone",
+            "running\t0\t1\ttrue\thealthy\nextra",
+            "running\t0\t1\ttrue\thealthy\tHOME",
+        ] {
+            assert!(diagnosis(line).is_err());
+        }
+    }
+
+    #[test]
+    fn inventory_groups_duplicate_tags_and_rejects_command_names() {
+        let id = "d".repeat(64);
+        let images = format!("sha256:{id}\tdemo:stable\t3MB\nsha256:{id}\tdemo:v1\t3MB\n");
+        let rows = inventory(&format!("{id}\tweb\tdemo:stable\tUp 3 hours\n"), &images).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].name, "demo:stable, demo:v1");
+        assert!(inventory("--help\tweb\tdemo:stable\tUp", "").is_err());
+        assert!(inventory("", "bad\tdemo:latest\t3MB").is_err());
+    }
+
+    #[test]
+    fn ssh_is_noninteractive_and_cannot_inherit_a_remote_docker_context() {
+        let target = Target {
+            host: Some(Endpoint {
+                id: "fixture".into(),
+                address: "127.0.0.1".into(),
+                port: 2022,
+                username: "demo".into(),
+            }),
+            dir: Default::default(),
+        };
+        let cmd = target.docker(&["image", "pull", "demo:stable"]).unwrap();
+        let args = cmd
+            .as_std()
+            .get_args()
+            .map(|s| s.to_str().unwrap())
+            .collect::<Vec<_>>();
+        for option in [
+            "-T",
+            "-oStrictHostKeyChecking=yes",
+            "-oBatchMode=yes",
+            "-oForwardAgent=no",
+            "-oClearAllForwardings=yes",
+        ] {
+            assert!(args.contains(&option));
+        }
+        let script = args.last().unwrap();
+        assert!(script.starts_with("unset DOCKER_HOST DOCKER_CONTEXT "));
+        assert!(script.ends_with("docker --context default 'image' 'pull' 'demo:stable'"));
+    }
+}

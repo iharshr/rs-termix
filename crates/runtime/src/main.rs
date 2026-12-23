@@ -1,6 +1,7 @@
 mod ai;
 #[cfg(feature = "desktop")]
 mod desktop;
+mod docker;
 mod files;
 mod github_sync;
 mod network;
@@ -71,6 +72,9 @@ enum Command {
         /// Allow reviewed OpenConnect activation through Linux NetworkManager.
         #[arg(long)]
         enable_vpn: bool,
+        /// Allow Docker access on this machine and saved SSH targets. This can control the host.
+        #[arg(long)]
+        enable_docker: bool,
     },
     /// Run the read-only MCP stdio server (list_hosts); stdout is protocol-only.
     Mcp,
@@ -105,6 +109,7 @@ struct App {
     ai: Arc<Option<Ai>>,
     terminal: Arc<terminal_gateway::TerminalState>,
     network: network::Manager,
+    docker: docker::Manager,
 }
 struct Ai {
     key: String,
@@ -195,6 +200,7 @@ async fn main() -> Result<()> {
             port,
             enable_terminal,
             enable_vpn,
+            enable_docker,
         } => {
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
@@ -207,6 +213,7 @@ async fn main() -> Result<()> {
                 ai: Arc::new(ai_config()?),
                 terminal: Arc::new(terminal_gateway::TerminalState::new(enable_terminal)),
                 network: network.clone(),
+                docker: docker::Manager::new(&path, enable_docker),
             };
             eprintln!(
                 "rs-termix listening at http://127.0.0.1:{port}{}",
@@ -278,6 +285,14 @@ fn router(app: App) -> Router {
         )
         .route("/api/import/termix", post(import))
         .route("/api/ai", post(chat))
+        .route(
+            "/api/docker",
+            post(docker::handle).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/docker/download",
+            post(docker::download).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/api/files", post(files::handle))
         .route("/api/bookmarks", post(files::bookmarks))
         .fallback(static_asset);
@@ -384,6 +399,7 @@ async fn runtime_info(State(app): State<App>) -> Response {
         "version": env!("CARGO_PKG_VERSION"),
         "uptimeSeconds": app.started.elapsed().as_secs(),
         "terminalEnabled": app.terminal.enabled(),
+        "dockerEnabled": app.docker.enabled,
         "aiConfigured": app.ai.is_some(),
     }))
     .into_response()
@@ -479,10 +495,24 @@ async fn static_asset(uri: axum::http::Uri) -> Response {
     if path.starts_with("/api/") {
         return error(StatusCode::NOT_FOUND, "Unknown API route");
     }
-    match assets::asset(path).or_else(|| if !path.contains('.') {assets::asset("/index.html")} else {None}) {
- Some((bytes,mime))=>([(header::CONTENT_TYPE,mime)],bytes).into_response(),
- None=>axum::response::Html("<!doctype html><title>rs-termix</title><h1>rs-termix is running</h1><p>Build apps/web, then rebuild rs-termix to embed the UI. API: /api/hosts.</p>").into_response()
- }
+    let Some((bytes, mime, size)) = assets::asset(path).or_else(|| {
+        if path.contains('.') {
+            None
+        } else {
+            assets::asset("/index.html")
+        }
+    }) else {
+        return axum::response::Html("<!doctype html><title>rs-termix</title><h1>rs-termix is running</h1><p>Build apps/web, then rebuild rs-termix to embed the UI. API: /api/hosts.</p>").into_response();
+    };
+    match miniz_oxide::inflate::decompress_to_vec_with_limit(bytes, size) {
+        Ok(content) if content.len() == size => {
+            ([(header::CONTENT_TYPE, mime)], content).into_response()
+        }
+        _ => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not read embedded UI asset",
+        ),
+    }
 }
 async fn update_host(
     State(app): State<App>,
@@ -528,6 +558,7 @@ mod tests {
                 started: std::time::Instant::now(),
                 ai: Arc::new(None),
                 network: network::Manager::new(enabled, false),
+                docker: docker::Manager::new(&path, false),
                 terminal,
             }),
             token,
@@ -559,6 +590,23 @@ mod tests {
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
     }
+    #[tokio::test]
+    async fn docker_access_is_separate_from_terminal_permission() {
+        let (app, token, path) = app_enabled(true).await;
+        for url in ["/api/docker", "/api/docker/download"] {
+            let data = json!({"host":null,"op":{"action":"list"}});
+            assert_eq!(
+                call(&app, "invalid", "POST", url, data.clone()).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+            let (status, reply) = call(&app, &token, "POST", url, data).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(reply["error"].as_str().unwrap().contains("--enable-docker"));
+        }
+        drop(app);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[tokio::test]
     async fn network_requires_authentication_and_separate_launch_permissions() {
         let (app, token, path) = app().await;
@@ -651,9 +699,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(info["terminalEnabled"], false);
+        assert_eq!(info["dockerEnabled"], false);
         assert_eq!(info["aiConfigured"], false);
         assert!(info["uptimeSeconds"].is_u64());
-        assert_eq!(info.as_object().unwrap().len(), 4);
+        assert_eq!(info.as_object().unwrap().len(), 5);
         let _ = tokio::fs::remove_file(path).await;
     }
     #[tokio::test]

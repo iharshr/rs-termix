@@ -78,6 +78,7 @@ try {
   assert.equal(new URL(page.url()).hash, '');
   const runtime = await (await api('/api/runtime')).json();
   assert.equal(runtime.terminalEnabled, false);
+  assert.equal(runtime.dockerEnabled, false);
   assert.equal(runtime.aiConfigured, false);
   assert.equal(typeof runtime.version, 'string');
   assert.equal(typeof runtime.uptimeSeconds, 'number');
@@ -204,6 +205,11 @@ try {
   await assistant.getByRole('alert').waitFor();
   await page
     .getByRole('button', { name: 'Close Assistant tab', exact: true })
+    .click();
+  await rail.getByRole('button', { name: 'Docker', exact: true }).click();
+  await page.getByRole('heading', { name: 'Docker access is off' }).waitFor();
+  await page
+    .getByRole('button', { name: 'Close Docker tab', exact: true })
     .click();
   // Opening the consent dialog does not allocate a ticket or a session.
   let tickets = 0;

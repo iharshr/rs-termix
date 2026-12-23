@@ -65,7 +65,7 @@ fn main() {
     }
     entries.sort();
     let mut code = String::from(
-        "pub fn asset(path:&str)->Option<(&'static [u8], &'static str)>{match path {\n",
+        "pub fn asset(path:&str)->Option<(&'static [u8], &'static str, usize)>{match path {\n",
     );
     let output = PathBuf::from(env::var("OUT_DIR").unwrap());
     let embedded = output.join("embedded-assets");
@@ -80,7 +80,11 @@ fn main() {
                 path.display()
             )
         });
-        fs::write(&copy, &bytes).expect("Cannot copy UI asset into Cargo OUT_DIR");
+        // Compact the embedded browser files at build time. The native app
+        // never inflates them and the desktop download remains a single file.
+        let original_len = bytes.len();
+        let compressed = miniz_oxide::deflate::compress_to_vec(&bytes, 9);
+        fs::write(&copy, compressed).expect("Cannot embed UI asset in Cargo OUT_DIR");
         snapshot.push((path.clone(), bytes));
         let mime = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
             "html" => "text/html; charset=utf-8",
@@ -94,7 +98,7 @@ fn main() {
             _ => "application/octet-stream",
         };
         code.push_str(&format!(
-            "{name:?} => Some((include_bytes!({:?}),{mime:?})),\n",
+            "{name:?} => Some((include_bytes!({:?}),{mime:?},{original_len})),\n",
             copy.to_str().unwrap()
         ));
     }

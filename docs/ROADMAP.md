@@ -124,6 +124,11 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 
 - [ ] **M7.1 · Monitoring** — add opt-in host health and resource views with bounded polling. Measure idle CPU and traffic before enabling any default.
 - [ ] **M7.2 · Containers and automation** — follow the [Docker and infrastructure plan](INFRASTRUCTURE.md) for local and SSH engines, backup, recovery and reviewed service updates. Treat access to the container socket as privileged.
+  - [x] **M7.2a.1 · Docker inspection** — use the selected machine's default engine on desktop and web, list containers and images, read bounded logs and prepare an editable AI diagnosis. See the [operator guide](DOCKER.md).
+  - [x] **M7.2b.1 · Image archives** — stream workstation, SSH server or dual copies with SHA-256 checks, review image loads, support cancellation and allow browser downloads on supported clients.
+  - [x] **M7.2c.1 · Reviewed actions** — start, stop and restart by container ID, pull a reference or save a single tagged image before pulling. Reject changed targets, failed backups and moved tags during the combined action.
+  - [ ] **M7.2a.2 / b.2 · Recovery qualification** — add capacity and quota checks, test interruption and low disk space with disposable engines, exercise different operating systems, improve progress and add a durable history without secrets.
+  - [ ] **M7.2c.2 · Service updates** — discover Compose services and their running image IDs, compare registry digests, preview recreation, verify health and offer a reviewed rollback. Add separate volume and application backup workflows.
 - [x] **M7.3a · OpenConnect profiles and Linux adapter** — edit metadata on desktop and web. Delegate Linux activation to NetworkManager using a temporary per-user connection. Verify argument construction offline and exercise success, failure, cancel and cleanup using a simulated helper.
 - [ ] **M7.3b · Live VPN qualification** — verify authentication agents and supported protocols with a dedicated gateway, test DNS and route restoration on disconnect, handle crash recovery and confirm OS permission denials.
 - [ ] **M7.3c · Other desktops** — design and test signed Windows and macOS helpers, OS consent and credential handling. Keep elevated privileges outside the UI and main gateway.
