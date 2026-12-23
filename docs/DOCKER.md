@@ -28,6 +28,33 @@ The integration pins the default Docker context and clears alternate endpoint se
 2. **Logs** reads the last 100 lines, capped at roughly 32 KiB each for stdout and stderr. Treat output as sensitive. Start, stop and restart require a separate review by full container ID.
 3. **Diagnose with AI** on desktop or **Prepare AI diagnosis** on the web creates an editable message from state, exit code, restart count, out-of-memory flag and health. It excludes the container name, ID, host, environment and raw logs. Only **Send** contacts the configured [AI provider](../README.md#configure-ai). Check the message first. The assistant cannot run Docker commands.
 
+## Update a Compose service
+
+![Browser review of an SSH Compose service with both backup locations selected](images/web-compose.png)
+
+Use **Docker → Compose** on the desktop or in the browser. Discovery reads Docker container metadata. The installer does not add Compose or a registry client. The selected machine needs Docker Compose with `config --hash` and `up --wait`, the Docker Buildx plugin for registry inspection, and access to the configured registry. Check these under the same account that runs Docker.
+
+1. Find the project and service. Check the displayed source file, running image ID prefix and health. Use this workflow for one running, stable replica from a single trusted `.yaml` or `.yml` file. Multi-file and one-off jobs are excluded. A digest-pinned service cannot follow a moving tag.
+2. Choose where to save the running image. On SSH targets you can choose the server, workstation or both. **Back up the data separately** before a migration. The update can interrupt traffic.
+3. Confirm you trust the exact Compose file before selecting **Back up & update**. A Compose project can access files and run code. The review resolves the tracked tag through the registry, checks the effective service configuration and displays the current image ID, reviewed registry digest and file checksum. An image ID and a registry digest represent different objects.
+4. Approve once to run the sequence. rs-termix rechecks the target, settings and digest, tags the running image for recovery, saves a verified copy, pulls the reviewed digest, then checks the target again. A failed backup prevents replacement. An unchanged image needs no restart.
+5. rs-termix supplies a temporary override on stdin to [Compose up](https://docs.docker.com/reference/cli/docker/compose/up/). The original file stays untouched. Only the selected service is recreated, with builds, additional pulls and dependency starts disabled. Compose waits up to 60 seconds. rs-termix checks the image ID, restart count and Docker health again after three seconds. **Running without a health check** only confirms the process stayed up for the observation period. Configure an application health check for stronger verification.
+
+On failed verification, rs-termix checks that the service and project still match the operation, attempts to recreate the previous image and verifies it again. **Roll back** on a later visit also requires review and uses the previous image retained on that engine. The application stores the tracked image and previous ID as container labels. Recovery tags use `rs-termix-recovery:<image-id-hex>` and remain on the engine until you remove them. Running Compose independently can replace those labels. Restoring the archived image is a separate operation.
+
+You can cancel during preparation. Once replacement starts, allow verification and recovery to finish. If the engine disconnects, the project changes or an operation times out with an uncertain outcome, check the active image and service health before trying again. No in-process recovery can continue if the runtime exits. **Image rollback does not revert database migrations or volume writes.**
+
+## Back up and recover named volumes
+
+![Native volume list with live backup consent off](images/desktop-volumes.png)
+
+1. Choose **Volumes** on a local or SSH engine. Stop containers using the volume. A normal backup refuses an in-use volume. **Allow live volume backup** explicitly permits a copy while writers may still be active. This can produce inconsistent data. Use a database-aware backup or quiesce the application first.
+2. Select the destinations and the named volume. Review and approve. rs-termix uses an ephemeral `alpine:3.22` helper with networking disabled, a read-only root filesystem and a read-only source mount. Docker may pull the image if missing. The helper uses `tar` and requires Linux containers. No host path or Docker socket is mounted in the helper.
+3. Open **Backups** on the destination engine. Select a volume archive, enter a **new** volume name and approve the restore. The checksum is verified before creation. rs-termix checks a unique creation label before extraction. A failed extraction may leave a partially restored volume for inspection. Existing volumes are never chosen for overwrite.
+4. Verify the recovered files and permissions before connecting an application to the new volume. rs-termix does not modify mounts, switch the service to a new volume, or restore database consistency. Keep the original volume until recovery has been verified.
+
+This workflow covers Docker-managed volumes with names up to 64 ASCII characters using letters, numbers, dots, dashes and underscores, starting with a letter or number. Bind mounts, driver-specific snapshots, extended filesystem metadata and database dumps need separate handling. Avoid concurrent starts, removal or renaming by other clients. See [Docker volume backups](https://docs.docker.com/engine/storage/volumes/#back-up-restore-or-migrate-data-volumes) for the helper-container model.
+
 ## Pull with a backup
 
 ![Web image view with both backup destinations checked on a synthetic SSH server](images/web-docker.png)
@@ -41,7 +68,7 @@ Use **Back up image** or **Review backup** for a standalone backup. When multipl
 
 ![Native image actions with synthetic data](images/desktop-docker.png)
 
-## Recover an image
+## Archive locations and image recovery
 
 | Copy | Storage | How data travels |
 | --- | --- | --- |
@@ -49,12 +76,12 @@ Use **Back up image** or **Review backup** for a standalone backup. When multipl
 | SSH server | `$HOME/.local/share/rs-termix/docker-backups/` under the SSH account | Runs save and checksum on that server |
 | Both | The two directories above | Saves once on the server and checks the workstation copy against the server digest |
 
-**These are unencrypted image archives.** Image layers may contain sensitive files. Keep the backup directories private and use storage supporting hard links. Check free space on each machine before saving. No quota checks, scheduled cleanup, encryption, or GitHub sync of these archives are included.
+**Archives are unencrypted.** Image layers and volume data can contain sensitive files. Keep the backup directories private and use storage supporting hard links. Check free space on each machine before saving. No quota checks, scheduled cleanup, encryption, or GitHub sync of these archives are included.
 
-Open **Backups** or **Image backups**, pick the copy and review the destination engine. Workstation copies can be loaded into the local engine or a selected SSH target. A server copy loads on that server. A compatible browser can also stream a workstation copy to a file using **Download archive**.
+Open **Backups**, pick the copy and review the destination engine. Workstation copies can be loaded into the local engine or a selected SSH target. A server copy loads on that server. A compatible browser can also stream a workstation copy to a file using **Download archive**.
 
 rs-termix checks the SHA-256 in the generated filename before load. Keep the filename intact. A checksum helps detect damage. Anyone who can replace an archive and its name could substitute different content, so load only trusted copies. Images saved by ID may need to be tagged again after load. No containers start automatically. Volumes, databases, bind mounts, writable container layers and Compose definitions need separate recovery procedures.
 
 Approval expires after 90 seconds. A job may run for up to two hours. Closing a tab, losing SSH or cancelling the client cannot undo an action already accepted by Docker. Recheck the engine and backup list before retrying. Job history lasts only in the current runtime.
 
-See [verification](VERIFICATION.md) for tested configurations and the [infrastructure milestones](INFRASTRUCTURE.md) for Compose, health checks, rollback, Terraform and Ansible.
+See [verification](VERIFICATION.md) for tested configurations and the [infrastructure milestones](INFRASTRUCTURE.md) for group deployments, application recovery, Terraform and Ansible.

@@ -82,6 +82,14 @@ Image transfers use streams separate from the interactive file manager. Temporar
 
 The AI draft is constructed from validated container state fields. Log text, environment variables, user and host identities, and arbitrary inspection JSON stay outside the draft. The user can edit the message before sending it. MCP exposes no Docker commands.
 
+### Compose updates and volume archives
+
+The Compose tab reads a bounded set of container fields and project labels on demand. Preparing a deployment checks the trusted file path against the selected container, verifies the service hash and file fingerprint, resolves a registry digest, and binds those values to the pending review. Confirmation checks them again. The manager saves the running image before pulling the selected digest and revalidates the service after the transfer. A separate recovery tag keeps the old image available on the selected engine.
+
+Replacement uses a generated Compose override on stdin and a single named service. Labels carry the tracked tag, base service hash and previous image ID across restarts. Recovery never reads an arbitrary command from a label. Docker health and a second state observation distinguish a healthy service from one with no application check. During replacement and recovery the manager defers cancellation to avoid abandoning a known failed update. A lost runtime or connection can still leave an unknown outcome. No background agent retries a deployment.
+
+Volume backups reuse the streaming archive paths and checksum verification. Their filenames have a separate type prefix. An isolated Linux helper reads one named volume or extracts a verified archive into a new one. A creation label guards against an existing volume being returned. External Docker operations can still race these checks. A backup is a file copy, with no guarantee of database transaction consistency. See the [operator guide](DOCKER.md) for prerequisites and recovery procedures.
+
 ### SSH and sessions
 
 Both UIs keep the sidebar independent of the active tab. Hover reveals an overlay that preserves the workspace dimensions. Docking the host panel or pinning navigation labels changes the available width and refits the terminal grid. The drawer on narrow browser screens remains tap-driven. In the browser, changing views hides an existing terminal and preserves its WebSocket. Ending a session and closing its tab are separate actions. A disconnected tab can start a fresh session without replaying input.

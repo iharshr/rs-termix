@@ -51,11 +51,11 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: '"$RUNNER_TEMP/forwarding/bin/python" -B scripts/test-docker-engine.py target/debug/rs-termix'
-      - name: Verify disposable volume backups and fresh-volume recovery
+      - name: Verify local and SSH volume backups and fresh-volume recovery
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: '"$RUNNER_TEMP/forwarding/bin/python" -B scripts/test-docker-volumes.py target/debug/rs-termix'
-      - name: Verify Compose deployment, health failure and rollback
+      - name: Verify local and SSH Compose deployment, health failure and rollback
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: '"$RUNNER_TEMP/forwarding/bin/python" -B scripts/test-docker-compose.py target/debug/rs-termix'

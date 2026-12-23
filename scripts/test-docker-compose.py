@@ -3,21 +3,19 @@
 import asyncio
 import importlib.util
 import json
-import os
 from pathlib import Path
 import subprocess
-import sys
-import tempfile
 import uuid
 
 import aiohttp
+from hosted_docker import run_both
 
 spec = importlib.util.spec_from_file_location("loopback", Path(__file__).with_name("test-loopback.py"))
 loopback = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(loopback)
 
 
-async def exercise(binary, directory):
+async def exercise(binary, directory, server):
     root = Path(directory)
     env = loopback.environment(root)
     project = "termix" + uuid.uuid4().hex
@@ -43,8 +41,9 @@ async def exercise(binary, directory):
         return item["Id"], item["Image"]
 
     try:
-        docker("pull", "registry:2")
-        docker("pull", "alpine:3.22")
+        if not server:
+            docker("pull", "registry:2")
+            docker("pull", "alpine:3.22")
         docker("run", "-d", "--name", registry, "--label", "rs-termix.fixture=" + project,
                "-p", "127.0.0.1::5000", "registry:2")
         created_registry = True
@@ -94,21 +93,24 @@ async def exercise(binary, directory):
             "    stop_grace_period: 1s\n"
         )
         original_file = compose.read_text()
-        print("Starting disposable Compose project on the runner",flush=True)
+        print("Starting disposable Compose project on the runner", flush=True)
         started_compose = True
         docker("compose", "-p", project, "-f", str(compose), "up", "-d", "--wait", "--wait-timeout", "45")
         sentinel = identity("sentinel")
         assert inspect("app")["State"]["Health"]["Status"] == "healthy"
         proc = await asyncio.create_subprocess_exec(
-            str(binary), "--db", str(root / "db.sqlite"), "serve", "--port", "0", "--enable-docker",
+            str(binary), "--db", str(root / "db.sqlite"), *(server.flags() if server else []),
+            "serve", "--port", "0", "--enable-docker",
             env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )
         address, token = await asyncio.wait_for(loopback.startup(proc), 20)
         headers = {"Authorization": "Bearer " + token, "Origin": address}
         async with aiohttp.ClientSession(headers=headers, trust_env=False) as client:
+            endpoint = await server.profile(client, address) if server else None
+
             async def request(op, ticket=None, allow_error=False):
                 async with client.post(address + "/api/docker", json={
-                    "host": None, "op": op, "ticket": ticket,
+                    "host": endpoint, "op": op, "ticket": ticket,
                 }) as response:
                     result = await response.json()
                     if allow_error and response.status != 200:
@@ -133,7 +135,7 @@ async def exercise(binary, directory):
 
             def deploy(row):
                 return {"action": "deploy", "id": row["id"], "file": row["file"],
-                        "local": True, "remote": False}
+                        "local": True, "remote": bool(server)}
 
             async def reviewed(op, success=True):
                 preview = await request(op)
@@ -152,15 +154,13 @@ async def exercise(binary, directory):
             print("Discovered the running service", identity("app"), "built image", first, flush=True)
             second = publish("two")
             assert second != first
-            original = inspect("app")
-            print("Original service image and active platform", original["Image"],
-                  original.get("ImageManifestDescriptor"), flush=True)
-            print("Current config files and service hash", row["file"],
-                  original["Config"]["Labels"]["com.docker.compose.config-hash"], flush=True)
-            print("Resolved updated digest", docker("buildx", "imagetools", "inspect", tag).splitlines()[:3], flush=True)
-            print("Runner image inventory",docker("image","ls","--no-trunc","--format","{{.ID}} {{.Repository}}:{{.Tag}}",tag.rsplit(":",1)[0]),flush=True)
             await reviewed(deploy(row))
             healthy(second)
+            if server:
+                archives = (await request({"action": "backups"}))["rows"]
+                assert sorted(item["kind"] for item in archives) == ["local", "remote"]
+                assert archives[0]["id"] == archives[1]["id"]
+                server.check_copy(root, archives[0]["id"])
             row = await service()
             assert row["recovery"]
             await reviewed({"action": "rollback", "id": row["id"], "file": row["file"]})
@@ -203,7 +203,4 @@ async def exercise(binary, directory):
 
 
 if __name__ == "__main__":
-    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
-        raise SystemExit("Requires a disposable GitHub-hosted runner")
-    with tempfile.TemporaryDirectory(prefix="rs-termix-compose-") as directory:
-        asyncio.run(exercise(Path(sys.argv[1]).resolve(strict=True), directory))
+    run_both(exercise)

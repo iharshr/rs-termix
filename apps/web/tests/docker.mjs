@@ -223,6 +223,14 @@ try {
       exact: true,
     })
     .check();
+  if (process.env.RS_TERMIX_SCREENSHOTS) {
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(process.env.RS_TERMIX_SCREENSHOTS, { recursive: true });
+    await page.screenshot({
+      path: `${process.env.RS_TERMIX_SCREENSHOTS}/docker-compose.png`,
+      fullPage: true,
+    });
+  }
   await deploy.click();
   assert.deepEqual(calls.at(-1).op, {
     action: 'deploy',
@@ -353,7 +361,7 @@ try {
   assert.equal(calls.length, idleCount, 'idle Docker does not poll');
   assert.deepEqual(errors, []);
   console.log(
-    'Docker UI: lazy startup, runtime selection, review, jobs, backup destinations, restore, logs and opt-in AI passed.',
+    'Docker UI: runtime selection, Compose trust, deployment, rollback, volume and image recovery, review invalidation, idle behavior and AI draft passed.',
   );
 } finally {
   await browser.close();

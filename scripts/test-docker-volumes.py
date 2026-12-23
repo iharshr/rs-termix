@@ -9,18 +9,17 @@ import importlib.util
 import os
 from pathlib import Path
 import subprocess
-import sys
-import tempfile
 import uuid
 
 import aiohttp
+from hosted_docker import run_both
 
 spec = importlib.util.spec_from_file_location("loopback", Path(__file__).with_name("test-loopback.py"))
 loopback = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(loopback)
 
 
-async def exercise(binary, directory):
+async def exercise(binary, directory, server):
     root = Path(directory)
     env = loopback.environment(root)
     token = uuid.uuid4().hex
@@ -41,7 +40,8 @@ async def exercise(binary, directory):
                       "--mount", mount(name, True), "alpine:3.22", "cat", "/volume/fixture.bin")
 
     # Explicit registry access is CI setup only. Runtime operations use this cache.
-    docker("pull", "alpine:3.22")
+    if not server:
+        docker("pull", "alpine:3.22")
     existing = docker("volume", "ls", "--format", "{{.Name}}").decode().splitlines()
     assert source not in existing and destination not in existing
     docker("volume", "create", "--label", f"rs-termix.fixture={token}", source)
@@ -51,16 +51,19 @@ async def exercise(binary, directory):
            "cat > /volume/fixture.bin", data=content)
     assert read_bytes(source) == content
     proc = await asyncio.create_subprocess_exec(
-        str(binary), "--db", str(root / "db.sqlite"), "serve", "--port", "0", "--enable-docker",
+        str(binary), "--db", str(root / "db.sqlite"), *(server.flags() if server else []),
+        "serve", "--port", "0", "--enable-docker",
         env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
     )
     try:
         address, auth = await asyncio.wait_for(loopback.startup(proc), 20)
         headers = {"Authorization": "Bearer " + auth, "Origin": address}
         async with aiohttp.ClientSession(headers=headers, trust_env=False) as client:
+            endpoint = await server.profile(client, address) if server else None
+
             async def request(op, ticket=None, ok=True):
                 async with client.post(address + "/api/docker", json={
-                    "host": None, "op": op, "ticket": ticket
+                    "host": endpoint, "op": op, "ticket": ticket
                 }) as response:
                     result = await response.json()
                     if ok:
@@ -83,7 +86,7 @@ async def exercise(binary, directory):
             rows = (await request({"action": "volumes"}))["rows"]
             assert any(row["kind"] == "volume" and row["id"] == source for row in rows)
             backup = {"action": "volumebackup", "name": source, "local": True,
-                      "remote": False, "live": False}
+                      "remote": bool(server), "live": False}
             writer = docker("run", "--rm", "--pull=never", "--network", "none", "--read-only",
                             "-d", "--label", f"rs-termix.fixture={token}", "--mount", mount(source),
                             "alpine:3.22", "sleep", "300").decode().strip()
@@ -95,10 +98,14 @@ async def exercise(binary, directory):
             writer = None
             await reviewed(backup)
             rows = (await request({"action": "backups"}))["rows"]
-            assert len(rows) == 1 and rows[0]["kind"] == "vol_local", rows
+            expected = ["vol_local", "vol_remote"] if server else ["vol_local"]
+            assert sorted(row["kind"] for row in rows) == expected, rows
             filename = rows[0]["id"]
             assert (root / "docker-backups" / filename).stat().st_size > len(content)
-            restore = {"action": "volumerestore", "file": filename, "remote": False,
+            if server:
+                assert rows[1]["id"] == filename
+                server.check_copy(root, filename)
+            restore = {"action": "volumerestore", "file": filename, "remote": bool(server),
                        "name": destination}
             await reviewed(restore)
             assert read_bytes(destination) == content
@@ -121,7 +128,4 @@ async def exercise(binary, directory):
 
 
 if __name__ == "__main__":
-    if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
-        raise SystemExit("Requires a disposable GitHub-hosted runner")
-    with tempfile.TemporaryDirectory(prefix="rs-termix-volumes-") as directory:
-        asyncio.run(exercise(Path(sys.argv[1]).resolve(strict=True), directory))
+    run_both(exercise)

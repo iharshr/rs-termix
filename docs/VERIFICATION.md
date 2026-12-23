@@ -1,5 +1,39 @@
 # Linux preview verification
 
+## Docker Compose deployment and volume recovery
+
+The tests for M7.2b.2 and M7.2c.2 use throwaway projects, temporary keys and isolated storage. The [operator guide](DOCKER.md) describes the review, recovery options and limits.
+
+### Workflow checks
+
+- [Compose over SSH](../scripts/test-compose-ssh.py) uses a real OpenSSH client with a test SSH server that accepts a fixed command vocabulary. It covers deployment, manual rollback, unhealthy replacement, automatic recovery and failure of a selected backup. Changing the service ID, file checksum, effective configuration or registry digest after review blocks replacement.
+- [Volume transfers over SSH](../scripts/test-volume-ssh.py) cover workstation, server and dual destinations. They verify byte equality, refusal of running writers by default, explicit live consent, restoration of either copy to a new volume, refusal of existing names and checksum failure before extraction. These SSH tests simulate the remote Docker engine and execute no remote shell commands.
+- [Chrome tests](../apps/web/tests/docker.mjs) cover on-demand loading, trusted-file selection, both deployment paths, changing options during review, volume restore and destination changes. The native app on a private display showed the Compose review and completed a synthetic volume backup. The [native SSH regression](../scripts/test-native-ssh.py) checked both terminal panes, file browsing, scripts and forwarding.
+- The [real volume test](../scripts/test-docker-volumes.py) runs on disposable GitHub-hosted Linux. It mounts random bytes in an isolated named volume, checks the writer guard, restores to a new volume, compares both copies byte-for-byte and refuses a second restore to the same name.
+- The [real Compose test](../scripts/test-docker-compose.py) uses an ephemeral registry bound to loopback. A second service acts as a sentinel. The first [hosted attempt](https://github.com/iharshr/rs-termix/actions/runs/51318194387) stopped at an image export failure before recreation. The runtime now retains the exact running image before export, and the fixture keeps its own versioned publisher references when moving a tag. The [next run](https://github.com/iharshr/rs-termix/actions/runs/51319409737) passed a healthy deployment, manual rollback, automated recovery after a deliberately broken health check and refusal of a changed file. The unselected container kept its original ID and image.
+- The [hosted OpenSSH fixture](../scripts/hosted_docker.py) repeats both real-engine tests through a saved SSH profile. It starts an unprivileged loopback-only OpenSSH server with temporary host and client keys, a separate home and forwarding disabled. The SSH workflow requests both copies and checks byte equality. The workstation and SSH server share one disposable runner and engine. This does not simulate WAN latency or outages.
+
+### Startup and idle measurements
+
+Fedora 45 x86-64, Ryzen 5 3600, Slint software rendering, private 1280 × 800 Xvfb, 1,000 synthetic SQLite hosts per launch. Time includes the first rendered frame and a click that displays host actions. Cold runs verify zero resident executable pages on a private copy. OS libraries and fonts may remain cached. The application opens with Docker inactive. The 95th percentile uses nearest rank.
+
+| Build and condition | Launches | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 314b7c0, cold | 30 | 533 ms | 570 ms | 1,186 ms | 2,882 ms | 9/30 |
+| 314b7c0, warm | 10 | 190 ms | 231 ms | 290 ms | 290 ms | 10/10 |
+| Alternating, b890994 before Compose | 10 | 229 ms | 248 ms | 423 ms | 423 ms | 10/10 |
+| Alternating, 314b7c0 | 10 | 223 ms | 240 ms | 317 ms | 317 ms | 10/10 |
+| 3b0994d, cold | 30 | 244 ms | 262 ms | 1,216 ms | 1,701 ms | 22/30 |
+| 3b0994d, warm | 10 | 95 ms | 113 ms | 126 ms | 126 ms | 10/10 |
+| Second alternating run, b890994 | 10 | 213 ms | 231 ms | 1,315 ms | 1,315 ms | 7/10 |
+| Second alternating run, 3b0994d | 10 | 221 ms | 240 ms | 1,553 ms | 1,553 ms | 8/10 |
+
+The [first series and paired comparison](benchmarks/fedora-314b7c0.csv) include a 65-second idle measurement of 42.15 MB RSS with no child process and 0.0308% of one logical CPU. A separate 128 MiB synthetic image transfer increased the server's recorded lifetime peak RSS by 20 KiB. The transfer probe excludes the fixture, browser and Docker processes.
+
+The [repeat series](benchmarks/fedora-3b0994d.csv) measured 42.19 MB RSS, 0.0308% of one logical CPU and zero children after 65 seconds idle. The optimized executable including the web UI was 29,881,000 bytes, up 348,416 bytes from the 29,532,584-byte pre-Compose build.
+
+**Cold startup remains an open performance issue.** The worst first-series launch spent 2,834 ms before its first frame. The slowest repeat took 1,682 ms to first frame and 19 ms more to host actions. System CPU and storage pressure varied across the runs. Both builds missed the target in the second alternating run. These small comparisons cannot establish a cause. See M0.8b for further measurements. Windows, macOS and real remote production servers were not exercised.
+
 ## Docker inspection, image backups and AI
 
 Tested the optimized Linux build of [69307da](https://github.com/iharshr/rs-termix/commit/69307da) on Fedora 45 x86-64 with a Ryzen 5 3600. See the [Docker guide](DOCKER.md) for setup and recovery limits. The tested scope is M7.2a.1, M7.2b.1 and M7.2c.1.
