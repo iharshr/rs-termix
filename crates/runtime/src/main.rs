@@ -33,7 +33,7 @@ use std::{path::PathBuf, sync::Arc};
 #[command(
     version,
     about = "Local-first SSH host catalog",
-    after_help = "AI (desktop and serve): set RS_TERMIX_AI_API_KEY to opt in; optionally RS_TERMIX_AI_BASE_URL (HTTPS, default https://api.deepseek.com) and RS_TERMIX_AI_MODEL (default deepseek-flash). Only explicitly submitted messages are sent.\nSync: set RS_TERMIX_GITHUB_TOKEN and RS_TERMIX_SYNC_PASSPHRASE (at least 12 characters). Sync previews unless --apply is given."
+    after_help = "AI uses local Codex or Claude Code sign-in on demand, RS_TERMIX_DEEPSEEK_API_KEY for DeepSeek, or RS_TERMIX_AI_API_KEY for a compatible endpoint. Browser CLI use requires serve --enable-ai-runners.\nSync uses RS_TERMIX_GITHUB_TOKEN and RS_TERMIX_SYNC_PASSPHRASE (at least 12 characters). Sync previews unless --apply is given."
 )]
 struct Cli {
     #[arg(
@@ -57,7 +57,7 @@ enum Command {
     Desktop,
     /// Serve the embedded UI and authenticated local API on 127.0.0.1 only.
     #[command(
-        after_help = "Open the printed URL including #token=... to authorize API access. SSH terminals and tunnels require --enable-terminal. Linux VPN activation requires --enable-vpn. Set RS_TERMIX_AI_API_KEY to enable AI and optionally configure RS_TERMIX_AI_BASE_URL and RS_TERMIX_AI_MODEL."
+        after_help = "Open the full printed URL to authorize API access. Use RS_TERMIX_DEEPSEEK_API_KEY for DeepSeek or RS_TERMIX_AI_API_KEY with optional RS_TERMIX_AI_BASE_URL and RS_TERMIX_AI_MODEL for a compatible HTTPS provider."
     )]
     Serve {
         #[arg(
@@ -83,9 +83,16 @@ enum Command {
         /// Enable GitHub sign-in and encrypted workspace sync on this runtime.
         #[arg(long)]
         enable_sync: bool,
+        /// Allow authenticated local browser requests to use the runtime's signed-in Codex and Claude Code CLIs. May consume plan usage.
+        #[arg(long)]
+        enable_ai_runners: bool,
     },
-    /// Run the read-only MCP stdio server (list_hosts); stdout is protocol-only.
-    Mcp,
+    /// Serve read-only MCP tools over local stdio. The default includes profile metadata.
+    Mcp {
+        /// Expose only workspace counts. Disable listing and searching host metadata.
+        #[arg(long)]
+        summary_only: bool,
+    },
     /// Preview a local unencrypted Termix JSON export; writes require --apply.
     Import {
         #[arg(help = "Local Termix JSON export, at most 16 MiB")]
@@ -118,7 +125,7 @@ struct App {
     store: Store,
     authority: String,
     started: std::time::Instant,
-    ai: Arc<Option<Ai>>,
+    ai: Arc<ai::Manager>,
     terminal: Arc<terminal_gateway::TerminalState>,
     network: network::Manager,
     docker: docker::Manager,
@@ -153,6 +160,15 @@ fn ai_config() -> Result<Option<Ai>> {
     make_ai(key, base, model).map(Some)
 }
 fn make_ai(key: String, base: String, model: String) -> Result<Ai> {
+    if key.trim().is_empty()
+        || key.len() > 8192
+        || key.chars().any(char::is_control)
+        || model.trim().is_empty()
+        || model.len() > 256
+        || model.chars().any(char::is_control)
+    {
+        bail!("Check the API key and model")
+    }
     let url = reqwest::Url::parse(&base).context("AI base URL must be a valid HTTPS URL")?;
     if url.scheme() != "https"
         || url.host_str().is_none()
@@ -195,10 +211,14 @@ async fn main() -> Result<()> {
     }
     terminal::configure(cli.identity_file, cli.known_hosts)?;
     let path = cli.db.unwrap_or_else(db_path);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let store = Store::open(&path).await?;
+    let store = if matches!(cli.command, Some(Command::Mcp { .. })) && path.try_exists()? {
+        Store::open_read_only(&path).await?
+    } else {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        Store::open(&path).await?
+    };
     let command = match cli.command {
         Some(c) => c,
         #[cfg(feature = "desktop")]
@@ -216,6 +236,7 @@ async fn main() -> Result<()> {
             enable_docker,
             enable_projects,
             enable_sync,
+            enable_ai_runners,
         } => {
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
@@ -227,7 +248,7 @@ async fn main() -> Result<()> {
                 store,
                 authority: format!("127.0.0.1:{port}"),
                 started: std::time::Instant::now(),
-                ai: Arc::new(ai_config()?),
+                ai: Arc::new(ai::Manager::new(&path, enable_ai_runners)?),
                 terminal: Arc::new(terminal_gateway::TerminalState::new(enable_terminal)),
                 network: network.clone(),
                 docker: docker::Manager::new(&path, enable_docker),
@@ -258,7 +279,7 @@ async fn main() -> Result<()> {
                 serde_json::to_string_pretty(&store.import_termix(&bytes, apply).await?)?
             );
         }
-        Command::Mcp => mcp(store).await?,
+        Command::Mcp { summary_only } => mcp(store, summary_only).await?,
         Command::Sync {
             repo,
             apply,
@@ -305,7 +326,12 @@ fn router(app: App) -> Router {
             post(network::handle).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/api/import/termix", post(import))
-        .route("/api/ai", post(chat))
+        .route(
+            "/api/ai",
+            post(ai::chat).layer(DefaultBodyLimit::max(100 * 1024)),
+        )
+        .route("/api/ai/context", get(ai::context))
+        .route("/api/ai/mcp", get(ai::config))
         .route(
             "/api/sync",
             post(account::handle).layer(DefaultBodyLimit::max(32 * 1024)),
@@ -424,6 +450,7 @@ async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
     response
 }
 async fn runtime_info(State(app): State<App>) -> Response {
+    let providers = app.ai.providers();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "uptimeSeconds": app.started.elapsed().as_secs(),
@@ -431,7 +458,8 @@ async fn runtime_info(State(app): State<App>) -> Response {
         "dockerEnabled": app.docker.enabled,
         "projectsEnabled": app.projects.enabled,
         "syncEnabled": app.account.enabled,
-        "aiConfigured": app.ai.is_some(),
+        "aiConfigured": providers.iter().any(|p|p.enabled),
+        "aiProviders": providers,
     }))
     .into_response()
 }
@@ -482,37 +510,14 @@ async fn import(
         }
     }
 }
-#[derive(Deserialize)]
-struct Chat {
-    message: String,
-}
-async fn chat(State(app): State<App>, bytes: Bytes) -> Response {
-    let Some(ai) = app.ai.as_ref() else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AI is disabled. Set RS_TERMIX_AI_API_KEY and restart; optionally set RS_TERMIX_AI_BASE_URL and RS_TERMIX_AI_MODEL. Only messages you explicitly submit are sent.",
-        );
-    };
-    let input: Chat = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(_) => return error(StatusCode::BAD_REQUEST, "Expected JSON with a message"),
-    };
-    if input.message.trim().is_empty() || input.message.len() > 16000 {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "Message must contain 1–16000 bytes",
-        );
-    }
-    match ai::ask(ai, &input.message).await {
-        Ok(reply) => Json(json!({"reply":reply})).into_response(),
-        Err(message) => error(StatusCode::BAD_GATEWAY, message),
-    }
-}
-async fn mcp(store: Store) -> Result<()> {
+async fn mcp(store: Store, summary_only: bool) -> Result<()> {
     use rmcp::ServiceExt;
-    let service = mcp_server::Catalog(store)
-        .serve(rmcp::transport::stdio())
-        .await?;
+    let service = mcp_server::Catalog {
+        store,
+        summary_only,
+    }
+    .serve(rmcp::transport::stdio())
+    .await?;
     service.waiting().await?;
     Ok(())
 }
@@ -590,7 +595,7 @@ mod tests {
                 store,
                 authority: "127.0.0.1:4317".into(),
                 started: std::time::Instant::now(),
-                ai: Arc::new(None),
+                ai: Arc::new(ai::Manager::disabled(&path)),
                 network: network::Manager::new(enabled, false),
                 docker: docker::Manager::new(&path, false),
                 terminal,
@@ -623,6 +628,115 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+    #[tokio::test]
+    async fn assistant_uses_only_authorized_explicit_requests() {
+        let (app, token, path) = app_enabled(true).await;
+        for url in [
+            "/api/ai/context",
+            "/api/ai/mcp?client=codex&summaryOnly=true",
+        ] {
+            assert_eq!(
+                call(&app, "wrong", "GET", url, Value::Null).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let runtime = call(&app, &token, "GET", "/api/runtime", Value::Null)
+            .await
+            .1;
+        assert_eq!(runtime["aiConfigured"], false);
+        let providers = runtime["aiProviders"].as_array().unwrap();
+        assert_eq!(providers.len(), 4);
+        assert!(providers.iter().all(|p| p["enabled"] == false));
+        let url = "/api/ai";
+        for provider in ["codex", "claude"] {
+            let body = json!({"message":"approved prompt","provider":provider});
+            assert_eq!(
+                call(&app, "wrong", "POST", url, body.clone()).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+            let (status, error) = call(&app, &token, "POST", url, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(
+                error["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--enable-ai-runners")
+            );
+        }
+        for body in [
+            json!({"message":" ","provider":"deepseek"}),
+            json!({"message":"界".repeat(5400),"provider":"api"}),
+            json!({"message":"prompt","provider":"custom-executable"}),
+            json!({"message":"prompt","provider":"claude","args":["untrusted"]}),
+            json!({"message":"prompt","provider":"deepseek","endpoint":"https://invalid.test"}),
+            json!({"message":"prompt","provider":"codex","key":"private-fixture"}),
+        ] {
+            let (status, error) = call(&app, &token, "POST", url, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!error.to_string().contains("private-fixture"));
+        }
+        assert_eq!(
+            call(
+                &app,
+                &token,
+                "POST",
+                url,
+                json!({"message":"hi","provider":"deepseek"})
+            )
+            .await
+            .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let host = json!({"name":"Secret label","address":"private.example","port":22,"username":"private-user"});
+        assert_eq!(
+            call(&app, &token, "POST", "/api/hosts", host).await.0,
+            StatusCode::CREATED
+        );
+        let (status, counts) = call(&app, &token, "GET", "/api/ai/context", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = counts["text"].as_str().unwrap();
+        assert!(
+            text.contains("\"hosts\":1") && !text.contains("private") && !text.contains("Secret")
+        );
+        for client in ["claude", "codex"] {
+            for scope in [true, false] {
+                let url = format!("/api/ai/mcp?client={client}&summaryOnly={scope}");
+                let (status, value) = call(&app, &token, "GET", &url, Value::Null).await;
+                assert_eq!(status, StatusCode::OK);
+                let config = value["config"].as_str().unwrap();
+                assert_eq!(config.contains("--summary-only"), scope);
+                assert!(config.contains(path.file_name().unwrap().to_str().unwrap()));
+                assert!(!config.contains(&token));
+                if client == "claude" {
+                    let json: Value = serde_json::from_str(config).unwrap();
+                    assert_eq!(json["mcpServers"]["rs-termix"]["args"][2], "mcp");
+                } else {
+                    assert!(config.starts_with("[mcp_servers.rs-termix]"));
+                }
+            }
+        }
+        for query in [
+            "client=codex",
+            "client=codex&summaryOnly=error",
+            "client=remote&summaryOnly=true",
+            "client=claude&summaryOnly=true&db=other",
+        ] {
+            assert_eq!(
+                call(
+                    &app,
+                    &token,
+                    "GET",
+                    &format!("/api/ai/mcp?{query}"),
+                    Value::Null
+                )
+                .await
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        drop(app);
+        let _ = std::fs::remove_file(path);
     }
     #[tokio::test]
     async fn account_requires_runtime_permission_and_authentication() {
@@ -775,7 +889,8 @@ mod tests {
         assert_eq!(info["syncEnabled"], false);
         assert_eq!(info["aiConfigured"], false);
         assert!(info["uptimeSeconds"].is_u64());
-        assert_eq!(info.as_object().unwrap().len(), 7);
+        assert_eq!(info["aiProviders"].as_array().unwrap().len(), 4);
+        assert_eq!(info.as_object().unwrap().len(), 8);
         let _ = tokio::fs::remove_file(path).await;
     }
     #[tokio::test]

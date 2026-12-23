@@ -2,6 +2,8 @@
 mod network;
 pub use network::*;
 mod account;
+mod inventory;
+pub use inventory::WorkspaceCounts;
 mod scripts;
 mod workspace;
 pub use scripts::*;

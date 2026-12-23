@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Assistant from './Assistant.svelte';
   import { onMount } from 'svelte';
   import {
     Search,
@@ -153,10 +154,7 @@
     importBusy = $state(false),
     preview = $state<Preview | null>(null),
     importError = $state('');
-  let prompt = $state(''),
-    aiBusy = $state(false),
-    aiError = $state(''),
-    messages = $state<{ role: string; text: string }[]>([]);
+  let prompt = $state('');
   const activeTab = $derived(tabs.find((t) => t.id === active));
   const selectedSessions = $derived(
     activeTab?.kind === 'terminal'
@@ -569,25 +567,6 @@
       importError = message(e);
     } finally {
       importBusy = false;
-    }
-  }
-  async function ask() {
-    if (aiBusy || !prompt.trim()) return;
-    const text = prompt.trim();
-    prompt = '';
-    messages = [...messages, { role: 'You', text }];
-    aiBusy = true;
-    aiError = '';
-    try {
-      const result = await request<{ reply: string }>('/api/ai', {
-        method: 'POST',
-        body: JSON.stringify({ message: text }),
-      });
-      messages = [...messages, { role: 'Assistant', text: result.reply }];
-    } catch (e) {
-      aiError = message(e);
-    } finally {
-      aiBusy = false;
     }
   }
   function chooseMode(next: SidebarMode) {
@@ -1345,48 +1324,7 @@
               <p>SSH, Docker, Terraform and Ansible guidance.</p>
             </div>
           </div>
-          <div class="flow-card ai-chat">
-            <p class="warning">
-              <ShieldCheck />Review the prompt before sending it to your
-              provider. No profiles or terminal content are attached. Avoid
-              passwords and private keys. Review commands before running them.
-            </p>
-            {#if runtime && !runtime.aiConfigured}<div class="empty-inline">
-                <Bot />
-                <h2>Assistant is not configured</h2>
-                <p>
-                  Set RS_TERMIX_AI_API_KEY and restart the server to enable it.
-                  A compatible HTTPS provider can be configured in the runtime.
-                </p>
-              </div>{/if}{#each messages as m}<article class="message">
-                <strong>{m.role}</strong>
-                <p>{m.text}</p>
-              </article>{/each}{#if aiBusy}<p role="status">
-                Waiting for the provider…
-              </p>{/if}{#if aiError}<div class="error" role="alert">
-                {aiError}
-              </div>{/if}
-            <form
-              class="ai-compose"
-              onsubmit={(e) => {
-                e.preventDefault();
-                ask();
-              }}
-            >
-              <label for="ai-prompt">Your prompt</label><textarea
-                id="ai-prompt"
-                aria-label="Your question for the assistant"
-                bind:value={prompt}
-                placeholder="How do SSH aliases work?"
-                maxlength="8000"
-                required></textarea><button
-                class="primary"
-                disabled={aiBusy || !prompt.trim()}
-              >
-                Send prompt
-              </button>
-            </form>
-          </div>
+          <Assistant {runtime} {request} bind:prompt />
         </div>{/if}
       <div
         style={`--split-size:${splitSize}%`}

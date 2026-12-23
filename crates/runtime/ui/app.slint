@@ -303,6 +303,11 @@ export component MainWindow inherits Window {
     in-out property <string> ai-model;
     in-out property <string> ai-key;
     in-out property <bool> ai-busy;
+    in-out property <string> ai-provider:"codex";
+    out property <string> ai-provider-label: root.ai-provider=="codex" ? "Codex" : root.ai-provider=="claude" ? "Claude Code" : root.ai-provider=="deepseek" ? "DeepSeek" : "Compatible API";
+    in-out property <string> ai-deepseek-model:"deepseek-flash";
+    in-out property <string> mcp-client:"codex";
+    in-out property <bool> mcp-summary-only:true;
     in-out property <string> mcp-command;
     in-out property <[DockerRow]> docker-rows;
     in-out property <[string]> docker-hosts;
@@ -1562,91 +1567,109 @@ export component MainWindow inherits Window {
             }
             if root.view=="ai": VerticalLayout{
                 padding:18px;
-                spacing:12px;
-                Muted{
-                    text:"Review the message before sending. Terminal and file content are not attached.";
-                    height:22px;
-                }
-                HorizontalLayout{
-                    spacing:12px;
-                    Field{
-                        label:"HTTPS provider endpoint";
-                        value<=>root.ai-endpoint;
-                    }
-                    Field{
-                        label:"Model";
-                        value<=>root.ai-model;
-                    }
-                    Field{
-                        label:"API key · session only";
-                        value<=>root.ai-key;
-                        secret:true;
-                    }
-                }
-                TextEdit{
-                    text:root.ai-transcript;
-                    read-only:true;
-                }
-                TextEdit{
-                    text<=>root.ai-prompt;
-                    height:100px;
-                }
+                spacing:8px;
                 HorizontalLayout{
                     spacing:8px;
-                    Btn{
-                        text:"Clear conversation";
-                        clicked=>{
-                            root.action("clear-chat","");
-                        }
+                    for provider in ["codex", "claude", "deepseek", "api"]: Btn {
+                        text:provider=="codex" ? "Codex" : provider=="claude" ? "Claude Code" : provider=="deepseek" ? "DeepSeek" : "Compatible API";
+                        accent:root.ai-provider==provider;
+                        clicked=>{ root.action("ai-provider",provider); }
                     }
-                    Rectangle{
+                    Rectangle{}
+                }
+                Label{
+                    text:root.ai-provider=="codex" ? "Codex CLI  ·  Sign in with ChatGPT using  codex login" : root.ai-provider=="claude" ? "Claude Code  ·  Sign in using  claude auth login" : root.ai-provider=="deepseek" ? "DeepSeek API  ·  https://api.deepseek.com" : "Compatible API  ·  Confirm the HTTPS endpoint below";
+                    wrap:word-wrap;
+                    height:34px;
+                }
+                Muted{
+                    text:(root.ai-provider=="codex" || root.ai-provider=="claude") ? "Uses this device’s signed-in CLI account. Usage limits and managed settings apply." : root.ai-provider=="deepseek" ? "Separate API billing. Enter a key below or set RS_TERMIX_DEEPSEEK_API_KEY." : "Separate API billing. Enter a key below or set RS_TERMIX_AI_API_KEY for the configured endpoint.";
+                    wrap:word-wrap;
+                    height:32px;
+                }
+                if root.ai-provider=="api": HorizontalLayout{
+                    spacing:12px;
+                    Field{ label:"HTTPS endpoint"; value<=>root.ai-endpoint; }
+                    Field{ label:"Model"; value<=>root.ai-model; }
+                }
+                if root.ai-provider=="deepseek": Field{
+                    label:"DeepSeek model";
+                    value<=>root.ai-deepseek-model;
+                }
+                if root.ai-provider=="api" || root.ai-provider=="deepseek": Field{
+                    label:"API key · session only";
+                    value<=>root.ai-key;
+                    secret:true;
+                }
+                Muted{
+                    text:"Conversation  ·  Only your next prompt is sent. Review any commands before using them.";
+                    wrap:word-wrap;
+                    height:32px;
+                }
+                if root.ai-transcript!="": TextEdit{ text:root.ai-transcript; read-only:true; }
+                if root.ai-transcript=="": Rectangle {
+                    vertical-stretch:1;
+                    background:#171815;
+                    border-color:#2b2c28;
+                    border-width:1px;
+                    VerticalLayout {
+                        alignment:center;
+                        spacing:8px;
+                        Label { text:"What would you like to troubleshoot?"; horizontal-alignment:center; font-size:16px; }
+                        Muted { text:"Type a question or prepare a draft from Docker or Projects."; horizontal-alignment:center; }
                     }
+                }
+                Muted{ text:"Your prompt  ·  Remove secrets before sending"; height:18px; }
+                TextEdit{ text<=>root.ai-prompt; height:100px; }
+                HorizontalLayout{
+                    spacing:8px;
+                    Btn{ text:"Clear"; clicked=>{ root.action("clear-chat",""); } }
+                    Btn{ text:"Preview workspace counts"; clicked=>{ root.action("ai-preview",""); } }
+                    Rectangle{}
+                    if root.ai-busy: Btn{ text:"Stop"; clicked=>{ root.action("ai-stop",""); } }
                     Btn{
-                        text:root.ai-busy ? "Thinking…" : "Send message →";
+                        text:root.ai-busy ? "Waiting…" : "Send to " + root.ai-provider-label + " →";
                         accent:true;
-                        clicked=>{
-                            if !root.ai-busy {
-                                root.action("ai-send","");
-                            }
-                        }
+                        clicked=>{ if !root.ai-busy { root.action("ai-send",""); } }
                     }
                 }
             }
             if root.view=="mcp": VerticalLayout{
-                padding:30px;
-                spacing:18px;
-                Label{
-                    text:"Connect your assistant";
-                    font-size:23px;
-                    height:40px;
-                }
-                Label{
-                    text:"Run the local MCP server over stdio to let an MCP client list your saved hosts.";
-                    wrap:word-wrap;
-                    height:55px;
-                }
+                padding:24px;
+                spacing:12px;
+                Label{ text:"Connect your assistant"; font-size:23px; height:36px; }
                 Muted{
-                    text:"Available tool: list_hosts · read only";
-                    height:30px;
+                    text:root.mcp-summary-only ? "Local stdio MCP · read only · workspace_summary" : "Local stdio MCP · read only · workspace_summary, list_hosts and search_hosts";
+                    wrap:word-wrap;
+                    height:36px;
                 }
-                TextEdit{
-                    text:root.mcp-command;
-                    read-only:true;
-                    height:170px;
-                }
-                Btn{
-                    text:"Copy MCP configuration";
-                    accent:true;
-                    clicked=>{
-                        root.action("copy-mcp","");
+                HorizontalLayout{
+                    spacing:8px;
+                    Btn{ text:"Codex TOML"; accent:root.mcp-client=="codex"; clicked=>{root.action("mcp-config","codex");} }
+                    Btn{ text:"Claude JSON"; accent:root.mcp-client=="claude"; clicked=>{root.action("mcp-config","claude");} }
+                    Rectangle{}
+                    CheckBox{
+                        text:"Summary only";
+                        checked<=>root.mcp-summary-only;
+                        toggled=>{root.action("mcp-scope","");}
                     }
                 }
                 Muted{
-                    text:"Configure this command in your client’s MCP settings. The client launches a separate process; this window does not open a network listener.";
+                    text:root.mcp-summary-only ? "Summary only exposes workspace counts. Host details are disabled." : "Host tools expose saved host details to your MCP client when requested.";
                     wrap:word-wrap;
-                    height:80px;
+                    height:36px;
                 }
-                Rectangle{
+                TextEdit{ text:root.mcp-command; read-only:true; }
+                Btn{ text:"Copy MCP configuration"; accent:true; clicked=>{root.action("copy-mcp","");} }
+                Muted{
+                    text:root.mcp-client=="codex" ? "Paste into your Codex MCP TOML configuration. Full executable and workspace database paths are included." : "Merge mcpServers into your Claude MCP JSON configuration. Full executable and workspace database paths are included.";
+                    wrap:word-wrap;
+                    height:46px;
+                }
+                Muted{
+                    text:"Your client launches the server separately. This window opens no listener and changes no client settings.";
+                    wrap:word-wrap;
+                    height:36px;
                 }
             }
             if root.view=="terminal": HorizontalLayout{

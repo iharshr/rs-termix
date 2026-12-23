@@ -17,6 +17,12 @@ export type RuntimeInfo = {
   projectsEnabled?: boolean;
   syncEnabled?: boolean;
   aiConfigured: boolean;
+  aiProviders?: {
+    id: string;
+    name: string;
+    enabled: boolean;
+    detail: string;
+  }[];
 };
 export type Session = {
   id: string;

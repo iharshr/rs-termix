@@ -17,6 +17,7 @@
     "test:docker": "node tests/docker.mjs",
     "test:account": "node tests/account.mjs",
     "test:account-live": "node tests/account-live.mjs",
+    "test:ai": "node tests/ai.mjs",
     "test:projects": "node tests/projects.mjs",
     "test:projects-live": "node tests/projects-live.mjs"
   },

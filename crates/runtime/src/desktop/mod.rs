@@ -47,6 +47,8 @@ struct Client {
     manager: Rc<RefCell<manager::Manager>>,
     clipboard: Rc<RefCell<Option<arboard::Clipboard>>>,
     chat_epoch: Rc<Cell<u64>>,
+    chat_cancel: Rc<RefCell<Option<tokio::sync::oneshot::Sender<()>>>>,
+    db: PathBuf,
     scripts: Rc<RefCell<scripts::Scripts>>,
     docker: crate::docker::Manager,
     docker_state: Rc<RefCell<docker::State>>,
@@ -121,13 +123,98 @@ impl Client {
             a if a.starts_with("script") => self.script_action(ui, action, arg),
             "copy-mcp" => self.copy(ui, ui.get_mcp_command().to_string()),
             "ai-send" => self.ask(ui),
+            "ai-stop" => self.stop_ai(ui),
+            "ai-provider" => {
+                if !ui.get_ai_busy() {
+                    if ui.get_ai_provider() == arg {
+                        return;
+                    }
+                    ui.set_ai_key("".into());
+                    ui.set_ai_provider(arg.into());
+                    ui.set_status(
+                        match arg {
+                            "codex" => "Use codex login on this device to sign in",
+                            "claude" => "Use claude auth login on this device to sign in",
+                            "deepseek" => {
+                                "Sends to https://api.deepseek.com with a dedicated DeepSeek key"
+                            }
+                            _ => "Sends to the HTTPS endpoint shown below",
+                        }
+                        .into(),
+                    );
+                }
+            }
+            "ai-preview" => {
+                let store = self.store.clone();
+                let epoch = self.chat_epoch.get();
+                self.task(
+                    async move { crate::mcp_server::summary_text(&store).await },
+                    move |this, ui, result| {
+                        if epoch != this.chat_epoch.get() {
+                            return;
+                        }
+                        match result {
+                            Ok(summary) => {
+                                let current = ui.get_ai_prompt();
+                                let draft = if current.is_empty() {
+                                    summary
+                                } else {
+                                    format!("{current}\n\n{summary}")
+                                };
+                                if draft.len() <= 16_000 {
+                                    ui.set_ai_prompt(draft.into());
+                                } else {
+                                    ui.set_status(
+                                        "Shorten your prompt before inserting the counts".into(),
+                                    );
+                                }
+                            }
+                            Err(_) => ui.set_status("Could not preview workspace counts".into()),
+                        }
+                    },
+                );
+            }
+            "mcp-config" => {
+                ui.set_mcp_client(arg.into());
+                self.refresh_mcp(ui);
+            }
+            "mcp-scope" => self.refresh_mcp(ui),
             "clear-chat" => {
-                self.chat_epoch.set(self.chat_epoch.get().wrapping_add(1));
+                self.stop_ai(ui);
                 ui.set_ai_transcript("".into());
                 ui.set_ai_prompt("".into());
                 ui.set_ai_key("".into());
             }
             _ => self.file_action(ui, action, arg),
+        }
+    }
+
+    fn stop_ai(&self, ui: &MainWindow) {
+        self.chat_epoch.set(self.chat_epoch.get().wrapping_add(1));
+        if let Some(cancel) = self.chat_cancel.borrow_mut().take() {
+            let _ = cancel.send(());
+        }
+        ui.set_ai_busy(false);
+        ui.set_status("Request stopped".into());
+    }
+
+    fn refresh_mcp(&self, ui: &MainWindow) {
+        let result = std::env::current_exe()
+            .map_err(anyhow::Error::from)
+            .and_then(|exe| {
+                crate::mcp_server::client_config(
+                    &exe,
+                    &self.db,
+                    &ui.get_mcp_client(),
+                    ui.get_mcp_summary_only(),
+                )
+            });
+        match result {
+            Ok(config) => ui.set_mcp_command(config.into()),
+            Err(_) => {
+                ui.set_mcp_command("".into());
+                ui.set_status("Could not generate MCP configuration".into());
+            }
         }
     }
 
@@ -140,40 +227,88 @@ impl Client {
             ui.set_status("Enter a message up to 16,000 bytes".into());
             return;
         }
-        let endpoint = ui.get_ai_endpoint().trim().trim_end_matches('/').to_owned();
-        let model = ui.get_ai_model().trim().to_owned();
-        let mut key = ui.get_ai_key().to_string();
-        // A key supplied by the environment must never follow an endpoint edit.
-        if key.is_empty() && endpoint == ai_base().trim_end_matches('/') {
-            key = std::env::var("RS_TERMIX_AI_API_KEY").unwrap_or_default();
-        }
-        if key.trim().is_empty() || model.is_empty() {
-            ui.set_status("Enter a model and API key for this endpoint".into());
-            return;
-        }
-        let Ok(ai) = crate::make_ai(key, endpoint, model) else {
-            ui.set_status("Use a valid HTTPS chat API base URL".into());
-            return;
+        let provider = ui.get_ai_provider().to_string();
+        let ai = match provider.as_str() {
+            "codex" | "claude" => {
+                if !crate::ai::runners::installed(&provider) {
+                    ui.set_status(
+                        if provider == "codex" {
+                            "Install Codex CLI, then run codex login"
+                        } else {
+                            "Install Claude Code, then run claude auth login"
+                        }
+                        .into(),
+                    );
+                    return;
+                }
+                None
+            }
+            "deepseek" => match crate::ai::deepseek(
+                ui.get_ai_key().to_string(),
+                ui.get_ai_deepseek_model().to_string(),
+            ) {
+                Ok(ai) => Some(ai),
+                Err(e) => {
+                    ui.set_status(e.into());
+                    return;
+                }
+            },
+            _ => {
+                let endpoint = ui.get_ai_endpoint().trim().trim_end_matches('/').to_owned();
+                let model = ui.get_ai_model().trim().to_owned();
+                let mut key = ui.get_ai_key().to_string();
+                if key.is_empty() && endpoint == ai_base().trim_end_matches('/') {
+                    key = std::env::var("RS_TERMIX_AI_API_KEY").unwrap_or_default();
+                }
+                if key.trim().is_empty() || model.is_empty() {
+                    ui.set_status("Enter a model and API key for this endpoint".into());
+                    return;
+                }
+                match crate::make_ai(key, endpoint, model) {
+                    Ok(ai) => Some(ai),
+                    Err(_) => {
+                        ui.set_status("Use a valid HTTPS chat API base URL".into());
+                        return;
+                    }
+                }
+            }
         };
-        let epoch = self.chat_epoch.get();
+        let epoch = self.chat_epoch.get().wrapping_add(1);
+        self.chat_epoch.set(epoch);
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        *self.chat_cancel.borrow_mut() = Some(cancel);
         ui.set_ai_busy(true);
         ui.set_ai_prompt("".into());
-        ui.set_status("Waiting for AI response…".into());
+        ui.set_status(format!("Waiting for {}…", ui.get_ai_provider_label()).into());
         let history = ui.get_ai_transcript();
         let log = if history.len() > 128_000 {
             ""
         } else {
             history.as_str()
         };
-        ui.set_ai_transcript(format!("{log}You\n{prompt}\n\n").into());
+        ui.set_ai_transcript(
+            format!("{log}You → {}\n{prompt}\n\n", ui.get_ai_provider_label()).into(),
+        );
         self.task(
-            async move { crate::ai::ask(&ai, &prompt).await },
+            async move {
+                tokio::select! {
+                    biased;
+                    _ = cancelled => None,
+                    result = async {
+                        if let Some(ai) = ai { crate::ai::ask(&ai, &prompt).await }
+                        else { crate::ai::runners::ask(&provider, &prompt).await }
+                    } => Some(result),
+                }
+            },
             move |this, ui, result| {
-                ui.set_ai_busy(false);
                 if this.chat_epoch.get() != epoch {
-                    ui.set_status("Chat cleared".into());
                     return;
                 }
+                this.chat_cancel.borrow_mut().take();
+                ui.set_ai_busy(false);
+                let Some(result) = result else {
+                    return;
+                };
                 let (answer, label) = match result {
                     Ok(s) => (s, "Assistant"),
                     Err(e) => (e.to_string(), "Provider error"),
@@ -208,6 +343,8 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         manager: Default::default(),
         clipboard: Default::default(),
         chat_epoch: Default::default(),
+        chat_cancel: Default::default(),
+        db: std::path::absolute(&db)?,
         scripts: Default::default(),
         docker: crate::docker::Manager::new(&db, true),
         docker_state: Default::default(),
@@ -245,11 +382,24 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
             .unwrap_or_else(|_| "deepseek-flash".into())
             .into(),
     );
-    let config = serde_json::json!({"mcpServers":{"rs-termix":{
-        "command":std::env::current_exe()?,
-        "args":["--db",std::path::absolute(db)?,"mcp"]
-    }}});
-    ui.set_mcp_command(serde_json::to_string_pretty(&config)?.into());
+    if let Ok(model) = std::env::var("RS_TERMIX_DEEPSEEK_MODEL")
+        && !model.trim().is_empty()
+    {
+        ui.set_ai_deepseek_model(model.into());
+    }
+    ui.set_ai_provider(
+        if std::env::var("RS_TERMIX_AI_API_KEY").is_ok()
+            || std::env::var("RS_TERMIX_AI_BASE_URL").is_ok()
+        {
+            "api"
+        } else if std::env::var("RS_TERMIX_DEEPSEEK_API_KEY").is_ok() {
+            "deepseek"
+        } else {
+            "codex"
+        }
+        .into(),
+    );
+    client.refresh_mcp(&ui);
     let controller = client.clone();
     ui.on_action(move |action, arg| {
         if let Some(window) = controller.ui.upgrade() {
@@ -276,6 +426,7 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
     });
     let result = ui.run();
     shutdown.abort();
+    client.stop_ai(&ui);
     client.network.shutdown().await;
     client.sessions.borrow_mut().clear();
     result.map_err(|e| anyhow::anyhow!("Desktop event loop failed: {e}"))

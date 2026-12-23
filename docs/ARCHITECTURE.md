@@ -126,7 +126,7 @@ A live session has an owner, target, dimensions, subscribers, bounded output buf
 
 ## 3. Storage, recovery and sync
 
-The target is one engine owner per data directory. A local MCP process will attach through an authenticated Unix socket or Windows named pipe. The initial read-only MCP tool can query the same SQLite file independently. Use versioned migrations, transactions, backups before upgrades, short writes and a local filesystem. [SQLite WAL](https://www.sqlite.org/wal.html) requires local coordination. Never place the live database in a Git checkout or a network share.
+The target is one engine owner per data directory. A local MCP process will attach through an authenticated Unix socket or Windows named pipe. The read-only MCP tools can query the same SQLite file independently. Use versioned migrations, transactions, backups before upgrades, short writes and a local filesystem. [SQLite WAL](https://www.sqlite.org/wal.html) requires local coordination. Never place the live database in a Git checkout or a network share.
 
 | Data | Local storage | GitHub sync default |
 | --- | --- | --- |
@@ -178,12 +178,14 @@ The assistant is a user of the same operations as the UI. The first safe capabil
 
 | Integration | First intentional use | Further work |
 | --- | --- | --- |
-| DeepSeek / OpenAI-compatible HTTPS endpoint | Submit the user's message with a runtime-held API key | Streaming, cancellation, provider-specific errors, bounded history and tool calls |
+| DeepSeek / OpenAI-compatible HTTPS endpoint | Submit a reviewed message with a runtime-held API key and support cancellation | Streaming, optional conversation context and scoped tool calls |
 | Anthropic API | Provider adapter for custom chat | Verify account limits, consent and billing independently of Claude Code |
-| Codex | Launch the official [Codex app server](https://developers.openai.com/codex/app-server/) on demand via stdio | Delegate supported sign-in and approval flows, check plan eligibility |
+| Codex | Launch [Codex exec](https://developers.openai.com/codex/noninteractive/) on demand with an existing CLI sign-in | Evaluate the [Codex app server](https://developers.openai.com/codex/app-server/) for integrated login, streaming and approval flows |
 | Claude Code | Launch the unmodified official tool with supported user login | Validate [Claude Code usage terms](https://code.claude.com/docs/en/legal-and-compliance) and runner permissions at release |
-| MCP server | Local read-only stdio host discovery | Authenticated remote tools and scoped jobs |
+| MCP server | Local stdio counts with optional host listing and search | Authenticated remote tools and scoped jobs |
 | MCP client | Curated external tools for built-in chat | Explicit per-server permissions, limits and disconnect controls |
+
+The [provider plan](AI-MCP.md) describes the current single-message design. Preview and MCP share the same SQL counts projection. CLI processes start only on send, and browser callers need an explicit runtime flag.
 
 Do not extract subscription tokens from other apps. Keep provider keys and credentials out of the renderer. Official runners may have their own native tools and filesystem access. App-level MCP scopes do not constrain an unrestricted process. Isolate runners and show their effective capabilities.
 

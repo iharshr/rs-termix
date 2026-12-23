@@ -27,13 +27,13 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | [Projects](docs/PROJECTS.md) | Browse a folder or GitHub checkout, edit Terraform and Ansible in forms or source, review changes and execute installed tools on the runtime machine |
 | File manager | Browse folders, create directories, download files and stage uploads. Keep both copies of an SFTP file when names collide. Filter and page through large listings in the browser. Transfers allow up to 8 MiB per file |
 | Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Launch a saved host or a temporary Quick Connect destination, split two terminal tabs and disconnect individually |
-| MCP | Run a local stdio server exposing a single read-only `list_hosts` tool |
-| AI | Edit a Docker health summary or an infrastructure review prompt before sharing it with a configured HTTPS chat-completions provider. No automatic profile, log, terminal or file attachments |
+| [MCP on main](docs/AI-MCP.md#connect-an-mcp-client) | Copy a local Codex or Claude Code configuration for workspace counts, with optional read-only host listing and search |
+| [AI on main](docs/AI-MCP.md) | Choose Codex, Claude Code, DeepSeek or a compatible API. Review an editable Docker or infrastructure draft, preview workspace counts or stop a request. |
 | [Account & sync](docs/GITHUB-SYNC.md) | Restricted GitHub App or automatic OAuth setup, encrypted workspace sync and optional OS credential storage on desktop and web |
 
 Download a standalone executable from [Releases](https://github.com/iharshr/rs-termix/releases). Run the Windows x64 `.exe` directly. On Linux x64 and Mac (Intel or Apple Silicon), give the downloaded file execute permission with `chmod +x` before launching it. The same release offers Fedora and Debian packages, portable archives and Mac `.app` bundles. See the [package guide](packaging/README.md) for launch instructions and the [manual release workflow](https://github.com/iharshr/rs-termix/actions/workflows/desktop.yml).
 
-A remotely accessible gateway, archive transfers, subscription-backed AI runners, mobile apps and Windows and macOS VPN activation are tracked in the [milestones](docs/ROADMAP.md). This preview has no multi-user or internet-facing deployment mode.
+A remotely accessible gateway, archive transfers, integrated provider sign-in, mobile apps and Windows and macOS VPN activation are tracked in the [milestones](docs/ROADMAP.md). This preview has no multi-user or internet-facing deployment mode.
 
 ## Run the local preview
 
@@ -168,32 +168,19 @@ The [migration guide](docs/TERMIX-IMPORT.md) has a synthetic example, field mapp
 
 ## Connect an MCP client
 
-Configure a trusted local client to launch the absolute binary path over stdio. Use the same database path as the UI. A conventional MCP configuration looks like this.
-
-```json
-{
-  "mcpServers": {
-    "rs-termix": {
-      "command": "/absolute/path/to/rs-termix",
-      "args": ["--db", "/absolute/path/to/hosts.sqlite3", "mcp"]
-    }
-  }
-}
-```
-
-The client can read **all profile metadata** in the selected database. Point it at an isolated catalog if you need a smaller scope. It cannot open a shell, change profiles or read stored SSH credentials through this tool. This is a local stdio server. Remote MCP, richer tools and per-host grants are planned.
+Open **MCP integration** on desktop or **Assistant → MCP** in the browser and copy the configuration for Codex or Claude Code. The generated snippet starts in **Summary only** mode. The local server offers `workspace_summary` for counts. Allow host metadata to add `search_hosts` and `list_hosts`. The unrestricted catalog can contain usernames, addresses, tags and folders. See [MCP setup and permissions](docs/AI-MCP.md#connect-an-mcp-client).
 
 ## Configure AI
 
-Enter an endpoint, model and session-only key in the native AI panel, or supply the following environment variables to the desktop or `serve` process through your local secret manager. The browser uses the server configuration. Each endpoint edit clears the native key field. Without a key, chat is disabled and the rest of the app works offline.
+**Available from source on main.** The v0.3.0 downloads predate the new assistant. Build from this checkout using the instructions above. On the runtime machine, sign in with the native Codex CLI using `codex login` or Claude Code using `claude auth login`. Existing logins work through the official clients. Account limits and billing apply. For DeepSeek, supply `RS_TERMIX_DEEPSEEK_API_KEY` or a session key in the native app.
 
-| Setting | Meaning |
-| --- | --- |
-| `RS_TERMIX_AI_API_KEY` | Provider API key, held by the Rust process |
-| `RS_TERMIX_AI_BASE_URL` | HTTPS base URL, default `https://api.deepseek.com`. The app appends `/chat/completions` |
-| `RS_TERMIX_AI_MODEL` | Model ID, default `deepseek-flash`. Select a model compatible with your provider |
+Choose a provider in **AI assistant**. To allow the same local clients in the browser, run
 
-Each submitted message is independent. Confirm the provider URL before entering a key. Prompts leave your machine and may incur usage charges. Never paste secrets into chat. The assistant cannot run commands. This preview uses API credentials. See the [DeepSeek API guide](https://api-docs.deepseek.com/) for the default provider.
+```sh
+./target/release/rs-termix serve --enable-ai-runners
+```
+
+Review the destination and edit your prompt before sending. Earlier messages, terminal content and credentials are never added by rs-termix. Provider login and external MCP setup are independent. See the [setup guide, privacy boundaries and next milestones](docs/AI-MCP.md).
 
 ## Sign in and sync across devices
 
