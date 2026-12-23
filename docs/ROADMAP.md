@@ -123,10 +123,11 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 ## M7 · Optional extensions
 
 - [ ] **M7.1 · Monitoring** — add opt-in host health and resource views with bounded polling. Measure idle CPU and traffic before enabling any default.
-- [ ] **M7.2 · Containers and automation** — add scoped Docker operations, scheduled jobs, notifications and audit controls. Treat access to the container socket as privileged.
+- [ ] **M7.2 · Containers and automation** — follow the [Docker and infrastructure plan](INFRASTRUCTURE.md) for local and SSH engines, backup, recovery and reviewed service updates. Treat access to the container socket as privileged.
 - [x] **M7.3a · OpenConnect profiles and Linux adapter** — edit metadata on desktop and web. Delegate Linux activation to NetworkManager using a temporary per-user connection. Verify argument construction offline and exercise success, failure, cancel and cleanup using a simulated helper.
 - [ ] **M7.3b · Live VPN qualification** — verify authentication agents and supported protocols with a dedicated gateway, test DNS and route restoration on disconnect, handle crash recovery and confirm OS permission denials.
 - [ ] **M7.3c · Other desktops** — design and test signed Windows and macOS helpers, OS consent and credential handling. Keep elevated privileges outside the UI and main gateway.
 - [ ] **M7.4 · Parity review** — compare the current Termix core and selected plugins against the user's actual workflows. Track gaps, demand and operating cost independently before accepting each extension.
+- [ ] **M7.5 · Infrastructure projects** — connect Git and folder sources, review Terraform plans and Ansible playbooks, and combine them with Docker in [visual workflows](INFRASTRUCTURE.md#3--a-visual-workflow-across-tools).
 
 **Exit check** — disabled extensions add no listeners, active sessions, privileged helpers or recurring polling to the base application.
