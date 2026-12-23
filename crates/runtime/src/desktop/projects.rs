@@ -18,7 +18,7 @@ pub(super) struct State {
 impl Client {
     pub(super) fn project_action(&self, ui: &MainWindow, action: &str, arg: &str) {
         if action == "project-open" {
-            ui.set_view("projects".into());
+            ui.invoke_navigate("projects".into());
             // Preserve the last result and any open review when returning from chat.
             if self.project_state.borrow().busy || !self.project_state.borrow().project.is_empty() {
                 return;
@@ -427,7 +427,7 @@ impl Client {
                 }
                 .into(),
             );
-            ui.set_view("ai".into());
+            ui.invoke_navigate("ai".into());
         }
         if request.action == "connect"
             && let Some(file) = state.picked_file.take()

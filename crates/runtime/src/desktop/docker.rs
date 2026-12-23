@@ -15,7 +15,7 @@ pub(super) struct State {
 impl Client {
     pub(super) fn docker_action(&self, ui: &MainWindow, action: &str, id: &str) {
         if action == "docker-open" {
-            ui.set_view("docker".into());
+            ui.invoke_navigate("docker".into());
         }
         if matches!(action, "docker-cancel-review" | "docker-options") {
             self.docker_state.borrow_mut().pending = None;
@@ -298,7 +298,7 @@ impl Client {
                             ui.set_docker_review(reply.detail.into());
                         } else if diagnose {
                             ui.set_ai_prompt(reply.detail.into());
-                            ui.set_view("ai".into());
+                            ui.invoke_navigate("ai".into());
                             ui.set_status("Review the Docker diagnostic prompt, then click Send to share it with your AI provider.".into());
                         } else {
                             ui.set_docker_detail(reply.detail.into());

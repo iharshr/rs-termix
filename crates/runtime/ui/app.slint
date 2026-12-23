@@ -215,7 +215,15 @@ export component MainWindow inherits Window {
     in-out property <[FileRow]> files;
     in-out property <[string]> bookmarks;
     in-out property <bool> bookmarks-open:false;
-    in-out property <string> view:"dashboard";
+    out property <string> view:"dashboard";
+    // Both native actions and direct tab clicks go through here. A hint for
+    // the previous page should not follow the user into the next one.
+    public function navigate(page:string) {
+        if root.view!=page {
+            root.view=page;
+            if !root.editor-open { root.status=""; }
+        }
+    }
     in-out property <string> sidebar:"hosts";
     in-out property <bool> sidebar-open:true;
     private property <bool> rail-hover:false;
@@ -429,7 +437,7 @@ export component MainWindow inherits Window {
                             accent:root.view=="ai";
                             clicked=>{
                                 root.rail-hover=false;
-                                root.view="ai";
+                                root.navigate("ai");
                             }
                         }
                         RailButton{
@@ -438,7 +446,7 @@ export component MainWindow inherits Window {
                             accent:root.view=="mcp";
                             clicked=>{
                                 root.rail-hover=false;
-                                root.view="mcp";
+                                root.navigate("mcp");
                             }
                         }
                         RailButton {
@@ -704,7 +712,7 @@ export component MainWindow inherits Window {
                         text:"▦ Dashboard";
                         accent:root.view=="dashboard";
                         flat:!self.accent;
-                        clicked=>{root.view="dashboard";}
+                        clicked=>{root.navigate("dashboard");}
                     }
                     if root.view!="dashboard" && root.view!="terminal": Label {
                         text:root.view=="account" ? "Account & sync" : root.view=="projects" ? "Projects" :
@@ -853,7 +861,7 @@ export component MainWindow inherits Window {
                     Muted { text:"Terraform · Ansible"; horizontal-alignment:right; }
                 }
                 if root.project-review=="": HorizontalLayout { height:32px; spacing:6px;
-                    LineEdit { text<=>root.project-source; placeholder-text:"Absolute folder path or GitHub owner/repository"; edited(v)=>{root.action("project-cancel","");} enabled:!root.project-busy; }
+                    LineEdit { text<=>root.project-source; placeholder-text:root.workspace-width<650px ? "/path or GitHub repo" : "Absolute folder path or GitHub owner/repository"; edited(v)=>{root.action("project-cancel","");} enabled:!root.project-busy; }
                     Btn { text:"Folder…"; clicked=>{root.action("project-folder","");} }
                     Btn { text:"File…"; clicked=>{root.action("project-picker","");} }
                     Btn { text:"Open / clone"; accent:true; clicked=>{root.action("project-connect","");} }
@@ -1396,7 +1404,7 @@ export component MainWindow inherits Window {
                     }
                     Btn {
                         text:"Change host";
-                        clicked=>{if !root.file-busy && !root.upload-locked {root.view="destinations";root.sidebar="hosts";}}
+                        clicked=>{if !root.file-busy && !root.upload-locked {root.navigate("destinations");root.sidebar="hosts";}}
                     }
                     Btn{
                         text:"Refresh";
@@ -1542,7 +1550,7 @@ export component MainWindow inherits Window {
                         HorizontalLayout{
                             spacing:8px;
                             Muted{
-                                text:"Review the destination before uploading.";
+                                text:root.workspace-width<620px ? "Check destination." : "Review the destination before uploading.";
                                 overflow:elide;
                                 horizontal-stretch:1;
                             }
@@ -1727,7 +1735,7 @@ export component MainWindow inherits Window {
                     padding-left:12px;
                     padding-right:12px;
                     Muted{
-                        text:root.status;
+                        text:root.status=="" ? "Local workspace  ·  SQLite" : root.status;
                         overflow:elide;
                     }
                     Muted{

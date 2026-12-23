@@ -230,7 +230,7 @@ impl Client {
     pub(super) fn dropped(&self, ui: &MainWindow, path: PathBuf) {
         if ui.get_view() != "files" && !ui.get_editor_open() && !ui.get_overwrite_open() {
             ui.set_sidebar("hosts".into());
-            ui.set_view("destinations".into());
+            ui.invoke_navigate("destinations".into());
         }
         self.stage_files(ui, vec![path]);
     }
@@ -288,7 +288,7 @@ impl Client {
                         .as_ref()
                         .is_some_and(|host| arg.is_empty() || arg == host.id)
                     {
-                        ui.set_view("files".into());
+                        ui.invoke_navigate("files".into());
                         ui.set_status("Returned to the current file operation. Finish or cancel it before changing host.".into());
                     } else {
                         ui.set_status(
@@ -306,7 +306,7 @@ impl Client {
             };
             if id.is_empty() {
                 ui.set_sidebar("hosts".into());
-                ui.set_view("destinations".into());
+                ui.invoke_navigate("destinations".into());
                 ui.set_status("Choose a saved host. No connection has been made.".into());
                 return;
             }
@@ -359,11 +359,8 @@ impl Client {
                             );
                             ui.set_selected_host(host.id.as_str().into());
                             state.host = Some(host);
-                            ui.set_view("files".into());
-                            ui.set_status(
-                                "Review destination. Go or Refresh connects to this saved host."
-                                    .into(),
-                            );
+                            ui.invoke_navigate("files".into());
+                            ui.set_status("Check the host. Go or Refresh connects.".into());
                         }
                         _ => ui.set_status("Select a saved host before opening Files.".into()),
                     }

@@ -107,7 +107,7 @@ impl Client {
             }
             ui.set_active_session(id.into());
         }
-        ui.set_view("terminal".into());
+        ui.invoke_navigate("terminal".into());
         for t in self.sessions.borrow_mut().iter_mut() {
             t.dirty = true;
         }
@@ -281,7 +281,7 @@ impl Client {
         if tabs.is_empty() {
             ui.set_terminal_image(Default::default());
             if ui.get_view() == "terminal" {
-                ui.set_view("dashboard".into());
+                ui.invoke_navigate("dashboard".into());
             }
         }
         for tab in tabs.iter_mut() {

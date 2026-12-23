@@ -41,7 +41,7 @@ impl Client {
             )
             .into(),
         );
-        ui.set_view("scripts".into());
+        ui.invoke_navigate("scripts".into());
         let store = self.store.clone();
         self.task(
             async move {
@@ -63,7 +63,9 @@ impl Client {
                             items.iter().map(|s| s.name.as_str().into()).collect(),
                         ));
                         this.scripts.borrow_mut().items = items;
-                        ui.set_status("Choose a script to review, or create one.".into());
+                        if ui.get_view() == "scripts" && !ui.get_editor_open() {
+                            ui.set_status("Choose a script to review, or create one.".into());
+                        }
                     }
                     Err(e) => ui.set_status(e.to_string().into()),
                 }
@@ -88,7 +90,7 @@ impl Client {
                 ui.set_script_mode("".into());
                 ui.set_script_folders(rows(vec![]));
                 ui.set_script_preview("".into());
-                ui.set_view("scripts".into());
+                ui.invoke_navigate("scripts".into());
                 ui.set_status("Select a saved host, then open Scripts.".into());
             }
             return;

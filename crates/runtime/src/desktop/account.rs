@@ -5,7 +5,7 @@ use crate::account::{Request, Status};
 impl Client {
     pub(super) fn account_action(&self, ui: &MainWindow, action: &str) {
         if action == "account-open" {
-            ui.set_view("account".into());
+            ui.invoke_navigate("account".into());
         }
         if matches!(
             action,

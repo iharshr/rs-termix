@@ -166,6 +166,22 @@ async def verify_sidebar(x, proc, output):
     await check((750, 200), full)
 
 
+async def verify_page_hints(x, proc, plan):
+    # Compare the rendered status text with this run's initial footer, without
+    # depending on the particular font or antialiasing on the test machine.
+    def footer():
+        return x.read().crop((340, 778, 900, 798)).tobytes()
+
+    initial = footer()
+    x.click((1220, 186))  # First host's Scripts shortcut
+    await until(lambda: footer() != initial, proc, timeout=5)
+    x.click(next(step["click"] for step in plan if step.get("screenshot") == "ai"))
+    x.move((750, 200))
+    await until(lambda: footer() == initial, proc, timeout=5)
+    x.click((389, 19))  # Return to the dashboard before connecting.
+    await asyncio.sleep(.25)
+
+
 async def verify(binary, output, x):
     # All cryptographic keys and profile state disappear after this context exits.
     with tempfile.TemporaryDirectory(prefix="rs-termix-native-auth-") as tmp:
@@ -244,6 +260,7 @@ async def verify(binary, output, x):
                 await asyncio.sleep(.6)
                 x.read().save(output / "dashboard.png")
                 await verify_sidebar(x, proc, output)
+                await verify_page_hints(x, proc, plan)
                 assert counts["shells"] == 0
                 inputs = Input(x)
                 # Reviewed first-host connect and split controls from the existing plan.
@@ -420,6 +437,7 @@ async def verify(binary, output, x):
                     assert counts["shells"] == 5 and not local_busy()
                 result = {"result":"passed", "authenticated_shells":counts["shells"],
                           "sftp_listings":counts["listings"], "checks":["navigation hover, collapse, preview and pin",
+                          "opening Scripts without SSH and clearing its hint in Assistant",
                           "two encrypted authenticated native PTYs",
                           "per-pane printable input and Return", "application Up arrow", "Ctrl+L", "Alt+X",
                           "per-pane native VT output via actual clipboard action", "native SFTP list",

@@ -25,7 +25,7 @@ impl Client {
             .cloned();
         let request = match action {
             "network-open" => {
-                ui.set_view("network".into());
+                ui.invoke_navigate("network".into());
                 ui.set_network_confirm("".into());
                 self.network_state.borrow_mut().pending = None;
                 let hosts = self.hosts.borrow().clone();
