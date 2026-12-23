@@ -1,5 +1,30 @@
 # Linux preview verification
 
+## Assistant and MCP
+
+Tested [ad2e380](https://github.com/iharshr/rs-termix/commit/ad2e38064ad1cf7770b64a91c50e270ccfd212d9) with disposable home directories, synthetic SSH profiles and local model responses. See the [provider and MCP guide](AI-MCP.md) for the permission model.
+
+| Check | Result |
+| --- | --- |
+| M4.5a local clients | Codex CLI 0.170.0 and Claude Code 2.1.354 each returned text from a loopback model fixture using the assistant's restricted options and test-only provider overrides. In those requests Claude exposed no tools and Codex exposed only `request_user_input`. |
+| M1.9 MCP clients | Both clients parsed their generated configuration and found the same synthetic host through `search_hosts` in separate MCP sessions with a mock model. A second run recorded the negotiated revisions through a test-only stdio relay. Codex negotiated 2025-06-18 and Claude Code 2025-11-25. |
+| M4.6a scopes | The real [stdio test](../crates/runtime/tests/mcp_stdio.rs) exercised listing, literal search, limits, count privacy, invalid arguments and unknown tools. Summary-only mode rejected host queries even when called directly. |
+| M4.4a gateway | [Mock executables](../scripts/test-ai.py) verified stdin, environment filtering, sanitized errors, one concurrent request, stopping and child reaping before reuse. DeepSeek tests checked request construction, endpoint binding and response parsing. |
+| Interfaces | Ten browser suites passed, including provider switching, cancellation, the editing step before sharing counts, MCP configuration changes and Docker and Projects drafts. Native checks used a private X display to inspect both MCP formats, change scope and preview counts. The authenticated SSH/SFTP, forwarding, Compose, volume, Terraform and Ansible fixtures passed. |
+
+Live paid provider requests, account refresh, managed policies and native Windows and Mac execution remain unverified. No real provider credentials were supplied to the fixtures. For a local regression run after building, use `python3 -B scripts/test-ai.py target/debug/rs-termix`, `npm --prefix apps/web run test:ai` and `cargo test --locked -p rs-termix --test mcp_stdio`.
+
+### Assistant build measurements
+
+Fedora 45 x86-64, Ryzen 5 3600, 1,000 synthetic SQLite profiles, Slint software renderer and private 1280 × 800 X display. Timing includes clicking a host and seeing its actions. Cold runs used a private executable copy and the Linux eviction hint in [test-desktop.py](../scripts/test-desktop.py). Exact page residency was not measured. Shared libraries and fonts may have been cached.
+
+| Case | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold copy | 237 ms | 255 ms | 343 ms | 1,536 ms | 29/30 |
+| Warm | 99 ms | 116 ms | 122 ms | 122 ms | 10/10 |
+
+The stripped binary with web assets measured 29,916,328 bytes. Maximum idle RSS was 42,799,104 bytes. The separate 65-second idle run used 0.0154% of one core. No child processes were present at idle. Active CLI memory and provider latency are outside these measurements. [All 41 samples](benchmarks/fedora-ad2e380.csv) include one cold launch over budget. Its first frame took 1,522 ms with 120 ms of process CPU time and 959 ms of overlapping system I/O pressure. This observation does not establish cause. M0.8b remains open.
+
 ## Automatic repository setup with OAuth
 
 M4.2f added a second registration, **rs-termix Automatic Sync**. GitHub device flow and expiring access tokens were enabled during registration. Wildcard redirects remained disabled.
