@@ -57,6 +57,7 @@ jobs:
           echo "ac21c2b9dcd115711f540cbd27ead0596bb4288a917cb56dfa9b25edb3eb6280  $archive" | sha256sum -c -
           unzip -q "$archive" terraform -d "$VIRTUAL_ENV/bin"
           python -B scripts/test-projects.py target/debug/rs-termix
+          CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:projects-live
       - run: npm run test:projects
         working-directory: apps/web
         env:

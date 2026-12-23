@@ -1201,7 +1201,7 @@
             <Bot />
             <div>
               <h1>Assistant</h1>
-              <p>SSH questions, commands and connection guidance.</p>
+              <p>SSH, Docker, Terraform and Ansible guidance.</p>
             </div>
           </div>
           <div class="flow-card ai-chat">

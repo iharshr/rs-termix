@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 
-export async function launchApp({ terminal = false } = {}) {
+export async function launchApp({ terminal = false, projects = false } = {}) {
   const scratch = await mkdtemp(join(tmpdir(), 'rs-termix-browser-'));
   const server = spawn(
     process.env.RS_TERMIX_BINARY || resolve('../../target/debug/rs-termix'),
@@ -16,9 +16,17 @@ export async function launchApp({ terminal = false } = {}) {
       '--port',
       '0',
       ...(terminal ? ['--enable-terminal'] : []),
+      ...(projects ? ['--enable-projects'] : []),
     ],
     {
-      env: { ...process.env, RS_TERMIX_AI_API_KEY: '' },
+      env: projects
+        ? {
+            PATH: process.env.PATH,
+            HOME: scratch,
+            LANG: 'C.UTF-8',
+            TMPDIR: scratch,
+          }
+        : { ...process.env, RS_TERMIX_AI_API_KEY: '' },
       stdio: ['ignore', 'ignore', 'pipe'],
     },
   );
@@ -116,6 +124,7 @@ export async function launchApp({ terminal = false } = {}) {
       });
     };
     return {
+      scratch,
       page,
       context,
       base,

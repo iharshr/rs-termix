@@ -214,7 +214,6 @@
       clearResults();
       detail = r.detail || '';
       if (op.action === 'save') {
-        detail = '';
         text = saved = r.text ?? text;
         revision = r.revision || '';
         fields = r.fields || [];

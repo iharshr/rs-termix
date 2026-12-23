@@ -119,6 +119,7 @@ try {
   );
   await page.getByRole('button', { name: 'Review save', exact: true }).click();
   await page.getByRole('button', { name: 'Approve save', exact: true }).click();
+  await page.getByText('Saved reviewed changes', { exact: true }).waitFor();
   await page.getByRole('checkbox').check();
   await page.getByRole('button', { name: 'plan', exact: true }).click();
   assert.equal(calls.filter((x) => x.action === 'plan').length, 1);

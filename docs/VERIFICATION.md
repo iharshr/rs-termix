@@ -1,5 +1,28 @@
 # Linux preview verification
 
+## Terraform and Ansible projects
+
+The [Projects guide](PROJECTS.md) describes the M7.5 workflow, its trust boundary and prerequisites.
+
+### Workflow checks
+
+- The [runtime fixture](../scripts/test-projects.py) used Terraform 1.14.5 with built-in `terraform_data` resources and ansible-core 2.22.1 on localhost. It exercised source conflicts, stale inventories and options, a modified plan, single-use approvals, a saved-plan apply, a zero-host check and a real playbook run in a temporary directory. Sensitive test values stayed out of the results.
+- [Chrome with the embedded app](../apps/web/tests/projects-live.mjs) checked the actual saved bytes and inline comment, Terraform plan, Ansible check, both review screens and the AI draft. Preparing the draft sent no provider request. The [browser fixture](../apps/web/tests/projects.mjs) also covered a 390-pixel viewport. A separate native Slint walkthrough edited a Terraform literal, saved it, planned one create and opened the AI draft.
+- GitHub discovery read an existing Terraform file from a fresh public checkout without running that project. Private repository access, live AI providers, production inventories, cloud accounts, Windows and macOS remain unverified for this milestone.
+
+### Startup and idle measurements
+
+Fedora 45 x86-64, Ryzen 5 3600, Slint software rendering, private 1280 × 800 Xvfb and 1,000 synthetic SQLite hosts. Projects stayed closed. Interactive time includes a click that renders host actions. The cold probe verified zero resident pages for the private executable copy before each launch. System libraries and fonts may remain cached. Percentiles use nearest rank.
+
+| Build and condition | Launches | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0bcf6dc, cold | 30 | 517 ms | 535 ms | 2,084 ms | 2,381 ms | 13/30 |
+| 0bcf6dc, warm | 10 | 110 ms | 128 ms | 168 ms | 168 ms | 10/10 |
+| Alternating, f055921 before Projects | 10 | 300 ms | 318 ms | 686 ms | 686 ms | 9/10 |
+| Alternating, 0bcf6dc | 10 | 391 ms | 407 ms | 2,164 ms | 2,164 ms | 6/10 |
+
+The stripped executable measured 27,870,888 bytes, down from 29,881,000 with size optimization applied to the runtime crate. The 65-second idle sample used 41,189,376 bytes RSS, 0.0154% of one logical CPU and zero children. The [61 raw samples](benchmarks/fedora-0bcf6dc.csv) include the alternating baseline. Some cold launches overlapped a waiting browser test. Cold startup still misses the 500 ms goal. M0.8b remains open.
+
 ## Docker Compose deployment and volume recovery
 
 The tests for M7.2b.2 and M7.2c.2 use throwaway projects, temporary keys and isolated storage. The [operator guide](DOCKER.md) describes the review, recovery options and limits.

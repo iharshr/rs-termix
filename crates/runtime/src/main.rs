@@ -737,7 +737,7 @@ mod tests {
         assert_eq!(info["projectsEnabled"], false);
         assert_eq!(info["aiConfigured"], false);
         assert!(info["uptimeSeconds"].is_u64());
-        assert_eq!(info.as_object().unwrap().len(), 5);
+        assert_eq!(info.as_object().unwrap().len(), 6);
         let _ = tokio::fs::remove_file(path).await;
     }
     #[tokio::test]
