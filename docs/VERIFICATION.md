@@ -10,18 +10,22 @@ M1.5d covered the [workspace changes](https://github.com/iharshr/rs-termix/commi
 
 Runtime checks used Fedora 45 x86-64 and Chrome. Phone widths used browser emulation. Native Windows, macOS, physical phones and real provider accounts were outside this run.
 
+A follow-up check at 760 × 520 caught clipped hints in Files and Projects and a Scripts hint that remained visible after switching pages. The [navigation fix](https://github.com/iharshr/rs-termix/commit/336b3e00996214a5129af4631de52c06fd3fd90e) shortens narrow prompts and clears the previous page's message. A new test compares the footer before and after opening Scripts and switching to Assistant. It failed on the earlier build and passed on the debug and optimized builds with the fix.
+
 ### Compact workspace measurements
 
 On a Ryzen 5 3600, each run used 1,000 synthetic SQLite hosts, Slint's software renderer and a private 1280 × 800 X display. Timing ends when a click on the first host reveals its actions. Cold trials used a private copy of the binary with a Linux cache eviction hint. Executable page residency was unverified. Libraries and fonts may have stayed cached. The p95 uses nearest rank.
 
-| Case | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| Build and case | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Cold copy | 256 ms | 281 ms | 379 ms | 543 ms | 29/30 |
-| Warm | 107 ms | 133 ms | 144 ms | 144 ms | 10/10 |
+| [336b3e0](benchmarks/fedora-336b3e0.csv) cold copy | 251 ms | 277 ms | 910 ms | 1,187 ms | 27/30 |
+| 336b3e0 warm | 103 ms | 128 ms | 143 ms | 143 ms | 10/10 |
+| [5fca6f7](benchmarks/fedora-5fca6f7.csv) cold copy | 256 ms | 281 ms | 379 ms | 543 ms | 29/30 |
+| 5fca6f7 warm | 107 ms | 133 ms | 144 ms | 144 ms | 10/10 |
 
-The optimized Linux executable including the browser UI measured 29,917,896 bytes. The highest idle RSS across [all 41 samples](benchmarks/fedora-5fca6f7.csv) was 42,070,016 bytes. The separate 65-second idle check used 0.0308% of one core. No idle child processes were present. Active terminal and provider memory are outside these figures.
+The final optimized Linux executable including the browser UI measured 29,919,048 bytes. The highest idle RSS across its 41 samples was 42,131,456 bytes. The separate 65-second idle check used 0.0154% of one core. No idle child processes were present. Active terminal and provider memory are outside these figures.
 
-Cold trial 3 crossed the 500 ms target before its first frame at 518 ms. The process used 120 ms of CPU and the system recorded 112 ms of I/O pressure in that interval. This leaves the cause unresolved. M0.8b remains open.
+The 500 ms target remains open under M0.8b. Final cold trials 22, 24 and 27 took 886, 1,160 and 576 ms to show the first frame. Each used 120–140 ms of process CPU during that period. System-wide I/O pressure overlapped for 558, 446 and 307 ms respectively, versus a 34 ms median. Host selection took at most 30 ms after the first frame in every final trial. The earlier build also had one slow cold trial, with a 518 ms first frame, 120 ms of process CPU and 112 ms of system I/O pressure. These readings locate the delay before the first frame without establishing its cause.
 
 ## Assistant and MCP
 
