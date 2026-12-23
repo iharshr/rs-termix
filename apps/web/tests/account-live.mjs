@@ -20,6 +20,7 @@ try {
   const baseline = await read();
   assert.equal(baseline.configured, true);
   assert.equal(baseline.managed, true);
+  assert.equal(baseline.oauth, false);
   assert.equal(baseline.needsSetup, false);
   assert.equal(await page.getByLabel('GitHub App client ID').count(), 0);
   await page.getByText('rs-termix-config', { exact: true }).waitFor();
@@ -28,6 +29,18 @@ try {
   );
   assert.equal(baseline.login, '');
   assert.equal(baseline.automatic, false);
+  await page.getByRole('button', { name: 'Automatic setup · OAuth' }).click();
+  await page
+    .getByRole('button', { name: 'Sign in with GitHub OAuth', exact: true })
+    .waitFor();
+  await app.screenshot('account-oauth-web');
+  const rejected = await api('/api/sync', 'POST', {
+    action: 'login-oauth',
+    repo: 'other/target',
+  });
+  assert.equal(rejected.status(), 400);
+  assert.equal((await read()).code, '');
+  await page.getByRole('button', { name: 'Restricted · GitHub App' }).click();
   const resize = page.getByRole('slider', { name: 'Resize sidebar' });
   await resize.press('ArrowRight');
   const width = baseline.settings.sidebarWidth + 10;

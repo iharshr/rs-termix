@@ -9,12 +9,16 @@ impl Client {
         }
         if matches!(
             action,
-            "account-device-link" | "account-repo-link" | "account-install-link"
+            "account-device-link"
+                | "account-repo-link"
+                | "account-install-link"
+                | "account-oauth-link"
         ) {
             if action == "account-device-link" {
                 self.copy(ui, ui.get_account_code().to_string());
             }
             let url = match action {
+                "account-oauth-link" => "https://github.com/settings/applications",
                 "account-install-link" => {
                     "https://github.com/apps/rs-termix-sync/installations/new"
                 }
@@ -48,6 +52,7 @@ impl Client {
             ui.set_account_passphrase("".into());
             ui.set_account_ticket("".into());
             ui.set_account_remember(false);
+            ui.set_account_choose_oauth(false);
         }
         let mut request = Request {
             action: action.strip_prefix("account-").unwrap_or("status").into(),
@@ -91,7 +96,7 @@ impl Client {
             }
             _ => {}
         }
-        let start_login = action == "account-login";
+        let start_login = matches!(action, "account-login" | "account-login-oauth");
         self.account_pending.set(true);
         ui.set_account_request_busy(true);
         let manager = self.account.clone();
@@ -161,18 +166,19 @@ impl Client {
         }
         ui.set_account_configured(status.configured);
         ui.set_account_managed(status.managed);
+        ui.set_account_oauth(status.oauth);
         ui.set_account_cli_available(status.cli_available);
-        if status.needs_setup && !ui.get_account_needs_setup() {
+        if status.needs_setup && !status.oauth && !ui.get_account_needs_setup() {
             ui.set_account_checks_left(18);
         }
         ui.set_account_needs_setup(status.needs_setup);
-        if !status.needs_setup {
+        if !status.needs_setup || status.oauth {
             ui.set_account_checks_left(0);
         }
         if ui.get_account_repo().is_empty() && !status.login.is_empty() {
             ui.set_account_repo(format!("{}/rs-termix-config", status.login).into());
         }
-        if !status.repo.is_empty() && (status.automatic || status.busy) {
+        if !status.repo.is_empty() && (status.automatic || status.busy || status.oauth) {
             ui.set_account_repo(status.repo.into());
         }
         ui.set_account_login(status.login.into());

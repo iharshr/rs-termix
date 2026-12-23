@@ -21,7 +21,9 @@
     remember = $state(false),
     review = $state('');
   const blocked = $derived(pending || !!status?.busy);
-  const needsSetup = $derived(!!status?.needsSetup);
+  const needsSetup = $derived(!!status?.needsSetup && !status.oauth);
+  let method = $state<'restricted' | 'oauth'>('restricted');
+  const useOAuth = $derived(!!status?.managed && method === 'oauth');
   let copyFailed = $state(false);
   let waitingForInstall = $state(false);
   let popupBlocked = $state(false);
@@ -42,8 +44,10 @@
       popup.document.body.textContent = 'Getting a device code from GitHub…';
     }
     await send({
-      action: 'login',
-      ...(clientId.trim() ? { clientId: clientId.trim() } : {}),
+      action: useOAuth ? 'login-oauth' : 'login',
+      ...(!status?.configured && clientId.trim()
+        ? { clientId: clientId.trim() }
+        : {}),
     });
     if (!popup || popup.closed) return;
     try {
@@ -76,7 +80,7 @@
     return () => window.clearInterval(timer);
   });
   function checkInstallation() {
-    if (waitingForInstall && status?.needsSetup && !blocked) {
+    if (waitingForInstall && needsSetup && !blocked) {
       waitingForInstall = false;
       void send({ action: 'check-install' });
     }
@@ -99,7 +103,9 @@
     passphrase = '';
     await send({
       action: 'preview',
-      repo: repo.trim() || status?.repo || `${status?.login}/rs-termix-config`,
+      repo: status?.oauth
+        ? status.repo
+        : repo.trim() || status?.repo || `${status?.login}/rs-termix-config`,
       passphrase: secret,
     });
     review = status?.ticket || '';
@@ -133,16 +139,49 @@
         </p>{/if}
       {#if !status?.login}
         {#if status?.managed && !status.code}
+          <div
+            class="login-methods"
+            role="group"
+            aria-label="GitHub sign-in method"
+          >
+            <button
+              class="secondary"
+              aria-pressed={method === 'restricted'}
+              disabled={blocked}
+              onclick={() => (method = 'restricted')}
+            >
+              Restricted · GitHub App
+            </button>
+            <button
+              class="secondary"
+              aria-pressed={method === 'oauth'}
+              disabled={blocked}
+              onclick={() => (method = 'oauth')}
+            >
+              Automatic setup · OAuth
+            </button>
+          </div>
+          {#if useOAuth}
+            <p>
+              <strong>rs-termix Automatic Sync</strong> creates or reuses your
+              private <strong>rs-termix-config</strong> repository. No CLI or GitHub
+              App installation is needed.
+            </p>
+            <p class="warning">
+              GitHub’s OAuth <code>repo</code> scope grants read and write access
+              to all accessible public and private repositories. rs-termix uses it
+              for this sync repository only.
+            </p>
+          {:else}
+            <p>
+              Install <strong>rs-termix-sync</strong> on your private
+              <strong>rs-termix-config</strong> repository only. GitHub grants Administration
+              and Contents access there. First-time setup may require creating the
+              repository.
+            </p>
+          {/if}
           <p>
-            Sign in to create or reuse <strong>rs-termix-config</strong> as a
-            private repository on your personal account. GitHub may ask you to
-            install
-            <strong>rs-termix-sync</strong>. Select only this repository.
-          </p>
-          <p>
-            GitHub grants Administration to create and manage the selected
-            repository, and Contents for encrypted sync. Your workspace stays on
-            this device until you approve a preview.
+            Your workspace stays on this device until you approve a preview.
           </p>
         {:else if status && !status.configured}<label>
             GitHub App client ID<input
@@ -172,9 +211,13 @@
               (!status.configured && !clientId.trim())}
             onclick={signIn}
           >
-            Sign in with GitHub
+            {useOAuth ? 'Sign in with GitHub OAuth' : 'Sign in with GitHub'}
           </button>{/if}
         {#if status?.code}<div class="device-code">
+            {#if status.oauth}<p class="warning">
+                Authorize rs-termix Automatic Sync only if you accept access to
+                all your accessible public and private repositories.
+              </p>{/if}
             <p>
               Enter this code at <a
                 href="https://github.com/login/device"
@@ -236,6 +279,18 @@
             ? 'This device can restore sync using the system credential store.'
             : ''}
         </p>
+        {#if status.oauth}<p>
+            OAuth sync repository · <strong>{status.repo}</strong>
+            <br />Signing out clears this device. To revoke access for all
+            devices, review
+            <a
+              href="https://github.com/settings/applications"
+              target="_blank"
+              rel="noreferrer"
+            >
+              Authorized OAuth Apps on GitHub
+            </a>.
+          </p>{/if}
         <p>
           Last sync · {status.lastSync
             ? new Date(status.lastSync * 1000).toLocaleString()
@@ -258,7 +313,15 @@
             Pause sync
           </button>
         {:else}
-          {#if status.needsSetup}
+          {#if status.needsSetup && status.oauth}
+            <button
+              class="primary"
+              disabled={blocked}
+              onclick={() => void send({ action: 'setup' })}
+            >
+              Retry OAuth setup
+            </button>
+          {:else if status.needsSetup}
             <div class="account-review">
               <h3>Finish repository setup</h3>
               <p>
@@ -324,48 +387,51 @@
                 Create a private configuration repository
               </a>.
             </p>{/if}
-          <form
-            onsubmit={(e) => {
-              e.preventDefault();
-              void preview();
-            }}
-          >
-            <label>
-              Configuration repository<input
-                bind:value={repo}
-                disabled={blocked}
-                oninput={invalidate}
-                placeholder={status.repo || `${status.login}/rs-termix-config`}
-                autocomplete="off"
-                maxlength="200"
-              />
-            </label>
-            <label>
-              Sync passphrase<input
-                type="password"
-                bind:value={passphrase}
-                disabled={blocked}
-                oninput={invalidate}
-                minlength="12"
-                maxlength="4096"
-                autocomplete="off"
-                required
-              />
-            </label>
-            <p class="warning">
-              Sync includes settings, SSH profiles, saved scripts with literal
-              text, remote bookmarks, tunnels and VPN definitions. Review
-              embedded secrets. The local SQLite database remains decrypted.
-              Deletions propagate. Sync excludes temporary credentials and never
-              runs scripts, tunnels or VPNs.
-            </p>
-            <button
-              class="primary"
-              disabled={blocked || passphrase.length < 12}
+          {#if !status.oauth || !status.needsSetup}
+            <form
+              onsubmit={(e) => {
+                e.preventDefault();
+                void preview();
+              }}
             >
-              Preview encrypted sync
-            </button>
-          </form>
+              {#if !status.oauth}<label>
+                  Configuration repository<input
+                    bind:value={repo}
+                    disabled={blocked}
+                    oninput={invalidate}
+                    placeholder={status.repo ||
+                      `${status.login}/rs-termix-config`}
+                    autocomplete="off"
+                    maxlength="200"
+                  />
+                </label>{/if}
+              <label>
+                Sync passphrase<input
+                  type="password"
+                  bind:value={passphrase}
+                  disabled={blocked}
+                  oninput={invalidate}
+                  minlength="12"
+                  maxlength="4096"
+                  autocomplete="off"
+                  required
+                />
+              </label>
+              <p class="warning">
+                Sync includes settings, SSH profiles, saved scripts with literal
+                text, remote bookmarks, tunnels and VPN definitions. Review
+                embedded secrets. The local SQLite database remains decrypted.
+                Deletions propagate. Sync excludes temporary credentials and
+                never runs scripts, tunnels or VPNs.
+              </p>
+              <button
+                class="primary"
+                disabled={blocked || passphrase.length < 12}
+              >
+                Preview encrypted sync
+              </button>
+            </form>
+          {/if}
           {#if review && review === status.ticket}<div class="account-review">
               <h3>Review before enabling</h3>
               <p class="account-detail">{status.detail}</p>
@@ -410,6 +476,7 @@
               passphrase = '';
               copyFailed = false;
               waitingForInstall = false;
+              method = 'restricted';
               repo = '';
               remember = false;
               void send({ action: 'logout' });
@@ -485,6 +552,16 @@
     display: flex;
     flex-wrap: wrap;
     gap: 10px;
+  }
+  .login-methods {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+    gap: 8px;
+  }
+  .login-methods [aria-pressed='true'] {
+    color: var(--accent, #ff9633);
+    border-color: currentColor;
+    background: color-mix(in srgb, currentColor 9%, transparent);
   }
   button {
     white-space: normal;

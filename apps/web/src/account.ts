@@ -7,6 +7,7 @@ export type SyncSettings = {
 export type AccountStatus = {
   configured: boolean;
   managed: boolean;
+  oauth: boolean;
   cliAvailable: boolean;
   needsSetup: boolean;
   login: string;

@@ -27,6 +27,10 @@ struct Mock {
     repo_checks: usize,
     hide_new: bool,
     mismatch_id: bool,
+    oauth_scope: Option<Value>,
+    oauth_grants: usize,
+    denied: bool,
+    other_repo_checks: usize,
 }
 fn private_repo() -> Value {
     json!({"id":88,"private":true,"visibility":"private","full_name":"fixture/rs-termix-config","owner":{"id":123,"type":"User"},"fork":false,"permissions":{"push":true}})
@@ -44,20 +48,40 @@ async fn respond(
     if uri.path().starts_with("/login/") {
         assert!(!headers.contains_key("authorization"));
         let form = std::str::from_utf8(&body).unwrap();
+        let oauth = form.contains(&format!("client_id={}", auth::OAUTH_CLIENT_ID));
+        let scope = if oauth {
+            m.oauth_scope.clone().unwrap_or(json!("repo"))
+        } else {
+            Value::Null
+        };
         assert!(
-            (form.contains("client_id=public-app-id")
+            (oauth
+                || form.contains("client_id=public-app-id")
                 || form.contains(&format!("client_id={}", auth::CLIENT_ID)))
                 && !form.contains("client_secret")
         );
         if uri.path() == "/login/device/code" {
+            if oauth {
+                assert_eq!(
+                    form,
+                    format!("client_id={}&scope=repo", auth::OAUTH_CLIENT_ID)
+                );
+                m.oauth_grants += 1;
+            } else {
+                assert!(!form.contains("scope="));
+            }
             return Json(json!({"user_code":"ABCD-1234","device_code":"private-device-value","verification_uri":"https://github.com/login/device","expires_in":300,"interval":1})).into_response();
         }
         assert_eq!(uri.path(), "/login/oauth/access_token");
+        assert!(!form.contains("scope="));
+        if m.denied {
+            return Json(json!({"error":"access_denied"})).into_response();
+        }
         if form.contains("grant_type=refresh_token") {
             assert!(form.contains("refresh_token=private-refresh"));
             m.refreshes += 1;
             return Json(
-                json!({"access_token":TOKEN,"refresh_token":"rotated","expires_in":28000}),
+                json!({"access_token":TOKEN,"refresh_token":"rotated","expires_in":28000,"scope":scope}),
             )
             .into_response();
         }
@@ -66,7 +90,9 @@ async fn respond(
         let result = match m.polls {
             1 => json!({"error":"authorization_pending"}),
             2 => json!({"error":"slow_down","interval":7}),
-            _ => json!({"access_token":TOKEN,"refresh_token":"private-refresh","expires_in":90}),
+            _ => {
+                json!({"access_token":TOKEN,"refresh_token":"private-refresh","expires_in":90,"scope":scope})
+            }
         };
         return Json(result).into_response();
     }
@@ -100,19 +126,25 @@ async fn respond(
             }
             (status, Json(created)).into_response()
         }
-        (Method::GET, "/repos/fixture/rs-termix-config/contents/rs-termix/profiles.age") => {
-            StatusCode::NOT_FOUND.into_response()
-        }
         (Method::GET, "/repos/fixture/config") => {
+            m.other_repo_checks += 1;
             Json(json!({"private":!m.public,"full_name":REPO})).into_response()
         }
-        (Method::GET, "/repos/fixture/config/contents/rs-termix/profiles.age") => {
+        (
+            Method::GET,
+            "/repos/fixture/config/contents/rs-termix/profiles.age"
+            | "/repos/fixture/rs-termix-config/contents/rs-termix/profiles.age",
+        ) => {
             if m.encrypted.is_empty() {
                 return StatusCode::NOT_FOUND.into_response();
             }
             Json(json!({"type":"file","encoding":"base64","sha":format!("{:040x}",m.revision),"size":m.encrypted.len(),"content":STANDARD.encode(&m.encrypted)})).into_response()
         }
-        (Method::PUT, "/repos/fixture/config/contents/rs-termix/profiles.age") => {
+        (
+            Method::PUT,
+            "/repos/fixture/config/contents/rs-termix/profiles.age"
+            | "/repos/fixture/rs-termix-config/contents/rs-termix/profiles.age",
+        ) => {
             let data: Value = serde_json::from_slice(&body).unwrap();
             if m.revision == 0 {
                 assert!(data.get("sha").is_none())
@@ -215,16 +247,192 @@ async fn sign_in(a: &Manager) {
 }
 
 async fn managed_login(db: &Db, server: &Server, p: &Provider) -> (Manager, Status) {
+    builtin_login(db, server, p, "login").await
+}
+async fn builtin_login(db: &Db, server: &Server, p: &Provider, method: &str) -> (Manager, Status) {
     let store = Store::open(&db.0).await.unwrap();
     let manager = Manager::start(store, &db.0, true, p.clone(), auth::CLIENT_ID.into());
     wait_for(&manager, |_| true).await;
     server.lock().unwrap().polls = 2;
-    let prompt = manager.request(action("login")).await.unwrap();
+    let prompt = manager.request(action(method)).await.unwrap();
+    assert_eq!(prompt.oauth, method == "login-oauth");
     assert!(prompt.configured && prompt.managed && prompt.login.is_empty());
-    let status = wait_for(&manager, |s| s.login == "fixture" && s.code.is_empty()).await;
-    assert_eq!(status.repo, "fixture/rs-termix-config");
+    let status = wait_for(&manager, |s| s.code.is_empty()).await;
+    if !status.login.is_empty() {
+        assert_eq!(status.login, "fixture");
+        assert_eq!(status.repo, "fixture/rs-termix-config");
+        assert_eq!(status.oauth, method == "login-oauth");
+    }
     assert!(!status.automatic && status.ticket.is_empty());
     (manager, status)
+}
+
+#[tokio::test]
+async fn oauth_provisions_once_and_syncs_encrypted_data_with_restricted_devices() {
+    let (server, p) = server().await;
+    let (db, other) = (Db::new(), Db::new());
+    let (a, created) = builtin_login(&db, &server, &p, "login-oauth").await;
+    assert!(
+        created.oauth
+            && created.managed
+            && !created.needs_setup
+            && created.detail.starts_with("Created private")
+    );
+    assert!(!serde_json::to_string(&created).unwrap().contains(TOKEN));
+    {
+        let m = server.lock().unwrap();
+        assert_eq!(
+            (
+                m.oauth_grants,
+                m.creations,
+                m.repo_checks,
+                m.refreshes,
+                m.revision
+            ),
+            (1, 1, 2, 1, 0)
+        );
+    }
+    let host = seed_workspace(&a.inner.store).await;
+    assert!(a.request(preview()).await.is_err());
+    assert_eq!(server.lock().unwrap().other_repo_checks, 0);
+    let unlock = || Request {
+        repo: created.repo.clone(),
+        ..preview()
+    };
+    let reviewed = a.request(unlock()).await.unwrap();
+    assert_eq!(server.lock().unwrap().revision, 0);
+    let active = a.request(enable(reviewed.ticket, true)).await.unwrap();
+    assert!(active.automatic && active.oauth && active.remembered);
+    assert_eq!(server.lock().unwrap().revision, 1);
+    drop(a);
+    let restored = Manager::start(
+        Store::open(&db.0).await.unwrap(),
+        &db.0,
+        true,
+        p.clone(),
+        auth::CLIENT_ID.into(),
+    );
+    let state = wait_for(&restored, |_| true).await;
+    assert!(state.automatic && state.oauth && state.remembered && state.last_sync > 0);
+    let out = restored.request(action("logout")).await.unwrap();
+    assert!(out.managed && !out.oauth && !out.remembered);
+    let (b, found) = managed_login(&other, &server, &p).await;
+    assert!(!found.oauth && !found.needs_setup && found.detail.starts_with("Found"));
+    let review = b.request(unlock()).await.unwrap();
+    b.request(enable(review.ticket, false)).await.unwrap();
+    assert_eq!(
+        b.inner.store.list_scripts(&host).await.unwrap()[0].command,
+        "echo private"
+    );
+    assert_eq!(
+        b.inner.store.list_network_profiles().await.unwrap().len(),
+        2
+    );
+    let m = server.lock().unwrap();
+    assert_eq!((m.creations, m.revision, m.oauth_grants), (1, 1, 1));
+}
+
+#[tokio::test]
+async fn oauth_does_not_follow_replaced_or_unsafe_repositories() {
+    let (server, p) = server().await;
+    let db = Db::new();
+    server.lock().unwrap().default_repo = Some(private_repo());
+    let (a, found) = builtin_login(&db, &server, &p, "login-oauth").await;
+    assert!(found.oauth && !found.needs_setup && found.detail.starts_with("Found"));
+    let unlock = || Request {
+        repo: found.repo.clone(),
+        ..preview()
+    };
+    let plan = a.request(unlock()).await.unwrap();
+    server.lock().unwrap().default_repo.as_mut().unwrap()["id"] = json!(999);
+    assert!(a.request(enable(plan.ticket, false)).await.is_err());
+    for (key, value) in [
+        ("id", json!(999)),
+        ("private", json!(false)),
+        ("fork", json!(true)),
+        ("owner", json!({"type":"User","id":321})),
+        ("permissions", json!({"push":false})),
+        ("full_name", json!("other/rs-termix-config")),
+    ] {
+        let mut data = private_repo();
+        data[key] = value;
+        server.lock().unwrap().default_repo = Some(data);
+        assert!(a.request(unlock()).await.is_err());
+    }
+    let m = server.lock().unwrap();
+    assert_eq!((m.creations, m.revision), (0, 0));
+}
+
+#[tokio::test]
+async fn oauth_rejects_missing_and_unexpected_scopes_denial_and_implicit_selection() {
+    let (server, p) = server().await;
+    let db = Db::new();
+    let custom = open(&db, &p).await;
+    assert!(custom.request(action("login-oauth")).await.is_err());
+    let manual = Manager::start(
+        Store::open(&db.0).await.unwrap(),
+        &db.0,
+        true,
+        p.clone(),
+        String::new(),
+    );
+    wait_for(&manual, |_| true).await;
+    assert!(
+        manual
+            .request(Request {
+                client_id: auth::OAUTH_CLIENT_ID.into(),
+                ..action("login")
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(server.lock().unwrap().oauth_grants, 0);
+    for scope in [Value::Null, json!("public_repo"), json!("repo,workflow")] {
+        server.lock().unwrap().oauth_scope = Some(scope);
+        let (_, state) = builtin_login(&db, &server, &p, "login-oauth").await;
+        assert!(state.login.is_empty() && !state.oauth && state.detail.contains("scope"));
+    }
+    server.lock().unwrap().denied = true;
+    let (_, declined) = builtin_login(&db, &server, &p, "login-oauth").await;
+    assert!(declined.login.is_empty() && !declined.oauth && declined.detail.contains("declined"));
+    let m = server.lock().unwrap();
+    assert_eq!((m.repo_checks, m.creations, m.revision), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn oauth_setup_failure_requires_explicit_retry_and_cannot_run_cli() {
+    let (server, p) = server().await;
+    server.lock().unwrap().create_status = Some(StatusCode::FORBIDDEN);
+    let db = Db::new();
+    let (a, initial) = builtin_login(&db, &server, &p, "login-oauth").await;
+    assert!(
+        initial.oauth
+            && initial.needs_setup
+            && initial.detail.contains("OAuth")
+            && !initial.detail.contains("Install")
+    );
+    assert!(a.request(action("check-install")).await.is_err());
+    assert!(
+        a.request(Request {
+            use_cli: true,
+            ..action("setup")
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        a.request(Request {
+            repo: initial.repo.clone(),
+            ..preview()
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(server.lock().unwrap().creations, 1);
+    server.lock().unwrap().create_status = Some(StatusCode::CONFLICT);
+    let ready = a.request(action("setup")).await.unwrap();
+    assert!(ready.oauth && !ready.needs_setup && ready.detail.starts_with("Found"));
+    assert_eq!(server.lock().unwrap().revision, 0);
 }
 
 #[tokio::test]

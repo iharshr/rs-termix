@@ -203,9 +203,14 @@ Open **Account & sync** in the desktop app. For browser access, launch the runti
 ./target/release/rs-termix serve --enable-sync
 ```
 
-Choose **Sign in with GitHub**. The app copies a one-time code and opens GitHub. Paste that code and authorize [rs-termix-sync](https://github.com/apps/rs-termix-sync). **No GitHub CLI is required.** The app checks for your private `rs-termix-config` repository and requests creation if it is missing.
+Choose how to sign in on desktop or web. **Neither option requires GitHub CLI.**
 
-GitHub can require a one-time installation. If prompted, use the prefilled GitHub form to create the private repository with a README, then install the app on **Only select repositories → rs-termix-config**. The app requests Administration and Contents read/write access. Return to the workspace and it checks access automatically. Other devices discover the same repository after you authorize them.
+| Sign-in option | First use | GitHub permissions |
+| --- | --- | --- |
+| **Restricted · GitHub App** (default) | Install [rs-termix-sync](https://github.com/apps/rs-termix-sync) on just `rs-termix-config`. GitHub may ask you to create the repo first. | Administration and Contents read/write on selected repos |
+| **Automatic setup · OAuth** | Choose **Sign in with GitHub OAuth** and authorize **rs-termix Automatic Sync**. It creates or reuses your private `rs-termix-config` repository automatically. | GitHub’s [`repo` scope](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) grants broad read/write access to accessible public and private repos. The sync client limits itself to your personal sync repo. |
+
+The app copies a one-time code and opens GitHub. Paste that code and approve the selected app. You can switch methods by signing out and back in. Both use the same encrypted file in the default repository.
 
 Enter your sync passphrase, preview and approve. Automatic sync includes navigation and split settings, SSH profiles, bookmarks, saved script text, tunnels and VPN definitions. It never starts a connection or runs a command. **Remember on this device** uses the runtime machine's credential store.
 

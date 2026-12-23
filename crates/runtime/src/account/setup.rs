@@ -8,13 +8,17 @@ use serde_json::json;
 
 const INSTALL: &str = "GitHub needs permission to access rs-termix-config. Install or configure rs-termix-sync for only that private repository, then retry setup.";
 const CREATE: &str = "GitHub did not allow automatic creation. If rs-termix-config is missing, create it as private with a README. Install rs-termix-sync for only that repository, then retry setup.";
+const OAUTH_SETUP: &str = "GitHub could not provision your private rs-termix-config repository. Check your OAuth access and account limits, then retry setup or sign out and choose restricted access.";
 
 impl Inner {
     // Returning from GitHub must never trigger another create request.
     pub(super) async fn check_install(&self, session: &mut Session) -> Result<()> {
         let github = self.github(session).await?;
         let access = session.access.as_ref().context(LOGIN_REQUIRED)?;
-        ensure!(access.managed(), "Use an existing private repository.");
+        ensure!(
+            access.managed() && !access.oauth(),
+            "No GitHub App installation to check."
+        );
         let repo = access.personal_repo()?;
         if let Some(data) = github.private_repo(&repo).await? {
             access.verify_owner(&repo, &data)?;
@@ -29,7 +33,7 @@ impl Inner {
         use_cli: bool,
     ) -> Result<()> {
         let github = self.github(session).await?;
-        let access = session.access.as_ref().context(LOGIN_REQUIRED)?;
+        let access = session.access.as_mut().context(LOGIN_REQUIRED)?;
         ensure!(
             access.managed(),
             "This sign-in uses an existing repository."
@@ -41,10 +45,10 @@ impl Inner {
             v.needs_setup = true;
             v.detail = format!("Checking {repo}…");
         }
-        let result = if let Some(data) = github.private_repo(&repo).await? {
-            access.verify_owner(&repo, &data)?;
+        let (result, repo_id) = if let Some(data) = github.private_repo(&repo).await? {
+            let repo_id = access.verify_owner(&repo, &data)?;
             ensure!(data["permissions"]["push"] != false, INSTALL);
-            "Found"
+            ("Found", repo_id)
         } else {
             #[cfg(test)]
             ensure!(
@@ -57,6 +61,7 @@ impl Inner {
             );
             match create_private(&github, access, &repo).await? {
                 Some(result) => result,
+                None if access.oauth() => bail!(OAUTH_SETUP),
                 None if use_cli => {
                     cli::create(&access.login, access.user_id).await?;
                     self.view().detail = format!(
@@ -67,6 +72,9 @@ impl Inner {
                 None => bail!(CREATE),
             }
         };
+        if access.oauth() {
+            access.repo_id = Some(repo_id);
+        }
         self.ready(&repo, result);
         Ok(())
     }
@@ -83,7 +91,7 @@ async fn create_private(
     github: &Github,
     access: &auth::Access,
     repo: &str,
-) -> Result<Option<&'static str>> {
+) -> Result<Option<(&'static str, u64)>> {
     let response = github
         .request(Method::POST, "user/repos")
         .json(&json!({
@@ -108,12 +116,18 @@ async fn create_private(
         StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => return Ok(None),
         _ => bail!("GitHub could not create the private repository. Check access and retry setup."),
     };
-    let data = github.private_repo(repo).await?.context(INSTALL)?;
+    let data = github
+        .private_repo(repo)
+        .await?
+        .context(if access.oauth() { OAUTH_SETUP } else { INSTALL })?;
     let observed = access.verify_owner(repo, &data)?;
     ensure!(
         id.is_none_or(|id| observed == id),
         "The repository changed during setup. Check GitHub and retry."
     );
     ensure!(data["permissions"]["push"] != false, INSTALL);
-    Ok(Some(if id.is_some() { "Created" } else { "Found" }))
+    Ok(Some((
+        if id.is_some() { "Created" } else { "Found" },
+        observed,
+    )))
 }

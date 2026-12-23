@@ -1,5 +1,5 @@
 //! Shared reviewed and automatic sync; the transport only ever receives age ciphertext.
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rs_termix_core::{Store, validate_sync};
 use rs_termix_sync::{MAX_CIPHERTEXT_BYTES, Passphrase, Snapshot};
@@ -16,9 +16,17 @@ pub(super) trait Transport {
     async fn read(&self, repo: &str) -> Result<Option<Remote>>;
     async fn publish(&self, repo: &str, previous: Option<&str>, bytes: &[u8]) -> Result<()>;
 }
+// OAuth's repo grant is broad. Bind all sync operations to the verified
+// personal repository even if a UI sends a different target.
+pub(super) struct OAuthRepo {
+    pub name: String,
+    pub owner_id: u64,
+    pub id: Option<u64>,
+}
 pub(super) struct Github {
     pub(super) client: reqwest::Client,
     pub(super) token: zeroize::Zeroizing<String>,
+    pub(super) oauth: Option<OAuthRepo>,
     #[cfg(test)]
     pub(super) origin: Option<String>,
     #[cfg(test)]
@@ -51,9 +59,37 @@ pub(super) async fn bounded_json(mut response: reqwest::Response) -> Result<Valu
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Invalid GitHub response"))
 }
 impl Github {
+    fn allow_repo(&self, repo: &str, contents: bool) -> Result<()> {
+        if let Some(binding) = &self.oauth {
+            ensure!(
+                repo == binding.name,
+                "OAuth sync is limited to your personal rs-termix-config repository."
+            );
+            ensure!(
+                !contents || binding.id.is_some(),
+                "Finish OAuth repository setup before syncing."
+            );
+        }
+        Ok(())
+    }
+    pub(super) fn check_owner(repo: &str, data: &Value, owner_id: u64) -> Result<u64> {
+        Self::check_private(repo, data)?;
+        ensure!(
+            data["owner"]["id"].as_u64() == Some(owner_id)
+                && data["owner"]["type"] == "User"
+                && data["visibility"] == "private"
+                && data["fork"] == false,
+            "A dedicated private repository owned by this personal account is required."
+        );
+        data["id"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .context("Invalid GitHub repository identity")
+    }
     /// Only an explicit 404 permits onboarding to attempt a new private repository.
     /// Existing repositories must pass the same checks as ordinary sync.
     pub(super) async fn private_repo(&self, repo: &str) -> Result<Option<Value>> {
+        self.allow_repo(repo, false)?;
         let response = self
             .request(reqwest::Method::GET, &format!("repos/{repo}"))
             .send()
@@ -68,7 +104,19 @@ impl Github {
             )
         }
         let data = bounded_json(response).await?;
-        Self::check_private(repo, &data)?;
+        if let Some(binding) = &self.oauth {
+            let id = Self::check_owner(repo, &data, binding.owner_id)?;
+            ensure!(
+                binding.id.is_none_or(|pinned| pinned == id),
+                "The OAuth repository identity changed. Review the repository and sign in again."
+            );
+            ensure!(
+                data["permissions"]["push"] == true,
+                "GitHub did not grant write access to your private sync repository."
+            );
+        } else {
+            Self::check_private(repo, &data)?;
+        }
         Ok(Some(data))
     }
     pub(super) fn check_private(repo: &str, data: &Value) -> Result<()> {
@@ -91,12 +139,14 @@ impl Github {
 }
 impl Transport for Github {
     async fn verify_private(&self, repo: &str) -> Result<()> {
+        self.allow_repo(repo, true)?;
         self.private_repo(repo).await?.context(
-            "Cannot access that private repository. Check the name and GitHub App installation.",
+            "Cannot access that private repository. Check the name and GitHub permissions.",
         )?;
         Ok(())
     }
     async fn read(&self, repo: &str) -> Result<Option<Remote>> {
+        self.allow_repo(repo, true)?;
         let request = self.request(
             reqwest::Method::GET,
             &format!("repos/{repo}/contents/{REMOTE_PATH}"),
@@ -143,6 +193,7 @@ impl Transport for Github {
         Ok(Some(Remote { sha, bytes }))
     }
     async fn publish(&self, repo: &str, previous: Option<&str>, bytes: &[u8]) -> Result<()> {
+        self.allow_repo(repo, true)?;
         check_ciphertext(bytes)?;
         let mut payload = json!({"message":"Update encrypted rs-termix profiles","content":STANDARD.encode(bytes)});
         #[cfg(test)]
@@ -214,6 +265,7 @@ pub async fn run(store: &Store, repo: &str, apply: bool, workspace: bool) -> Res
     let transport = Github {
         client,
         token: zeroize::Zeroizing::new(token),
+        oauth: None,
         #[cfg(test)]
         origin: None,
         #[cfg(test)]
@@ -598,6 +650,7 @@ mod tests {
         let transport = Github {
             client: reqwest::Client::new(),
             token: zeroize::Zeroizing::new("secret-token-value".into()),
+            oauth: None,
             origin: None,
             test_branch: None,
         };

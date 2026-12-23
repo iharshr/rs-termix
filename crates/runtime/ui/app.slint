@@ -258,6 +258,8 @@ export component MainWindow inherits Window {
     in-out property <string> account-last-sync:"Never synced";
     in-out property <bool> account-configured:false;
     in-out property <bool> account-managed:false;
+    in-out property <bool> account-choose-oauth:false;
+    in-out property <bool> account-oauth:false;
     in-out property <bool> account-cli-available:false;
     in-out property <int> account-checks-left:0;
     in-out property <bool> account-needs-setup:false;
@@ -730,16 +732,24 @@ export component MainWindow inherits Window {
                 Label { text:"Your workspace, across devices"; font-size:22px; font-weight:700; height:32px; }
                 Muted { text:"Encrypted configuration in your dedicated private GitHub repository."; wrap:word-wrap; }
                 Rectangle { height:1px; background:#30312c; }
-                Label { text:root.account-login=="" ? "1 · Connect GitHub" : "Connected as " + root.account-login; color:#ff9633; height:24px; }
+                Label { text:root.account-login=="" ? "1 · Connect GitHub" : "Connected as " + root.account-login + (root.account-oauth ? " · OAuth" : ""); color:#ff9633; height:24px; }
                 if root.account-login=="": VerticalLayout { spacing:8px;
-                    if root.account-managed && root.account-code=="": Muted { text:"rs-termix finds or creates your private rs-termix-config repository. Install rs-termix-sync only there. Administration allows repository creation and management. Contents allows encrypted sync."; wrap:word-wrap; }
+                    if root.account-managed && root.account-code=="": VerticalLayout { spacing:8px;
+                        HorizontalLayout { height:32px; spacing:8px;
+                            Btn {text:"Restricted · GitHub App"; accent:!root.account-choose-oauth; enabled:!root.account-working; clicked=>{root.account-choose-oauth=false;} }
+                            Btn {text:"Automatic setup · OAuth"; accent:root.account-choose-oauth; enabled:!root.account-working; clicked=>{root.account-choose-oauth=true;} }
+                        }
+                        if !root.account-choose-oauth: Muted { text:"Install rs-termix-sync on your private rs-termix-config repository only. GitHub grants Administration and Contents access there. First-time setup may require creating the repository."; wrap:word-wrap; }
+                        if root.account-choose-oauth: Muted { text:"rs-termix Automatic Sync creates or reuses your private rs-termix-config repository. GitHub’s OAuth repo scope grants read and write access to all accessible public and private repositories."; color:#ffb074; wrap:word-wrap; }
+                    }
                     if root.account-code=="": Muted { text:"Sign in copies a one-time code and opens GitHub in your browser. Paste the code and authorize this device."; wrap:word-wrap; }
                     if !root.account-configured: VerticalLayout { spacing:6px;
                         Muted { text:"Set up a GitHub App at https://github.com/settings/apps. Enable Device flow and Contents read/write for the selected private config repository."; wrap:word-wrap; }
                         Field { label:"Public GitHub App client ID"; value<=>root.account-client-id; }
                     }
-                    if root.account-code=="": Btn { text:root.account-working ? "Connecting…" : "Sign in with GitHub"; accent:true; enabled:!root.account-working && (root.account-configured || root.account-client-id!=""); clicked=>{root.action("account-login","");} }
+                    if root.account-code=="": Btn { text:root.account-working ? "Connecting…" : root.account-managed && root.account-choose-oauth ? "Sign in with GitHub OAuth" : "Sign in with GitHub"; accent:true; enabled:!root.account-working && (root.account-configured || root.account-client-id!=""); clicked=>{root.action(root.account-managed && root.account-choose-oauth ? "account-login-oauth" : "account-login","");} }
                     if root.account-code!="": VerticalLayout { spacing:6px;
+                        if root.account-oauth: Muted { text:"Authorize rs-termix Automatic Sync only if you accept access to all your accessible public and private repositories."; color:#ffb074; wrap:word-wrap; }
                         Label { text:root.account-code; font-size:24px; color:#ff9633; height:32px; }
                         Muted { text:"Paste this code at https://github.com/login/device. This screen updates when GitHub confirms."; wrap:word-wrap; }
                         Btn { text:"Copy code & open GitHub"; accent:true; clicked=>{root.action("account-device-link","");} }
@@ -753,8 +763,11 @@ export component MainWindow inherits Window {
                 if root.account-remembered && root.account-login=="": Btn { text:"Forget saved login"; enabled:!root.account-working; clicked=>{root.action("account-logout","");} }
                 if root.account-login!="": VerticalLayout { spacing:9px;
                     Label { text:root.account-automatic ? "Automatic encrypted sync is on" : "2 · Review encrypted sync"; color:#ff9633; height:24px; }
-                    LineEdit { text<=>root.account-repo; placeholder-text:"owner/rs-termix-config"; enabled:!root.account-working && !root.account-automatic; edited=>{root.action("account-edit","");} }
-                    if root.account-needs-setup: VerticalLayout { spacing:6px;
+                    if root.account-oauth: Muted { text:"OAuth sync repository · " + root.account-repo; wrap:word-wrap; }
+                    if root.account-oauth: Btn { text:"Review or revoke OAuth access on GitHub"; clicked=>{root.action("account-oauth-link","");} }
+                    if !root.account-oauth: LineEdit { text<=>root.account-repo; placeholder-text:"owner/rs-termix-config"; enabled:!root.account-working && !root.account-automatic; edited=>{root.action("account-edit","");} }
+                    if root.account-needs-setup && root.account-oauth: Btn { text:"Retry OAuth setup"; enabled:!root.account-working; clicked=>{root.action("account-setup","");} }
+                    if root.account-needs-setup && !root.account-oauth: VerticalLayout { spacing:6px;
                         Muted { text:"If missing, create " + root.account-login + "/rs-termix-config as private with a README. Then install rs-termix-sync on just that repository."; wrap:word-wrap; }
                         Btn { text:"Create private repository on GitHub"; clicked=>{root.action("account-repo-link","");} }
                         Btn { text:"Install or configure rs-termix-sync"; accent:true; clicked=>{root.account-checks-left=18; root.action("account-install-link","");} }
@@ -763,7 +776,7 @@ export component MainWindow inherits Window {
                         if root.account-cli-available: Btn { text:"Optional · Create with my matching GitHub CLI login"; enabled:!root.account-working; clicked=>{root.action("account-setup-cli","");} }
                     }
                     if !root.account-automatic && !root.account-managed: Btn { text:"Create private repository manually…"; clicked=>{root.action("account-repo-link","");} }
-                    if !root.account-automatic: VerticalLayout { spacing:8px;
+                    if !root.account-automatic && !(root.account-needs-setup && root.account-oauth): VerticalLayout { spacing:8px;
                         Muted { text:"Use the same passphrase on every device. Save it in your password manager. GitHub cannot recover it."; wrap:word-wrap; }
                         LineEdit { text<=>root.account-passphrase; input-type:InputType.password; placeholder-text:"Encryption passphrase (at least 12 characters)"; enabled:!root.account-working; edited=>{root.action("account-edit","");} }
                         Btn { text:"Preview changes"; enabled:!root.account-working && root.account-passphrase!=""; clicked=>{root.action("account-preview","");} }

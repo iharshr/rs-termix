@@ -63,6 +63,7 @@ pub struct Request {
 pub struct Status {
     pub configured: bool,
     pub managed: bool,
+    pub oauth: bool,
     pub cli_available: bool,
     pub needs_setup: bool,
     pub login: String,
@@ -282,10 +283,19 @@ impl Inner {
         let Saved { access, vault } = serde_json::from_str(&secret)
             .context("Cannot read saved device login. Forget this device and sign in again.")?;
         vault.validate()?;
+        if access.oauth() {
+            ensure!(
+                access.user_id > 0
+                    && access.repo_id.is_some_and(|id| id > 0)
+                    && vault.repo == access.personal_repo()?,
+                "This saved OAuth device has no matching sync repository. Forget it and sign in again."
+            );
+        }
         {
             let mut v = self.view();
             v.login = access.login.clone();
             v.managed = access.managed();
+            v.oauth = access.oauth();
             v.repo = vault.repo.clone();
             v.automatic = true;
         }
@@ -313,6 +323,7 @@ impl Inner {
             if logout {
                 v.login.clear();
                 v.managed = self.client_id == auth::CLIENT_ID;
+                v.oauth = false;
                 v.repo.clear();
                 v.last_sync = 0;
             }
@@ -348,22 +359,43 @@ impl Inner {
     async fn perform(self: &Arc<Self>, s: &mut Session, req: Request) -> Result<()> {
         match req.action.as_str() {
             "pause" | "logout" => self.forget(s, req.action == "logout").await?,
-            "login" | "token" => {
+            "login" | "login-oauth" | "token" => {
                 ensure!(
                     s.access.is_none() && s.marker.is_none(),
                     "Sign out or forget the previous device login first."
                 );
+                let oauth = req.action == "login-oauth";
+                ensure!(
+                    !oauth
+                        || (self.client_id == auth::CLIENT_ID
+                            && req.client_id.is_empty()
+                            && req.token.is_empty()
+                            && !req.use_cli
+                            && req.repo.is_empty()),
+                    "Use the built-in OAuth sign-in without custom credentials or a target repository."
+                );
                 s.epoch = s.epoch.wrapping_add(1);
-                self.view().code.clear();
-                if req.action == "login" {
-                    let id = if self.client_id.is_empty() {
+                {
+                    let mut v = self.view();
+                    v.code.clear();
+                    v.oauth = false;
+                }
+                if req.action != "token" {
+                    let id = if oauth {
+                        auth::OAUTH_CLIENT_ID
+                    } else if self.client_id.is_empty() {
                         req.client_id.trim()
                     } else {
                         &self.client_id
                     };
+                    ensure!(
+                        oauth || id != auth::OAUTH_CLIENT_ID,
+                        "Choose the explicit OAuth option to request repository access."
+                    );
                     let device = self.provider.start(id).await?;
                     {
                         let mut v = self.view();
+                        v.oauth = oauth;
                         v.code = device.code.clone();
                         v.detail = "Complete authorization on github.com using this code.".into();
                     }
@@ -377,6 +409,10 @@ impl Inner {
                 ensure!(
                     s.vault.is_none() && s.review.is_none() && self.view().needs_setup,
                     "No pending repository setup."
+                );
+                ensure!(
+                    !self.view().oauth || (req.action == "setup" && !req.use_cli),
+                    "OAuth setup uses only the GitHub API."
                 );
                 if req.action == "check-install" {
                     self.check_install(s).await?;
@@ -487,6 +523,7 @@ impl Inner {
         let mut v = self.view();
         v.code.clear();
         v.managed = access.managed();
+        v.oauth = access.oauth();
         v.login = access.login.clone();
         v.repo = format!("{}/rs-termix-config", v.login);
         v.detail =
@@ -521,6 +558,7 @@ impl Inner {
                     Err(error) => {
                         let mut v = inner.view();
                         v.code.clear();
+                        v.oauth = false;
                         v.detail = error.to_string();
                     }
                 }

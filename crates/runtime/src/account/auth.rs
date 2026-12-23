@@ -1,6 +1,6 @@
-//! GitHub App device flow. Never request an OAuth client secret or forward a user token to a project.
+//! Separate GitHub App and OAuth device grants. Neither requires a client secret.
 use super::now;
-use crate::github_sync::{Github, bounded_json};
+use crate::github_sync::{Github, OAuthRepo, bounded_json};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,6 +9,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 // GitHub App 6362445, owned by iharshr. Device grants need only this public ID.
 pub(super) const CLIENT_ID: &str = "Iv23liHDgV8FEvpQLlWn";
+// Public client ID for rs-termix Automatic Sync (OAuth App 4141748).
+pub(super) const OAUTH_CLIENT_ID: &str = "Ov23ctX7mffWeszSeDvZ";
 pub(super) const REPO_NAME: &str = "rs-termix-config";
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -20,6 +22,8 @@ pub(super) struct Access {
     token: String,
     refresh: String,
     expires: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) repo_id: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -60,6 +64,15 @@ impl Provider {
         Ok(Github {
             client: client()?,
             token: Zeroizing::new(access.token.clone()),
+            oauth: if access.oauth() && access.user_id != 0 {
+                Some(OAuthRepo {
+                    name: access.personal_repo()?,
+                    owner_id: access.user_id,
+                    id: access.repo_id,
+                })
+            } else {
+                None
+            },
             #[cfg(test)]
             origin: self.origin.clone(),
             #[cfg(test)]
@@ -91,7 +104,11 @@ impl Provider {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
             "Provide a GitHub App client ID with device flow enabled or use a fine-grained token."
         );
-        let info = self.form("device/code", &[("client_id", id)]).await?;
+        let mut fields = vec![("client_id", id)];
+        if id == OAUTH_CLIENT_ID {
+            fields.push(("scope", "repo"));
+        }
+        let info = self.form("device/code", &fields).await?;
         let code = info["user_code"].as_str().unwrap_or("");
         let device = info["device_code"].as_str().unwrap_or("");
         let ttl = info["expires_in"].as_u64().unwrap_or(0);
@@ -154,6 +171,7 @@ impl Provider {
             token,
             refresh: String::new(),
             expires: 0,
+            repo_id: None,
         })
         .await
     }
@@ -202,39 +220,38 @@ impl Provider {
                 ],
             )
             .await?;
-        let access = self
+        let mut access = self
             .identify(Access::from_oauth(&old.client_id, &result)?)
             .await?;
         ensure!(
             access.user_id == old.user_id,
             "GitHub account changed. Sign in again."
         );
+        access.repo_id = old.repo_id;
         Ok(Some(access))
     }
 }
 impl Access {
     pub(super) fn managed(&self) -> bool {
-        self.client_id == CLIENT_ID
+        self.client_id == CLIENT_ID || self.oauth()
+    }
+    pub(super) fn oauth(&self) -> bool {
+        self.client_id == OAUTH_CLIENT_ID
     }
     pub(super) fn personal_repo(&self) -> Result<String> {
         crate::github_sync::repository(&format!("{}/{REPO_NAME}", self.login))
     }
     pub(super) fn verify_owner(&self, repo: &str, data: &Value) -> Result<u64> {
-        Github::check_private(repo, data)?;
-        ensure!(
-            data["owner"]["id"].as_u64() == Some(self.user_id)
-                && data["owner"]["type"] == "User"
-                && data["visibility"] == "private"
-                && data["fork"] == false,
-            "The existing repository is not a dedicated private repository owned by this account. Choose another repository."
-        );
-        data["id"]
-            .as_u64()
-            .filter(|n| *n > 0)
-            .context("Invalid GitHub repository identity")
+        Github::check_owner(repo, data, self.user_id)
     }
 
     fn from_oauth(client: &str, result: &Value) -> Result<Self> {
+        if client == OAUTH_CLIENT_ID {
+            ensure!(
+                result["scope"].as_str().is_some_and(|s| s.trim() == "repo"),
+                "GitHub did not grant the requested OAuth repo scope. Retry sign-in or choose restricted access."
+            );
+        }
         let token = result["access_token"].as_str().unwrap_or("");
         let refresh = result["refresh_token"].as_str().unwrap_or("");
         ensure!(
@@ -243,6 +260,7 @@ impl Access {
         );
         Ok(Self {
             client_id: client.into(),
+            repo_id: None,
             token: token.into(),
             refresh: refresh.into(),
             login: String::new(),

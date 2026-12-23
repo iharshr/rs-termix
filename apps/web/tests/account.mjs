@@ -30,6 +30,7 @@ try {
   let state = {
     configured: true,
     managed: true,
+    oauth: false,
     cliAvailable: true,
     needsSetup: false,
     login: '',
@@ -91,8 +92,9 @@ try {
           json: { error: 'Synthetic conflict; refresh and preview again.' },
         });
       }
-      if (op.action === 'login') {
+      if (op.action === 'login' || op.action === 'login-oauth') {
         state.configured = true;
+        state.oauth = op.action === 'login-oauth';
         state.code = 'TEST-CODE';
       }
       if (op.action === 'setup') {
@@ -130,6 +132,8 @@ try {
       if (op.action === 'logout')
         state = {
           ...state,
+          oauth: false,
+          needsSetup: false,
           login: '',
           code: '',
           automatic: false,
@@ -220,6 +224,75 @@ try {
   );
   assert(!calls.some((c) => c.action === 'preview' || c.action === 'enable'));
   await page.getByRole('button', { name: 'Sign out & forget device' }).click();
+  const restricted = page.getByRole('button', {
+    name: 'Restricted · GitHub App',
+  });
+  const oauth = page.getByRole('button', { name: 'Automatic setup · OAuth' });
+  await oauth.waitFor();
+  assert.equal(await restricted.getAttribute('aria-pressed'), 'true');
+  await oauth.click();
+  assert.equal(await oauth.getAttribute('aria-pressed'), 'true');
+  await page
+    .getByText(/all accessible public and private repositories/)
+    .waitFor();
+  await assertNoOverflow(page);
+  const oauthTab = page.waitForEvent('popup', { timeout: 6000 });
+  await page
+    .getByRole('button', { name: 'Sign in with GitHub OAuth', exact: true })
+    .click();
+  const confirm = await oauthTab;
+  await confirm.getByText('Simulated GitHub').waitFor({ timeout: 6000 });
+  await confirm.close();
+  await page.bringToFront();
+  assert.deepEqual(
+    calls.find((c) => c.action === 'login-oauth'),
+    { action: 'login-oauth' },
+  );
+  assert.equal(await oauth.count(), 0);
+  await page.getByText(/Authorize rs-termix Automatic Sync/).waitFor();
+  const before = calls.length;
+  state.login = 'fixture';
+  state.code = '';
+  state.needsSetup = true;
+  state.detail = 'OAuth could not provision the repository.';
+  await page.getByRole('button', { name: 'Refresh status' }).click();
+  const retry = page.getByRole('button', { name: 'Retry OAuth setup' });
+  await retry.waitFor();
+  assert.equal(await install.count(), 0);
+  assert.equal(await page.getByText(/GitHub CLI/).count(), 0);
+  assert.equal(await page.getByLabel('Sync passphrase').count(), 0);
+  await retry.click();
+  await page.getByText(/OAuth sync repository/).waitFor();
+  assert.equal(
+    await page
+      .getByRole('link', { name: 'Authorized OAuth Apps on GitHub' })
+      .getAttribute('href'),
+    'https://github.com/settings/applications',
+  );
+  const passphrase = page.getByLabel('Sync passphrase', { exact: true });
+  await passphrase.waitFor();
+  assert.equal(await page.getByLabel('Configuration repository').count(), 0);
+  assert(
+    !calls
+      .slice(before)
+      .some(
+        (c) =>
+          c.action === 'check-install' ||
+          c.useCli ||
+          c.action === 'preview' ||
+          c.action === 'enable',
+      ),
+  );
+  await passphrase.fill('temporary fixture only');
+  await page.getByRole('button', { name: 'Preview encrypted sync' }).click();
+  await page.getByText('Review before enabling', { exact: true }).waitFor();
+  assert.equal(
+    calls.find((c) => c.action === 'preview').repo,
+    'fixture/rs-termix-config',
+  );
+  await page.getByRole('button', { name: 'Sign out & forget device' }).click();
+  await restricted.waitFor();
+  assert.equal(await restricted.getAttribute('aria-pressed'), 'true');
   await page.setViewportSize({ width: 1440, height: 1100 });
   state.managed = false;
   state.configured = false;
@@ -227,6 +300,7 @@ try {
   state.detail = '';
   await page.getByRole('button', { name: 'Refresh status' }).click();
   await page.getByLabel('GitHub App client ID').fill('public-fixture-id');
+  assert.equal(await oauth.count(), 0);
   await page.evaluate(() => {
     window.open = () => null;
   });
@@ -350,6 +424,7 @@ try {
     [
       'https://github.com/login/device',
       'https://github.com/apps/rs-termix-sync/installations/new',
+      'https://github.com/login/device',
     ],
   );
   assert.deepEqual(errors, []);

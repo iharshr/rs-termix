@@ -10,16 +10,28 @@ The browser controls the local runtime and its database. Keep the launch URL pri
 
 [Desktop setup screen](images/desktop-account.png) · [Browser setup screen](images/web-account.png)
 
+## Choose your sign-in method
+
+**Restricted · GitHub App** is selected by default. Choose it to limit GitHub access to a single repository. Authorize [rs-termix-sync](https://github.com/apps/rs-termix-sync) and grant it access to just your personal `rs-termix-config` repository. See [restricted installation](#restricted-installation) for first-time setup.
+
+**Automatic setup · OAuth** creates or reuses your personal private `rs-termix-config` repository directly after GitHub authorization. No GitHub App installation or GitHub CLI is required. Choose **Sign in with GitHub OAuth** and verify the application name **rs-termix Automatic Sync**.
+
+GitHub requires the [`repo` scope to create private repositories](https://docs.github.com/en/rest/repos/repos#create-a-repository-for-the-authenticated-user) using OAuth. This [grants broad access](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps), including read and write access to public and private repositories available to that authorization. rs-termix limits OAuth sync to your personal `rs-termix-config` and checks the repository ID before applying changes. That safeguard is enforced by the client. The token itself has broader powers. Choose restricted access if you want GitHub to enforce a narrower grant.
+
+[OAuth on desktop](images/desktop-account-oauth.png) · [OAuth in the browser](images/web-account-oauth.png)
+
 ## Connect your first device
 
 1. Back up the local database with the app closed. Update every device before enabling workspace sync. Older builds cannot read version 3 snapshots.
-2. Choose **Sign in with GitHub**. Desktop and browser copy the short device code and open GitHub. Paste the code, check your account and the [rs-termix-sync GitHub App](https://github.com/apps/rs-termix-sync) name, then authorize. If a popup or clipboard permission is blocked, use **Copy code & open GitHub** or enter the displayed code manually at [github.com/login/device](https://github.com/login/device). Authorize only a code from a sign-in you initiated.
-3. The app looks for `YOUR-LOGIN/rs-termix-config`. It reuses a verified private repository or tries to create one. If prompted, **[install the app](https://github.com/apps/rs-termix-sync/installations/new) on your personal account, choose Only select repositories and select just rs-termix-config**. Return to the app. If it is still waiting, choose **Retry private repository setup**. See the first-install notes below if the repository is missing.
-4. Keep the suggested repository or enter a dedicated private repository as `owner/name`. Choose a strong unique passphrase of at least 12 characters and at most 4,096 UTF-8 bytes. Save it in your password manager. **Losing the passphrase can make the synced data unrecoverable.**
+2. Select a method and click its sign-in button. Desktop and browser copy the short device code and open GitHub. Paste the code, check the app name and account, then authorize. If blocked, use **Copy code & open GitHub** or enter the displayed code manually at [github.com/login/device](https://github.com/login/device). Authorize only a code from a sign-in you initiated.
+3. The app looks for `YOUR-LOGIN/rs-termix-config`. It reuses a verified private repository or tries to create one. Restricted access may prompt for installation. With OAuth, **Retry OAuth setup** repeats a failed or interrupted lookup before any creation attempt. Check GitHub permissions or account restrictions if it fails again.
+4. OAuth uses the displayed personal repository. Restricted access also lets you choose another dedicated private repository as `owner/name`. Choose a strong unique passphrase of at least 12 characters and at most 4,096 UTF-8 bytes. Save it in your password manager. **Losing the passphrase can make the synced data unrecoverable.**
 5. Choose **Preview**. Review local and remote counts, including deletions. Check saved scripts for embedded secrets. A preview writes no local catalog or remote data. Approval is single-use, expires after two minutes and checks the reviewed database and remote version again.
 6. Optionally enable **Remember on this device**. Choose **Apply reviewed changes & enable automatic sync**. This authorizes future merges of all supported categories, including deletions, without a new prompt for every edit. Local SQLite records remain readable by your operating system account.
 
-### First installation and repository creation
+Signing out removes local credentials for the device. To revoke the broader grant across devices, open [Authorized OAuth Apps](https://github.com/settings/applications) and revoke **rs-termix Automatic Sync**. Other devices using OAuth will need to sign in again. You can use restricted access with the same personal repository and passphrase after installing the GitHub App there.
+
+### Restricted installation
 
 GitHub treats [device authorization](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#using-the-device-flow-to-generate-a-user-access-token) and installation as separate approvals. The built-in app requests **Administration** read/write for [private repository creation](https://docs.github.com/en/rest/repos/repos#create-a-repository-for-the-authenticated-user), **Contents** read/write for encrypted snapshots and required **Metadata** read access. Administration also grants management powers on the repositories you select. Restrict installation to the dedicated sync repository. You can [review or revoke the installation](https://github.com/settings/installations) at any time.
 
@@ -35,7 +47,7 @@ Sign-in can create a repository. **It cannot upload your workspace.** A separate
 
 ### Use your own GitHub App
 
-For an existing repository, a self-managed [GitHub App](https://github.com/settings/apps) needs device flow, **Contents** read/write and **Metadata** read. Install it only on your private sync repository. Set `RS_TERMIX_GITHUB_CLIENT_ID` at runtime or build time to override the bundled public ID. An explicitly empty environment value enables manual client ID entry. Custom registrations use an existing repository. Never provide a client secret or private key.
+For an existing repository, a self-managed [GitHub App](https://github.com/settings/apps) needs device flow, **Contents** read/write and **Metadata** read. Install it only on your private sync repository. Set `RS_TERMIX_GITHUB_CLIENT_ID` at runtime or build time to override the built-in sign-in choices. An explicitly empty environment value enables manual client ID entry. Custom registrations use an existing repository. Only the explicit built-in OAuth choice requests the `repo` scope. Never provide a client secret or private key.
 
 ### Use a fine-grained token
 

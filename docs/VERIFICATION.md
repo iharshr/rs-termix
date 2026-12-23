@@ -1,5 +1,14 @@
 # Linux preview verification
 
+## Automatic repository setup with OAuth
+
+M4.2f added a second registration, **rs-termix Automatic Sync**. GitHub device flow and expiring access tokens were enabled during registration. Wildcard redirects remained disabled.
+
+- **Live provisioning** used a fresh Linux workspace with an empty SQLite database, no GitHub CLI on the process search path and no saved login. A temporary test build changed only the fixed repository name to a unique disposable name, protecting the existing sync repository. The real GitHub consent page requested access to public and private repositories. After authorization the runtime automatically created the private personal repository and verified its identity. The encrypted-sync preview reported no changes written. An independent check found a non-fork private repository containing only the initial README on `main`.
+- **Cleanup** signed out without remembering credentials, revoked the test account's OAuth authorization and deleted the disposable test repository. The OAuth registration and the restricted GitHub App remain separate.
+- **Encrypted interoperability** used the [loopback GitHub fixture](../crates/runtime/src/account/tests.rs). An OAuth device created a repository, refreshed its login, uploaded an age-encrypted fixture and restored its remembered credentials. A restricted device then found the same repository and pulled the records. Tests also covered refusal, unexpected scopes, simultaneous creation, retry, blocked CLI use and a changed repository between preview and approval. Live OAuth testing stopped at preview. The earlier live encrypted round trip used the restricted app.
+- **Interfaces** passed [browser checks](../apps/web/tests/account.mjs) for restricted defaults, explicit OAuth selection, disclosure before authorization, the fixed target, retry and sign-out. The [embedded app test](../apps/web/tests/account-live.mjs) rejected a custom OAuth target before device sign-in. On a private X display, selecting OAuth and clicking sign-in in the optimized native app copied a GitHub code and opened the exact device URL once through a test browser. No further access was granted.
+
 ## Live encrypted sync without GitHub CLI
 
 For M4.2d, [the opt-in live test](../crates/runtime/src/account/tests/live.rs) ran two separate rs-termix account service processes on the same Linux machine. Both used independent GitHub device authorizations, new SQLite files and session-only credentials. The GitHub App had already been installed on one personal private repository containing only a README. GitHub CLI and shell utilities were absent from the test process search path. Neither process requested the optional CLI action.
