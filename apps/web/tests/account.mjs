@@ -45,6 +45,20 @@ try {
     settings: { ...defaults },
   };
   const base = server.resolvedUrls.local[0];
+  const opened = [];
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], {
+    origin: new URL(base).origin,
+  });
+  await page.context().route('**/*', async (route) => {
+    const r = route.request();
+    if (new URL(r.url()).origin === new URL(base).origin)
+      return route.continue();
+    opened.push({ url: r.url(), referrer: r.headers().referer });
+    return route.fulfill({
+      contentType: 'text/html',
+      body: '<p>Simulated GitHub</p>',
+    });
+  });
   page.on('pageerror', (e) => errors.push(e.message));
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
@@ -85,6 +99,11 @@ try {
         assert.deepEqual(op, { action: 'setup' });
         state.needsSetup = false;
         state.detail = 'Created private repository fixture/rs-termix-config.';
+      }
+      if (op.action === 'check-install') {
+        assert.deepEqual(op, { action: 'check-install' });
+        state.needsSetup = false;
+        state.detail = 'Found private repository fixture/rs-termix-config.';
       }
       if (op.action === 'token') {
         state.login = 'fixture';
@@ -132,15 +151,24 @@ try {
     .click();
   await page.getByText('rs-termix-config', { exact: true }).waitFor();
   assert.equal(await page.getByLabel('GitHub App client ID').count(), 0);
-  assert(
-    await page
-      .getByRole('checkbox', { name: /signed-in GitHub CLI/ })
-      .isChecked(),
-  );
+  assert.equal(await page.getByText(/GitHub CLI/).count(), 0);
+  const deviceTab = page.waitForEvent('popup', { timeout: 6000 });
   await page
     .getByRole('button', { name: 'Sign in with GitHub', exact: true })
     .click();
   await page.getByText('TEST-CODE', { exact: true }).waitFor();
+  const device = await deviceTab;
+  await device.getByText('Simulated GitHub').waitFor({ timeout: 6000 });
+  assert.equal(await device.evaluate(() => window.opener === null), true);
+  assert.deepEqual(opened, [
+    { url: 'https://github.com/login/device', referrer: undefined },
+  ]);
+  await device.close();
+  await page.bringToFront();
+  assert.equal(
+    await page.evaluate(() => navigator.clipboard.readText()),
+    'TEST-CODE',
+  );
   assert.equal(
     await page
       .getByRole('link', { name: 'github.com/login/device', exact: true })
@@ -149,7 +177,7 @@ try {
   );
   assert.deepEqual(
     calls.find((c) => c.action === 'login'),
-    { action: 'login', useCli: true },
+    { action: 'login' },
   );
   state.login = 'fixture';
   state.code = '';
@@ -165,6 +193,19 @@ try {
   );
   await page.setViewportSize({ width: 390, height: 880 });
   await assertNoOverflow(page);
+  const installTab = page.waitForEvent('popup', { timeout: 6000 });
+  await install.click();
+  const installation = await installTab;
+  await installation.getByText('Simulated GitHub').waitFor({ timeout: 6000 });
+  await installation.close();
+  await page.bringToFront();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page
+    .getByText('Found private repository fixture/rs-termix-config.')
+    .waitFor({ timeout: 6500 });
+  assert(!calls.some((c) => c.action === 'setup' || c.useCli));
+  state.needsSetup = true;
+  await page.getByRole('button', { name: 'Refresh status' }).click();
   await page
     .getByRole('button', { name: 'Retry private repository setup' })
     .click();
@@ -186,10 +227,14 @@ try {
   state.detail = '';
   await page.getByRole('button', { name: 'Refresh status' }).click();
   await page.getByLabel('GitHub App client ID').fill('public-fixture-id');
+  await page.evaluate(() => {
+    window.open = () => null;
+  });
   await page
     .getByRole('button', { name: 'Sign in with GitHub', exact: true })
     .click();
   await page.getByText('TEST-CODE', { exact: true }).waitFor();
+  await page.getByText(/GitHub did not open/).waitFor();
   await page
     .getByText('Use a fine-grained access token', { exact: true })
     .click();
@@ -300,6 +345,13 @@ try {
     .waitFor();
   assert.equal(calls.length, 0, 'Disabled sync must never request account API');
   assert.deepEqual(external, []);
+  assert.deepEqual(
+    opened.map((o) => o.url),
+    [
+      'https://github.com/login/device',
+      'https://github.com/apps/rs-termix-sync/installations/new',
+    ],
+  );
   assert.deepEqual(errors, []);
   console.log(
     'Account: mocked login, review, auto sync, settings, conflict, pause, logout and responsive views passed.',

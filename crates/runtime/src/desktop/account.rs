@@ -55,7 +55,9 @@ impl Client {
         };
         match action {
             "account-open" | "account-poll" => request.action = "status".into(),
-            "account-setup" => {
+            "account-setup" | "account-setup-cli" => {
+                request.action = "setup".into();
+                request.use_cli = action == "account-setup-cli" && ui.get_account_cli_available();
                 ui.set_account_repo("".into());
                 ui.set_account_passphrase("".into());
                 self.account_review_valid.set(false);
@@ -71,9 +73,6 @@ impl Client {
             }
             "account-login" => {
                 request.client_id = ui.get_account_client_id().to_string();
-                request.use_cli = ui.get_account_managed()
-                    && ui.get_account_cli_available()
-                    && ui.get_account_use_cli();
             }
             "account-token" => {
                 request.token = ui.get_account_token().to_string();
@@ -92,16 +91,24 @@ impl Client {
             }
             _ => {}
         }
+        let start_login = action == "account-login";
         self.account_pending.set(true);
         ui.set_account_request_busy(true);
         let manager = self.account.clone();
         self.task(
             async move { manager.request(request).await },
-            |this, ui, result| {
+            move |this, ui, result| {
                 this.account_pending.set(false);
                 ui.set_account_request_busy(false);
                 match result {
-                    Ok(status) => this.account_status(ui, status),
+                    Ok(status) => {
+                        let open =
+                            start_login && !status.code.is_empty() && ui.get_view() == "account";
+                        this.account_status(ui, status);
+                        if open {
+                            this.account_action(ui, "account-device-link");
+                        }
+                    }
                     Err(error) => {
                         this.account_review_valid.set(false);
                         ui.set_account_ticket("".into());
@@ -155,6 +162,9 @@ impl Client {
         ui.set_account_configured(status.configured);
         ui.set_account_managed(status.managed);
         ui.set_account_cli_available(status.cli_available);
+        if status.needs_setup && !ui.get_account_needs_setup() {
+            ui.set_account_checks_left(18);
+        }
         ui.set_account_needs_setup(status.needs_setup);
         if !status.needs_setup {
             ui.set_account_checks_left(0);

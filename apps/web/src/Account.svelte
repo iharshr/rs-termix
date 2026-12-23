@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import type { AccountRequest, AccountStatus } from './account';
   let {
     enabled,
@@ -20,19 +21,70 @@
     remember = $state(false),
     review = $state('');
   const blocked = $derived(pending || !!status?.busy);
+  const needsSetup = $derived(!!status?.needsSetup);
   let copyFailed = $state(false);
-  let useCli = $state(true);
   let waitingForInstall = $state(false);
+  let popupBlocked = $state(false);
+  let alive = true;
+  onDestroy(() => {
+    alive = false;
+  });
+
+  // The tab must be created during the click. Never pass the runtime URL,
+  // verification code or a return token to GitHub in the navigation.
+  async function signIn() {
+    const popup = window.open('about:blank', '_blank');
+    popupBlocked = !popup;
+    copyFailed = false;
+    if (popup) {
+      popup.opener = null;
+      popup.document.title = 'Connecting to GitHub';
+      popup.document.body.textContent = 'Getting a device code from GitHub…';
+    }
+    await send({
+      action: 'login',
+      ...(clientId.trim() ? { clientId: clientId.trim() } : {}),
+    });
+    if (!popup || popup.closed) return;
+    try {
+      if (popup.location.href !== 'about:blank') return;
+      if (!alive || !status?.code) {
+        popup.close();
+        return;
+      }
+      await copyCode(popup);
+      if (popup.closed || popup.location.href !== 'about:blank') return;
+      const link = popup.document.createElement('a');
+      link.href = 'https://github.com/login/device';
+      link.rel = 'noreferrer';
+      link.textContent = 'Open GitHub';
+      popup.document.body.replaceChildren(link);
+      link.click();
+    } catch {
+      popupBlocked = true;
+    }
+  }
+  // Look for a completed installation after a tab switch and for three
+  // minutes after a denied creation. These checks can never create a repo.
+  $effect(() => {
+    if (!needsSetup) return;
+    let left = 18;
+    const timer = window.setInterval(() => {
+      if (!blocked) void send({ action: 'check-install' });
+      if (--left <= 0) window.clearInterval(timer);
+    }, 10000);
+    return () => window.clearInterval(timer);
+  });
   function checkInstallation() {
     if (waitingForInstall && status?.needsSetup && !blocked) {
       waitingForInstall = false;
       void send({ action: 'check-install' });
     }
   }
-  async function copyCode() {
+  async function copyCode(target: Window = window) {
     if (!status?.code) return;
     try {
-      await navigator.clipboard.writeText(status.code);
+      await target.navigator.clipboard.writeText(status.code);
       copyFailed = false;
     } catch {
       copyFailed = true;
@@ -80,7 +132,7 @@
           {status.detail}
         </p>{/if}
       {#if !status?.login}
-        {#if status?.managed}
+        {#if status?.managed && !status.code}
           <p>
             Sign in to create or reuse <strong>rs-termix-config</strong> as a
             private repository on your personal account. GitHub may ask you to
@@ -92,13 +144,6 @@
             repository, and Contents for encrypted sync. Your workspace stays on
             this device until you approve a preview.
           </p>
-          {#if status.cliAvailable && !status.code}
-            <label class="remember">
-              <input type="checkbox" bind:checked={useCli} />
-              Use my signed-in GitHub CLI to create the private repository if GitHub
-              requires installation first. Both accounts must match.
-            </label>
-          {/if}
         {:else if status && !status.configured}<label>
             GitHub App client ID<input
               bind:value={clientId}
@@ -115,19 +160,17 @@
             </a> with Device flow enabled and Contents read/write permission for your
             selected private configuration repository.
           </p>{/if}
-        {#if !status?.code}<button
+        {#if !status?.code}
+          <p>
+            Sign in copies a one-time code and opens GitHub. Paste the code and
+            authorize this device.
+          </p>
+          <button
             class="primary"
             disabled={blocked ||
               !status ||
               (!status.configured && !clientId.trim())}
-            onclick={() =>
-              send({
-                action: 'login',
-                ...(status?.managed && status.cliAvailable && useCli
-                  ? { useCli: true }
-                  : {}),
-                ...(clientId.trim() ? { clientId: clientId.trim() } : {}),
-              })}
+            onclick={signIn}
           >
             Sign in with GitHub
           </button>{/if}
@@ -151,6 +194,9 @@
             >
               Copy code & open GitHub
             </a>
+            {#if popupBlocked}<p role="alert">
+                GitHub did not open. Use the link above.
+              </p>{/if}
             {#if copyFailed}<p role="alert">
                 Copy the code above manually and enter it on GitHub.
               </p>{/if}
@@ -216,9 +262,18 @@
             <div class="account-review">
               <h3>Finish repository setup</h3>
               <p>
-                Choose only <strong>{status.login}/rs-termix-config</strong> in GitHub.
-                Return here after installation.
+                If missing, create <strong>
+                  {status.login}/rs-termix-config
+                </strong> as private with a README. Install rs-termix-sync on just
+                that repository. Access is checked automatically when you return.
               </p>
+              <a
+                href="https://github.com/new?name=rs-termix-config&visibility=private&readme=1"
+                target="_blank"
+                rel="noreferrer"
+              >
+                Create private repository on GitHub
+              </a>
               <a
                 href="https://github.com/apps/rs-termix-sync/installations/new"
                 onclick={() => {
@@ -228,13 +283,6 @@
                 rel="noreferrer"
               >
                 Install or configure rs-termix-sync
-              </a>
-              <a
-                href="https://github.com/new?name=rs-termix-config&visibility=private&readme=1"
-                target="_blank"
-                rel="noreferrer"
-              >
-                Create a private repository manually
               </a>
               <button
                 class="primary"
@@ -247,6 +295,19 @@
               >
                 Retry private repository setup
               </button>
+              {#if status.cliAvailable}
+                <button
+                  class="secondary"
+                  disabled={blocked}
+                  onclick={() => {
+                    invalidate();
+                    repo = '';
+                    void send({ action: 'setup', useCli: true });
+                  }}
+                >
+                  Optional · Create with my matching GitHub CLI login
+                </button>
+              {/if}
             </div>
           {:else if status.managed && status.repo}
             <p>

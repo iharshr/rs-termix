@@ -259,7 +259,6 @@ export component MainWindow inherits Window {
     in-out property <bool> account-configured:false;
     in-out property <bool> account-managed:false;
     in-out property <bool> account-cli-available:false;
-    in-out property <bool> account-use-cli:true;
     in-out property <int> account-checks-left:0;
     in-out property <bool> account-needs-setup:false;
     in-out property <bool> account-automatic:false;
@@ -733,8 +732,8 @@ export component MainWindow inherits Window {
                 Rectangle { height:1px; background:#30312c; }
                 Label { text:root.account-login=="" ? "1 · Connect GitHub" : "Connected as " + root.account-login; color:#ff9633; height:24px; }
                 if root.account-login=="": VerticalLayout { spacing:8px;
-                    if root.account-managed: Muted { text:"Sign in to create or reuse your private rs-termix-config repository. Install rs-termix-sync only there. Administration allows repository creation and management. Contents allows encrypted sync."; wrap:word-wrap; }
-                    if root.account-managed && root.account-cli-available && root.account-code=="": CheckBox { text:"Use my matching GitHub CLI login to create the private repo if needed"; checked<=>root.account-use-cli; }
+                    if root.account-managed && root.account-code=="": Muted { text:"rs-termix finds or creates your private rs-termix-config repository. Install rs-termix-sync only there. Administration allows repository creation and management. Contents allows encrypted sync."; wrap:word-wrap; }
+                    if root.account-code=="": Muted { text:"Sign in copies a one-time code and opens GitHub in your browser. Paste the code and authorize this device."; wrap:word-wrap; }
                     if !root.account-configured: VerticalLayout { spacing:6px;
                         Muted { text:"Set up a GitHub App at https://github.com/settings/apps. Enable Device flow and Contents read/write for the selected private config repository."; wrap:word-wrap; }
                         Field { label:"Public GitHub App client ID"; value<=>root.account-client-id; }
@@ -742,7 +741,7 @@ export component MainWindow inherits Window {
                     if root.account-code=="": Btn { text:root.account-working ? "Connecting…" : "Sign in with GitHub"; accent:true; enabled:!root.account-working && (root.account-configured || root.account-client-id!=""); clicked=>{root.action("account-login","");} }
                     if root.account-code!="": VerticalLayout { spacing:6px;
                         Label { text:root.account-code; font-size:24px; color:#ff9633; height:32px; }
-                        Muted { text:"Open https://github.com/login/device and enter this code. Waiting for GitHub…"; wrap:word-wrap; }
+                        Muted { text:"Paste this code at https://github.com/login/device. This screen updates when GitHub confirms."; wrap:word-wrap; }
                         Btn { text:"Copy code & open GitHub"; accent:true; clicked=>{root.action("account-device-link","");} }
                         Btn { text:"Cancel sign-in"; clicked=>{root.action("account-logout","");} }
                     }
@@ -756,11 +755,14 @@ export component MainWindow inherits Window {
                     Label { text:root.account-automatic ? "Automatic encrypted sync is on" : "2 · Review encrypted sync"; color:#ff9633; height:24px; }
                     LineEdit { text<=>root.account-repo; placeholder-text:"owner/rs-termix-config"; enabled:!root.account-working && !root.account-automatic; edited=>{root.action("account-edit","");} }
                     if root.account-needs-setup: VerticalLayout { spacing:6px;
-                        Muted { text:"Choose only " + root.account-login + "/rs-termix-config when installing rs-termix-sync. Return here after installation."; wrap:word-wrap; }
-                        Btn { text:"Install or configure rs-termix-sync"; clicked=>{root.account-checks-left=18; root.action("account-install-link","");} }
-                        Btn { text:"Retry private repository setup"; accent:true; enabled:!root.account-working; clicked=>{root.action("account-setup","");} }
+                        Muted { text:"If missing, create " + root.account-login + "/rs-termix-config as private with a README. Then install rs-termix-sync on just that repository."; wrap:word-wrap; }
+                        Btn { text:"Create private repository on GitHub"; clicked=>{root.action("account-repo-link","");} }
+                        Btn { text:"Install or configure rs-termix-sync"; accent:true; clicked=>{root.account-checks-left=18; root.action("account-install-link","");} }
+                        if root.account-checks-left>0: Muted {text:"Checking GitHub for access automatically…"; }
+                        Btn { text:"Retry private repository setup"; enabled:!root.account-working; clicked=>{root.action("account-setup","");} }
+                        if root.account-cli-available: Btn { text:"Optional · Create with my matching GitHub CLI login"; enabled:!root.account-working; clicked=>{root.action("account-setup-cli","");} }
                     }
-                    if !root.account-automatic && (root.account-needs-setup || !root.account-managed): Btn { text:"Create private repository manually…"; clicked=>{root.action("account-repo-link","");} }
+                    if !root.account-automatic && !root.account-managed: Btn { text:"Create private repository manually…"; clicked=>{root.action("account-repo-link","");} }
                     if !root.account-automatic: VerticalLayout { spacing:8px;
                         Muted { text:"Use the same passphrase on every device. Save it in your password manager. GitHub cannot recover it."; wrap:word-wrap; }
                         LineEdit { text<=>root.account-passphrase; input-type:InputType.password; placeholder-text:"Encryption passphrase (at least 12 characters)"; enabled:!root.account-working; edited=>{root.action("account-edit","");} }

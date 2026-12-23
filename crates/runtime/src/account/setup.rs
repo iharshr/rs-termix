@@ -46,6 +46,11 @@ impl Inner {
             ensure!(data["permissions"]["push"] != false, INSTALL);
             "Found"
         } else {
+            #[cfg(test)]
+            ensure!(
+                github.test_branch.is_none(),
+                "Live tests require an existing private repository."
+            );
             ensure!(
                 !self.store.has_sync_base(&repo).await?,
                 "This device previously synced here. Restore access or recover the original private repository before continuing."

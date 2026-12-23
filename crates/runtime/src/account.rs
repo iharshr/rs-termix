@@ -367,7 +367,7 @@ impl Inner {
                         v.code = device.code.clone();
                         v.detail = "Complete authorization on github.com using this code.".into();
                     }
-                    self.watch_device(s.epoch, device, req.use_cli && self.view().cli_available);
+                    self.watch_device(s.epoch, device);
                 } else {
                     let auth = self.provider.personal(req.token).await?;
                     self.signed_in(s, auth);
@@ -381,7 +381,10 @@ impl Inner {
                 if req.action == "check-install" {
                     self.check_install(s).await?;
                 } else {
-                    self.setup_repository(s, false).await?;
+                    // A GitHub device grant never implies consent to use a
+                    // second credential source on the runtime machine.
+                    let use_cli = req.use_cli && self.view().cli_available;
+                    self.setup_repository(s, use_cli).await?;
                 }
             }
             "preview" => {
@@ -491,7 +494,7 @@ impl Inner {
                 .into();
         s.access = Some(access);
     }
-    fn watch_device(self: &Arc<Self>, epoch: u64, mut device: auth::Device, use_cli: bool) {
+    fn watch_device(self: &Arc<Self>, epoch: u64, mut device: auth::Device) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
@@ -511,8 +514,7 @@ impl Inner {
                     Ok(auth::Poll::Authorized(access)) => {
                         let managed = access.managed();
                         inner.signed_in(&mut s, access);
-                        if managed && let Err(error) = inner.setup_repository(&mut s, use_cli).await
-                        {
+                        if managed && let Err(error) = inner.setup_repository(&mut s, false).await {
                             inner.view().detail = error.to_string();
                         }
                     }

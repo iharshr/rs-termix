@@ -1,5 +1,23 @@
 # Linux preview verification
 
+## Live encrypted sync without GitHub CLI
+
+For M4.2d, [the opt-in live test](../crates/runtime/src/account/tests/live.rs) ran two separate rs-termix account service processes on the same Linux machine. Both used independent GitHub device authorizations, new SQLite files and session-only credentials. The GitHub App had already been installed on one personal private repository containing only a README. GitHub CLI and shell utilities were absent from the test process search path. Neither process requested the optional CLI action.
+
+1. A created a random test branch and approved an encrypted snapshot of synthetic settings, one SSH profile, one script, one bookmark, one SSH tunnel and one OpenConnect definition.
+2. B read 1,235 bytes of age ciphertext from GitHub. The wrong passphrase failed. A correct preview left the database empty and the ciphertext unchanged. Approval restored all six categories. Neither the passphrase nor the checked fixture strings appeared in the ciphertext.
+3. Saving a new bookmark on B triggered publication of a distinct 1,257-byte ciphertext. A received the edit on the normal background poll. Neither worker needed **Sync now**. Both sessions signed out.
+4. The test checked that only the expected encrypted file changed, removed its temporary branch, verified the branch was gone and confirmed the original `main` revision. The script never connects to a profile, runs a script, starts a VPN or touches the system credential store.
+
+This exercised the real GitHub API and the shared account service on one computer. UI tests use synthetic GitHub responses. Fresh account installation, separate physical machines and cross-platform keychains are separate checks. The test uses a disposable branch only available in test builds. As with any Git hosting service, removing a branch does not guarantee immediate erasure of unreferenced objects.
+
+To repeat this manual test, use a **test account** with the app installed on its own private `rs-termix-config` repository. Its default branch must be `main` with only a README. Run the following from a private terminal, replacing `YOUR-LOGIN` with the account login. Enter the two codes on GitHub when prompted. Do not send the output to CI. If interrupted, check for the exact temporary branch printed by the test.
+
+```sh
+RS_TERMIX_LIVE_TEST_REPO=YOUR-LOGIN/rs-termix-config \
+  cargo test --locked -p rs-termix --no-default-features account::tests::live::two_devices -- --ignored --nocapture
+```
+
 ## Managed GitHub App onboarding
 
 M4.2c added the built-in [rs-termix-sync registration](https://github.com/apps/rs-termix-sync). The [first-install guide](GITHUB-SYNC.md) describes the GitHub permission prompts.
@@ -8,7 +26,7 @@ M4.2c added the built-in [rs-termix-sync registration](https://github.com/apps/r
 - A separate probe of the production [CLI adapter](../crates/runtime/src/account/cli.rs) verified the signed-in identity and created the dedicated repository. GitHub confirmed private visibility, personal ownership, a non-fork repository and an initialized default branch. The user-facing installation was limited to this single repository.
 - Retrying setup in the original session found the private repository. An empty preview succeeded and the runtime signed out. An independent contents check found only the initial README. This test did not publish a vault, save a device login or access personal SSH data.
 - The [loopback service](../crates/runtime/src/account/tests.rs) checks API creation, reuse, ownership mismatch, denied access, missing installations, concurrent creation, changed repository IDs, unsafe repositories and lost access to a known vault. The CLI fixture rejects the wrong account. The [browser suite](../apps/web/tests/account.mjs) checks the bundled login, the installation link, retry at 390 pixels and the existing custom sign-in path.
-- Live encrypted publication, other GitHub accounts, Windows and macOS remain unverified. CI uses disposable local fixtures.
+- The later M4.2d test above verified live encrypted publication. Other GitHub accounts, Windows and macOS remain unverified. CI uses disposable local fixtures.
 
 ## GitHub login and encrypted workspace sync
 

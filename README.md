@@ -203,7 +203,9 @@ Open **Account & sync** in the desktop app. For browser access, launch the runti
 ./target/release/rs-termix serve --enable-sync
 ```
 
-Choose **Sign in with GitHub** and authorize [rs-termix-sync](https://github.com/apps/rs-termix-sync). The app finds or creates your private `rs-termix-config` repository. GitHub may require installation first. A matching signed-in GitHub CLI can create the repository for you, or use the prefilled GitHub form. Choose **Only select repositories** and grant access to just that repository. The app requests Administration and Contents read/write permissions. You can use a fine-grained token with Contents access instead.
+Choose **Sign in with GitHub**. The app copies a one-time code and opens GitHub. Paste that code and authorize [rs-termix-sync](https://github.com/apps/rs-termix-sync). **No GitHub CLI is required.** The app checks for your private `rs-termix-config` repository and requests creation if it is missing.
+
+GitHub can require a one-time installation. If prompted, use the prefilled GitHub form to create the private repository with a README, then install the app on **Only select repositories → rs-termix-config**. The app requests Administration and Contents read/write access. Return to the workspace and it checks access automatically. Other devices discover the same repository after you authorize them.
 
 Enter your sync passphrase, preview and approve. Automatic sync includes navigation and split settings, SSH profiles, bookmarks, saved script text, tunnels and VPN definitions. It never starts a connection or runs a command. **Remember on this device** uses the runtime machine's credential store.
 
@@ -211,4 +213,4 @@ Back up your local data and update all devices before migrating. The manual CLI 
 
 ## Verification scope
 
-The Linux checks use synthetic profiles, temporary SQLite databases, mock GitHub and AI responses, an MCP subprocess, headless Chrome and a temporary authenticated SSH/SFTP server. Native tests type into both panes and read the rendered output through the clipboard on a private X display. The adapter expects `/usr/bin/ssh` on Unix and `C:\Windows\System32\OpenSSH\ssh.exe` on Windows. Live GitHub device sign-in and a read-only preview have also been verified on Linux. Interactive Windows and macOS checks, live encrypted publication and production deployment require separate verification. See [AGENTS.md](AGENTS.md) and the [verification report](docs/VERIFICATION.md).
+The Linux checks use synthetic profiles, temporary SQLite databases, mock GitHub and AI responses, an MCP subprocess, headless Chrome and a temporary authenticated SSH/SFTP server. Native tests type into both panes and read the rendered output through the clipboard on a private X display. The adapter expects `/usr/bin/ssh` on Unix and `C:\Windows\System32\OpenSSH\ssh.exe` on Windows. Two independently authorized processes on one Linux computer also exchanged encrypted test records through real GitHub. Separate physical machines, interactive Windows and macOS checks and production deployment require further verification. See [AGENTS.md](AGENTS.md) and the [verification report](docs/VERIFICATION.md).

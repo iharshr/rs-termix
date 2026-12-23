@@ -27,6 +27,8 @@ pub(super) struct Provider {
     // Only the test binary can override the two fixed HTTPS origins.
     #[cfg(test)]
     pub origin: Option<String>,
+    #[cfg(test)]
+    pub test_branch: Option<String>,
 }
 
 pub(super) struct Device {
@@ -60,6 +62,8 @@ impl Provider {
             token: Zeroizing::new(access.token.clone()),
             #[cfg(test)]
             origin: self.origin.clone(),
+            #[cfg(test)]
+            test_branch: self.test_branch.clone(),
         })
     }
     async fn form(&self, path: &str, fields: &[(&str, &str)]) -> Result<Value> {

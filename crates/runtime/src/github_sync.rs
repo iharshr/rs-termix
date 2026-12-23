@@ -21,6 +21,8 @@ pub(super) struct Github {
     pub(super) token: zeroize::Zeroizing<String>,
     #[cfg(test)]
     pub(super) origin: Option<String>,
+    #[cfg(test)]
+    pub(super) test_branch: Option<String>,
 }
 impl Github {
     pub(super) fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
@@ -95,11 +97,17 @@ impl Transport for Github {
         Ok(())
     }
     async fn read(&self, repo: &str) -> Result<Option<Remote>> {
-        let response = self
-            .request(
-                reqwest::Method::GET,
-                &format!("repos/{repo}/contents/{REMOTE_PATH}"),
-            )
+        let request = self.request(
+            reqwest::Method::GET,
+            &format!("repos/{repo}/contents/{REMOTE_PATH}"),
+        );
+        #[cfg(test)]
+        let request = if let Some(branch) = &self.test_branch {
+            request.query(&[("ref", branch)])
+        } else {
+            request
+        };
+        let response = request
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("GitHub snapshot request failed"))?;
@@ -137,6 +145,10 @@ impl Transport for Github {
     async fn publish(&self, repo: &str, previous: Option<&str>, bytes: &[u8]) -> Result<()> {
         check_ciphertext(bytes)?;
         let mut payload = json!({"message":"Update encrypted rs-termix profiles","content":STANDARD.encode(bytes)});
+        #[cfg(test)]
+        if let Some(branch) = &self.test_branch {
+            payload["branch"] = json!(branch);
+        }
         if let Some(sha) = previous {
             payload["sha"] = json!(sha);
         }
@@ -204,6 +216,8 @@ pub async fn run(store: &Store, repo: &str, apply: bool, workspace: bool) -> Res
         token: zeroize::Zeroizing::new(token),
         #[cfg(test)]
         origin: None,
+        #[cfg(test)]
+        test_branch: None,
     };
     let plan = prepare(store, &repo, passphrase.clone(), &transport, workspace).await?;
     if apply {
@@ -585,6 +599,7 @@ mod tests {
             client: reqwest::Client::new(),
             token: zeroize::Zeroizing::new("secret-token-value".into()),
             origin: None,
+            test_branch: None,
         };
         let req = transport
             .request(reqwest::Method::GET, "repos/owner/config")

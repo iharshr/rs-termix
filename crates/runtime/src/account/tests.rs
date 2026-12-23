@@ -9,6 +9,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
+mod live;
+
 const TOKEN: &str = "synthetic-token-not-for-github";
 const PHRASE: &str = "only for the synthetic test";
 const REPO: &str = "fixture/config";
@@ -142,7 +144,13 @@ async fn server() -> (Server, Provider) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = Some(format!("http://{}", listener.local_addr().unwrap()));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (mock, Provider { origin })
+    (
+        mock,
+        Provider {
+            origin,
+            ..Default::default()
+        },
+    )
 }
 fn action(name: &str) -> Request {
     Request {
@@ -395,12 +403,7 @@ async fn device_grant_pending_backoff_refresh_and_cancel() {
     assert_eq!(mock.lock().unwrap().polls, 3);
 }
 
-#[tokio::test]
-async fn encrypted_workspace_on_two_devices_auto_push_pull_restore_and_logout() {
-    let (mock, p) = server().await;
-    let (db_a, db_b) = (Db::new(), Db::new());
-    let a = open(&db_a, &p).await;
-    let store = &a.inner.store;
+async fn seed_workspace(store: &Store) -> rs_termix_core::Host {
     let host = store
         .add_host(
             serde_json::from_value(
@@ -432,6 +435,16 @@ async fn encrypted_workspace_on_two_devices_auto_push_pull_restore_and_logout() 
             .await
             .unwrap();
     }
+    host
+}
+
+#[tokio::test]
+async fn encrypted_workspace_on_two_devices_auto_push_pull_restore_and_logout() {
+    let (mock, p) = server().await;
+    let (db_a, db_b) = (Db::new(), Db::new());
+    let a = open(&db_a, &p).await;
+    let store = &a.inner.store;
+    let host = seed_workspace(store).await;
     sign_in(&a).await;
     let first = a.request(preview()).await.unwrap();
     assert!(first.detail.contains("1 scripts, 1 tunnels, 1 VPN") && !first.ticket.is_empty());
