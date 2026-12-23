@@ -8,7 +8,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 
 ![Slint desktop dashboard showing grouped synthetic SQLite profiles and host actions](docs/images/desktop.png)
 
-[Browser workspace](docs/images/workspace.png) · [Phone layout](docs/images/workspace-mobile.png) · [Split SSH terminals](docs/images/desktop-split.png) · [File drop review](docs/images/desktop-files.png) · [Docker guide](docs/DOCKER.md) · [Linux measurements](docs/VERIFICATION.md)
+[Browser workspace](docs/images/workspace.png) · [Phone layout](docs/images/workspace-mobile.png) · [Split SSH terminals](docs/images/desktop-split.png) · [File manager](docs/images/desktop-files.png) · [Docker guide](docs/DOCKER.md) · [Linux measurements](docs/VERIFICATION.md)
 
 ## What works today
 

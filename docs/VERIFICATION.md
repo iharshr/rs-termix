@@ -1,5 +1,28 @@
 # Linux preview verification
 
+## Compact workspace
+
+M1.5d covered the [workspace changes](https://github.com/iharshr/rs-termix/commit/571789db7629944c37fa3129ad1d2ac9dc3e53a5) and the [desktop test update](https://github.com/iharshr/rs-termix/commit/5fca6f7454303c60ba76cf385a5dd59c6799aff9). With 22 synthetic profiles and no recent activity, the [desktop](images/desktop.png) and [browser](images/workspace.png) dashboards each showed 16 complete rows at 1280 × 800. The previous desktop layout showed nine.
+
+- **Layout** — Inspected the native dashboard at 760 × 520 and 1280 × 800. Checked browser layouts from 320 to 1440 pixels wide with long host names. [Phone checks](../apps/web/tests/smoke.mjs) cover name and address alignment, direct Files and Scripts shortcuts, tab visibility, switching back to Dashboard and avoiding unintended terminal connections.
+- **Desktop** — Ran the [smoke plan](../scripts/desktop-smoke.json) and [authenticated SSH test](../scripts/test-native-ssh.py) on a private X display. Exercised sidebar hover, collapse and pinning, two independent terminals, SFTP, bookmarks, script review and cancellation, forwarding and saving an inactive VPN. The frame probes now check the first two rows in both lists. Each interactive test starts with the pointer away from the hover rail.
+- **Regression checks** — All ten browser suites, 138 Rust tests including doctests, 15 packaging tests, Clippy, formatting, Svelte checks and the headless Rust build check passed. The loopback checks covered SSH and SFTP, forwarding, simulated Docker and Compose operations, local Terraform and Ansible, and mock assistant routing. The manual two-device GitHub test stayed disabled.
+
+Runtime checks used Fedora 45 x86-64 and Chrome. Phone widths used browser emulation. Native Windows, macOS, physical phones and real provider accounts were outside this run.
+
+### Compact workspace measurements
+
+On a Ryzen 5 3600, each run used 1,000 synthetic SQLite hosts, Slint's software renderer and a private 1280 × 800 X display. Timing ends when a click on the first host reveals its actions. Cold trials used a private copy of the binary with a Linux cache eviction hint. Executable page residency was unverified. Libraries and fonts may have stayed cached. The p95 uses nearest rank.
+
+| Case | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold copy | 256 ms | 281 ms | 379 ms | 543 ms | 29/30 |
+| Warm | 107 ms | 133 ms | 144 ms | 144 ms | 10/10 |
+
+The optimized Linux executable including the browser UI measured 29,917,896 bytes. The highest idle RSS across [all 41 samples](benchmarks/fedora-5fca6f7.csv) was 42,070,016 bytes. The separate 65-second idle check used 0.0308% of one core. No idle child processes were present. Active terminal and provider memory are outside these figures.
+
+Cold trial 3 crossed the 500 ms target before its first frame at 518 ms. The process used 120 ms of CPU and the system recorded 112 ms of I/O pressure in that interval. This leaves the cause unresolved. M0.8b remains open.
+
 ## Assistant and MCP
 
 Tested [ad2e380](https://github.com/iharshr/rs-termix/commit/ad2e38064ad1cf7770b64a91c50e270ccfd212d9) with disposable home directories, synthetic SSH profiles and local model responses. See the [provider and MCP guide](AI-MCP.md) for the permission model.
