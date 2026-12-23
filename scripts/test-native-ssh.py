@@ -234,6 +234,8 @@ async def verify(binary, output, x):
         inputs = None
         try:
             x.clear()
+            # An earlier smoke test may have left the pointer over the rail.
+            x.move((x.width // 2, x.height // 2))
             with (output / "native.log").open("wb") as log:
                 proc = subprocess.Popen([str(binary), "--db", str(db), "--identity-file", str(identity),
                                          "--known-hosts", str(trust), "desktop"], env=env,

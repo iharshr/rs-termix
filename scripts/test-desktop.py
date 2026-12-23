@@ -297,10 +297,15 @@ def measure(args, x, run_id, root, executable, smoke_plan):
     try:
         database(args.binary, db, env, 2 if fake else args.hosts, fake.port if fake else None)
         x.clear()
+        if args.interact or smoke_plan is not None:
+            # Start outside the hover rail when the private display is reused.
+            x.move((x.width // 2, x.height // 2))
         time.sleep(.1)
         baseline = x.read()
-        regions = args.ready_region or [(90, 180, min(220, x.width - 90), min(300, x.height - 180)),
-                                         (min(400, x.width // 2), 130, min(440, x.width // 3), min(350, x.height - 130))]
+        # The compact sidebar and dashboard both show the first two synthetic
+        # hosts here, even in the two-host SSH smoke test. Exclude the headers.
+        regions = args.ready_region or [(50, 84, min(248, x.width - 50), min(122, x.height - 84)),
+                                         (min(340, x.width // 2), 168, min(440, x.width // 3), min(72, x.height - 168))]
         for rx, ry, rw, rh in regions:
             if min(rx, ry) < 0 or min(rw, rh) < 1 or rx + rw > x.width or ry + rh > x.height:
                 raise ValueError("Ready region lies outside private display; supply --ready-region")
