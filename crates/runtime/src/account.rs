@@ -1,7 +1,9 @@
 //! A single sync owner per runtime. Desktop and web use the same service.
 //! Only explicit approval or a previously remembered opt-in starts the worker.
 mod auth;
+mod cli;
 mod credentials;
+mod setup;
 #[cfg(test)]
 mod tests;
 
@@ -46,6 +48,7 @@ fn now() -> u64 {
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Request {
     pub action: String,
+    pub use_cli: bool,
     pub client_id: String,
     pub token: String,
     pub repo: String,
@@ -59,6 +62,9 @@ pub struct Request {
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub configured: bool,
+    pub managed: bool,
+    pub cli_available: bool,
+    pub needs_setup: bool,
     pub login: String,
     pub code: String,
     pub repo: String,
@@ -152,7 +158,7 @@ impl Manager {
         let id = std::env::var("RS_TERMIX_GITHUB_CLIENT_ID")
             .ok()
             .or_else(|| option_env!("RS_TERMIX_GITHUB_CLIENT_ID").map(str::to_owned))
-            .unwrap_or_default();
+            .unwrap_or_else(|| auth::CLIENT_ID.to_owned());
         Self::start(
             store,
             db,
@@ -170,6 +176,8 @@ impl Manager {
     ) -> Self {
         let status = Status {
             configured: !client_id.is_empty(),
+            managed: client_id == auth::CLIENT_ID,
+            cli_available: enabled && client_id == auth::CLIENT_ID && cli::available(),
             busy: enabled,
             ..Default::default()
         };
@@ -277,6 +285,7 @@ impl Inner {
         {
             let mut v = self.view();
             v.login = access.login.clone();
+            v.managed = access.managed();
             v.repo = vault.repo.clone();
             v.automatic = true;
         }
@@ -298,10 +307,12 @@ impl Inner {
         {
             let mut v = self.view();
             v.automatic = false;
+            v.needs_setup = false;
             v.ticket.clear();
             v.code.clear();
             if logout {
                 v.login.clear();
+                v.managed = self.client_id == auth::CLIENT_ID;
                 v.repo.clear();
                 v.last_sync = 0;
             }
@@ -356,10 +367,21 @@ impl Inner {
                         v.code = device.code.clone();
                         v.detail = "Complete authorization on github.com using this code.".into();
                     }
-                    self.watch_device(s.epoch, device);
+                    self.watch_device(s.epoch, device, req.use_cli && self.view().cli_available);
                 } else {
                     let auth = self.provider.personal(req.token).await?;
                     self.signed_in(s, auth);
+                }
+            }
+            "setup" | "check-install" => {
+                ensure!(
+                    s.vault.is_none() && s.review.is_none() && self.view().needs_setup,
+                    "No pending repository setup."
+                );
+                if req.action == "check-install" {
+                    self.check_install(s).await?;
+                } else {
+                    self.setup_repository(s, false).await?;
                 }
             }
             "preview" => {
@@ -379,6 +401,7 @@ impl Inner {
                 {
                     let mut v = self.view();
                     v.repo = vault.repo.clone();
+                    v.needs_setup = false;
                     v.ticket = ticket.clone();
                     v.detail = format!(
                         "Preview for {}. {} No changes written. Review expires in two minutes.",
@@ -460,6 +483,7 @@ impl Inner {
     fn signed_in(&self, s: &mut Session, access: Access) {
         let mut v = self.view();
         v.code.clear();
+        v.managed = access.managed();
         v.login = access.login.clone();
         v.repo = format!("{}/rs-termix-config", v.login);
         v.detail =
@@ -467,7 +491,7 @@ impl Inner {
                 .into();
         s.access = Some(access);
     }
-    fn watch_device(self: &Arc<Self>, epoch: u64, mut device: auth::Device) {
+    fn watch_device(self: &Arc<Self>, epoch: u64, mut device: auth::Device, use_cli: bool) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
@@ -484,7 +508,14 @@ impl Inner {
                 }
                 match outcome {
                     Ok(auth::Poll::Waiting) => continue,
-                    Ok(auth::Poll::Authorized(access)) => inner.signed_in(&mut s, access),
+                    Ok(auth::Poll::Authorized(access)) => {
+                        let managed = access.managed();
+                        inner.signed_in(&mut s, access);
+                        if managed && let Err(error) = inner.setup_repository(&mut s, use_cli).await
+                        {
+                            inner.view().detail = error.to_string();
+                        }
+                    }
                     Err(error) => {
                         let mut v = inner.view();
                         v.code.clear();

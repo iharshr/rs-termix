@@ -48,19 +48,28 @@ pub(super) async fn bounded_json(mut response: reqwest::Response) -> Result<Valu
     }
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Invalid GitHub response"))
 }
-impl Transport for Github {
-    async fn verify_private(&self, repo: &str) -> Result<()> {
+impl Github {
+    /// Only an explicit 404 permits onboarding to attempt a new private repository.
+    /// Existing repositories must pass the same checks as ordinary sync.
+    pub(super) async fn private_repo(&self, repo: &str) -> Result<Option<Value>> {
         let response = self
             .request(reqwest::Method::GET, &format!("repos/{repo}"))
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("GitHub repository request failed"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !response.status().is_success() {
             bail!(
                 "Cannot access existing private repository; check repository and token permissions"
             )
         }
         let data = bounded_json(response).await?;
+        Self::check_private(repo, &data)?;
+        Ok(Some(data))
+    }
+    pub(super) fn check_private(repo: &str, data: &Value) -> Result<()> {
         if data["private"] != true
             || data.get("visibility").is_some_and(|v| v != "private")
             || data["archived"] == true
@@ -75,6 +84,14 @@ impl Transport for Github {
                 "Sync requires the exact existing, active, private repository; redirects and public repositories are refused"
             )
         }
+        Ok(())
+    }
+}
+impl Transport for Github {
+    async fn verify_private(&self, repo: &str) -> Result<()> {
+        self.private_repo(repo).await?.context(
+            "Cannot access that private repository. Check the name and GitHub App installation.",
+        )?;
         Ok(())
     }
     async fn read(&self, repo: &str) -> Result<Option<Remote>> {

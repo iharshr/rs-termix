@@ -28,7 +28,10 @@ try {
     sidebarWidth: 290,
   };
   let state = {
-    configured: false,
+    configured: true,
+    managed: true,
+    cliAvailable: true,
+    needsSetup: false,
     login: '',
     code: '',
     repo: '',
@@ -78,6 +81,11 @@ try {
         state.configured = true;
         state.code = 'TEST-CODE';
       }
+      if (op.action === 'setup') {
+        assert.deepEqual(op, { action: 'setup' });
+        state.needsSetup = false;
+        state.detail = 'Created private repository fixture/rs-termix-config.';
+      }
       if (op.action === 'token') {
         state.login = 'fixture';
         state.code = '';
@@ -122,7 +130,13 @@ try {
   await page
     .getByRole('button', { name: 'GitHub account & sync', exact: true })
     .click();
-  await page.getByLabel('GitHub App client ID').fill('public-fixture-id');
+  await page.getByText('rs-termix-config', { exact: true }).waitFor();
+  assert.equal(await page.getByLabel('GitHub App client ID').count(), 0);
+  assert(
+    await page
+      .getByRole('checkbox', { name: /signed-in GitHub CLI/ })
+      .isChecked(),
+  );
   await page
     .getByRole('button', { name: 'Sign in with GitHub', exact: true })
     .click();
@@ -133,6 +147,49 @@ try {
       .getAttribute('href'),
     'https://github.com/login/device',
   );
+  assert.deepEqual(
+    calls.find((c) => c.action === 'login'),
+    { action: 'login', useCli: true },
+  );
+  state.login = 'fixture';
+  state.code = '';
+  state.repo = 'fixture/rs-termix-config';
+  state.needsSetup = true;
+  await page.getByRole('button', { name: 'Refresh status' }).click();
+  const install = page.getByRole('link', {
+    name: 'Install or configure rs-termix-sync',
+  });
+  assert.equal(
+    await install.getAttribute('href'),
+    'https://github.com/apps/rs-termix-sync/installations/new',
+  );
+  await page.setViewportSize({ width: 390, height: 880 });
+  await assertNoOverflow(page);
+  await page
+    .getByRole('button', { name: 'Retry private repository setup' })
+    .click();
+  await page
+    .getByText('Created private repository fixture/rs-termix-config.')
+    .waitFor();
+  assert.equal(
+    await page
+      .getByLabel('Configuration repository')
+      .getAttribute('placeholder'),
+    state.repo,
+  );
+  assert(!calls.some((c) => c.action === 'preview' || c.action === 'enable'));
+  await page.getByRole('button', { name: 'Sign out & forget device' }).click();
+  await page.setViewportSize({ width: 1440, height: 1100 });
+  state.managed = false;
+  state.configured = false;
+  state.repo = '';
+  state.detail = '';
+  await page.getByRole('button', { name: 'Refresh status' }).click();
+  await page.getByLabel('GitHub App client ID').fill('public-fixture-id');
+  await page
+    .getByRole('button', { name: 'Sign in with GitHub', exact: true })
+    .click();
+  await page.getByText('TEST-CODE', { exact: true }).waitFor();
   await page
     .getByText('Use a fine-grained access token', { exact: true })
     .click();

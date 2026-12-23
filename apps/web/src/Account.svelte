@@ -20,6 +20,24 @@
     remember = $state(false),
     review = $state('');
   const blocked = $derived(pending || !!status?.busy);
+  let copyFailed = $state(false);
+  let useCli = $state(true);
+  let waitingForInstall = $state(false);
+  function checkInstallation() {
+    if (waitingForInstall && status?.needsSetup && !blocked) {
+      waitingForInstall = false;
+      void send({ action: 'check-install' });
+    }
+  }
+  async function copyCode() {
+    if (!status?.code) return;
+    try {
+      await navigator.clipboard.writeText(status.code);
+      copyFailed = false;
+    } catch {
+      copyFailed = true;
+    }
+  }
   function invalidate() {
     review = '';
   }
@@ -36,6 +54,7 @@
   }
 </script>
 
+<svelte:window onfocus={checkInstallation} />
 <section class="account-panel flow-panel">
   <div class="flow-heading">
     <div>
@@ -61,7 +80,26 @@
           {status.detail}
         </p>{/if}
       {#if !status?.login}
-        {#if !status?.configured}<label>
+        {#if status?.managed}
+          <p>
+            Sign in to create or reuse <strong>rs-termix-config</strong> as a
+            private repository on your personal account. GitHub may ask you to
+            install
+            <strong>rs-termix-sync</strong>. Select only this repository.
+          </p>
+          <p>
+            GitHub grants Administration to create and manage the selected
+            repository, and Contents for encrypted sync. Your workspace stays on
+            this device until you approve a preview.
+          </p>
+          {#if status.cliAvailable && !status.code}
+            <label class="remember">
+              <input type="checkbox" bind:checked={useCli} />
+              Use my signed-in GitHub CLI to create the private repository if GitHub
+              requires installation first. Both accounts must match.
+            </label>
+          {/if}
+        {:else if status && !status.configured}<label>
             GitHub App client ID<input
               bind:value={clientId}
               autocomplete="off"
@@ -77,17 +115,22 @@
             </a> with Device flow enabled and Contents read/write permission for your
             selected private configuration repository.
           </p>{/if}
-        <button
-          class="primary"
-          disabled={blocked || (!status?.configured && !clientId.trim())}
-          onclick={() =>
-            send({
-              action: 'login',
-              ...(clientId.trim() ? { clientId: clientId.trim() } : {}),
-            })}
-        >
-          Sign in with GitHub
-        </button>
+        {#if !status?.code}<button
+            class="primary"
+            disabled={blocked ||
+              !status ||
+              (!status.configured && !clientId.trim())}
+            onclick={() =>
+              send({
+                action: 'login',
+                ...(status?.managed && status.cliAvailable && useCli
+                  ? { useCli: true }
+                  : {}),
+                ...(clientId.trim() ? { clientId: clientId.trim() } : {}),
+              })}
+          >
+            Sign in with GitHub
+          </button>{/if}
         {#if status?.code}<div class="device-code">
             <p>
               Enter this code at <a
@@ -98,12 +141,19 @@
                 github.com/login/device
               </a>
             </p>
-            <strong>{status.code}</strong><button
-              class="secondary"
-              onclick={() => navigator.clipboard.writeText(status?.code || '')}
+            <strong>{status.code}</strong>
+            <a
+              class="primary"
+              href="https://github.com/login/device"
+              target="_blank"
+              rel="noreferrer"
+              onclick={() => void copyCode()}
             >
-              Copy code
-            </button>
+              Copy code & open GitHub
+            </a>
+            {#if copyFailed}<p role="alert">
+                Copy the code above manually and enter it on GitHub.
+              </p>{/if}
           </div>{/if}
         <details>
           <summary>Use a fine-grained access token</summary>
@@ -162,16 +212,57 @@
             Pause sync
           </button>
         {:else}
-          <p>
-            Use an existing, dedicated private repository. On another device,
-            sign in and use the same repository and passphrase. <a
-              href="https://github.com/new"
-              target="_blank"
-              rel="noreferrer"
-            >
-              Create a private configuration repository
-            </a>.
-          </p>
+          {#if status.needsSetup}
+            <div class="account-review">
+              <h3>Finish repository setup</h3>
+              <p>
+                Choose only <strong>{status.login}/rs-termix-config</strong> in GitHub.
+                Return here after installation.
+              </p>
+              <a
+                href="https://github.com/apps/rs-termix-sync/installations/new"
+                onclick={() => {
+                  waitingForInstall = true;
+                }}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Install or configure rs-termix-sync
+              </a>
+              <a
+                href="https://github.com/new?name=rs-termix-config&visibility=private&readme=1"
+                target="_blank"
+                rel="noreferrer"
+              >
+                Create a private repository manually
+              </a>
+              <button
+                class="primary"
+                disabled={blocked}
+                onclick={() => {
+                  invalidate();
+                  repo = '';
+                  void send({ action: 'setup' });
+                }}
+              >
+                Retry private repository setup
+              </button>
+            </div>
+          {:else if status.managed && status.repo}
+            <p>
+              Use the same passphrase on every device. Save it in your password
+              manager. GitHub cannot recover it.
+            </p>
+          {:else}<p>
+              Use an existing, dedicated private repository. On another device,
+              sign in and use the same repository and passphrase. <a
+                href="https://github.com/new?visibility=private&readme=1"
+                target="_blank"
+                rel="noreferrer"
+              >
+                Create a private configuration repository
+              </a>.
+            </p>{/if}
           <form
             onsubmit={(e) => {
               e.preventDefault();
@@ -256,6 +347,8 @@
               invalidate();
               pat = '';
               passphrase = '';
+              copyFailed = false;
+              waitingForInstall = false;
               repo = '';
               remember = false;
               void send({ action: 'logout' });

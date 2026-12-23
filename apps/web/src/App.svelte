@@ -795,14 +795,27 @@
       }
     };
     const dismissPreview = () => (railHover = false);
+    let wideSidebar: boolean | undefined;
+    const resizeLayout = () => {
+      dismissPreview();
+      // Keep account approvals accessible while resizing without changing
+      // drawer behavior in other tools such as Quick Connect.
+      if (narrow.matches && active === 'account') {
+        wideSidebar = sidebarOpen;
+        closeDrawer();
+      } else if (!narrow.matches && wideSidebar !== undefined) {
+        sidebarOpen = account?.settings.sidebarOpen ?? wideSidebar;
+        wideSidebar = undefined;
+      }
+    };
     window.addEventListener('keydown', keyboard);
     window.addEventListener('blur', dismissPreview);
-    narrow.addEventListener('change', dismissPreview);
+    narrow.addEventListener('change', resizeLayout);
     return () => {
       clearInterval(accountTimer);
       window.removeEventListener('keydown', keyboard);
       window.removeEventListener('blur', dismissPreview);
-      narrow.removeEventListener('change', dismissPreview);
+      narrow.removeEventListener('change', resizeLayout);
     };
   });
 </script>

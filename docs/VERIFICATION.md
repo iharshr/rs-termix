@@ -1,5 +1,15 @@
 # Linux preview verification
 
+## Managed GitHub App onboarding
+
+M4.2c added the built-in [rs-termix-sync registration](https://github.com/apps/rs-termix-sync). The [first-install guide](GITHUB-SYNC.md) describes the GitHub permission prompts.
+
+- A live device grant from an empty Linux test database authenticated the expected GitHub account. Before installation GitHub denied direct repository creation. Its selected-repository installer required at least one existing repository.
+- A separate probe of the production [CLI adapter](../crates/runtime/src/account/cli.rs) verified the signed-in identity and created the dedicated repository. GitHub confirmed private visibility, personal ownership, a non-fork repository and an initialized default branch. The user-facing installation was limited to this single repository.
+- Retrying setup in the original session found the private repository. An empty preview succeeded and the runtime signed out. An independent contents check found only the initial README. This test did not publish a vault, save a device login or access personal SSH data.
+- The [loopback service](../crates/runtime/src/account/tests.rs) checks API creation, reuse, ownership mismatch, denied access, missing installations, concurrent creation, changed repository IDs, unsafe repositories and lost access to a known vault. The CLI fixture rejects the wrong account. The [browser suite](../apps/web/tests/account.mjs) checks the bundled login, the installation link, retry at 390 pixels and the existing custom sign-in path.
+- Live encrypted publication, other GitHub accounts, Windows and macOS remain unverified. CI uses disposable local fixtures.
+
 ## GitHub login and encrypted workspace sync
 
 The [Account & sync guide](GITHUB-SYNC.md) covers setup and recovery for M4.2a and M4.2b. These checks used [94706b5](https://github.com/iharshr/rs-termix/commit/94706b5) with synthetic records.
@@ -9,7 +19,7 @@ The [Account & sync guide](GITHUB-SYNC.md) covers setup and recovery for M4.2a a
 - The [Rust test service](../crates/runtime/src/account/tests.rs) simulated GitHub on loopback. The runtime handled device authorization, polling delays, cancellation and token refresh. Two independent SQLite databases exchanged age-encrypted settings, SSH profiles, bookmarks, scripts, SSH tunnels and OpenConnect definitions. Editing a bookmark triggered automatic publication and a scheduled pull. The test also exercised pause, remembered startup and sign-out.
 - Tests covered a public repository, a wrong passphrase, a changed local database, a changed remote revision, concurrent edits and a missing or downgraded snapshot. The published fixture contained age ciphertext. The SQLite files contained no test access token or sync passphrase. Local profile and script records remain readable.
 - The [browser test](../apps/web/tests/account.mjs) checked simulated sign-in, preview, approval, conflicts, pause, sign-out and narrow screens. The [embedded browser test](../apps/web/tests/account-live.mjs) exercised the real permission switch, settings validation and reload. A separate native walkthrough on a private X display opened **Account & sync**, increased the sidebar from 290 to 300 pixels and verified both SQLite and the rendered width after a restart.
-- The two-device test used an in-memory credential store. A separate Linux probe compiled the production [credential adapter](../crates/runtime/src/account/credentials.rs) and exercised storage, lookup, replacement and deletion of synthetic values through `secret-tool` in a disposable GNOME Keyring with a private D-Bus session and temporary home. Live GitHub authorization, a real configuration repository, Windows and macOS remain unverified.
+- The two-device test used an in-memory credential store. A separate Linux probe compiled the production [credential adapter](../crates/runtime/src/account/credentials.rs) and exercised storage, lookup, replacement and deletion of synthetic values through `secret-tool` in a disposable GNOME Keyring with a private D-Bus session and temporary home. See M4.2c above for subsequent live GitHub checks.
 
 ### Startup and idle measurements
 

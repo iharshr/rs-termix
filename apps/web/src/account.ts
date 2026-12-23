@@ -6,6 +6,9 @@ export type SyncSettings = {
 };
 export type AccountStatus = {
   configured: boolean;
+  managed: boolean;
+  cliAvailable: boolean;
+  needsSetup: boolean;
   login: string;
   code: string;
   repo: string;
@@ -20,6 +23,7 @@ export type AccountStatus = {
 };
 export type AccountRequest = {
   action: string;
+  useCli?: boolean;
   clientId?: string;
   token?: string;
   repo?: string;

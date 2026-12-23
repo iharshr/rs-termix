@@ -3,6 +3,15 @@ use super::{Store, db_error};
 use anyhow::{Result, ensure};
 
 impl Store {
+    /// A known vault must never be silently replaced when access is lost.
+    pub async fn has_sync_base(&self, repo: &str) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sync_bases WHERE repo=?)")
+            .bind(repo)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_error)
+    }
+
     /// A random ID binds an opt-in keychain entry to this installation.
     pub async fn remembered_device(&self) -> Result<Option<String>> {
         let exists: bool = sqlx::query_scalar(

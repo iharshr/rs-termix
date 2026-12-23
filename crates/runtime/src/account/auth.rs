@@ -7,11 +7,15 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+// GitHub App 6362445, owned by iharshr. Device grants need only this public ID.
+pub(super) const CLIENT_ID: &str = "Iv23liHDgV8FEvpQLlWn";
+pub(super) const REPO_NAME: &str = "rs-termix-config";
+
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Access {
     pub login: String,
-    user_id: u64,
+    pub(super) user_id: u64,
     client_id: String,
     token: String,
     refresh: String,
@@ -205,6 +209,27 @@ impl Provider {
     }
 }
 impl Access {
+    pub(super) fn managed(&self) -> bool {
+        self.client_id == CLIENT_ID
+    }
+    pub(super) fn personal_repo(&self) -> Result<String> {
+        crate::github_sync::repository(&format!("{}/{REPO_NAME}", self.login))
+    }
+    pub(super) fn verify_owner(&self, repo: &str, data: &Value) -> Result<u64> {
+        Github::check_private(repo, data)?;
+        ensure!(
+            data["owner"]["id"].as_u64() == Some(self.user_id)
+                && data["owner"]["type"] == "User"
+                && data["visibility"] == "private"
+                && data["fork"] == false,
+            "The existing repository is not a dedicated private repository owned by this account. Choose another repository."
+        );
+        data["id"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .context("Invalid GitHub repository identity")
+    }
+
     fn from_oauth(client: &str, result: &Value) -> Result<Self> {
         let token = result["access_token"].as_str().unwrap_or("");
         let refresh = result["refresh_token"].as_str().unwrap_or("");

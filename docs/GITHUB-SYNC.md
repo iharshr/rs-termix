@@ -13,23 +13,32 @@ The browser controls the local runtime and its database. Keep the launch URL pri
 ## Connect your first device
 
 1. Back up the local database with the app closed. Update every device before enabling workspace sync. Older builds cannot read version 3 snapshots.
-2. [Create a dedicated private repository](https://github.com/new), for example `owner/rs-termix-config`, with an initialized default branch. Choose **Private** and add a README. The app rejects public, archived, disabled and redirected repositories and any repository named `rs-termix`. It only manages `rs-termix/profiles.age` in the chosen repository.
-3. Sign in using either method below. GitHub sign-in grants access to the repository. Unlocking the encrypted data requires a separate passphrase.
-4. Enter the repository as `owner/name`. Choose a strong unique passphrase of at least 12 characters and at most 4,096 UTF-8 bytes. Save it in your password manager. **Losing the passphrase can make the synced data unrecoverable.**
+2. Choose **Sign in with GitHub**. The built-in [rs-termix-sync GitHub App](https://github.com/apps/rs-termix-sync) supports desktop and browser. Choose **Copy code & open GitHub**, check your account and the app name, and enter the short code. Authorize only a code from a sign-in you initiated.
+3. The app looks for `YOUR-LOGIN/rs-termix-config`. It reuses a verified private repository or tries to create one. If prompted, **[install the app](https://github.com/apps/rs-termix-sync/installations/new) on your personal account, choose Only select repositories and select just rs-termix-config**. Return to the app. If it is still waiting, choose **Retry private repository setup**. See the first-install notes below if the repository is missing.
+4. Keep the suggested repository or enter a dedicated private repository as `owner/name`. Choose a strong unique passphrase of at least 12 characters and at most 4,096 UTF-8 bytes. Save it in your password manager. **Losing the passphrase can make the synced data unrecoverable.**
 5. Choose **Preview**. Review local and remote counts, including deletions. Check saved scripts for embedded secrets. A preview writes no local catalog or remote data. Approval is single-use, expires after two minutes and checks the reviewed database and remote version again.
 6. Optionally enable **Remember on this device**. Choose **Apply reviewed changes & enable automatic sync**. This authorizes future merges of all supported categories, including deletions, without a new prompt for every edit. Local SQLite records remain readable by your operating system account.
 
-### Sign in with GitHub
+### First installation and repository creation
 
-Use a [GitHub App](https://github.com/settings/apps) that you trust. Enable **Device flow** in the app registration, grant **Contents** read and write access, and install it on just the private configuration repository. Metadata read access is also needed. You can disable webhooks. See GitHub's [device flow guide](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#using-the-device-flow-to-generate-a-user-access-token).
+GitHub treats [device authorization](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#using-the-device-flow-to-generate-a-user-access-token) and installation as separate approvals. The built-in app requests **Administration** read/write for [private repository creation](https://docs.github.com/en/rest/repos/repos#create-a-repository-for-the-authenticated-user), **Contents** read/write for encrypted snapshots and required **Metadata** read access. Administration also grants management powers on the repositories you select. Restrict installation to the dedicated sync repository. You can [review or revoke the installation](https://github.com/settings/installations) at any time.
 
-Supply the app's **public client ID** in the panel, set `RS_TERMIX_GITHUB_CLIENT_ID` on the runtime, or set it when building the binary. An environment value overrides a build-time value. This checkout includes no shared GitHub App registration. Never enter a client secret or app private key.
+The first time you sign in, GitHub can refuse creation before installation and require an existing repository before installation. Two options handle this case.
 
-Select **Sign in with GitHub**, open [github.com/login/device](https://github.com/login/device), and enter the short code shown by rs-termix. Check the app identity and repository access before approving. Enter only a code from a sign-in you initiated. The runtime polls GitHub, verifies the returned user and [refreshes expiring device grants](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens) when the provider supplies a refresh token.
+- **GitHub CLI**. When the runtime detects a system installation of `gh`, the sign-in screen offers a preselected checkbox. Clear it to prevent CLI use. If GitHub denies creation before installation and you leave this enabled, rs-termix checks the CLI account name and numeric ID against the authorized user. Only a matching account can create the fixed private repository with an initial README. The app never requests a CLI token or invokes this fallback during periodic sync. The browser uses the CLI on the runtime computer.
+- **GitHub website**. If needed, use the [prefilled creation form](https://github.com/new?name=rs-termix-config&visibility=private), verify the personal owner and **Private** visibility, turn on **Add README**, and create the repository. Install the app for just this repository.
+
+Returning from installation checks access again. Desktop checks for up to three minutes while the panel is open. The browser checks when the window regains focus. You can also retry manually. The runtime [refreshes expiring device grants](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens) when the provider supplies a refresh token.
+
+Sign-in can create a repository. **It cannot upload your workspace.** A separate preview and approval starts encrypted sync. The only managed workspace file is `rs-termix/profiles.age`. The app rejects public, archived, disabled or redirected repositories and any repository named `rs-termix`. Automatic provisioning rejects forks and mismatched owners. If the device has already synced to a repository that becomes inaccessible, restore access instead of creating a replacement.
+
+### Use your own GitHub App
+
+For an existing repository, a self-managed [GitHub App](https://github.com/settings/apps) needs device flow, **Contents** read/write and **Metadata** read. Install it only on your private sync repository. Set `RS_TERMIX_GITHUB_CLIENT_ID` at runtime or build time to override the bundled public ID. An explicitly empty environment value enables manual client ID entry. Custom registrations use an existing repository. Never provide a client secret or private key.
 
 ### Use a fine-grained token
 
-If you do not have a GitHub App, [create a fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) restricted to the private configuration repository with **Contents** read and write access. Enter it in the masked token field. The runtime verifies the account before preview. Replace an expired token by signing out and connecting again. GitHub credentials used for Projects and encrypted sync are independent.
+As an alternative, [create a fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) restricted to the private configuration repository with **Contents** read and write access. Enter it in the masked token field. The runtime verifies the account before preview. Replace an expired token by signing out and connecting again. GitHub credentials used for Projects and encrypted sync are independent.
 
 ## What travels
 
@@ -80,4 +89,4 @@ rs-termix sync OWNER/rs-termix-config --workspace --apply
 
 The CLI recalculates the merge when applying. Without `--workspace`, existing scripts continue to preview and publish only profiles and folder bookmarks. This legacy mode refuses a v3 vault. The older profile-only v1 format upgrades to v2 in legacy mode.
 
-See [verification](VERIFICATION.md) for simulated GitHub and credential-store tests. A live two-device account verification remains in the [roadmap](ROADMAP.md).
+See [verification](VERIFICATION.md) for live sign-in, simulated two-device sync and credential-store checks. Live two-device publication remains in the [roadmap](ROADMAP.md).

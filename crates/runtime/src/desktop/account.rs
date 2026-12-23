@@ -7,18 +7,25 @@ impl Client {
         if action == "account-open" {
             ui.set_view("account".into());
         }
-        if matches!(action, "account-device-link" | "account-repo-link") {
-            let create_repo = action == "account-repo-link";
-            self.task(open_github(create_repo), move |_, ui, result| {
+        if matches!(
+            action,
+            "account-device-link" | "account-repo-link" | "account-install-link"
+        ) {
+            if action == "account-device-link" {
+                self.copy(ui, ui.get_account_code().to_string());
+            }
+            let url = match action {
+                "account-install-link" => {
+                    "https://github.com/apps/rs-termix-sync/installations/new"
+                }
+                "account-repo-link" => {
+                    "https://github.com/new?name=rs-termix-config&visibility=private&readme=1"
+                }
+                _ => "https://github.com/login/device",
+            };
+            self.task(open_github(url), move |_, ui, result| {
                 if result.is_err() {
-                    ui.set_status(
-                        if create_repo {
-                            "Open https://github.com/new in your browser"
-                        } else {
-                            "Open https://github.com/login/device in your browser"
-                        }
-                        .into(),
-                    );
+                    ui.set_status(format!("Open {url} in your browser").into());
                 }
             });
             return;
@@ -26,10 +33,6 @@ impl Client {
         if action == "account-edit" {
             self.account_review_valid.set(false);
             ui.set_account_ticket("".into());
-            return;
-        }
-        if action == "account-copy" {
-            self.copy(ui, ui.get_account_code().to_string());
             return;
         }
         if self.account_pending.get() {
@@ -52,6 +55,11 @@ impl Client {
         };
         match action {
             "account-open" | "account-poll" => request.action = "status".into(),
+            "account-setup" => {
+                ui.set_account_repo("".into());
+                ui.set_account_passphrase("".into());
+                self.account_review_valid.set(false);
+            }
             "account-settings" => {
                 request.action = "settings".into();
                 request.settings = Some(rs_termix_sync::Settings {
@@ -61,7 +69,12 @@ impl Client {
                     sidebar_width: ui.get_sidebar_width().clamp(230, 460) as u16,
                 });
             }
-            "account-login" => request.client_id = ui.get_account_client_id().to_string(),
+            "account-login" => {
+                request.client_id = ui.get_account_client_id().to_string();
+                request.use_cli = ui.get_account_managed()
+                    && ui.get_account_cli_available()
+                    && ui.get_account_use_cli();
+            }
             "account-token" => {
                 request.token = ui.get_account_token().to_string();
                 ui.set_account_token("".into());
@@ -140,6 +153,12 @@ impl Client {
             ui.set_status(format!("Account & sync: {}", status.detail).into());
         }
         ui.set_account_configured(status.configured);
+        ui.set_account_managed(status.managed);
+        ui.set_account_cli_available(status.cli_available);
+        ui.set_account_needs_setup(status.needs_setup);
+        if !status.needs_setup {
+            ui.set_account_checks_left(0);
+        }
         if ui.get_account_repo().is_empty() && !status.login.is_empty() {
             ui.set_account_repo(format!("{}/rs-termix-config", status.login).into());
         }
@@ -178,13 +197,8 @@ impl Client {
     }
 }
 
-// Only these two literal GitHub destinations are accepted. Never interpolate account state.
-async fn open_github(create_repo: bool) -> anyhow::Result<()> {
-    let url = if create_repo {
-        "https://github.com/new"
-    } else {
-        "https://github.com/login/device"
-    };
+// Only the literal GitHub destinations above may be launched.
+async fn open_github(url: &'static str) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     let mut command = tokio::process::Command::new("/usr/bin/xdg-open");
     #[cfg(target_os = "macos")]

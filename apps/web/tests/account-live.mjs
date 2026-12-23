@@ -18,6 +18,14 @@ try {
   await page.getByRole('heading', { name: 'Connect GitHub' }).waitFor();
   await app.screenshot('account-web');
   const baseline = await read();
+  assert.equal(baseline.configured, true);
+  assert.equal(baseline.managed, true);
+  assert.equal(baseline.needsSetup, false);
+  assert.equal(await page.getByLabel('GitHub App client ID').count(), 0);
+  await page.getByText('rs-termix-config', { exact: true }).waitFor();
+  assert(
+    await page.getByRole('button', { name: 'Sign in with GitHub' }).isEnabled(),
+  );
   assert.equal(baseline.login, '');
   assert.equal(baseline.automatic, false);
   const resize = page.getByRole('slider', { name: 'Resize sidebar' });

@@ -19,6 +19,15 @@ struct Mock {
     polls: usize,
     refreshes: usize,
     public: bool,
+    default_repo: Option<Value>,
+    create_status: Option<StatusCode>,
+    creations: usize,
+    repo_checks: usize,
+    hide_new: bool,
+    mismatch_id: bool,
+}
+fn private_repo() -> Value {
+    json!({"id":88,"private":true,"visibility":"private","full_name":"fixture/rs-termix-config","owner":{"id":123,"type":"User"},"fork":false,"permissions":{"push":true}})
 }
 type Server = Arc<StdMutex<Mock>>;
 async fn respond(
@@ -33,7 +42,11 @@ async fn respond(
     if uri.path().starts_with("/login/") {
         assert!(!headers.contains_key("authorization"));
         let form = std::str::from_utf8(&body).unwrap();
-        assert!(form.contains("client_id=public-app-id") && !form.contains("client_secret"));
+        assert!(
+            (form.contains("client_id=public-app-id")
+                || form.contains(&format!("client_id={}", auth::CLIENT_ID)))
+                && !form.contains("client_secret")
+        );
         if uri.path() == "/login/device/code" {
             return Json(json!({"user_code":"ABCD-1234","device_code":"private-device-value","verification_uri":"https://github.com/login/device","expires_in":300,"interval":1})).into_response();
         }
@@ -58,6 +71,36 @@ async fn respond(
     assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
     match (method, uri.path()) {
         (Method::GET, "/user") => Json(json!({"login":"fixture","id":123})).into_response(),
+        (Method::GET, "/repos/fixture/rs-termix-config") => {
+            m.repo_checks += 1;
+            match &m.default_repo {
+                Some(data) => Json(data.clone()).into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        (Method::POST, "/user/repos") => {
+            m.creations += 1;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({
+                    "name":"rs-termix-config","private":true,"auto_init":true,
+                    "has_issues":false,"has_wiki":false,"has_projects":false
+                })
+            );
+            let created = private_repo();
+            let status = m.create_status.unwrap_or(StatusCode::CREATED);
+            if !m.hide_new && status != StatusCode::FORBIDDEN {
+                let mut visible = created.clone();
+                if m.mismatch_id {
+                    visible["id"] = json!(112);
+                }
+                m.default_repo = Some(visible);
+            }
+            (status, Json(created)).into_response()
+        }
+        (Method::GET, "/repos/fixture/rs-termix-config/contents/rs-termix/profiles.age") => {
+            StatusCode::NOT_FOUND.into_response()
+        }
         (Method::GET, "/repos/fixture/config") => {
             Json(json!({"private":!m.public,"full_name":REPO})).into_response()
         }
@@ -161,6 +204,160 @@ async fn sign_in(a: &Manager) {
         .unwrap();
     assert_eq!(status.login, "fixture");
     assert!(!serde_json::to_string(&status).unwrap().contains(TOKEN));
+}
+
+async fn managed_login(db: &Db, server: &Server, p: &Provider) -> (Manager, Status) {
+    let store = Store::open(&db.0).await.unwrap();
+    let manager = Manager::start(store, &db.0, true, p.clone(), auth::CLIENT_ID.into());
+    wait_for(&manager, |_| true).await;
+    server.lock().unwrap().polls = 2;
+    let prompt = manager.request(action("login")).await.unwrap();
+    assert!(prompt.configured && prompt.managed && prompt.login.is_empty());
+    let status = wait_for(&manager, |s| s.login == "fixture" && s.code.is_empty()).await;
+    assert_eq!(status.repo, "fixture/rs-termix-config");
+    assert!(!status.automatic && status.ticket.is_empty());
+    (manager, status)
+}
+
+#[tokio::test]
+async fn app_login_creates_private_repo_once_without_upload_then_reuses() {
+    let (mock, p) = server().await;
+    let db = Db::new();
+    let (manager, created) = managed_login(&db, &mock, &p).await;
+    assert!(!created.needs_setup && created.detail.starts_with("Created private"));
+    assert_eq!(mock.lock().unwrap().creations, 1);
+    assert_eq!(mock.lock().unwrap().repo_checks, 2);
+    assert!(manager.request(action("setup")).await.is_err());
+    assert!(
+        !manager
+            .inner
+            .store
+            .has_sync_base(&created.repo)
+            .await
+            .unwrap()
+    );
+    let plan = manager
+        .request(Request {
+            repo: created.repo,
+            ..preview()
+        })
+        .await
+        .unwrap();
+    assert!(!plan.ticket.is_empty());
+    manager.request(action("logout")).await.unwrap();
+    let (_, existing) = managed_login(&db, &mock, &p).await;
+    assert!(!existing.needs_setup && existing.detail.starts_with("Found private"));
+    let m = mock.lock().unwrap();
+    assert_eq!(m.creations, 1);
+    assert_eq!(m.revision, 0);
+}
+
+#[tokio::test]
+async fn provisioning_handles_installation_retry_and_creation_race() {
+    let (mock, p) = server().await;
+    mock.lock().unwrap().create_status = Some(StatusCode::FORBIDDEN);
+    let db = Db::new();
+    let (manager, status) = managed_login(&db, &mock, &p).await;
+    assert!(status.needs_setup && status.detail.contains("GitHub did not allow"));
+    let blind = manager.request(action("check-install")).await.unwrap();
+    assert!(blind.needs_setup);
+    assert_eq!(mock.lock().unwrap().creations, 1);
+    mock.lock().unwrap().create_status = Some(StatusCode::UNPROCESSABLE_ENTITY);
+    let retry = manager
+        .request(Request {
+            repo: "other/target".into(),
+            ..action("setup")
+        })
+        .await
+        .unwrap();
+    assert_eq!(retry.repo, "fixture/rs-termix-config");
+    assert!(!retry.needs_setup && retry.detail.starts_with("Found private"));
+    assert_eq!(mock.lock().unwrap().creations, 2);
+    assert_eq!(mock.lock().unwrap().revision, 0);
+}
+
+#[tokio::test]
+async fn never_replaces_known_inaccessible_or_unsafe_vault() {
+    let (mock, p) = server().await;
+    let db = Db::new();
+    let mut unsafe_repo = private_repo();
+    unsafe_repo["private"] = json!(false);
+    mock.lock().unwrap().default_repo = Some(unsafe_repo);
+    let (manager, status) = managed_login(&db, &mock, &p).await;
+    assert!(status.needs_setup && status.detail.contains("private"));
+    for (key, value) in [
+        ("archived", json!(true)),
+        ("disabled", json!(true)),
+        ("visibility", json!("public")),
+        ("fork", json!(true)),
+        ("owner", json!({"id":456,"type":"User"})),
+        ("permissions", json!({"push":false})),
+        ("full_name", json!("other/rs-termix-config")),
+    ] {
+        let mut data = private_repo();
+        data[key] = value;
+        mock.lock().unwrap().default_repo = Some(data);
+        assert!(manager.request(action("setup")).await.is_err());
+    }
+    let store = &manager.inner.store;
+    let (snapshot, _) = store.sync_state(&status.repo).await.unwrap();
+    store
+        .apply_sync(&status.repo, &snapshot, None, &snapshot, b"synthetic")
+        .await
+        .unwrap();
+    mock.lock().unwrap().default_repo = None;
+    assert!(
+        manager
+            .request(action("setup"))
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("previously synced")
+    );
+    assert_eq!(mock.lock().unwrap().creations, 0);
+    manager.request(action("logout")).await.unwrap();
+    sign_in(&manager).await;
+    assert!(manager.request(action("setup")).await.is_err());
+    assert_eq!(mock.lock().unwrap().creations, 0);
+}
+
+#[tokio::test]
+async fn provisioning_requires_readback_of_same_private_repo() {
+    let (mock, p) = server().await;
+    mock.lock().unwrap().hide_new = true;
+    let db = Db::new();
+    let (manager, status) = managed_login(&db, &mock, &p).await;
+    assert!(status.needs_setup && status.detail.contains("Install"));
+    {
+        let mut m = mock.lock().unwrap();
+        m.hide_new = false;
+        m.mismatch_id = true;
+    }
+    assert!(
+        manager
+            .request(action("setup"))
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("changed during setup")
+    );
+    assert_eq!(mock.lock().unwrap().revision, 0);
+}
+
+#[tokio::test]
+async fn installation_after_login_reuses_approved_repo_without_writing() {
+    let (mock, p) = server().await;
+    mock.lock().unwrap().create_status = Some(StatusCode::FORBIDDEN);
+    let db = Db::new();
+    let (manager, status) = managed_login(&db, &mock, &p).await;
+    assert!(status.needs_setup);
+    mock.lock().unwrap().default_repo = Some(private_repo());
+    let connected = manager.request(action("check-install")).await.unwrap();
+    assert!(!connected.needs_setup && !connected.automatic);
+    assert_eq!(mock.lock().unwrap().creations, 1);
+    assert_eq!(mock.lock().unwrap().revision, 0);
 }
 #[tokio::test]
 async fn device_grant_pending_backoff_refresh_and_cancel() {
