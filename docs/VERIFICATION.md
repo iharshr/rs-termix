@@ -7,8 +7,8 @@ The [Projects guide](PROJECTS.md) describes the M7.5 workflow, its trust boundar
 ### Workflow checks
 
 - The [runtime fixture](../scripts/test-projects.py) used Terraform 1.14.5 with built-in `terraform_data` resources and ansible-core 2.22.1 on localhost. It exercised source conflicts, stale inventories and options, a modified plan, single-use approvals, a saved-plan apply, a zero-host check and a real playbook run in a temporary directory. Sensitive test values stayed out of the results.
-- [Chrome with the embedded app](../apps/web/tests/projects-live.mjs) checked the actual saved bytes and inline comment, Terraform plan, Ansible check, both review screens and the AI draft. Preparing the draft sent no provider request. The [browser fixture](../apps/web/tests/projects.mjs) also covered a 390-pixel viewport. A separate native Slint walkthrough edited a Terraform literal, saved it, planned one create and opened the AI draft.
-- GitHub discovery read an existing Terraform file from a fresh public checkout without running that project. Private repository access, live AI providers, production inventories, cloud accounts, Windows and macOS remain unverified for this milestone.
+- [Chrome with the embedded app](../apps/web/tests/projects-live.mjs) checked the actual saved bytes and inline comment, Terraform plan, Ansible check, both review screens and the AI draft. Preparing the draft sent no provider request. The [browser fixture](../apps/web/tests/projects.mjs) also covered a 390-pixel viewport and verified that sending an edited prompt submitted only that text to a mock assistant and invoked no project actions. A separate native Slint walkthrough edited a Terraform literal, saved it, planned one create and opened the AI draft.
+- GitHub discovery read an existing Terraform file from a fresh public checkout without running that project. A simulated Git client checked the selected branch, isolated checkout paths and use of dummy credentials only for the configured repository. Live private repository access, live AI providers, production inventories, cloud accounts, Windows and macOS remain unverified for this milestone.
 
 ### Startup and idle measurements
 
@@ -20,8 +20,14 @@ Fedora 45 x86-64, Ryzen 5 3600, Slint software rendering, private 1280 × 800 Xv
 | 0bcf6dc, warm | 10 | 110 ms | 128 ms | 168 ms | 168 ms | 10/10 |
 | Alternating, f055921 before Projects | 10 | 300 ms | 318 ms | 686 ms | 686 ms | 9/10 |
 | Alternating, 0bcf6dc | 10 | 391 ms | 407 ms | 2,164 ms | 2,164 ms | 6/10 |
+| 9be79bd, cold | 30 | 218 ms | 234 ms | 254 ms | 288 ms | 30/30 |
+| 9be79bd, warm | 10 | 97 ms | 113 ms | 117 ms | 117 ms | 10/10 |
+| Second alternating run, f055921 | 10 | 247 ms | 265 ms | 1,229 ms | 1,229 ms | 9/10 |
+| Second alternating run, 9be79bd | 10 | 258 ms | 275 ms | 1,534 ms | 1,534 ms | 9/10 |
 
-The stripped executable measured 27,870,888 bytes, down from 29,881,000 with size optimization applied to the runtime crate. The 65-second idle sample used 41,189,376 bytes RSS, 0.0154% of one logical CPU and zero children. The [61 raw samples](benchmarks/fedora-0bcf6dc.csv) include the alternating baseline. Some cold launches overlapped a waiting browser test. Cold startup still misses the 500 ms goal. M0.8b remains open.
+Both Projects builds measured 27,870,888 bytes stripped, down from 29,881,000 with size optimization applied to the runtime crate. The 65-second idle samples used 41,189,376 and 41,234,432 bytes RSS respectively. Both measured 0.0154% of one logical CPU and zero children.
+
+The [first 61 samples](benchmarks/fedora-0bcf6dc.csv) included some cold launches overlapping a waiting browser test. The [second 61 samples](benchmarks/fedora-9be79bd.csv) ran after the browser and CLI tests finished. All 30 standalone cold launches met the 500 ms goal on the repeat. In the alternating comparison both builds still had a launch over one second, with most of the wait before the first frame. The change between the two Projects builds was browser feedback and tests. These measurements do not establish a startup speedup. M0.8b remains open.
 
 ## Docker Compose deployment and volume recovery
 

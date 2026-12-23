@@ -16,7 +16,8 @@ try {
       viewport: { width: 1440, height: 1100 },
     }),
     errors = [],
-    calls = [];
+    calls = [],
+    assistantRequests = [];
   page.on('pageerror', (e) => errors.push(e.message));
   let failStatus = false;
   let text =
@@ -48,10 +49,14 @@ try {
     if (path === '/api/runtime')
       body = {
         projectsEnabled: true,
+        aiConfigured: true,
         version: 'fixture',
         terminalEnabled: false,
       };
-    else if (path === '/api/projects') {
+    else if (path === '/api/ai') {
+      assistantRequests.push(route.request().postDataJSON());
+      body = { reply: 'Review the replacement before applying.' };
+    } else if (path === '/api/projects') {
       const op = route.request().postDataJSON();
       calls.push(op);
       if (op.action === 'recent')
@@ -155,6 +160,23 @@ try {
   await page.getByRole('button', { name: 'Prepare AI context' }).click();
   await page.getByRole('tabpanel', { name: 'Assistant' }).waitFor();
   assert.equal(calls.filter((x) => x.action === 'ai').length, 1);
+  const prompt = page.getByLabel('Your question for the assistant');
+  assert.equal(
+    await prompt.inputValue(),
+    'Explain this synthetic infrastructure plan.',
+  );
+  assert.deepEqual(assistantRequests, []);
+  const reviewed = 'How can I avoid this replacement?';
+  await prompt.fill(reviewed);
+  const beforeSend = calls.length;
+  await page.getByRole('button', { name: 'Send prompt' }).click();
+  await page.getByText('Review the replacement before applying.').waitFor();
+  assert.deepEqual(assistantRequests, [{ message: reviewed }]);
+  assert.equal(
+    calls.length,
+    beforeSend,
+    'Chat cannot execute a project action',
+  );
   await page.getByRole('tab', { name: 'Projects', exact: true }).click();
   await page.setViewportSize({ width: 390, height: 844 });
   await page

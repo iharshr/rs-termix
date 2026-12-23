@@ -8,12 +8,14 @@ No cloud providers, SSH hosts, downloads, release operations or system changes.
 """
 import argparse
 import asyncio
+import base64
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import sys
 import tempfile
 import time
 
@@ -21,6 +23,48 @@ import aiohttp
 
 
 SECRET = "PROJECT_FIXTURE_SECRET_DO_NOT_EXPOSE_95177"
+GIT_HEADER = "Authorization: Basic " + base64.b64encode(f"x-access-token:{SECRET}".encode()).decode()
+
+
+def install_git_fixture(root, env):
+    """Stand in for Git. No repositories, tokens or network connections are needed."""
+    tools = root / "bin"
+    tools.mkdir()
+    git = tools / "git"
+    git.write_text(f"""#!{sys.executable}
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+env = os.environ
+assert env.get("GIT_TERMINAL_PROMPT") == "0"
+assert env.get("GIT_CONFIG_NOSYSTEM") == "1"
+assert env.get("GIT_ALLOW_PROTOCOL") == "https"
+assert "RS_TERMIX_PROJECTS_GITHUB_TOKEN" not in env
+assert "RS_TERMIX_GITHUB_TOKEN" not in env
+assert "http.followRedirects=false" in args and "credential.helper=" in args
+assert "clone" in args and "--depth=1" in args and "--no-recurse-submodules" in args
+assert {SECRET!r} not in repr(args) and {GIT_HEADER!r} not in repr(args)
+assert args[-3] == "--"
+if args[-2] == "https://github.com/test_fixture/private.git":
+    assert env.get("GIT_CONFIG_COUNT") == "1"
+    assert env.get("GIT_CONFIG_KEY_0") == "http.https://github.com/.extraheader"
+    assert env.get("GIT_CONFIG_VALUE_0") == {GIT_HEADER!r}
+    assert args[-5:-3] == ["--branch", "staging/blue"]
+else:
+    assert args[-2] == "https://github.com/test_fixture/another.git"
+    assert "--branch" not in args
+    assert "GIT_CONFIG_COUNT" not in env and {GIT_HEADER!r} not in env.values()
+output = Path(args[-1])
+assert output.parent == Path.cwd() and output.stat().st_mode & 0o077 == 0
+(output / "main.tf").write_text("# git fixture")
+""")
+    git.chmod(0o700)
+    env.update(PATH=str(tools) + os.pathsep + env["PATH"],
+               RS_TERMIX_PROJECTS_GITHUB_REPO="test_fixture/private",
+               RS_TERMIX_PROJECTS_GITHUB_TOKEN=SECRET,
+               RS_TERMIX_GITHUB_TOKEN="separate-profile-sync-fixture")
 
 
 def environment(home):
@@ -76,10 +120,12 @@ output "hidden" {
         mode: '0600'
 '''
     (project / "play.yml").write_text(play)
+    env = environment(home)
+    install_git_fixture(root, env)
     proc = await asyncio.create_subprocess_exec(
         str(binary), "--db", str(root / "synthetic.sqlite3"),
         "serve", "--port", "0", "--enable-projects",
-        env=environment(home), stdout=asyncio.subprocess.PIPE,
+        env=env, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT, start_new_session=True)
     try:
         base, token = await asyncio.wait_for(startup(proc), 20)
@@ -97,6 +143,7 @@ output "hidden" {
                     result = await response.json()
                     if scan:
                         assert SECRET not in json.dumps(result), "Secret escaped redacted API projection"
+                        assert GIT_HEADER not in json.dumps(result), "Git credentials escaped"
                     if reject:
                         assert response.status >= 400, f"Expected rejection for {body['action']}"
                     else:
@@ -104,6 +151,15 @@ output "hidden" {
                     return result
 
             await api({"action": "recent"}, reject=True, headers={})
+            private = await api(dict(action="connect", source="test_fixture/private", branch="staging/blue"))
+            other = await api(dict(action="connect", source="https://github.com/test_fixture/another.git"))
+            assert private["source"] != other["source"]
+            for checkout in (private, other):
+                assert checkout["files"] == ["main.tf"]
+                assert Path(checkout["source"]).parent == root / "projects"
+                assert (await api(dict(action="read", project=checkout["project"], file="main.tf")))["text"] == "# git fixture"
+            recent = (await api(dict(action="recent")))["recent"]
+            assert set(recent) == {private["source"], other["source"]}
             connected = await api({"action": "connect", "source": str(project)})
             pid = connected["project"]
             assert "main.tf" in connected["files"] and "play.yml" in connected["files"]
@@ -206,7 +262,7 @@ output "hidden" {
                     break
                 assert time.monotonic() < deadline
                 await asyncio.sleep(0.1)
-        print("PASS: real offline Terraform and local Ansible; review, trust, stale guards, replay, save, AI and redaction")
+        print("PASS: simulated GitHub credentials, real offline Terraform and local Ansible, review, trust, stale guards, replay, save, AI and redaction")
     finally:
         if proc.returncode is None:
             os.killpg(proc.pid, signal.SIGTERM)
