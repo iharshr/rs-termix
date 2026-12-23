@@ -4,6 +4,7 @@ mod catalog;
 mod docker;
 mod manager;
 mod network;
+mod projects;
 mod screen;
 mod scripts;
 mod sessions;
@@ -48,6 +49,8 @@ struct Client {
     scripts: Rc<RefCell<scripts::Scripts>>,
     docker: crate::docker::Manager,
     docker_state: Rc<RefCell<docker::State>>,
+    projects: crate::projects::Manager,
+    project_state: Rc<RefCell<projects::State>>,
     network: crate::network::Manager,
     network_state: Rc<RefCell<network::State>>,
 }
@@ -104,6 +107,7 @@ impl Client {
             | "split" | "split-direction" | "copy-terminal" | "paste-terminal" => {
                 self.session_action(ui, action, arg)
             }
+            a if a.starts_with("project-") => self.project_action(ui, a, arg),
             a if a.starts_with("docker-") => self.docker_action(ui, action, arg),
             a if a.starts_with("network-") => self.network_action(ui, action, arg),
             a if a.starts_with("script") => self.script_action(ui, action, arg),
@@ -189,7 +193,7 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
     let ui = MainWindow::new().map_err(|e| anyhow::anyhow!("Could not open rs-termix: {e}"))?;
     let client = Client {
         ui: ui.as_weak(),
-        store,
+        store: store.clone(),
         hosts: Rc::new(RefCell::new(hosts)),
         saving: Default::default(),
         sessions: Default::default(),
@@ -199,6 +203,8 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         scripts: Default::default(),
         docker: crate::docker::Manager::new(&db, true),
         docker_state: Default::default(),
+        projects: crate::projects::Manager::new(&db, store.clone(), true),
+        project_state: Default::default(),
         network: crate::network::Manager::new(true, true),
         network_state: Default::default(),
     };

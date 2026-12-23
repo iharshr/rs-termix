@@ -14,6 +14,7 @@ export type RuntimeInfo = {
   uptimeSeconds: number;
   terminalEnabled: boolean;
   dockerEnabled: boolean;
+  projectsEnabled?: boolean;
   aiConfigured: boolean;
 };
 export type Session = {

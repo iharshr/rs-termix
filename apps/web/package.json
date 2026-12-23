@@ -14,7 +14,8 @@
     "test:files": "node tests/files.mjs",
     "test:scripts": "node tests/scripts.mjs",
     "test:network": "node tests/network.mjs",
-    "test:docker": "node tests/docker.mjs"
+    "test:docker": "node tests/docker.mjs",
+    "test:projects": "node tests/projects.mjs"
   },
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "^5.3.1",

@@ -135,6 +135,13 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 - [ ] **M7.3b · Live VPN qualification** — verify authentication agents and supported protocols with a dedicated gateway, test DNS and route restoration on disconnect, handle crash recovery and confirm OS permission denials.
 - [ ] **M7.3c · Other desktops** — design and test signed Windows and macOS helpers, OS consent and credential handling. Keep elevated privileges outside the UI and main gateway.
 - [ ] **M7.4 · Parity review** — compare the current Termix core and selected plugins against the user's actual workflows. Track gaps, demand and operating cost independently before accepting each extension.
-- [ ] **M7.5 · Infrastructure projects** — connect Git and folder sources, review Terraform plans and Ansible playbooks, and combine them with Docker in [visual workflows](INFRASTRUCTURE.md#3--a-visual-workflow-across-tools).
+- [ ] **M7.5 · Infrastructure projects** — follow the [Projects guide](PROJECTS.md) and [workflow plan](INFRASTRUCTURE.md#3--a-visual-workflow-across-tools).
+  - [x] **M7.5a.1 · Folder and GitHub sources** — local checkouts, SQLite recent paths, inert discovery, visual fields and source, before/after review, guarded saves and AI drafts on desktop and web.
+  - [x] **M7.5b.1 · Local Terraform** — review init and validation, inspect redacted plan actions, recheck inputs and saved plan bytes before a separately approved apply.
+  - [x] **M7.5c.1 · Local Ansible controller** — review syntax and check runs with inventory, limit and tags, show numeric recap, require a matching check before a live run.
+  - [ ] **M7.5a.2 · Project lifecycle** — attach SSH folders and remote runners, support commit selection, review pulls and publish changes to an explicit branch or PR.
+  - [ ] **M7.5b.2 · Terraform scope** — verify account and workspace identity, show a resource dependency graph and sensitive-aware attribute changes.
+  - [ ] **M7.5c.2 · Ansible targeting** — show resolved host and task lists, structured events, staged approvals and interrupted-run recovery.
+  - [ ] **M7.5d · Workflows** — add ordered Docker and project steps, durable redacted run history and scoped MCP proposals.
 
 **Exit check** — disabled extensions add no listeners, active sessions, privileged helpers or recurring polling to the base application.

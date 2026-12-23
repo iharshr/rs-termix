@@ -5,6 +5,7 @@ mod docker;
 mod files;
 mod github_sync;
 mod network;
+mod projects;
 mod scripts;
 mod terminal;
 mod terminal_gateway;
@@ -75,6 +76,9 @@ enum Command {
         /// Allow Docker access on this machine and saved SSH targets. This can control the host.
         #[arg(long)]
         enable_docker: bool,
+        /// Allow local infrastructure files, GitHub checkouts and reviewed Terraform and Ansible runs.
+        #[arg(long)]
+        enable_projects: bool,
     },
     /// Run the read-only MCP stdio server (list_hosts); stdout is protocol-only.
     Mcp,
@@ -110,6 +114,7 @@ struct App {
     terminal: Arc<terminal_gateway::TerminalState>,
     network: network::Manager,
     docker: docker::Manager,
+    projects: projects::Manager,
 }
 struct Ai {
     key: String,
@@ -201,12 +206,14 @@ async fn main() -> Result<()> {
             enable_terminal,
             enable_vpn,
             enable_docker,
+            enable_projects,
         } => {
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
             let port = listener.local_addr()?.port();
             let network = network::Manager::new(enable_terminal, enable_vpn);
             let app = App {
+                projects: projects::Manager::new(&path, store.clone(), enable_projects),
                 store,
                 authority: format!("127.0.0.1:{port}"),
                 started: std::time::Instant::now(),
@@ -285,6 +292,10 @@ fn router(app: App) -> Router {
         )
         .route("/api/import/termix", post(import))
         .route("/api/ai", post(chat))
+        .route(
+            "/api/projects",
+            post(projects::handle).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
         .route(
             "/api/docker",
             post(docker::handle).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -400,6 +411,7 @@ async fn runtime_info(State(app): State<App>) -> Response {
         "uptimeSeconds": app.started.elapsed().as_secs(),
         "terminalEnabled": app.terminal.enabled(),
         "dockerEnabled": app.docker.enabled,
+        "projectsEnabled": app.projects.enabled,
         "aiConfigured": app.ai.is_some(),
     }))
     .into_response()
@@ -551,9 +563,11 @@ mod tests {
             std::env::temp_dir().join(format!("rs-termix-test-{}.sqlite", uuid::Uuid::new_v4()));
         let terminal = Arc::new(terminal_gateway::TerminalState::new(enabled));
         let token = terminal.fragment().trim_start_matches("#token=").to_owned();
+        let store = Store::open(&path).await.unwrap();
         (
             router(App {
-                store: Store::open(&path).await.unwrap(),
+                projects: projects::Manager::new(&path, store.clone(), false),
+                store,
                 authority: "127.0.0.1:4317".into(),
                 started: std::time::Instant::now(),
                 ai: Arc::new(None),
@@ -589,6 +603,26 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+    #[tokio::test]
+    async fn project_files_and_tools_require_dedicated_permission() {
+        let (app, token, path) = app_enabled(true).await;
+        let url = "/api/projects";
+        let data = json!({"action":"recent"});
+        assert_eq!(
+            call(&app, "wrong", "POST", url, data.clone()).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, reply) = call(&app, &token, "POST", url, data).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("--enable-projects")
+        );
+        drop(app);
+        let _ = std::fs::remove_file(path);
     }
     #[tokio::test]
     async fn docker_access_is_separate_from_terminal_permission() {
@@ -700,6 +734,7 @@ mod tests {
         assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(info["terminalEnabled"], false);
         assert_eq!(info["dockerEnabled"], false);
+        assert_eq!(info["projectsEnabled"], false);
         assert_eq!(info["aiConfigured"], false);
         assert!(info["uptimeSeconds"].is_u64());
         assert_eq!(info.as_object().unwrap().len(), 5);

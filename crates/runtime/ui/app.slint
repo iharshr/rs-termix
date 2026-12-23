@@ -3,6 +3,7 @@ import {
     Palette, ScrollView, LineEdit, TextEdit, CheckBox, ComboBox
 }
 from "std-widgets.slint";
+export struct ProjectField { label:string, value:string, block:bool }
 export struct DockerRow { kind:string, id:string, name:string, image:string, status:string, file:string, recovery:bool, can-update:bool }
 export struct NetworkRow { id:string, name:string, state:string, detail:string, active:bool, can-start:bool }
 export struct HostRow {
@@ -148,6 +149,25 @@ component TerminalPane inherits Rectangle {
     }
 }
 export component MainWindow inherits Window {
+    in-out property <string> project-source;
+    in-out property <string> project-branch;
+    in-out property <[string]> project-files;
+    in-out property <[string]> project-recent;
+    in-out property <int> project-index:-1;
+    in-out property <string> project-file;
+    in-out property <string> project-text;
+    in-out property <string> project-before;
+    in-out property <string> project-detail:"Open a local folder or clone a GitHub repository to get started.";
+    in-out property <string> project-review;
+    in-out property <string> project-review-action;
+    in-out property <[string]> project-inventories;
+    in-out property <[ProjectField]> project-fields;
+    in-out property <bool> project-busy;
+    in-out property <bool> project-trust;
+    in-out property <bool> project-form:true;
+    in-out property <string> project-inventory;
+    in-out property <string> project-limit:"all";
+    in-out property <string> project-tags;
     init => { Palette.color-scheme = ColorScheme.dark; }
     title:"rs-termix";
     preferred-width:1280px;
@@ -380,6 +400,10 @@ export component MainWindow inherits Window {
                         RailButton {
                             icon:@image-url("network.svg"); label:"Network"; accent:root.view=="network";
                             clicked=>{root.rail-hover=false;root.action("network-open","");}
+                        }
+                        RailButton {
+                            icon:@image-url("files.svg"); label:"Projects"; accent:root.view=="projects";
+                            clicked=>{root.rail-hover=false;root.action("project-open","");}
                         }
                         RailButton {
                             icon:@image-url("docker.svg"); label:"Docker"; accent:root.view=="docker";
@@ -661,7 +685,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout{
                     padding:10px;
                     Label{
-                        text:root.view=="docker" ? "▱  Docker" : root.view=="network" ? "⇄  Network" : root.view=="scripts" ? ">_  Scripts" : root.view=="dashboard" ? "▦  Dashboard" : root.view=="terminal" ? ">_  Terminal workspace" : (root.view=="files" || root.view=="destinations") ? "▱  File manager" : root.view=="ai" ? "◇  AI assistant" : "⌘  MCP integration";
+                        text:root.view=="projects" ? "◇  Projects" : root.view=="docker" ? "▱  Docker" : root.view=="network" ? "⇄  Network" : root.view=="scripts" ? ">_  Scripts" : root.view=="dashboard" ? "▦  Dashboard" : root.view=="terminal" ? ">_  Terminal workspace" : (root.view=="files" || root.view=="destinations") ? "▱  File manager" : root.view=="ai" ? "◇  AI assistant" : "⌘  MCP integration";
                         color:#ff9633;
                     }
                     Muted{
@@ -670,6 +694,87 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+            if root.view=="projects": ScrollView { VerticalLayout {
+                min-height:root.project-review=="" ? 620px : 420px;
+                padding:16px; spacing:8px;
+                HorizontalLayout { height:34px; spacing:8px;
+                    Label { text:"Infrastructure projects"; font-size:20px; font-weight:700; }
+                    Muted { text:"Terraform · Ansible"; horizontal-alignment:right; }
+                }
+                if root.project-review=="": HorizontalLayout { height:32px; spacing:6px;
+                    LineEdit { text<=>root.project-source; placeholder-text:"Absolute folder path or GitHub owner/repository"; edited(v)=>{root.action("project-cancel","");} enabled:!root.project-busy; }
+                    Btn { text:"Folder…"; clicked=>{root.action("project-folder","");} }
+                    Btn { text:"File…"; clicked=>{root.action("project-picker","");} }
+                    Btn { text:"Open / clone"; accent:true; clicked=>{root.action("project-connect","");} }
+                }
+                if root.project-review=="" && root.project-recent.length>0 && root.project-files.length==0: HorizontalLayout { height:30px; spacing:8px;
+                    Muted { text:"Recent"; }
+                    ComboBox { model:root.project-recent; current-index:-1; enabled:!root.project-busy; selected(i)=>{root.project-source=i;root.project-branch="";} }
+                }
+                if root.project-review=="": HorizontalLayout { height:32px; spacing:8px;
+                    Muted { text:"Branch"; }
+                    LineEdit { text<=>root.project-branch; placeholder-text:"Default branch"; edited(v)=>{root.action("project-cancel","");} width:160px; enabled:!root.project-busy; }
+                    Muted { text:"File"; }
+                    ComboBox { model:root.project-files; current-index<=>root.project-index; enabled:!root.project-busy; selected(i)=>{root.action("project-read",i);} }
+                }
+                if root.project-review=="": HorizontalLayout { height:32px; spacing:8px;
+                    Btn { text:root.project-form ? "View source" : "Visual editor"; clicked=>{root.project-form=!root.project-form;} }
+                    Btn { text:"Refresh form"; clicked=>{root.action("project-inspect","");} }
+                    Btn { text:"Review save"; accent:true; clicked=>{root.action("project-save","");} }
+                    Btn { text:"AI draft →"; clicked=>{root.action("project-ai","");} }
+                }
+                if root.project-review=="": Rectangle {
+                    vertical-stretch:1; background:#131410; border-width:1px; border-color:#30312b;
+                    if !root.project-form: TextEdit { text<=>root.project-text; enabled:!root.project-busy; wrap:no-wrap; }
+                    if root.project-form: ScrollView { VerticalLayout { padding:12px; spacing:6px;
+                        if root.project-fields.length==0: Muted { text:"Open a file to edit its source and structured fields."; height:36px; }
+                        for field[i] in root.project-fields: HorizontalLayout { height:32px; spacing:12px;
+                            if field.block: Label { text:field.label; horizontal-stretch:1; overflow:elide; color:#ff9633; }
+                            if !field.block: Label { text:field.label; width:root.width<1000px ? 150px : 260px; overflow:elide; color:#c6c8be; }
+                            if !field.block: LineEdit { text:field.value; enabled:!root.project-busy; edited(value)=>{root.action("project-field",i+"\n"+value);} }
+                        }
+                    } }
+                }
+                if root.project-review!="": VerticalLayout { vertical-stretch:1; spacing:6px;
+                    Label { text:"Approve · " + root.project-review-action; color:#ff9633; height:24px; }
+                    TextEdit { text:root.project-review; read-only:true; vertical-stretch:1; }
+                    if root.project-review-action=="save": HorizontalLayout { spacing:8px; vertical-stretch:1;
+                        VerticalLayout { Muted {text:"BEFORE · saved source";} TextEdit { text:root.project-before; read-only:true; wrap:no-wrap; } }
+                        VerticalLayout { Muted {text:"AFTER · current draft";} TextEdit { text:root.project-text; read-only:true; wrap:no-wrap; } }
+                    }
+                    HorizontalLayout { height:32px; spacing:8px;
+                        Btn { text:"Approve reviewed action"; accent:true; clicked=>{root.action("project-approve","");} }
+                        Btn { text:"Back to editor"; clicked=>{root.action("project-cancel","");} }
+                    }
+                }
+                if root.project-review=="": HorizontalLayout { height:30px; spacing:8px;
+                    CheckBox { text:"I trust this project to run local commands"; checked<=>root.project-trust; enabled:!root.project-busy; }
+                    Muted { text:root.project-busy ? "Operation running…" : root.project-file; overflow:elide; }
+                }
+                if root.project-review=="" && (root.project-file.ends-with(".yml") || root.project-file.ends-with(".yaml")): VerticalLayout { spacing:5px;
+                    HorizontalLayout { height:30px; spacing:6px;
+                        Muted { text:"Inventory"; width:85px; }
+                        LineEdit { text<=>root.project-inventory; placeholder-text:"Relative inventory path (required)"; enabled:!root.project-busy; }
+                        ComboBox { model:root.project-inventories; current-index:-1; enabled:!root.project-busy; selected(value)=>{root.project-inventory=value;} }
+                    }
+                    HorizontalLayout { height:30px; spacing:6px;
+                        Muted { text:"Limit"; width:85px; }
+                        LineEdit { text<=>root.project-limit; placeholder-text:"all, host or group (required)"; enabled:!root.project-busy; }
+                        Muted { text:"Tags"; }
+                        LineEdit { text<=>root.project-tags; placeholder-text:"Optional"; enabled:!root.project-busy; }
+                    }
+                }
+                if root.project-review=="": HorizontalLayout { height:32px; spacing:6px;
+                    if root.project-file.ends-with(".tf") || root.project-file.ends-with(".tfvars"): HorizontalLayout { spacing:6px;
+                        for command in ["init","validate","plan","apply"]: Btn { text:command; clicked=>{root.action("project-run",command);} }
+                    }
+                    if root.project-file.ends-with(".yml") || root.project-file.ends-with(".yaml"): HorizontalLayout { spacing:6px;
+                        for command in ["syntax","check","run"]: Btn { text:command; clicked=>{root.action("project-run",command);} }
+                    }
+                    Btn { text:"Discard draft"; clicked=>{root.action("project-discard","");} }
+                }
+                if root.project-review=="": TextEdit { height:root.height<700px ? 55px : 90px; text:root.project-detail; read-only:true; }
+            } }
             if root.view=="docker": VerticalLayout {
                 padding:20px; spacing:10px;
                 HorizontalLayout { height:38px; spacing:8px;

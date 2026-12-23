@@ -7,5 +7,12 @@ strip = true
 opt-level = "s"
 lto = "thin"
 
+# Keep the embedded UI and the on-demand project tools within the desktop
+# size budget. Leave dependencies at the existing optimization level.
+[profile.release.package.rs-termix]
+opt-level = "z"
+codegen-units = 1
+strip = true
+
 [profile.dev]
 debug = 0

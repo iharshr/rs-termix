@@ -90,6 +90,16 @@ Replacement uses a generated Compose override on stdin and a single named servic
 
 Volume backups reuse the streaming archive paths and checksum verification. Their filenames have a separate type prefix. An isolated Linux helper reads one named volume or extracts a verified archive into a new one. A creation label guards against an existing volume being returned. External Docker operations can still race these checks. A backup is a file copy, with no guarantee of database transaction consistency. See the [operator guide](DOCKER.md) for prerequisites and recovery procedures.
 
+### Project sources and tool execution
+
+The [Projects workspace](PROJECTS.md) uses one Rust manager. Slint calls it directly. The browser imports the editor on demand and submits authenticated JSON to `POST /api/projects` with a separate `--enable-projects` launch permission. Git and the project CLIs start only on explicit requests. A GitHub source becomes a shallow local checkout with no automatic publication. SQLite keeps a bounded list of recent local paths, initialized on first use and excluded from the profile sync schema.
+
+The file list belongs to a runtime-issued project ID. Reading a source returns a revision and a line-based projection. Each form control carries the original prefix, literal, suffix and line number. Both editors modify the draft only while that line still matches. Saving requires the original revision and a two-minute, single-use approval for the exact proposed bytes. A temporary sibling file is synced and renamed after another revision check. This is optimistic concurrency control. It cannot exclude an independent writer racing the last filesystem operation.
+
+The manager serializes operations and permits one active tool execution across views. Review binds the project, source, tool, selected options and a digest of the working tree and allowed environment. The selected machine's installed command runs with fixed arguments and a controlled environment after trust and approval. Only a redacted result survives the run. The last successful Terraform plan or Ansible check is eligible for a separately reviewed apply or run for up to ten minutes. Terraform reads a private saved plan. Its hash is checked around inspection and again during both stages of apply. CLI cancellation, remote runners, credential file identity, external dynamic inventories and durable recovery remain outside this first implementation.
+
+The AI handoff only constructs an editable chat draft from fixed terms, line references, counts and status. It cannot access tool approval tickets. No project execution or file operation is exposed to MCP.
+
 ### SSH and sessions
 
 Both UIs keep the sidebar independent of the active tab. Hover reveals an overlay that preserves the workspace dimensions. Docking the host panel or pinning navigation labels changes the available width and refits the terminal grid. The drawer on narrow browser screens remains tap-driven. In the browser, changing views hides an existing terminal and preserves its WebSocket. Ending a session and closing its tab are separate actions. A disconnected tab can start a fresh session without replaying input.

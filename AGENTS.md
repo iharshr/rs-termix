@@ -43,9 +43,12 @@ CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:files
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:scripts
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:network
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:docker
+CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:projects
 python3 -B -m unittest discover -s packaging -p 'test_*.py'
 ```
 
 Set `CHROME_PATH` to a local Chromium-compatible browser. The terminal smoke test uses a system OpenSSH client and a loopback fixture that disconnects before authentication. Set `RS_TERMIX_BINARY` to a standalone copy of the release executable for the catalog and terminal tests. The file and script browser suites use mock transports. For the embedded script UI with authenticated OpenSSH, use `scripts/test-loopback.py BINARY --browser` with the isolated test environment described in verification.
+
+For Projects, run `python -B scripts/test-projects.py BINARY` in the isolated Linux test environment with Terraform and ansible-playbook on PATH. Keep the real CLI fixtures limited to built-in local Terraform resources and a temporary localhost Ansible inventory. Never execute downloaded projects in CI.
 
 Follow [verification](docs/VERIFICATION.md) for authenticated SSH, native panes, SFTP and performance probes. In the same isolated environment run `python -B scripts/test-network.py BINARY --browser` for SSH forwarding and `python -B scripts/test-docker.py BINARY` for a synthetic local and SSH Docker CLI. Also run `python -B scripts/test-compose-ssh.py BINARY` and `python -B scripts/test-volume-ssh.py BINARY` for updates, health checks and recovery. The real engine fixtures in `scripts/test-docker-engine.py`, `scripts/test-docker-volumes.py` and `scripts/test-docker-compose.py` use disposable GitHub-hosted runners. Use only a fresh, private Xvfb display for the native UI tests. Run `cargo check --locked -p rs-termix --no-default-features` after changes to shared services. Record platform, failures and unverified integrations. Update README and task status together with user-facing behavior.

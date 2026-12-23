@@ -47,6 +47,20 @@ jobs:
           python -B scripts/test-docker.py target/debug/rs-termix
           python -B scripts/test-compose-ssh.py target/debug/rs-termix
           python -B scripts/test-volume-ssh.py target/debug/rs-termix
+      - name: Test reviewed Terraform and Ansible projects on disposable local resources
+        run: |
+          source "$RUNNER_TEMP/forwarding/bin/activate"
+          python -m pip install 'ansible-core==2.20.5'
+          archive="$RUNNER_TEMP/terraform.zip"
+          curl --fail --silent --show-error --retry 3 --max-time 120 \
+            https://releases.hashicorp.com/terraform/1.14.5/terraform_1.14.5_linux_amd64.zip -o "$archive"
+          echo "ac21c2b9dcd115711f540cbd27ead0596bb4288a917cb56dfa9b25edb3eb6280  $archive" | sha256sum -c -
+          unzip -q "$archive" terraform -d "$VIRTUAL_ENV/bin"
+          python -B scripts/test-projects.py target/debug/rs-termix
+      - run: npm run test:projects
+        working-directory: apps/web
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
       - name: Verify a disposable Docker Engine image backup and restore
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}

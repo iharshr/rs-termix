@@ -1,0 +1,225 @@
+// Entirely synthetic project transport: no tools, repositories or infrastructure accessed.
+import { chromium } from 'playwright-core';
+import { createServer } from 'vite';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import assert from 'node:assert/strict';
+const server = await createServer({ server: { host: '127.0.0.1', port: 0 } });
+await server.listen();
+const browser = await chromium.launch({
+  executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome',
+  headless: true,
+  args: ['--no-sandbox', '--disable-dev-shm-usage'],
+});
+try {
+  const page = await browser.newPage({
+      viewport: { width: 1440, height: 1100 },
+    }),
+    errors = [],
+    calls = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  let failStatus = false;
+  let text =
+    'resource "local_file" "example" {\n  filename = "hello.txt"\n  content = "Hello infrastructure"\n}\n';
+  const fields = () => [
+    {
+      line: 1,
+      kind: 'block',
+      label: 'resource local_file example',
+      value: '',
+      prefix: '',
+      suffix: '',
+    },
+    ...text
+      .split('\n')
+      .slice(1, 3)
+      .map((line, i) => ({
+        line: i + 2,
+        kind: 'field',
+        label: i ? 'content' : 'filename',
+        value: line.split(' = ')[1],
+        prefix: line.split(' = ')[0] + ' = ',
+        suffix: '',
+      })),
+  ];
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    let body = [];
+    if (path === '/api/runtime')
+      body = {
+        projectsEnabled: true,
+        version: 'fixture',
+        terminalEnabled: false,
+      };
+    else if (path === '/api/projects') {
+      const op = route.request().postDataJSON();
+      calls.push(op);
+      if (op.action === 'recent')
+        body = { recent: ['/tmp/fixture-infrastructure'] };
+      else if (op.action === 'connect')
+        body = {
+          project: 'fixture',
+          source: '/tmp/fixture-infrastructure',
+          files: ['main.tf', 'deploy.yml', 'inventory.ini'],
+        };
+      else if (op.action === 'read')
+        body = { text, revision: 'revision-1', fields: fields() };
+      else if (op.action === 'save' && op.ticket) {
+        text = op.text;
+        body = {
+          text,
+          revision: 'revision-2',
+          fields: fields(),
+          detail: 'Saved reviewed changes',
+        };
+      } else if (op.action === 'ai')
+        body = { prompt: 'Explain this synthetic infrastructure plan.' };
+      else if (op.action === 'status' && failStatus)
+        return route.fulfill({ status: 400, json: { error: 'Unknown job' } });
+      else if (op.action === 'status')
+        body = {
+          running: false,
+          detail: 'plan succeeded',
+          changes: [{ name: 'local_file.example', action: 'create' }],
+        };
+      else if (op.ticket)
+        body = {
+          job: 'job-1',
+          running: true,
+          detail: 'Running synthetic plan',
+        };
+      else
+        body = {
+          ticket: 'review-ticket',
+          detail: 'Review synthetic ' + op.action,
+          changes:
+            op.action === 'save'
+              ? []
+              : [
+                  { name: 'local_file.example', action: 'create' },
+                  { name: 'local_file.legacy', action: 'replace' },
+                  { name: 'local_file.obsolete', action: 'delete' },
+                ],
+        };
+    }
+    await route.fulfill({ json: body });
+  });
+  await page.goto(server.resolvedUrls.local[0] + '#token=fixture');
+  await page.getByRole('button', { name: 'Projects', exact: true }).click();
+  await page.getByLabel('Project location').fill('/tmp/fixture-infrastructure');
+  await page.getByRole('button', { name: 'Connect project' }).click();
+  await page.getByRole('button', { name: 'main.tf', exact: true }).click();
+  await page
+    .getByLabel('content', { exact: true })
+    .fill('"Updated from visual editor"');
+  await page.getByRole('button', { name: 'Source', exact: true }).click();
+  assert.match(
+    await page.getByLabel('Project source').inputValue(),
+    /Updated from visual editor/,
+  );
+  await page.getByRole('button', { name: 'Review save', exact: true }).click();
+  await page.getByRole('button', { name: 'Approve save', exact: true }).click();
+  await page.getByRole('checkbox').check();
+  await page.getByRole('button', { name: 'plan', exact: true }).click();
+  assert.equal(calls.filter((x) => x.action === 'plan').length, 1);
+  assert.match(
+    await page.getByLabel('Review project action').innerText(),
+    /to replace/,
+  );
+  assert.equal(
+    await page
+      .getByLabel('Review project action')
+      .evaluate((el) => el === document.activeElement),
+    true,
+  );
+  if (process.env.RS_TERMIX_SCREENSHOTS) {
+    await mkdir(process.env.RS_TERMIX_SCREENSHOTS, { recursive: true });
+    await page.screenshot({
+      path: join(process.env.RS_TERMIX_SCREENSHOTS, 'projects-review.png'),
+      fullPage: true,
+    });
+  }
+  await page.getByRole('button', { name: 'Approve plan', exact: true }).click();
+  await page.getByText('plan succeeded', { exact: true }).waitFor();
+  await page
+    .getByRole('button', { name: 'Visual editor', exact: true })
+    .click();
+  if (process.env.RS_TERMIX_SCREENSHOTS) {
+    await mkdir(process.env.RS_TERMIX_SCREENSHOTS, { recursive: true });
+    await page.screenshot({
+      path: join(process.env.RS_TERMIX_SCREENSHOTS, 'projects-web.png'),
+      fullPage: true,
+    });
+  }
+  await page.getByRole('button', { name: 'Prepare AI context' }).click();
+  await page.getByRole('tabpanel', { name: 'Assistant' }).waitFor();
+  assert.equal(calls.filter((x) => x.action === 'ai').length, 1);
+  await page.getByRole('tab', { name: 'Projects', exact: true }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page
+    .getByRole('button', { name: 'Collapse sidebar', exact: true })
+    .click();
+  if (process.env.RS_TERMIX_SCREENSHOTS)
+    await page.screenshot({
+      path: join(process.env.RS_TERMIX_SCREENSHOTS, 'projects-mobile.png'),
+      fullPage: true,
+    });
+  await page.getByRole('button', { name: 'deploy.yml', exact: true }).click();
+  await page.getByLabel('Inventory file').fill('inventory.ini');
+  await page.getByRole('button', { name: 'check', exact: true }).click();
+  await page.getByLabel('Host limit').fill('web');
+  assert.equal(
+    await page
+      .getByRole('button', { name: 'Approve check', exact: true })
+      .count(),
+    0,
+    'Options invalidate approval',
+  );
+  await page.getByRole('button', { name: 'check', exact: true }).click();
+  await page
+    .getByRole('button', { name: 'Approve check', exact: true })
+    .click();
+  await page.getByText('plan succeeded', { exact: true }).waitFor();
+  assert.equal(
+    calls.findLast((x) => x.action === 'check').inventory,
+    'inventory.ini',
+  );
+  assert.equal(calls.find((x) => x.action === 'plan').inventory, undefined);
+  await page.getByLabel('content', { exact: true }).fill('"Unsaved"');
+  await page.getByRole('button', { name: 'main.tf', exact: true }).click();
+  await page
+    .getByRole('alertdialog', { name: 'Unsaved project draft' })
+    .waitFor();
+  await page.getByRole('button', { name: 'Keep editing', exact: true }).click();
+  assert.equal(
+    await page.getByLabel('content', { exact: true }).inputValue(),
+    '"Unsaved"',
+  );
+  await page
+    .getByRole('button', { name: 'Discard draft', exact: true })
+    .click();
+  await page
+    .getByRole('alertdialog')
+    .getByRole('button', { name: 'Discard draft', exact: true })
+    .click();
+  failStatus = true;
+  const statuses = calls.filter((op) => op.action === 'status').length;
+  await page.getByRole('button', { name: 'check', exact: true }).click();
+  await page
+    .getByRole('button', { name: 'Approve check', exact: true })
+    .click();
+  await page.getByRole('alert').filter({ hasText: 'Unknown job' }).waitFor();
+  await page.waitForTimeout(2300);
+  assert.equal(
+    calls.filter((op) => op.action === 'status').length,
+    statuses + 1,
+    'Unknown jobs stop polling',
+  );
+  assert.deepEqual(errors, []);
+  console.log(
+    'Projects: visual edits, reviewed save/plan, polling, AI and responsive smoke passed',
+  );
+} finally {
+  await browser.close();
+  await server.close();
+}

@@ -154,6 +154,34 @@ impl Store {
             .map_err(db_error)?;
         rows.into_iter().map(host_from_row).collect()
     }
+
+    /// Local paths only. Never include project data in the profile sync snapshot.
+    /// Create the table lazily to keep this feature off the startup path.
+    pub async fn project_paths(&self, opened: Option<&str>) -> Result<Vec<String>> {
+        let mut transaction = self.pool.begin().await.map_err(db_error)?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS project_paths (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE)")
+            .execute(&mut *transaction).await.map_err(db_error)?;
+        if let Some(path) = opened {
+            if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
+                bail!("Unsupported project path")
+            }
+            sqlx::query("INSERT OR REPLACE INTO project_paths(path) VALUES (?)")
+                .bind(path)
+                .execute(&mut *transaction)
+                .await
+                .map_err(db_error)?;
+            sqlx::query("DELETE FROM project_paths WHERE id NOT IN (SELECT id FROM project_paths ORDER BY id DESC LIMIT 12)")
+                .execute(&mut *transaction).await.map_err(db_error)?;
+        }
+        let paths = sqlx::query_scalar(
+            "SELECT path FROM project_paths WHERE length(path) <= 4096 ORDER BY id DESC LIMIT 12",
+        )
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(db_error)?;
+        transaction.commit().await.map_err(db_error)?;
+        Ok(paths)
+    }
     pub async fn get_host(&self, id: &str) -> Result<Option<Host>> {
         sqlx::query("SELECT * FROM hosts WHERE id=?")
             .bind(id)

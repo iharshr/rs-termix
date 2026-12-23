@@ -16,6 +16,7 @@
     PinOff,
     LayoutGrid,
     FolderOpen,
+    FolderGit2,
     X,
     ChevronDown,
     Columns2,
@@ -32,6 +33,8 @@
   import Files from './Files.svelte';
   import Scripts from './Scripts.svelte';
   import Network from './Network.svelte';
+  const projectsComponent = () => import('./Projects.svelte');
+  let projectsBlocked = $state(false);
   const dockerComponent = () => import('./Docker.svelte');
   import type { ScriptRun } from './types';
   import type {
@@ -53,7 +56,8 @@
       | 'files'
       | 'scripts'
       | 'network'
-      | 'docker';
+      | 'docker'
+      | 'projects';
     host?: Host;
     startingFolder?: string;
     title: string;
@@ -318,6 +322,11 @@
   }
   function close(id: string) {
     if (id === 'dashboard') return;
+    if (id === 'projects' && projectsBlocked) {
+      notice =
+        'Save or discard the project draft and wait for running work before closing Projects.';
+      return;
+    }
     const index = tabs.findIndex((tab) => tab.id === id);
     const partner =
       split && sessions.some((session) => session.id === id)
@@ -593,6 +602,10 @@
   }
   let paletteIndex = $state(0);
   const actions = [
+    {
+      name: 'Projects · Terraform & Ansible',
+      run: () => open('projects', 'Projects'),
+    },
     { name: 'Add host', run: () => add() },
     { name: 'Quick Connect', run: () => chooseMode('quick') },
     { name: 'Import from Termix', run: () => open('import', 'Import') },
@@ -773,6 +786,13 @@
       <NetworkIcon /><span>Network · Tunnels & VPN</span>
     </button>
     <button
+      aria-label="Projects"
+      class={{ active: active === 'projects' }}
+      onclick={() => open('projects', 'Projects')}
+    >
+      <FolderOpen /><span>Projects</span>
+    </button>
+    <button
       aria-label="Docker"
       class={{ active: active === 'docker' }}
       onclick={() => open('docker', 'Docker')}
@@ -891,6 +911,7 @@
                 />{:else if tab.kind === 'import'}<Import
                 />{:else if tab.kind === 'network'}<NetworkIcon
                 />{:else if tab.kind === 'docker'}<Container
+                />{:else if tab.kind === 'projects'}<FolderGit2
                 />{:else if tab.kind === 'files'}<FolderOpen />{:else}<Bot
                 />{/if}<span>{tab.title}</span>
             </button>{#if tab.id !== 'dashboard'}<button
@@ -976,6 +997,35 @@
           onhelp={() => (help = true)}
         />
       </div>
+      {#each tabs.filter((t) => t.kind === 'projects') as tab (tab.id)}
+        <div
+          id={`panel-${tab.id}`}
+          class={['workspace-panel', { hidden: active !== tab.id }]}
+          role="tabpanel"
+          aria-label="Projects"
+        >
+          {#if !runtime?.projectsEnabled}<section class="flow-card">
+              <h1>Projects access is off</h1>
+              <p>
+                Start this runtime with <code>
+                  rs-termix serve --enable-projects
+                </code> to edit and run Terraform and Ansible projects.
+              </p>
+            </section>
+          {:else}{#await projectsComponent()}<p role="status">
+                Loading projects…
+              </p>{:then module}<module.default
+                {request}
+                onstate={(blocked) => (projectsBlocked = blocked)}
+                onprepare={(draft) => {
+                  prompt = prompt ? prompt + '\n\n' + draft : draft;
+                  open('ai', 'Assistant');
+                }}
+              />{:catch}<p role="alert">
+                Could not load Projects.
+              </p>{/await}{/if}
+        </div>
+      {/each}
       {#each tabs.filter((t) => t.kind === 'docker') as tab (tab.id)}
         <div
           id={`panel-${tab.id}`}

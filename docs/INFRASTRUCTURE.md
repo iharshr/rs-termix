@@ -2,7 +2,7 @@
 
 **Design and implementation plan after v0.2.0**
 
-The [Docker guide](DOCKER.md) covers the implementation on `main`. Desktop and web support local and SSH inspection, container actions, image and named volume archives, single-service Compose updates with health checks and image rollback, and editable AI diagnoses. Multi-service rollouts, application-specific recovery, Terraform and Ansible remain planned. All servers, revisions, sizes and results in the examples below are illustrative.
+The [Docker guide](DOCKER.md) covers local and SSH inspection, container actions, image and named volume archives, single-service Compose updates with health checks and image rollback, and editable AI diagnoses. The [Projects guide](PROJECTS.md) covers the first Terraform and Ansible implementation on desktop and web. The design below also describes future work including remote control nodes, multi-service rollouts and application-specific recovery. All examples are illustrative.
 
 ## What to build first
 
