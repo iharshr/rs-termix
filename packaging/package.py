@@ -130,6 +130,8 @@ def package(args):
         stage = Path(scratch)
         verify(binary, args.target, stage)
         name = f"rs-termix-{version}-{args.platform}"
+        # Publish the tested executable itself as well as the optional bundle.
+        copy_binary(binary, output / (name + (".exe" if windows else "")))
         bundle = stage / name
         bundle.mkdir()
         shutil.copy2(ROOT / "packaging/README.md", bundle / "README.md")

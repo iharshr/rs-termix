@@ -104,7 +104,7 @@ jobs:
       - name: Verify CLI against an isolated database and package
         shell: bash
         run: python3 packaging/package.py --target '${{ matrix.target }}' --platform '${{ matrix.platform }}'
-      - name: Upload packages and SHA-256 manifest
+      - name: Upload standalone executable, packages and SHA-256 manifest
         uses: actions/upload-artifact@v7
         with:
           name: rs-termix-${{ matrix.platform }}
@@ -134,7 +134,7 @@ jobs:
           pattern: rs-termix-*
           path: target/release-assets
           merge-multiple: false
-      - name: Check all six packages and create the requested release
+      - name: Verify executables and packages and create the requested release
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ inputs.mode }}

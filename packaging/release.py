@@ -9,6 +9,36 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 MODES = {"build-only", "draft", "prerelease", "publish"}
+PLATFORMS = {
+    "windows-x64": "Windows x64 (.exe)",
+    "linux-x64": "Linux x64",
+    "macos-arm64": "Mac (Apple Silicon)",
+    "macos-x64": "Mac (Intel)",
+}
+
+
+def binary_name(version, platform):
+    suffix = ".exe" if platform == "windows-x64" else ""
+    return f"rs-termix-{version}-{platform}{suffix}"
+
+
+def download_notes(repo, version, tag):
+    base = f"https://github.com/{repo}/releases/download/{tag}"
+    links = " · ".join(
+        f"[{label}]({base}/{binary_name(version, platform)})"
+        for platform, label in PLATFORMS.items()
+    )
+    return (
+        "## Direct downloads\n\n" + links + "\n\n"
+        "Run the Windows .exe directly. On Linux and macOS, run `chmod +x FILE` "
+        "with the downloaded filename, then launch it with `./FILE`. "
+        "For a Mac .app, use the matching tar.gz archive.\n\n"
+        "These builds are unsigned. The Mac apps are unnotarized. "
+        f"[Checksums]({base}/SHA256SUMS) · "
+        f"[Notices](https://github.com/{repo}/blob/{tag}/apps/web/public/THIRD-PARTY-NOTICES.txt)\n\n"
+        "Launch the desktop app directly or run `rs-termix serve --enable-terminal` "
+        "for the embedded browser workspace."
+    )
 
 
 def release_tag(version, mode, run_number):
@@ -50,7 +80,8 @@ def collect_assets(directory, version):
     }
     assets = []
     checksums = []
-    for platform, names in expected.items():
+    for platform, packages in expected.items():
+        names = [binary_name(version, platform), *packages]
         folder = directory / f"rs-termix-{platform}"
         if folder.is_symlink() or {p.name for p in folder.iterdir()} != {*names, "SHA256SUMS"}:
             raise ValueError(f"Unexpected or missing files for {platform}")
@@ -97,13 +128,12 @@ def run(stage, mode):
     url = subprocess.check_output([
         "gh", "release", "create", tag, "--repo", repo, "--target", sha,
         "--title", f"rs-termix {tag}", "--generate-notes",
-        "--notes", "Unsigned desktop packages with the browser workspace included. "
-                   "Launch the app directly or run rs-termix serve --enable-terminal for local web access.",
+        "--notes", download_notes(repo, version, tag),
         *options[mode], *map(str, assets),
     ], text=True).strip()
     print(url)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-        summary.write(f"### [rs-termix {tag}]({url})\n\n{mode} · six packages and SHA256SUMS · {sha}\n")
+        summary.write(f"### [rs-termix {tag}]({url})\n\n{mode} · {len(assets) - 1} downloads and SHA256SUMS · {sha}\n")
 
 
 if __name__ == "__main__":

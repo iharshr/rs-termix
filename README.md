@@ -29,7 +29,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | AI | Send a typed question to a configured HTTPS chat-completions provider. No automatic profile, terminal or file context |
 | GitHub sync | Preview and apply encrypted profile and bookmark sync with a dedicated private repository. Independent folder changes merge across devices |
 
-Download published packages from [Releases](https://github.com/iharshr/rs-termix/releases) or use **Run workflow** in [Desktop packages and release](https://github.com/iharshr/rs-termix/actions/workflows/desktop.yml). Packaging and release creation are manual. The [package guide](packaging/README.md) covers build-only runs, drafts, prereleases and stable releases for Windows x64, Linux x64 and both Mac architectures.
+Download a standalone executable from [Releases](https://github.com/iharshr/rs-termix/releases). Run the Windows x64 `.exe` directly. On Linux x64 and Mac (Intel or Apple Silicon), give the downloaded file execute permission with `chmod +x` before launching it. The same release offers Fedora and Debian packages, portable archives and Mac `.app` bundles. See the [package guide](packaging/README.md) for launch instructions and the [manual release workflow](https://github.com/iharshr/rs-termix/actions/workflows/desktop.yml).
 
 A remotely accessible gateway, archive transfers, subscription-backed AI runners, mobile apps and Windows and macOS VPN activation are tracked in the [milestones](docs/ROADMAP.md). This preview has no multi-user or internet-facing deployment mode.
 

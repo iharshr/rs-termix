@@ -37,7 +37,8 @@ class ReleaseTests(unittest.TestCase):
             folder = self.assets / f"rs-termix-{platform}"
             folder.mkdir(parents=True)
             extension = "zip" if platform == "windows-x64" else "tar.gz"
-            names = [f"rs-termix-1.2.3-{platform}.{extension}"]
+            stem = f"rs-termix-1.2.3-{platform}"
+            names = [stem + (".exe" if platform == "windows-x64" else ""), f"{stem}.{extension}"]
             if platform == "linux-x64":
                 names.extend(["rs-termix_1.2.3_amd64.deb", "rs-termix-1.2.3-1.x86_64.rpm"])
             checksums = []
@@ -91,6 +92,17 @@ class ReleaseTests(unittest.TestCase):
             release.run("create", "publish")
         self.gh.assert_not_called()
 
+    def test_missing_or_corrupt_executable_blocks_publication(self):
+        self.fixtures()
+        direct = self.assets / "rs-termix-windows-x64/rs-termix-1.2.3-windows-x64.exe"
+        direct.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+            release.run("create", "publish")
+        direct.unlink()
+        with self.assertRaisesRegex(ValueError, "missing files"):
+            release.run("create", "publish")
+        self.gh.assert_not_called()
+
     def check_create(self, mode, tag, flags):
         self.fixtures()
         self.gh.side_effect = ["", "", "https://example.invalid/release\n"]
@@ -99,9 +111,15 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(command[:4], ["gh", "release", "create", tag])
         self.assertEqual(command[command.index("--target") + 1], "a" * 40)
         self.assertEqual(set(command) & {"--draft", "--prerelease"}, flags)
-        paths = [Path(item) for item in command[-7:]]
+        paths = [Path(item) for item in command[-11:]]
         self.assertEqual(paths[-1].name, "SHA256SUMS")
-        self.assertEqual(len({p.name for p in paths[:-1]}), 6)
+        names = {p.name for p in paths[:-1]}
+        self.assertEqual(len(names), 10)
+        notes = command[command.index("--notes") + 1]
+        for suffix in ("windows-x64.exe", "linux-x64", "macos-arm64", "macos-x64"):
+            filename = f"rs-termix-1.2.3-{suffix}"
+            self.assertIn(filename, names)
+            self.assertIn(f"https://github.com/example/rs-termix/releases/download/{tag}/{filename})", notes)
         self.assertEqual(sorted(paths[-1].read_text().splitlines()), sorted(
             f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in paths[:-1]
         ))

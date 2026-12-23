@@ -1,4 +1,4 @@
-"""Exercise archive formats, permissions and checksums using synthetic binaries."""
+"""Exercise standalone downloads and packaged copies using synthetic binaries."""
 import hashlib
 import importlib.util
 from pathlib import Path
@@ -41,18 +41,24 @@ class ArchiveTests(unittest.TestCase):
             with patch.object(module, "ROOT", root), patch.object(module, "verify"), patch.object(module, "linux_packages"):
                 module.package(Namespace(target=target, platform=platform))
             output = root / "target/packages"
-            for line in (output / "SHA256SUMS").read_text().splitlines():
+            direct = output / (f"rs-termix-0.1.0-{platform}" + (".exe" if "windows" in target else ""))
+            self.assertEqual(direct.read_bytes(), binary.read_bytes())
+            if "windows" not in target and module.platform.system() != "Windows":
+                self.assertTrue(direct.stat().st_mode & 0o111)
+            lines = (output / "SHA256SUMS").read_text().splitlines()
+            self.assertIn(f"{hashlib.sha256(binary.read_bytes()).hexdigest()}  {direct.name}", lines)
+            for line in lines:
                 digest, name = line.split("  ")
                 self.assertEqual(digest, hashlib.sha256((output / name).read_bytes()).hexdigest())
             if "windows" in target:
                 with zipfile.ZipFile(next(output.glob("*.zip"))) as archive:
-                    self.assertTrue(any(name.endswith('/rs-termix.exe') for name in archive.namelist()))
+                    self.assertEqual(archive.read(f"rs-termix-0.1.0-{platform}/rs-termix.exe"), direct.read_bytes())
                     self.assertTrue(any(name.endswith('/README.md') for name in archive.namelist()))
             else:
                 with tarfile.open(next(output.glob("*.tar.gz"))) as archive:
                     executable = next(info for info in archive.getmembers() if info.name.endswith('/rs-termix'))
                     self.assertTrue(executable.mode & 0o111)
-                    self.assertEqual(archive.extractfile(executable).read(), binary.read_bytes())
+                    self.assertEqual(archive.extractfile(executable).read(), direct.read_bytes())
                     if "apple" in target:
                         info = next(info for info in archive.getmembers() if info.name.endswith('/Info.plist'))
                         plist = plistlib.loads(archive.extractfile(info).read())
