@@ -23,13 +23,13 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | One-click scripts | Review a saved command, optionally fill in inputs and run once in a separate SSH tab. Start a new script from an SFTP folder |
 | SSH tunnels | Save, review, start and stop local, reverse and dynamic SOCKS forwarding in Network. The listening address requested is always 127.0.0.1 |
 | OpenConnect | Manage VPN profiles on desktop and web. Linux activation uses NetworkManager and its OpenConnect plugin. Credentials stay with the OS |
-| Docker on main | Manage containers, deploy one Compose service with health checks and image rollback, and back up images or named volumes locally, on an SSH server or both |
-| [Projects on main](docs/PROJECTS.md) | Browse a folder or GitHub checkout, edit Terraform and Ansible in forms or source, review changes and execute installed tools on the runtime machine |
+| [Docker](docs/DOCKER.md) | Manage containers, deploy one Compose service with health checks and image rollback, and back up images or named volumes locally, on an SSH server or both |
+| [Projects](docs/PROJECTS.md) | Browse a folder or GitHub checkout, edit Terraform and Ansible in forms or source, review changes and execute installed tools on the runtime machine |
 | File manager | Browse folders, create directories, download files and stage uploads. Keep both copies of an SFTP file when names collide. Filter and page through large listings in the browser. Transfers allow up to 8 MiB per file |
 | Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Launch a saved host or a temporary Quick Connect destination, split two terminal tabs and disconnect individually |
 | MCP | Run a local stdio server exposing a single read-only `list_hosts` tool |
 | AI | Edit a Docker health summary or an infrastructure review prompt before sharing it with a configured HTTPS chat-completions provider. No automatic profile, log, terminal or file attachments |
-| [Account & sync on main](docs/GITHUB-SYNC.md) | GitHub device sign-in, encrypted automatic sync and optional OS credential storage on desktop and web |
+| [Account & sync](docs/GITHUB-SYNC.md) | Restricted GitHub App or automatic OAuth setup, encrypted workspace sync and optional OS credential storage on desktop and web |
 
 Download a standalone executable from [Releases](https://github.com/iharshr/rs-termix/releases). Run the Windows x64 `.exe` directly. On Linux x64 and Mac (Intel or Apple Silicon), give the downloaded file execute permission with `chmod +x` before launching it. The same release offers Fedora and Debian packages, portable archives and Mac `.app` bundles. See the [package guide](packaging/README.md) for launch instructions and the [manual release workflow](https://github.com/iharshr/rs-termix/actions/workflows/desktop.yml).
 

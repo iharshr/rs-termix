@@ -1,6 +1,6 @@
 # Docker from rs-termix
 
-This is a preview on `main` after v0.2.0. Build the [desktop and embedded web app](../README.md#run-the-local-preview) from the checkout. Opening rs-termix does not probe Docker or contact saved servers. Open **Docker** in the sidebar when you want to inspect an engine.
+Docker is available in the [v0.3.0 downloads](https://github.com/iharshr/rs-termix/releases/tag/v0.3.0) and in [source builds](../README.md#run-the-local-preview). Opening rs-termix does not probe Docker or contact saved servers. Open **Docker** in the sidebar when you want to inspect an engine.
 
 ## Choose an engine
 
