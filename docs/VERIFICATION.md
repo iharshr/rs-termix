@@ -9,6 +9,20 @@ M4.2f added a second registration, **rs-termix Automatic Sync**. GitHub device f
 - **Encrypted interoperability** used the [loopback GitHub fixture](../crates/runtime/src/account/tests.rs). An OAuth device created a repository, refreshed its login, uploaded an age-encrypted fixture and restored its remembered credentials. A restricted device then found the same repository and pulled the records. Tests also covered refusal, unexpected scopes, simultaneous creation, retry, blocked CLI use and a changed repository between preview and approval. Live OAuth testing stopped at preview. The earlier live encrypted round trip used the restricted app.
 - **Interfaces** passed [browser checks](../apps/web/tests/account.mjs) for restricted defaults, explicit OAuth selection, disclosure before authorization, the fixed target, retry and sign-out. The [embedded app test](../apps/web/tests/account-live.mjs) rejected a custom OAuth target before device sign-in. On a private X display, selecting OAuth and clicking sign-in in the optimized native app copied a GitHub code and opened the exact device URL once through a test browser. No further access was granted.
 
+### OAuth build measurements
+
+[8562819](https://github.com/iharshr/rs-termix/commit/8562819338af1bf0afbb684a395c434b34ff8158) ran signed out with 1,000 synthetic SQLite profiles on Fedora 45 x86-64, a Ryzen 5 3600 and a private 1280 × 800 X display using the Slint software renderer. Each cold trial started with zero executable pages resident. System libraries could remain cached. Interactive time includes clicking a host and observing its actions.
+
+| Condition | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold | 230 ms | 249 ms | 374 ms | 1,917 ms | 29/30 |
+| Cold repeat | 228 ms | 246 ms | 322 ms | 649 ms | 29/30 |
+| Warm | 99 ms | 115 ms | 129 ms | 129 ms | 10/10 |
+
+Across both cold runs the median was 248 ms and the nearest-rank p95 was 332 ms. **Two cold launches exceeded the budget.** Those trials spent 1,901 and 634 ms reaching the first frame, with 120 and 160 ms of process CPU time. System I/O pressure overlapped those intervals by 633 and 175 ms. These observations do not establish the cause. See the [71 raw samples](benchmarks/fedora-8562819.csv).
+
+The stripped executable with embedded web assets measured 29,679,528 bytes. Maximum idle RSS was 42,733,568 bytes with zero children. The 65-second idle run used 0.0154% of one CPU core. These figures exclude network sign-in and active encryption.
+
 ## Live encrypted sync without GitHub CLI
 
 For M4.2d, [the opt-in live test](../crates/runtime/src/account/tests/live.rs) ran two separate rs-termix account service processes on the same Linux machine. Both used independent GitHub device authorizations, new SQLite files and session-only credentials. The GitHub App had already been installed on one personal private repository containing only a README. GitHub CLI and shell utilities were absent from the test process search path. Neither process requested the optional CLI action.
