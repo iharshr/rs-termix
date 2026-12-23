@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import type { RuntimeInfo } from './types';
   let {
     runtime,
@@ -32,6 +32,13 @@
   let busy = $state(false),
     error = $state('');
   let messages = $state<{ role: string; text: string }[]>([]);
+  let transcript: HTMLDivElement;
+  async function showLatest(current: number) {
+    await tick();
+    if (current !== generation || !transcript) return;
+    const last = transcript.lastElementChild;
+    if (last instanceof HTMLElement) transcript.scrollTop = last.offsetTop;
+  }
   let controller: AbortController | undefined;
   let generation = 0;
   function stop() {
@@ -64,6 +71,7 @@
     const current = ++generation;
     controller = new AbortController();
     messages = [...messages.slice(-18), { role: `You → ${destination}`, text }];
+    void showLatest(current);
     try {
       const result = await request<{ reply: string }>('/api/ai', {
         method: 'POST',
@@ -73,7 +81,7 @@
           ...(provider.id === 'api' ? {} : { provider: provider.id }),
         }),
       });
-      if (current === generation)
+      if (current === generation) {
         messages = [
           ...messages.slice(-19),
           {
@@ -84,9 +92,13 @@
                 : result.reply,
           },
         ];
+        void showLatest(current);
+      }
     } catch (e) {
-      if (current === generation)
+      if (current === generation) {
+        if (!prompt) prompt = text;
         error = e instanceof Error ? e.message : 'Request failed';
+      }
     } finally {
       if (current === generation) busy = false;
     }
@@ -152,6 +164,7 @@
     {#each providers as p}<button
         type="button"
         class={{ chosen: provider.id === p.id }}
+        disabled={busy}
         aria-pressed={provider.id === p.id}
         onclick={() => {
           stop();
@@ -171,11 +184,9 @@
   <div class="destination">
     <strong>Send to {provider.name}</strong>
     <p>{provider.detail}</p>
-    <small>
-      {provider.id === 'claude' || provider.id === 'codex'
-        ? 'The local CLI uses its signed-in account. Plan limits and managed settings apply.'
-        : 'Uses the runtime API model and separate provider API billing.'}
-    </small>
+    {#if provider.enabled && (provider.id === 'claude' || provider.id === 'codex')}
+      <small>Managed CLI settings can also apply.</small>
+    {/if}
   </div>
   {#if runtime && !runtime.aiConfigured}<h2>
       Assistant is not configured
@@ -195,7 +206,12 @@
       here.
     </p>
   </details>
-  <div class="history" aria-label="One-shot replies" aria-live="polite">
+  <div
+    class="history"
+    bind:this={transcript}
+    aria-label="Session messages"
+    aria-live="polite"
+  >
     {#each messages as m}<article>
         <strong>{m.role}</strong>
         <p>{m.text}</p>
@@ -233,10 +249,6 @@
         {contextBusy ? 'Loading counts…' : 'Preview workspace counts in prompt'}
       </button><button type="button" onclick={clear}>Clear</button>
     </div>
-    <small>
-      Preview inserts counts into this editable prompt. Only Send prompt sends
-      it.
-    </small>
   </form>
   <section class="mcp" aria-label="MCP integration">
     <button
@@ -336,8 +348,9 @@
     gap: 4px;
     padding: 12px;
     height: auto;
+    border-color: var(--line);
   }
-  .chosen {
+  .providers button.chosen {
     border-color: var(--accent);
     background: #f5914512;
   }
@@ -366,6 +379,7 @@
     color: #e7ba91;
   }
   .history {
+    position: relative;
     max-height: 240px;
     overflow: auto;
   }
@@ -394,6 +408,11 @@
     gap: 8px;
     align-items: center;
     margin: 10px 0;
+  }
+  .actions button:not(.primary),
+  .mcp button {
+    border-color: var(--line);
+    padding: 7px 10px;
   }
   .actions label {
     display: flex;

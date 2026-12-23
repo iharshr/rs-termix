@@ -499,9 +499,6 @@ kbd {
 .flow-card > .secondary {
   margin-left: 8px;
 }
-.ai-chat .warning {
-  margin-bottom: 20px;
-}
 .empty-inline {
   text-align: center;
   padding: 30px 20px;
@@ -521,37 +518,6 @@ kbd {
   max-width: 480px;
   margin: auto;
   font-size: 10px;
-}
-.message {
-  padding: 20px 0;
-  border-bottom: 1px solid var(--line);
-}
-.message strong {
-  color: var(--accent);
-  font-size: 10px;
-}
-.message p {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  margin-top: 10px;
-  font-size: 11px;
-}
-.ai-compose {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin-top: 24px;
-}
-.ai-compose label {
-  font-size: 10px;
-}
-.ai-compose textarea {
-  min-height: 110px;
-  resize: vertical;
-  line-height: 1.7;
-}
-.ai-compose button {
-  align-self: flex-end;
 }
 .overlay {
   position: fixed;

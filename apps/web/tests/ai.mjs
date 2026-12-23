@@ -124,6 +124,15 @@ try {
   await prompt.fill('Codex question');
   await send.click();
   await panel.getByText('Reply from codex', { exact: true }).waitFor();
+  await until(
+    () =>
+      panel.locator('.history').evaluate((el) => {
+        const last = el.lastElementChild.getBoundingClientRect();
+        const visible = el.getBoundingClientRect();
+        return last.top >= visible.top - 1 && last.bottom <= visible.bottom + 1;
+      }),
+    'the newest reply is visible inside the transcript',
+  );
   assert.deepEqual(sent[2], { message: 'Codex question', provider: 'codex' });
   await prompt.fill('slow');
   await send.click();
