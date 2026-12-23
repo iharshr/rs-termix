@@ -1,0 +1,48 @@
+// Use the embedded UI and real SQLite settings, with no GitHub requests or credentials.
+import assert from 'node:assert/strict';
+import { launchApp, until } from './harness.mjs';
+
+const app = await launchApp({ sync: true });
+const { api, page } = app;
+const read = async () => {
+  const r = await api('/api/sync', 'POST', { action: 'status' });
+  assert.equal(r.status(), 200);
+  return r.json();
+};
+try {
+  const info = await (await api('/api/runtime')).json();
+  assert(info.syncEnabled && !info.terminalEnabled && !info.projectsEnabled);
+  await page.goto(app.url);
+  const account = page.getByRole('button', { name: 'GitHub account & sync' });
+  await account.click();
+  await page.getByRole('heading', { name: 'Connect GitHub' }).waitFor();
+  await app.screenshot('account-web');
+  const baseline = await read();
+  assert.equal(baseline.login, '');
+  assert.equal(baseline.automatic, false);
+  const resize = page.getByRole('slider', { name: 'Resize sidebar' });
+  await resize.press('ArrowRight');
+  const width = baseline.settings.sidebarWidth + 10;
+  await until(
+    async () => (await read()).settings.sidebarWidth === width,
+    'settings saved',
+  );
+  await page.reload();
+  await until(
+    async () => (await resize.getAttribute('aria-valuenow')) === String(width),
+    'stored width restored',
+  );
+  const bad = await api('/api/sync', 'POST', {
+    action: 'settings',
+    settings: { ...baseline.settings, unknown: 'private-fixture' },
+  });
+  assert.equal(bad.status(), 400);
+  assert.doesNotMatch(await bad.text(), /private-fixture/);
+  assert.equal((await read()).settings.sidebarWidth, width);
+  app.assertClean();
+  console.log(
+    'Embedded Account passed runtime gates, preference persistence, reload and schema checks.',
+  );
+} finally {
+  await app.close();
+}

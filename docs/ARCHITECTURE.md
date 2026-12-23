@@ -131,9 +131,9 @@ The target is one engine owner per data directory. A local MCP process will atta
 | Data | Local storage | GitHub sync default |
 | --- | --- | --- |
 | Hosts, folders, tags, pins and remote directory bookmarks | SQLite with stable host IDs | Encrypted logical records |
-| Script definitions | Local SQLite with stable script IDs and per-edit revisions | Excluded. Execution inputs remain transient |
-| SSH tunnel and OpenConnect definitions | SQLite | Local only. Running jobs and credentials are excluded |
-| Workspace layouts | SQLite | Optional, disabled on receipt |
+| Script definitions | Local SQLite with stable script IDs and local review revisions | Encrypted source and endpoint. Execution inputs remain transient |
+| SSH tunnel and OpenConnect definitions | SQLite | Encrypted definitions. Running jobs and credentials are excluded |
+| Workspace preferences | SQLite | Pinned navigation, sidebar visibility and width, split orientation |
 | Device paths, local ports in use, window placement | Per-device settings | Excluded |
 | Passwords, private keys, passphrases, provider and OAuth tokens | OS credential manager or encrypted vault | Excluded |
 | Sessions, job state, transfer progress, audit events, AI chats | Owning runtime, with retention controls | Excluded |
@@ -146,6 +146,10 @@ Each `directory_bookmarks` row belongs to a stable host ID and its exact address
 Version 2 snapshots carry sorted remote paths by host ID. The merge compares the presence of each path on both devices with their common ancestor. Retargeting or deleting a host conflicts with concurrent bookmark edits. A v1 common ancestor starts with no synced paths, so upgrading two devices includes both sets of local folders. A known v2 base rejects a v1 downgrade. Before publishing, the runtime checks for local changes and uses the observed GitHub revision for conditional writes. The final SQLite transaction rechecks profiles, bookmarks and the encrypted base, applies merged profiles and paths, and removes scripts whose original targets disappeared.
 
 ### GitHub configuration contract
+
+[Account & sync](GITHUB-SYNC.md) uses a shared Rust service. Slint calls it directly. The web UI uses authenticated `POST /api/sync` when started with `--enable-sync`. A GitHub App device grant or a fine-grained token authorizes the isolated Contents API. The passphrase separately unlocks the age snapshot. Optional system credential storage uses a database-scoped random identifier. No GitHub token or passphrase appears in the status response, SQLite or the remote snapshot.
+
+The version 3 snapshot adds scripts, network definitions and UI settings. Settings merge by field. Scripts and networks merge by stable ID. A concurrent script edit and destination change block publication. An unchanged script or network keeps its device-specific review revision. Imported or changed definitions receive a fresh revision. A four-second local change counter check and 90-second remote check run only while sync is active. The worker avoids repeated decryption of unchanged data after unlock. Initial UI approval binds the reviewed merge to the local snapshot, encrypted base and remote revision for two minutes.
 
 Use a dedicated, user-selected private repository such as `rs-termix-config`. Keep it separate from this source repository. Prefer a GitHub App scoped to one repository. GitHub sign-in, gateway sign-in and vault unlock are three independent checks. Provide recovery export and device revocation. Losing the only decryption secret makes that encrypted data unrecoverable.
 

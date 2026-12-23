@@ -189,6 +189,300 @@ pub fn valid_directory(path: &str) -> bool {
     !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control)
 }
 
+/// Portable UI preferences; no arbitrary settings are accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Settings {
+    /// Portable rail pinned.
+    pub rail_pinned: bool,
+
+    /// Portable sidebar open.
+    pub sidebar_open: bool,
+
+    /// Portable split stacked.
+    pub split_stacked: bool,
+
+    /// Portable sidebar width.
+    pub sidebar_width: u16,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            rail_pinned: false,
+            sidebar_open: true,
+            split_stacked: false,
+            sidebar_width: 290,
+        }
+    }
+}
+impl Settings {
+    /// Check portable field constraints.
+    pub fn validate(&self) -> Result<(), Error> {
+        if !(230..=460).contains(&self.sidebar_width) {
+            return Err(Error::InvalidField("sidebar width"));
+        }
+        Ok(())
+    }
+}
+/// Portable script source, explicitly bound to an SSH destination. No run values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Script {
+    /// Portable id.
+    pub id: String,
+    /// Portable host id.
+    pub host_id: String,
+    /// Portable address.
+    pub address: String,
+    /// Portable port.
+    pub port: u16,
+
+    /// Portable username.
+    pub username: String,
+    /// Portable name.
+    pub name: String,
+    /// Portable command.
+    pub command: String,
+    /// Portable directory.
+    pub directory: String,
+}
+impl fmt::Debug for Script {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Script { <redacted> }")
+    }
+}
+/// Portable network definition category.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum NetworkKind {
+    /// Local SSH forwarding.
+    Local,
+    /// Remote SSH forwarding.
+    Remote,
+    /// Dynamic SOCKS forwarding.
+    Dynamic,
+    /// OpenConnect VPN definition.
+    Openconnect,
+}
+
+/// Pinned SSH destination; a profile edit never retargets it.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Endpoint {
+    /// Portable id.
+    pub id: String,
+
+    /// Portable address.
+    pub address: String,
+
+    /// Portable port.
+    pub port: u16,
+
+    /// Portable username.
+    pub username: String,
+}
+/// Connection definition only; excludes credentials, device files and runtime state.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NetworkSpec {
+    /// Portable name.
+    pub name: String,
+
+    /// Portable kind.
+    pub kind: NetworkKind,
+    #[serde(default)]
+
+    /// Portable host.
+    pub host: Option<Endpoint>,
+    #[serde(default)]
+
+    /// Portable listen port.
+    pub listen_port: u16,
+    #[serde(default)]
+
+    /// Portable target.
+    pub target: String,
+    #[serde(default)]
+
+    /// Portable target port.
+    pub target_port: u16,
+    #[serde(default)]
+
+    /// Portable gateway.
+    pub gateway: String,
+    #[serde(default)]
+
+    /// Portable protocol.
+    pub protocol: String,
+    #[serde(default)]
+
+    /// Portable username.
+    pub username: String,
+}
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// Stable network identity without device execution revisions.
+pub struct Network {
+    /// Portable id.
+    pub id: String,
+
+    /// Portable spec.
+    pub spec: NetworkSpec,
+}
+
+fn valid_address(address: &str) -> bool {
+    if address.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let name = address.strip_suffix('.').unwrap_or(address);
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+fn valid_username(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 128
+        && !user.starts_with('-')
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+fn valid_gateway(s: &str) -> bool {
+    if s.is_empty()
+        || s.len() > 2048
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_:[]/".contains(&b))
+    {
+        return false;
+    }
+    let s = s.strip_prefix("https://").unwrap_or(s);
+    let (authority, path) = s.split_once('/').unwrap_or((s, ""));
+    if !path.is_empty()
+        && path.split('/').any(|p| {
+            p.is_empty()
+                || p == "."
+                || p == ".."
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    {
+        return false;
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ip, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if suffix.is_empty() {
+            (ip, None)
+        } else if let Some(port) = suffix.strip_prefix(':') {
+            (ip, Some(port))
+        } else {
+            return false;
+        }
+    } else {
+        if authority.matches(':').count() > 1 {
+            return false;
+        }
+        let (h, p) = authority
+            .split_once(':')
+            .map_or((authority, None), |(h, p)| (h, Some(p)));
+        (h, p)
+    };
+    valid_address(host)
+        && port.is_none_or(|p| {
+            !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u16>().is_ok_and(|p| p > 0)
+        })
+}
+impl NetworkSpec {
+    /// Check portable field constraints.
+    pub fn validate(&self) -> Result<(), Error> {
+        macro_rules! ensure {
+            ($cond:expr, $msg:expr $(,)?) => {
+                if !$cond {
+                    return Err(Error::InvalidField("network"));
+                }
+            };
+        }
+        ensure!(
+            !self.name.trim().is_empty()
+                && self.name == self.name.trim()
+                && self.name.len() <= 100
+                && !self.name.chars().any(char::is_control),
+            "Invalid network profile name"
+        );
+        if self.kind == NetworkKind::Openconnect {
+            ensure!(
+                self.host.is_none()
+                    && self.listen_port == 0
+                    && self.target.is_empty()
+                    && self.target_port == 0,
+                "VPN profile contains SSH fields"
+            );
+            ensure!(valid_gateway(&self.gateway), "Invalid VPN gateway");
+            ensure!(
+                ["anyconnect", "gp", "pulse", "nc", "fortinet", "f5", "array"]
+                    .contains(&self.protocol.as_str()),
+                "Invalid VPN protocol"
+            );
+            ensure!(
+                self.username.len() <= 256
+                    && !self.username.starts_with('-')
+                    && self
+                        .username
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-@+".contains(&b)),
+                "Invalid VPN username hint"
+            );
+        } else {
+            let h = self
+                .host
+                .as_ref()
+                .ok_or(Error::InvalidField("network host"))?;
+            ensure!(
+                !h.id.is_empty()
+                    && valid_address(&h.address)
+                    && h.port > 0
+                    && valid_username(&h.username),
+                "Invalid SSH endpoint"
+            );
+            ensure!(
+                self.listen_port > 0
+                    && self.gateway.is_empty()
+                    && self.protocol.is_empty()
+                    && self.username.is_empty(),
+                "Invalid SSH forwarding fields"
+            );
+            if self.kind == NetworkKind::Dynamic {
+                ensure!(
+                    self.target.is_empty() && self.target_port == 0,
+                    "Dynamic forwarding has no target"
+                );
+            } else {
+                ensure!(
+                    valid_address(&self.target) && self.target_port > 0,
+                    "Invalid forwarding target"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A validated snapshot, sorted lexicographically by stable ID.
 ///
 /// Construction is restricted to validated entry points. JSON is a strict object with
@@ -199,11 +493,20 @@ pub struct Snapshot {
     profiles: Vec<Profile>,
     bookmarks: BTreeMap<String, Vec<String>>,
     legacy: bool,
+    scripts: Vec<Script>,
+    networks: Vec<Network>,
+    settings: Option<Settings>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireSnapshot {
+    #[serde(default)]
+    scripts: Option<Vec<Script>>,
+    #[serde(default)]
+    networks: Option<Vec<Network>>,
+    #[serde(default)]
+    settings: Option<Settings>,
     version: u32,
     profiles: Vec<Profile>,
     #[serde(default, deserialize_with = "read_bookmarks")]
@@ -239,6 +542,12 @@ fn read_bookmarks<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Serialize)]
 struct WireSnapshotRef<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scripts: Option<&'a [Script]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    networks: Option<&'a [Network]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settings: Option<&'a Settings>,
     version: u32,
     profiles: &'a [Profile],
     bookmarks: &'a BTreeMap<String, Vec<String>>,
@@ -247,7 +556,7 @@ struct WireSnapshotRef<'a> {
 impl fmt::Debug for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Snapshot")
-            .field("version", &SNAPSHOT_VERSION)
+            .field("version", &self.version())
             .field("profile_count", &self.profiles.len())
             .finish()
     }
@@ -299,10 +608,96 @@ impl Snapshot {
             profiles,
             bookmarks,
             legacy: false,
+            scripts: Vec::new(),
+            networks: Vec::new(),
+            settings: None,
         };
         // Escaped data can exceed the limit even when each field fits.
         let _encoded = Zeroizing::new(result.to_json()?);
         Ok(result)
+    }
+    /// Construct and validate a complete portable workspace.
+    pub fn with_workspace(
+        profiles: Vec<Profile>,
+        bookmarks: BTreeMap<String, Vec<String>>,
+        mut scripts: Vec<Script>,
+        mut networks: Vec<Network>,
+        settings: Settings,
+    ) -> Result<Self, Error> {
+        let mut result = Self::with_bookmarks(profiles, bookmarks)?;
+        settings.validate()?;
+        if scripts.len() > 1024 || networks.len() > 1024 {
+            return Err(Error::LimitExceeded);
+        }
+        scripts.sort_by(|a, b| a.id.cmp(&b.id));
+        networks.sort_by(|a, b| a.id.cmp(&b.id));
+        if scripts.windows(2).any(|p| p[0].id == p[1].id)
+            || networks.windows(2).any(|p| p[0].id == p[1].id)
+        {
+            return Err(Error::DuplicateId);
+        }
+        for script in &scripts {
+            text(&script.id, MAX_ID_BYTES, "script id")?;
+            if !script
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            {
+                return Err(Error::InvalidField("script id"));
+            }
+            text(&script.name, 100, "script name")?;
+            if script.command.trim().is_empty()
+                || script.command.len() > 8192
+                || script
+                    .command
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t')
+                || (!script.directory.is_empty() && !valid_directory(&script.directory))
+            {
+                return Err(Error::InvalidField("script"));
+            }
+            if !result.profiles.iter().any(|p| {
+                p.id == script.host_id
+                    && p.address == script.address
+                    && p.port == script.port
+                    && p.username == script.username
+            }) {
+                return Err(Error::InvalidField("script destination"));
+            }
+        }
+        for network in &networks {
+            text(&network.id, MAX_ID_BYTES, "network id")?;
+            if !network
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            {
+                return Err(Error::InvalidField("network id"));
+            }
+            text(&network.spec.name, 100, "network name")?;
+            network.spec.validate()?;
+        }
+        result.scripts = scripts;
+        result.networks = networks;
+        result.settings = Some(settings);
+        let _encoded = Zeroizing::new(result.to_json()?);
+        Ok(result)
+    }
+    /// Portable script definitions.
+    pub fn scripts(&self) -> &[Script] {
+        &self.scripts
+    }
+    /// Portable network definitions.
+    pub fn networks(&self) -> &[Network] {
+        &self.networks
+    }
+    /// Portable UI preferences, absent on legacy snapshots.
+    pub fn settings(&self) -> Option<&Settings> {
+        self.settings.as_ref()
+    }
+    /// Whether this snapshot includes the v3 workspace categories.
+    pub fn has_workspace_data(&self) -> bool {
+        self.settings.is_some()
     }
     /// Canonical paths keyed by stable host ID.
     pub fn bookmarks(&self) -> &BTreeMap<String, Vec<String>> {
@@ -314,7 +709,11 @@ impl Snapshot {
     }
     /// The schema version that will be written on the next publication.
     pub fn version(&self) -> u32 {
-        SNAPSHOT_VERSION
+        if self.has_workspace_data() {
+            3
+        } else {
+            SNAPSHOT_VERSION
+        }
     }
 
     /// Profiles in deterministic stable-ID order.
@@ -328,7 +727,7 @@ impl Snapshot {
             return Err(Error::LimitExceeded);
         }
         let wire: WireSnapshot = serde_json::from_slice(json).map_err(|_| Error::InvalidJson)?;
-        if wire.version != 1 && wire.version != SNAPSHOT_VERSION {
+        if wire.version != 1 && wire.version != 2 && wire.version != 3 {
             return Err(Error::UnsupportedVersion);
         }
         if (wire.version == 1 && wire.bookmarks.is_some())
@@ -336,7 +735,22 @@ impl Snapshot {
         {
             return Err(Error::InvalidJson);
         }
-        let mut result = Self::with_bookmarks(wire.profiles, wire.bookmarks.unwrap_or_default())?;
+        if wire.version < 3
+            && (wire.scripts.is_some() || wire.networks.is_some() || wire.settings.is_some())
+        {
+            return Err(Error::InvalidJson);
+        }
+        let mut result = if wire.version == 3 {
+            Self::with_workspace(
+                wire.profiles,
+                wire.bookmarks.ok_or(Error::InvalidJson)?,
+                wire.scripts.ok_or(Error::InvalidJson)?,
+                wire.networks.ok_or(Error::InvalidJson)?,
+                wire.settings.ok_or(Error::InvalidJson)?,
+            )?
+        } else {
+            Self::with_bookmarks(wire.profiles, wire.bookmarks.unwrap_or_default())?
+        };
         result.legacy = wire.version == 1;
         Ok(result)
     }
@@ -344,7 +758,10 @@ impl Snapshot {
     /// Encode compact JSON in stable record/field order; the caller owns plaintext bytes.
     pub fn to_json(&self) -> Result<Vec<u8>, Error> {
         let wire = WireSnapshotRef {
-            version: SNAPSHOT_VERSION,
+            version: self.version(),
+            scripts: self.has_workspace_data().then_some(&self.scripts),
+            networks: self.has_workspace_data().then_some(&self.networks),
+            settings: self.settings.as_ref(),
             profiles: &self.profiles,
             bookmarks: &self.bookmarks,
         };
@@ -473,6 +890,7 @@ pub struct MergeOutcome {
     accepted: Vec<Profile>,
     conflicts: Vec<Conflict>,
     bookmarks: BTreeMap<String, Vec<String>>,
+    workspace: Option<(Vec<Script>, Vec<Network>, Settings)>,
 }
 
 impl fmt::Debug for MergeOutcome {
@@ -505,7 +923,11 @@ impl MergeOutcome {
         if !self.conflicts.is_empty() {
             return Err(Error::UnresolvedConflicts);
         }
-        Snapshot::with_bookmarks(self.accepted, self.bookmarks)
+        if let Some((scripts, networks, settings)) = self.workspace {
+            Snapshot::with_workspace(self.accepted, self.bookmarks, scripts, networks, settings)
+        } else {
+            Snapshot::with_bookmarks(self.accepted, self.bookmarks)
+        }
     }
 }
 
@@ -625,7 +1047,114 @@ pub fn merge(
             accepted.push(profile.clone());
         }
     }
+    fn choose<T: PartialEq + Clone>(b: &T, l: &T, r: &T) -> Option<T> {
+        if l == r || r == b {
+            Some(l.clone())
+        } else if l == b {
+            Some(r.clone())
+        } else {
+            None
+        }
+    }
+    fn records<T: PartialEq + Clone>(
+        b: &[T],
+        l: &[T],
+        r: &[T],
+        id: impl Fn(&T) -> &str,
+    ) -> Option<Vec<T>> {
+        let b: BTreeMap<_, _> = b.iter().map(|v| (id(v), v)).collect();
+        let l: BTreeMap<_, _> = l.iter().map(|v| (id(v), v)).collect();
+        let r: BTreeMap<_, _> = r.iter().map(|v| (id(v), v)).collect();
+        let ids: BTreeSet<_> = b.keys().chain(l.keys()).chain(r.keys()).copied().collect();
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(v) = choose(
+                &b.get(id).copied(),
+                &l.get(id).copied(),
+                &r.get(id).copied(),
+            )? {
+                out.push(v.clone());
+            }
+        }
+        Some(out)
+    }
+    let mut workspace = if local.has_workspace_data() || remote.has_workspace_data() {
+        let defaults = Settings::default();
+        let local = if local.has_workspace_data() {
+            local
+        } else {
+            ancestor
+        };
+        let remote = if remote.has_workspace_data() {
+            remote
+        } else {
+            ancestor
+        };
+        let b = ancestor.settings.as_ref().unwrap_or(&defaults);
+        let l = local.settings.as_ref().unwrap_or(&defaults);
+        let r = remote.settings.as_ref().unwrap_or(&defaults);
+        let settings = match (
+            choose(&b.rail_pinned, &l.rail_pinned, &r.rail_pinned),
+            choose(&b.sidebar_open, &l.sidebar_open, &r.sidebar_open),
+            choose(&b.split_stacked, &l.split_stacked, &r.split_stacked),
+            choose(&b.sidebar_width, &l.sidebar_width, &r.sidebar_width),
+        ) {
+            (Some(rail_pinned), Some(sidebar_open), Some(split_stacked), Some(sidebar_width)) => {
+                Some(Settings {
+                    rail_pinned,
+                    sidebar_open,
+                    split_stacked,
+                    sidebar_width,
+                })
+            }
+            _ => None,
+        };
+        let scripts = records(&ancestor.scripts, &local.scripts, &remote.scripts, |v| {
+            &v.id
+        });
+        let networks = records(&ancestor.networks, &local.networks, &remote.networks, |v| {
+            &v.id
+        });
+        match (scripts, networks, settings) {
+            (Some(s), Some(n), Some(t)) => Some((s, n, t)),
+            _ => {
+                conflicts.push(Conflict {
+                    id: "workspace".into(),
+                    kind: ConflictKind::ModifyModify,
+                    ancestor: None,
+                    local: None,
+                    remote: None,
+                });
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some((scripts, _, _)) = &mut workspace {
+        scripts.retain(|script| {
+            if accepted.iter().any(|p| {
+                p.id == script.host_id
+                    && p.address == script.address
+                    && p.port == script.port
+                    && p.username == script.username
+            }) {
+                return true;
+            }
+            if !ancestor.scripts.contains(script) {
+                conflicts.push(Conflict {
+                    id: format!("script:{}", script.id),
+                    kind: ConflictKind::BookmarkDestination,
+                    ancestor: None,
+                    local: None,
+                    remote: None,
+                });
+            }
+            false
+        });
+    }
     Ok(MergeOutcome {
+        workspace,
         accepted,
         conflicts,
         bookmarks,
@@ -997,7 +1526,14 @@ mod tests {
     #[test]
     fn age_roundtrip_wrong_passphrase_and_tampering() {
         let _guard = PASSPHRASE_TEST_LOCK.lock().unwrap();
-        let original = snapshot(vec![profile("a")]);
+        let original = Snapshot::with_workspace(
+            vec![profile("a")],
+            BTreeMap::new(),
+            vec![],
+            vec![],
+            Settings::default(),
+        )
+        .unwrap();
         let ciphertext = encrypt(&original, passphrase()).unwrap();
         assert!(ciphertext.starts_with(b"age-encryption.org/v1\n"));
         assert_eq!(decrypt(&ciphertext, passphrase()).unwrap(), original);
@@ -1050,5 +1586,190 @@ mod tests {
             decrypt(&ciphertext, passphrase()),
             Err(Error::UnsupportedVersion)
         );
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    fn snapshot(scripts: Vec<Script>, settings: Settings) -> Snapshot {
+        Snapshot::with_workspace(
+            vec![Profile {
+                id: "host".into(),
+                name: "Synthetic".into(),
+                address: "test.invalid".into(),
+                port: 22,
+                username: "tester".into(),
+                folder: String::new(),
+                tags: vec![],
+                pinned: false,
+            }],
+            BTreeMap::new(),
+            scripts,
+            vec![],
+            settings,
+        )
+        .unwrap()
+    }
+    fn script(id: &str) -> Script {
+        Script {
+            id: id.into(),
+            host_id: "host".into(),
+            address: "test.invalid".into(),
+            port: 22,
+            username: "tester".into(),
+            name: id.into(),
+            command: "printf synthetic".into(),
+            directory: String::new(),
+        }
+    }
+    #[test]
+    fn independent_records_settings_and_deletion_conflicts() {
+        let base = snapshot(vec![script("a")], Settings::default());
+        let l = Settings {
+            rail_pinned: true,
+            ..Settings::default()
+        };
+        let r = Settings {
+            sidebar_width: 350,
+            ..Settings::default()
+        };
+        let local = snapshot(vec![script("a"), script("b")], l);
+        let remote = snapshot(vec![script("a"), script("c")], r);
+        let merged = merge(&base, &local, &remote)
+            .unwrap()
+            .into_snapshot()
+            .unwrap();
+        assert_eq!(merged.scripts().len(), 3);
+        assert!(merged.settings().unwrap().rail_pinned);
+        assert_eq!(merged.settings().unwrap().sidebar_width, 350);
+        assert_eq!(
+            Snapshot::from_json(&merged.to_json().unwrap()).unwrap(),
+            merged
+        );
+        let deleted = snapshot(vec![], Settings::default());
+        let mut changed = script("a");
+        changed.command = "true".into();
+        let edited = snapshot(vec![changed], Settings::default());
+        assert!(
+            merge(&base, &deleted, &edited)
+                .unwrap()
+                .into_snapshot()
+                .is_err()
+        );
+        assert!(
+            merge(&base, &edited, &deleted)
+                .unwrap()
+                .into_snapshot()
+                .is_err()
+        );
+    }
+    #[test]
+    fn destination_deletion_conflicts_only_with_independent_script_edits() {
+        let base = snapshot(vec![script("a")], Settings::default());
+        let deleted =
+            Snapshot::with_workspace(vec![], BTreeMap::new(), vec![], vec![], Settings::default())
+                .unwrap();
+        let result = merge(&base, &base, &deleted)
+            .unwrap()
+            .into_snapshot()
+            .unwrap();
+        assert!(result.profiles().is_empty());
+        assert!(result.scripts().is_empty());
+        let mut changed = script("a");
+        changed.command = "printf edited".into();
+        let edited = snapshot(vec![changed], Settings::default());
+        assert!(
+            !merge(&base, &edited, &deleted)
+                .unwrap()
+                .conflicts()
+                .is_empty()
+        );
+        assert!(
+            !merge(&base, &deleted, &edited)
+                .unwrap()
+                .conflicts()
+                .is_empty()
+        );
+        let mut retargeted = base.profiles().to_vec();
+        retargeted[0].address = "other.invalid".into();
+        let retargeted = Snapshot::with_workspace(
+            retargeted,
+            BTreeMap::new(),
+            vec![],
+            vec![],
+            Settings::default(),
+        )
+        .unwrap();
+        assert!(
+            merge(&base, &edited, &retargeted)
+                .unwrap()
+                .into_snapshot()
+                .is_err()
+        );
+    }
+    #[test]
+    fn legacy_upgrade_and_untrusted_fields() {
+        let local = snapshot(vec![script("a")], Settings::default());
+        let legacy = Snapshot::with_bookmarks(local.profiles().to_vec(), BTreeMap::new()).unwrap();
+        assert_eq!(
+            merge(&legacy, &local, &legacy)
+                .unwrap()
+                .into_snapshot()
+                .unwrap(),
+            local
+        );
+        assert_eq!(
+            merge(&local, &local, &legacy)
+                .unwrap()
+                .into_snapshot()
+                .unwrap(),
+            local
+        );
+        let json = String::from_utf8(local.to_json().unwrap()).unwrap();
+        assert!(
+            Snapshot::from_json(
+                json.replace("\"sidebarWidth\":290", "\"sidebarWidth\":999")
+                    .as_bytes()
+            )
+            .is_err()
+        );
+        assert!(
+            Snapshot::from_json(
+                json.replace("\"command\":", "\"values\":[],\"command\":")
+                    .as_bytes()
+            )
+            .is_err()
+        );
+        let mut bad = script("a");
+        bad.address = "other.invalid".into();
+        assert!(
+            Snapshot::with_workspace(
+                local.profiles().to_vec(),
+                BTreeMap::new(),
+                vec![bad],
+                vec![],
+                Settings::default()
+            )
+            .is_err()
+        );
+    }
+}
+
+impl fmt::Debug for Network {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Network { <redacted> }")
+    }
+}
+
+impl fmt::Debug for NetworkSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NetworkSpec { <redacted> }")
+    }
+}
+
+impl fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Endpoint { <redacted> }")
     }
 }

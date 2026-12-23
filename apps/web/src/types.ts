@@ -15,6 +15,7 @@ export type RuntimeInfo = {
   terminalEnabled: boolean;
   dockerEnabled: boolean;
   projectsEnabled?: boolean;
+  syncEnabled?: boolean;
   aiConfigured: boolean;
 };
 export type Session = {

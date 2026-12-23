@@ -23,6 +23,7 @@
   let {
     host,
     hosts,
+    refresh = 0,
     enabled,
     request,
     onterminal,
@@ -31,6 +32,7 @@
   }: {
     host: Host;
     hosts: Host[];
+    refresh?: number;
     enabled: boolean;
     onterminal: (host: Host, directory: string) => void;
     onscripts: (host: Host, directory: string) => void;
@@ -100,6 +102,7 @@
     }
   }
   $effect(() => {
+    refresh;
     if (valid && enabled) untrack(() => void bookmark('list'));
   });
   async function bookmark(action: 'list' | 'save' | 'remove', target?: string) {

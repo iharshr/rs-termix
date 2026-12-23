@@ -1,5 +1,6 @@
 //! The desktop entry point owns the window and calls services directly.
 //! Launching this mode never starts the HTTP server.
+mod account;
 mod catalog;
 mod docker;
 mod manager;
@@ -53,6 +54,12 @@ struct Client {
     project_state: Rc<RefCell<projects::State>>,
     network: crate::network::Manager,
     network_state: Rc<RefCell<network::State>>,
+    account: crate::account::Manager,
+    account_pending: Rc<Cell<bool>>,
+    account_settings_dirty: Rc<Cell<bool>>,
+    account_review_valid: Rc<Cell<bool>>,
+    account_settings: Rc<RefCell<Option<rs_termix_sync::Settings>>>,
+    account_generation: Rc<Cell<Option<u64>>>,
 }
 
 fn rows<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -107,6 +114,7 @@ impl Client {
             | "split" | "split-direction" | "copy-terminal" | "paste-terminal" => {
                 self.session_action(ui, action, arg)
             }
+            a if a.starts_with("account-") => self.account_action(ui, a),
             a if a.starts_with("project-") => self.project_action(ui, a, arg),
             a if a.starts_with("docker-") => self.docker_action(ui, action, arg),
             a if a.starts_with("network-") => self.network_action(ui, action, arg),
@@ -207,6 +215,12 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         project_state: Default::default(),
         network: crate::network::Manager::new(true, true),
         network_state: Default::default(),
+        account: crate::account::Manager::new(store.clone(), &db, true),
+        account_pending: Default::default(),
+        account_settings_dirty: Default::default(),
+        account_review_valid: Default::default(),
+        account_settings: Default::default(),
+        account_generation: Default::default(),
     };
     client.show_hosts(&ui, "", 0);
     ui.set_version_text(concat!("v", env!("CARGO_PKG_VERSION")).into());
@@ -242,6 +256,7 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
             controller.action(&window, &action, &arg);
         }
     });
+    client.account_action(&ui, "account-poll");
     client.install_terminal_input(&ui);
     let controller = client.clone();
     ui.window().on_winit_window_event(move |_, event| {

@@ -29,10 +29,12 @@
   };
   let {
     hosts,
+    refresh = 0,
     request,
     visible,
   }: {
     hosts: Host[];
+    refresh?: number;
     request: <T>(url: string, options?: RequestInit) => Promise<T>;
     visible: boolean;
   } = $props();
@@ -210,6 +212,7 @@
       review = structuredClone($state.snapshot(latest));
   }
   $effect(() => {
+    refresh;
     if (!visible || !pageVisible) {
       reviewGeneration++;
       review = null;

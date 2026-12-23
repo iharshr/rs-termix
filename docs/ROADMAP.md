@@ -86,7 +86,9 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 ## M4 · Integrated alpha
 
 - [ ] **M4.1 · Vault and recovery** — implement device unlock, headless unlock, backup, restore, rotation, revocation and recovery prompts. Test missing keychains, a lost device and the wrong passphrase. Inspect logs, database and crash reports for secrets.
-- [ ] **M4.2 · GitHub UI** — add supported sign-in, a private repo chooser, selective categories, explicit second-device onboarding and a sync status panel. Keep gateway login and vault unlock separate.
+- [x] **M4.2a · Account & sync** — GitHub App device sign-in, fine-grained token fallback, existing private repository selection, separate passphrase preview, two-device guidance, status, pause, sign-out and optional OS credentials. See the [setup guide](GITHUB-SYNC.md).
+- [x] **M4.2b · Automatic workspace sync** — encrypted v3 settings, profiles, script definitions, remote bookmarks, SSH tunnels and VPN definitions. Watch local changes, fetch periodically, withhold publication on conflicts and preserve reviewed execution boundaries.
+- [ ] **M4.2c · Onboarding** — verify a managed GitHub App registration on live accounts, provide an installation repository list, selective categories and cross-platform credential-store recovery tests.
 - [ ] **M4.3 · Sync durability** — persist an outbox, base and revision. Add field-level review, tombstones, atomic commits, race recovery and history-rewrite detection. Test two offline editors, delete versus edit, interruption after publication and rotation of the vault key.
 - [ ] **M4.4 · AI adapters** — support DeepSeek, OpenAI and Anthropic with streaming, cancellation, explicit context, error states and local retention settings. Run a provider matrix with mocks and separately authorized live accounts.
 - [ ] **M4.5 · Subscription runners** — launch official Codex app-server and Claude Code on demand. Exercise supported sign-in, sign-out, plan restrictions and unavailable binaries. Show effective tool permissions before launch.

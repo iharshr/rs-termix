@@ -2,7 +2,7 @@
 
 ## Implementation plan
 
-1. **Local catalog.** Keep named tunnel and VPN definitions in SQLite, separate from the synced host and folder records. Validate every field at save and start. Bind a tunnel to both its saved host ID and the reviewed username, address and SSH port. Require a fresh edit after a destination changes.
+1. **Saved definitions.** Keep named tunnel and VPN definitions in SQLite. Include them in encrypted workspace sync. Validate every field at save and start. Bind a tunnel to both its saved host ID and the reviewed username, address and SSH port. Require a fresh edit after a destination changes.
 2. **Tunnel supervisor.** Give one runtime ownership of each child and listening port it requests. Launch the system OpenSSH client without a shell. Confirm the direction, listening machine and destination before each start. Handle startup conflicts, failed authentication, stop during connection and runtime exit.
 3. **OpenConnect supervisor.** Delegate Linux VPN acquisition, routes, DNS, sign-in and teardown to NetworkManager. Use a fresh temporary connection ID for each launch. Keep elevated privileges, certificates, passwords and MFA outside rs-termix.
 4. **Both workspaces.** Provide the same Network actions in Slint and the embedded browser. Keep the server on loopback, with separate opt-ins for SSH and VPN activation. Show transitional states, errors, refresh and stop. Never connect on save, startup, import or sync.
@@ -36,4 +36,4 @@ The adapter uses a temporary non-autoconnect [NetworkManager connection](https:/
 
 The core owns validation, stale-write rejection and storage. The runtime serializes actions across the desktop or local API, records the reviewed snapshot and tracks workers independently from terminal tabs. A running tunnel retains its original endpoint if a different process edits the catalog. Stop it in the runtime that launched it. Manage a database from one runtime at a time. Avoid concurrent desktop and browser controllers on the same device.
 
-Network profiles are local to the database. No network control is exposed to AI, MCP or sync. The source repository contains no operational connection definitions.
+[Workspace sync](GITHUB-SYNC.md) includes network definitions. The legacy CLI profile sync excludes them. No network control is exposed to AI, MCP or sync. The source repository contains no operational connection definitions.

@@ -27,6 +27,8 @@
     LoaderCircle,
   } from '@lucide/svelte';
   import Sidebar from './Sidebar.svelte';
+  const accountComponent = () => import('./Account.svelte');
+  import type { AccountRequest, AccountStatus } from './account';
   import Manage from './Manage.svelte';
   import Dashboard from './Dashboard.svelte';
   import Terminal from './Terminal.svelte';
@@ -48,6 +50,7 @@
   type Tab = {
     id: string;
     kind:
+      | 'account'
       | 'dashboard'
       | 'manage'
       | 'import'
@@ -96,6 +99,7 @@
   function setSidebar(open: boolean) {
     railHover = false;
     sidebarOpen = open;
+    persistSettings();
   }
   let token = $state('');
   const fragment = new URLSearchParams(location.hash.slice(1));
@@ -196,6 +200,71 @@
     }
     return response.status === 204 ? (undefined as T) : response.json();
   }
+  let account = $state<AccountStatus | null>(null);
+  let accountPending = $state(false),
+    accountError = $state('');
+  let accountGeneration = $state<number | undefined>(undefined);
+  let queuedSettings: AccountRequest | null = null;
+  let appliedSettings = '';
+  async function accountRequest(body: AccountRequest) {
+    if (!runtime?.syncEnabled) return;
+    if (accountPending) {
+      if (body.action === 'settings') queuedSettings = body;
+      return;
+    }
+    accountPending = true;
+    accountError = '';
+    try {
+      const next = await request<AccountStatus>('/api/sync', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      const settingsKey = JSON.stringify(next.settings);
+      if (!queuedSettings && settingsKey !== appliedSettings) {
+        railPinned = next.settings.railPinned;
+        sidebarOpen = !narrow.matches && next.settings.sidebarOpen;
+        splitStacked = next.settings.splitStacked;
+        sidebarWidth = next.settings.sidebarWidth;
+        appliedSettings = settingsKey;
+      }
+      if ((accountGeneration ?? 0) !== next.generation) {
+        hosts = await request<Host[]>('/api/hosts');
+        notice =
+          'Workspace updated. Review synced scripts before running them.';
+      } else if (
+        active !== 'account' &&
+        next.detail !== account?.detail &&
+        next.detail.startsWith('Sync needs attention')
+      ) {
+        notice = next.detail;
+      }
+      accountGeneration = next.generation;
+      account = next;
+    } catch (e) {
+      accountError = message(e);
+      if (account) account = { ...account, ticket: '' };
+    } finally {
+      accountPending = false;
+      if (queuedSettings) {
+        const next = queuedSettings;
+        queuedSettings = null;
+        void accountRequest(next);
+      }
+    }
+  }
+  function persistSettings() {
+    if (!runtime?.syncEnabled) return;
+    const settings = {
+      railPinned,
+      sidebarOpen: narrow.matches
+        ? (account?.settings.sidebarOpen ?? true)
+        : sidebarOpen,
+      splitStacked,
+      sidebarWidth: Math.round(sidebarWidth),
+    };
+    appliedSettings = JSON.stringify(settings);
+    void accountRequest({ action: 'settings', settings });
+  }
   const downloadSupported =
     typeof window !== 'undefined' && 'showSaveFilePicker' in window;
   async function downloadDocker(file: string) {
@@ -228,6 +297,7 @@
         request<Host[]>('/api/hosts'),
         request<RuntimeInfo>('/api/runtime'),
       ]);
+      if (runtime?.syncEnabled) void accountRequest({ action: 'status' });
     } catch (e) {
       error = message(e);
     } finally {
@@ -564,6 +634,7 @@
         Math.min(460, width + event.clientX - start),
       ));
     const stop = () => {
+      persistSettings();
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', stop);
       window.removeEventListener('pointercancel', stop);
@@ -674,6 +745,16 @@
   }
   onMount(() => {
     load();
+    const accountTimer = setInterval(() => {
+      if (
+        runtime?.syncEnabled &&
+        (account?.automatic ||
+          account?.code ||
+          account?.busy ||
+          active === 'account')
+      )
+        void accountRequest({ action: 'status' });
+    }, 5000);
     let shift = 0;
     const keyboard = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
@@ -718,6 +799,7 @@
     window.addEventListener('blur', dismissPreview);
     narrow.addEventListener('change', dismissPreview);
     return () => {
+      clearInterval(accountTimer);
       window.removeEventListener('keydown', keyboard);
       window.removeEventListener('blur', dismissPreview);
       narrow.removeEventListener('change', dismissPreview);
@@ -799,6 +881,16 @@
     >
       <Container /><span>Docker</span>
     </button>
+    <button
+      aria-label="GitHub account & sync"
+      class={{ active: active === 'account' }}
+      onclick={() => {
+        open('account', 'Account & sync');
+        void accountRequest({ action: 'status' });
+      }}
+    >
+      <ShieldCheck /><span>Account & sync</span>
+    </button>
     <div class="rail-spacer"></div>
     <button
       class="rail-pin"
@@ -806,6 +898,7 @@
       aria-pressed={railPinned}
       onclick={() => {
         railPinned = !railPinned;
+        persistSettings();
         railHover = false;
       }}
     >
@@ -844,7 +937,10 @@
       busy={busy || loading}
       preview={sidebarPreview}
       oncollapse={() => setSidebar(!sidebarOpen)}
-      onreset={() => (sidebarWidth = 290)}
+      onreset={() => {
+        sidebarWidth = 290;
+        persistSettings();
+      }}
       onadd={add}
       onedit={edit}
       onfiles={openFiles}
@@ -876,6 +972,7 @@
           sidebarWidth = Math.max(230, sidebarWidth - 10);
         if (e.key === 'ArrowRight')
           sidebarWidth = Math.min(460, sidebarWidth + 10);
+        if (['ArrowLeft', 'ArrowRight'].includes(e.key)) persistSettings();
       }}
     ></div>{/if}
   <main class="main-workspace">
@@ -912,6 +1009,7 @@
                 />{:else if tab.kind === 'network'}<NetworkIcon
                 />{:else if tab.kind === 'docker'}<Container
                 />{:else if tab.kind === 'projects'}<FolderGit2
+                />{:else if tab.kind === 'account'}<ShieldCheck
                 />{:else if tab.kind === 'files'}<FolderOpen />{:else}<Bot
                 />{/if}<span>{tab.title}</span>
             </button>{#if tab.id !== 'dashboard'}<button
@@ -939,6 +1037,7 @@
               : 'Stack terminals'}
             onclick={() => {
               splitStacked = !splitStacked;
+              persistSettings();
               splitSize = 50;
             }}
           >
@@ -977,6 +1076,28 @@
         </button>
       </div>{/if}
     <div class="workspace-content">
+      {#each tabs.filter((t) => t.kind === 'account') as tab (tab.id)}
+        <div
+          id={`panel-${tab.id}`}
+          class={['workspace-panel', { hidden: active !== 'account' }]}
+          role="tabpanel"
+          aria-label="Account & sync"
+        >
+          {#await accountComponent()}
+            <p role="status">Loading Account & sync…</p>
+          {:then module}
+            <module.default
+              enabled={runtime?.syncEnabled ?? false}
+              status={account}
+              pending={accountPending}
+              error={accountError}
+              send={accountRequest}
+            />
+          {:catch}
+            <p role="alert">Could not load Account & sync.</p>
+          {/await}
+        </div>
+      {/each}
       <div
         id="panel-dashboard"
         class={['workspace-panel', { hidden: active !== 'dashboard' }]}
@@ -1067,7 +1188,12 @@
           role="tabpanel"
           aria-label="Network"
         >
-          <Network {hosts} {request} visible={active === tab.id} />
+          <Network
+            refresh={accountGeneration}
+            {hosts}
+            {request}
+            visible={active === tab.id}
+          />
         </div>{/each}
       {#each tabs.filter((t) => t.kind === 'scripts') as tab (tab.id)}
         <div
@@ -1077,6 +1203,7 @@
           aria-label={tab.title}
         >
           {#if tab.host}{#key JSON.stringify( [tab.host.address, tab.host.username, tab.host.port] )}<Scripts
+                refresh={accountGeneration}
                 host={tab.host}
                 startingFolder={tab.startingFolder}
                 {hosts}
@@ -1094,6 +1221,7 @@
           aria-label={tab.title}
         >
           {#if tab.host}<Files
+              refresh={accountGeneration}
               onterminal={(host, directory) => connect(host, false, directory)}
               onscripts={openScripts}
               host={tab.host}
@@ -1386,8 +1514,8 @@
     >
       <h2 id="delete-title">Delete host?</h2>
       <p>
-        Delete “{deleting.name}” and its saved folders and local scripts? The
-        remote host is unaffected.
+        Delete “{deleting.name}” and its saved folders and scripts? The remote
+        host is unaffected.
       </p>
       <div class="dialog-actions">
         <button class="secondary" onclick={() => (deleting = null)}>

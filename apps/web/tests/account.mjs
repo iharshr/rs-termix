@@ -1,0 +1,253 @@
+// Synthetic account transport only: no GitHub, credentials, repositories or keychain.
+import { chromium } from 'playwright-core';
+import { createServer } from 'vite';
+import assert from 'node:assert/strict';
+import { assertNoOverflow, until } from './harness.mjs';
+const server = await createServer({ server: { host: '127.0.0.1', port: 0 } });
+await server.listen();
+let browser;
+try {
+  browser = await chromium.launch({
+    executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome',
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+  const page = await browser.newPage({
+    viewport: { width: 1440, height: 1100 },
+  });
+  const calls = [],
+    errors = [],
+    external = [];
+  let enabled = true,
+    fail = false,
+    hostLoads = 0;
+  const defaults = {
+    railPinned: false,
+    sidebarOpen: true,
+    splitStacked: false,
+    sidebarWidth: 290,
+  };
+  let state = {
+    configured: false,
+    login: '',
+    code: '',
+    repo: '',
+    detail: '',
+    automatic: false,
+    remembered: false,
+    busy: false,
+    ticket: '',
+    generation: 0,
+    lastSync: 0,
+    settings: { ...defaults },
+  };
+  const base = server.resolvedUrls.local[0];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.route('**/*', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin !== new URL(base).origin) {
+      external.push(url.href);
+      return route.abort();
+    }
+    if (!url.pathname.startsWith('/api/')) return route.continue();
+    let body = [];
+    if (url.pathname === '/api/runtime')
+      body = {
+        version: 'fixture',
+        uptimeSeconds: 0,
+        syncEnabled: enabled,
+        terminalEnabled: false,
+        aiConfigured: false,
+      };
+    if (url.pathname === '/api/hosts') {
+      hostLoads++;
+      body = [];
+    }
+    if (url.pathname === '/api/sync') {
+      const op = route.request().postDataJSON();
+      calls.push(op);
+      assert.equal(route.request().headers()['x-rs-termix-request'], '1');
+      if (fail) {
+        fail = false;
+        return route.fulfill({
+          status: 400,
+          json: { error: 'Synthetic conflict; refresh and preview again.' },
+        });
+      }
+      if (op.action === 'login') {
+        state.configured = true;
+        state.code = 'TEST-CODE';
+      }
+      if (op.action === 'token') {
+        state.login = 'fixture';
+        state.code = '';
+      }
+      if (op.action === 'preview') {
+        state.ticket = 'review-fixture';
+        state.repo = op.repo;
+        state.detail =
+          'Preview: settings, profiles, scripts, bookmarks, tunnels and VPN. No writes.';
+      }
+      if (op.action === 'enable') {
+        assert.equal(op.ticket, state.ticket);
+        state.automatic = true;
+        state.remembered = op.remember;
+        state.ticket = '';
+      }
+      if (op.action === 'pause') {
+        state.automatic = false;
+        state.remembered = false;
+        state.ticket = '';
+      }
+      if (op.action === 'settings') state.settings = op.settings;
+      if (op.action === 'logout')
+        state = {
+          ...state,
+          login: '',
+          code: '',
+          automatic: false,
+          remembered: false,
+          ticket: '',
+        };
+      body = state;
+    }
+    return route.fulfill({ json: body });
+  });
+  await page.goto(base);
+  await until(() => calls.some((c) => c.action === 'status'));
+  assert(
+    !calls.some((c) => c.action === 'settings'),
+    'Startup must not persist settings',
+  );
+  await page
+    .getByRole('button', { name: 'GitHub account & sync', exact: true })
+    .click();
+  await page.getByLabel('GitHub App client ID').fill('public-fixture-id');
+  await page
+    .getByRole('button', { name: 'Sign in with GitHub', exact: true })
+    .click();
+  await page.getByText('TEST-CODE', { exact: true }).waitFor();
+  assert.equal(
+    await page
+      .getByRole('link', { name: 'github.com/login/device', exact: true })
+      .getAttribute('href'),
+    'https://github.com/login/device',
+  );
+  await page
+    .getByText('Use a fine-grained access token', { exact: true })
+    .click();
+  await page
+    .getByLabel('GitHub access token', { exact: true })
+    .fill('synthetic-token');
+  await page
+    .getByRole('button', { name: 'Connect with token', exact: true })
+    .click();
+  await page.getByRole('heading', { name: 'Signed in as fixture' }).waitFor();
+  await page
+    .getByLabel('Configuration repository', { exact: true })
+    .fill('fixture/private-config');
+  await page
+    .getByLabel('Sync passphrase', { exact: true })
+    .fill('synthetic-passphrase');
+  await page
+    .getByRole('button', { name: 'Preview encrypted sync', exact: true })
+    .click();
+  await page.getByRole('heading', { name: 'Review before enabling' }).waitFor();
+  assert.equal(
+    await page.getByLabel('Sync passphrase', { exact: true }).inputValue(),
+    '',
+  );
+  assert(!calls.some((c) => c.action === 'enable'), 'Preview never applies');
+  await page
+    .getByLabel('Configuration repository', { exact: true })
+    .fill('fixture/changed-config');
+  assert.equal(
+    await page.getByRole('heading', { name: 'Review before enabling' }).count(),
+    0,
+  );
+  await page
+    .getByLabel('Sync passphrase', { exact: true })
+    .fill('synthetic-passphrase');
+  await page
+    .getByRole('button', { name: 'Preview encrypted sync', exact: true })
+    .click();
+  await page.getByRole('heading', { name: 'Review before enabling' }).waitFor();
+  await page.getByRole('checkbox').check();
+  await page
+    .getByRole('button', {
+      name: 'Apply reviewed changes & enable automatic sync',
+      exact: true,
+    })
+    .click();
+  await page.getByRole('button', { name: 'Sync now', exact: true }).waitFor();
+  const previousLoads = hostLoads;
+  state.generation++;
+  state.settings = { ...defaults, sidebarWidth: 330 };
+  await page
+    .getByRole('button', { name: 'Refresh status', exact: true })
+    .click();
+  await until(() => hostLoads > previousLoads);
+  assert.equal(
+    await page
+      .getByRole('slider', { name: 'Resize sidebar', exact: true })
+      .getAttribute('aria-valuenow'),
+    '330',
+  );
+  await page
+    .getByRole('slider', { name: 'Resize sidebar', exact: true })
+    .press('ArrowRight');
+  await until(() =>
+    calls.some(
+      (c) => c.action === 'settings' && c.settings.sidebarWidth === 340,
+    ),
+  );
+  fail = true;
+  await page.getByRole('button', { name: 'Sync now', exact: true }).click();
+  await page
+    .getByRole('alert')
+    .filter({ hasText: 'Synthetic conflict' })
+    .waitFor();
+  await page
+    .getByRole('button', { name: 'Refresh status', exact: true })
+    .click();
+  await page.getByRole('button', { name: 'Pause sync', exact: true }).click();
+  await page
+    .getByRole('button', { name: 'Preview encrypted sync', exact: true })
+    .waitFor();
+  assert.equal(state.remembered, false);
+  for (const width of [390, 700, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    await assertNoOverflow(page);
+  }
+  assert(
+    !(
+      await page.evaluate(() =>
+        JSON.stringify({ ...localStorage, ...sessionStorage }),
+      )
+    ).includes('synthetic-'),
+  );
+  await page
+    .getByRole('button', { name: 'Sign out & forget device', exact: true })
+    .click();
+  await page
+    .getByRole('button', { name: 'Sign in with GitHub', exact: true })
+    .waitFor();
+  enabled = false;
+  calls.length = 0;
+  await page.reload();
+  await page
+    .getByRole('button', { name: 'GitHub account & sync', exact: true })
+    .click();
+  await page
+    .getByRole('heading', { name: 'Sync is off', exact: true })
+    .waitFor();
+  assert.equal(calls.length, 0, 'Disabled sync must never request account API');
+  assert.deepEqual(external, []);
+  assert.deepEqual(errors, []);
+  console.log(
+    'Account: mocked login, review, auto sync, settings, conflict, pause, logout and responsive views passed.',
+  );
+} finally {
+  await browser?.close();
+  await server.close();
+}

@@ -1,4 +1,4 @@
-//! Local network definitions. Saving never starts a connection or synchronizes it.
+//! Portable network definitions. Saving and synchronization never start a connection.
 use super::{Host, Store, db_error, valid_address, valid_username};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
@@ -233,6 +233,27 @@ impl Store {
         let revision = Uuid::new_v4().to_string();
         let json = serde_json::to_string(&spec)?;
         if let Some((_, old)) = previous {
+            let existing: Option<String> =
+                sqlx::query_scalar("SELECT spec FROM network_profiles WHERE id=? AND revision=?")
+                    .bind(&id)
+                    .bind(old)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+            if existing
+                .as_deref()
+                .map(serde_json::from_str::<NetworkSpec>)
+                .transpose()?
+                .as_ref()
+                == Some(&spec)
+            {
+                tx.commit().await.map_err(db_error)?;
+                return Ok(NetworkProfile {
+                    id,
+                    revision: old.to_owned(),
+                    spec,
+                });
+            }
             let result = sqlx::query(
                 "UPDATE network_profiles SET revision=?,name=?,spec=? WHERE id=? AND revision=?",
             )

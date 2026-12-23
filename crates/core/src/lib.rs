@@ -1,7 +1,9 @@
 //! Local, credential-free SSH profiles and conservative Termix imports.
 mod network;
 pub use network::*;
+mod account;
 mod scripts;
+mod workspace;
 pub use scripts::*;
 
 use anyhow::{Result, anyhow, bail};
@@ -145,6 +147,7 @@ impl Store {
         .map_err(db_error)?;
         scripts::init(&pool).await?;
         network::init(&pool).await?;
+        workspace::init(&pool).await?;
         Ok(Self { pool })
     }
     pub async fn list_hosts(&self) -> Result<Vec<Host>> {
@@ -354,26 +357,36 @@ impl Store {
         if &local != expected_local || base.as_deref() != expected_base {
             bail!("Local profiles or sync base changed; retry sync");
         }
-        sqlx::query("DELETE FROM hosts")
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        for p in merged.profiles() {
-            let tags =
-                serde_json::to_string(&p.tags).map_err(|_| anyhow!("Invalid profile tags"))?;
-            sqlx::query("INSERT INTO hosts (id,name,address,port,username,folder,tags,pinned) VALUES (?,?,?,?,?,?,?,?)").bind(&p.id).bind(&p.name).bind(&p.address).bind(i64::from(p.port)).bind(&p.username).bind(&p.folder).bind(tags).bind(p.pinned).execute(&mut *tx).await.map_err(db_error)?;
+        // An outbound-only sync advances the encrypted base without rewriting
+        // the catalog or waking the change tracker for another sync.
+        let hosts_changed = local.profiles() != merged.profiles();
+        if hosts_changed {
+            sqlx::query("DELETE FROM hosts")
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            for p in merged.profiles() {
+                let tags =
+                    serde_json::to_string(&p.tags).map_err(|_| anyhow!("Invalid profile tags"))?;
+                sqlx::query("INSERT INTO hosts (id,name,address,port,username,folder,tags,pinned) VALUES (?,?,?,?,?,?,?,?)").bind(&p.id).bind(&p.name).bind(&p.address).bind(i64::from(p.port)).bind(&p.username).bind(&p.folder).bind(tags).bind(p.pinned).execute(&mut *tx).await.map_err(db_error)?;
+            }
         }
-        scripts::reconcile(&mut tx).await?;
-        sqlx::query("DELETE FROM directory_bookmarks")
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        for p in merged.profiles() {
-            if let Some(paths) = merged.bookmarks().get(&p.id) {
-                for path in paths {
-                    sqlx::query("INSERT INTO directory_bookmarks(host_id,address,port,username,path) VALUES (?,?,?,?,?)")
+        workspace::apply(&mut tx, merged, &local).await?;
+        if hosts_changed {
+            scripts::reconcile(&mut tx).await?;
+        }
+        if hosts_changed || local.bookmarks() != merged.bookmarks() {
+            sqlx::query("DELETE FROM directory_bookmarks")
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            for p in merged.profiles() {
+                if let Some(paths) = merged.bookmarks().get(&p.id) {
+                    for path in paths {
+                        sqlx::query("INSERT INTO directory_bookmarks(host_id,address,port,username,path) VALUES (?,?,?,?,?)")
                         .bind(&p.id).bind(&p.address).bind(i64::from(p.port)).bind(&p.username).bind(path)
                         .execute(&mut *tx).await.map_err(db_error)?;
+                    }
                 }
             }
         }
@@ -678,6 +691,7 @@ fn parse_row(row: &Value) -> Result<NewHost> {
 
 /// Validate portable profiles for this application's UUID and SSH endpoint rules.
 pub fn validate_sync(snapshot: &rs_termix_sync::Snapshot) -> Result<()> {
+    workspace::validate(snapshot)?;
     let mut ids = HashSet::new();
     let mut endpoints = HashSet::new();
     for p in snapshot.profiles() {
@@ -737,8 +751,7 @@ async fn transaction_snapshot(
             .or_default()
             .push(row.try_get("path").map_err(db_error)?);
     }
-    let snapshot = rs_termix_sync::Snapshot::with_bookmarks(profiles, bookmarks)
-        .map_err(|_| anyhow!("Invalid stored sync profiles"))?;
+    let snapshot = workspace::snapshot(tx, profiles, bookmarks).await?;
     validate_sync(&snapshot)?;
     Ok(snapshot)
 }
@@ -840,7 +853,7 @@ mod tests {
             rs_termix_sync::Snapshot::new(changed_snapshot.profiles().to_vec()).unwrap();
         s.apply_sync(
             "repo",
-            &empty,
+            &s.sync_state("repo").await.unwrap().0,
             Some(b"deleted"),
             &restored_snapshot,
             b"restored",
@@ -1014,7 +1027,8 @@ mod tests {
             .await
             .unwrap();
         let (current, base) = s.sync_state("repo").await.unwrap();
-        assert_eq!(current, incoming);
+        assert_eq!(current.profiles(), incoming.profiles());
+        assert!(current.has_workspace_data());
         assert_eq!(base.as_deref(), Some(b"synthetic-ciphertext".as_slice()));
         assert_eq!(s.list_hosts().await.unwrap()[0].id, p.id);
         assert!(

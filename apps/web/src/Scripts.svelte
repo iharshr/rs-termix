@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { untrack } from 'svelte';
   import { Terminal, Plus, Play, Code, ShieldCheck } from '@lucide/svelte';
   import type { Host, SavedScript, ScriptRun } from './types';
   let {
     host,
     hosts,
+    refresh = 0,
     request,
     enabled,
     visible,
@@ -13,6 +14,7 @@
   }: {
     host: Host;
     hosts: Host[];
+    refresh?: number;
     enabled: boolean;
     visible: boolean;
     startingFolder?: string;
@@ -143,8 +145,12 @@
     generation++;
     onrun(host, script);
   }
-  onMount(load);
   $effect(() => {
+    refresh;
+    untrack(() => void load());
+  });
+  $effect(() => {
+    refresh;
     if (!visible || !current) return;
     let active = true;
     request<{ paths: string[] }>('/api/bookmarks', {

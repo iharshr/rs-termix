@@ -1,3 +1,4 @@
+mod account;
 mod ai;
 #[cfg(feature = "desktop")]
 mod desktop;
@@ -79,6 +80,9 @@ enum Command {
         /// Allow local infrastructure files, GitHub checkouts and reviewed Terraform and Ansible runs.
         #[arg(long)]
         enable_projects: bool,
+        /// Enable GitHub sign-in and encrypted workspace sync on this runtime.
+        #[arg(long)]
+        enable_sync: bool,
     },
     /// Run the read-only MCP stdio server (list_hosts); stdout is protocol-only.
     Mcp,
@@ -91,7 +95,7 @@ enum Command {
     },
     /// Print saved host metadata as JSON without opening SSH connections.
     Hosts,
-    /// Preview encrypted profile and saved folder sync with a private GitHub repository.
+    /// Preview encrypted profiles and bookmarks. Add --workspace for all supported categories.
     #[command(
         after_help = "Requires RS_TERMIX_GITHUB_TOKEN and RS_TERMIX_SYNC_PASSPHRASE (at least 12 characters). Uses only rs-termix/profiles.age. No remote or local changes without --apply. Conflicts block publication; use a separate private configuration repo, never the rs-termix source repo."
     )]
@@ -103,10 +107,14 @@ enum Command {
             help = "Publish encrypted profiles and saved folders, then apply them locally in one transaction"
         )]
         apply: bool,
+        /// Include settings, literal saved scripts, SSH tunnels and VPN definitions (schema v3).
+        #[arg(long)]
+        workspace: bool,
     },
 }
 #[derive(Clone)]
 struct App {
+    account: account::Manager,
     store: Store,
     authority: String,
     started: std::time::Instant,
@@ -207,12 +215,14 @@ async fn main() -> Result<()> {
             enable_vpn,
             enable_docker,
             enable_projects,
+            enable_sync,
         } => {
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
             let port = listener.local_addr()?.port();
             let network = network::Manager::new(enable_terminal, enable_vpn);
             let app = App {
+                account: account::Manager::new(store.clone(), &path, enable_sync),
                 projects: projects::Manager::new(&path, store.clone(), enable_projects),
                 store,
                 authority: format!("127.0.0.1:{port}"),
@@ -249,8 +259,12 @@ async fn main() -> Result<()> {
             );
         }
         Command::Mcp => mcp(store).await?,
-        Command::Sync { repo, apply } => {
-            let summary = github_sync::run(&store, &repo, apply).await?;
+        Command::Sync {
+            repo,
+            apply,
+            workspace,
+        } => {
+            let summary = github_sync::run(&store, &repo, apply, workspace).await?;
             println!("{summary}");
         }
     }
@@ -292,6 +306,10 @@ fn router(app: App) -> Router {
         )
         .route("/api/import/termix", post(import))
         .route("/api/ai", post(chat))
+        .route(
+            "/api/sync",
+            post(account::handle).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route(
             "/api/projects",
             post(projects::handle).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
@@ -412,6 +430,7 @@ async fn runtime_info(State(app): State<App>) -> Response {
         "terminalEnabled": app.terminal.enabled(),
         "dockerEnabled": app.docker.enabled,
         "projectsEnabled": app.projects.enabled,
+        "syncEnabled": app.account.enabled,
         "aiConfigured": app.ai.is_some(),
     }))
     .into_response()
@@ -566,6 +585,7 @@ mod tests {
         let store = Store::open(&path).await.unwrap();
         (
             router(App {
+                account: account::Manager::new(store.clone(), &path, false),
                 projects: projects::Manager::new(&path, store.clone(), false),
                 store,
                 authority: "127.0.0.1:4317".into(),
@@ -603,6 +623,23 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+    #[tokio::test]
+    async fn account_requires_runtime_permission_and_authentication() {
+        let (app, token, path) = app_enabled(true).await;
+        let body = json!({"action":"status"});
+        assert_eq!(
+            call(&app, "wrong", "POST", "/api/sync", body.clone())
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&app, &token, "POST", "/api/sync", body).await.0,
+            StatusCode::FORBIDDEN
+        );
+        drop(app);
+        let _ = std::fs::remove_file(path);
     }
     #[tokio::test]
     async fn project_files_and_tools_require_dedicated_permission() {
@@ -735,9 +772,10 @@ mod tests {
         assert_eq!(info["terminalEnabled"], false);
         assert_eq!(info["dockerEnabled"], false);
         assert_eq!(info["projectsEnabled"], false);
+        assert_eq!(info["syncEnabled"], false);
         assert_eq!(info["aiConfigured"], false);
         assert!(info["uptimeSeconds"].is_u64());
-        assert_eq!(info.as_object().unwrap().len(), 6);
+        assert_eq!(info.as_object().unwrap().len(), 7);
         let _ = tokio::fs::remove_file(path).await;
     }
     #[tokio::test]

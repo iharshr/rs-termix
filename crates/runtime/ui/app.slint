@@ -25,6 +25,8 @@ component Muted inherits Label {
     font-size:11px;
 }
 component Btn inherits Rectangle {
+    in property <bool> enabled:true;
+    opacity:root.enabled ? 1 : 0.45;
     in property <string> text;
     in property <string> label:text;
     in property <bool> accent:false;
@@ -34,10 +36,10 @@ component Btn inherits Rectangle {
     callback clicked;
     accessible-role:button;
     accessible-label:root.label;
-    accessible-action-default=>{root.clicked();}
+    accessible-action-default=>{if root.enabled { root.clicked(); }}
     forward-focus:button-focus;
     button-focus := FocusScope {
-        key-pressed(event)=>{if event.text=="\n" || event.text==" " {root.clicked();return accept;}return reject;}
+        key-pressed(event)=>{if root.enabled && (event.text=="\n" || event.text==" ") {root.clicked();return accept;}return reject;}
     }
     min-width:28px;
     height:30px;
@@ -50,7 +52,7 @@ component Btn inherits Rectangle {
         Label { text:root.text; color:root.accent ? #ff9838 : #bfc0ba; horizontal-alignment:center; }
     }
     Image { source:root.icon; width:16px; height:16px; x:root.icon-left; y:(parent.height - self.height)/2; }
-    touch := TouchArea { mouse-cursor:pointer; clicked=>{button-focus.focus();root.clicked();} }
+    touch := TouchArea { enabled:root.enabled; mouse-cursor:pointer; clicked=>{button-focus.focus();root.clicked();} }
 }
 component RailButton inherits Btn {
     flat:true;
@@ -206,17 +208,19 @@ export component MainWindow inherits Window {
     in-out property <bool> bookmarks-open:false;
     in-out property <string> view:"dashboard";
     in-out property <string> sidebar:"hosts";
-    private property <bool> sidebar-open:true;
+    in-out property <bool> sidebar-open:true;
     private property <bool> rail-hover:false;
-    private property <bool> rail-pinned:false;
+    in-out property <bool> rail-pinned:false;
+    in-out property <int> sidebar-width:290;
     private property <bool> wide-rail:root.width>=1100px && root.rail-pinned;
     private property <length> rail-dock:root.wide-rail ? 210px : 40px;
-    private property <length> panel-width:root.width < 950px ? 235px : 289px;
+    private property <length> panel-width:root.width < 950px ? 235px : (root.sidebar-width - 1) * 1px;
     private property <length> dock-width:root.rail-dock + (root.sidebar-open ? root.panel-width : 0px);
     function show-sidebar(mode:string) {
         root.sidebar=mode;
         root.sidebar-open=true;
         root.rail-hover=false;
+        root.action("account-settings","");
     }
     in-out property <string> search;
     in-out property <string> selected-host;
@@ -243,6 +247,24 @@ export component MainWindow inherits Window {
     focus-terminal(index) => { if index == 0 { pane.focus-terminal(); } else { pane2.focus-terminal(); } }
     callback terminal-scroll(int,float);
     callback action(string,string);
+    in-out property <string> account-client-id;
+    in-out property <string> account-token;
+    in-out property <string> account-passphrase;
+    in-out property <string> account-repo;
+    in-out property <string> account-ticket;
+    in-out property <string> account-login;
+    in-out property <string> account-code;
+    in-out property <string> account-detail;
+    in-out property <string> account-last-sync:"Never synced";
+    in-out property <bool> account-configured:false;
+    in-out property <bool> account-automatic:false;
+    in-out property <bool> account-remembered:false;
+    in-out property <bool> account-remember:false;
+    in-out property <bool> account-busy:false;
+    in-out property <bool> account-request-busy:false;
+    private property <bool> account-working:root.account-busy || root.account-request-busy;
+    Timer { interval:root.account-busy || root.account-code!="" ? 5000ms : 15000ms; running:root.view=="account" || root.account-automatic || root.account-busy || root.account-code!=""; triggered=>{root.action("account-poll","");} }
+
     in-out property <bool> editor-open;
     in-out property <string> edit-id;
     in-out property <string> edit-name;
@@ -409,6 +431,10 @@ export component MainWindow inherits Window {
                             icon:@image-url("docker.svg"); label:"Docker"; accent:root.view=="docker";
                             clicked=>{root.rail-hover=false;root.action("docker-open","");}
                         }
+                        RailButton {
+                            icon:@image-url("account.svg"); label:"Account & sync"; accent:root.view=="account";
+                            clicked=>{root.rail-hover=false;root.action("account-open","");}
+                        }
                         Rectangle {
                         }
                         if root.width>=1100px: RailButton {
@@ -417,7 +443,7 @@ export component MainWindow inherits Window {
                             accent:root.rail-pinned;
                             clicked=>{
                                 root.rail-hover=false;
-                                root.rail-pinned=!root.rail-pinned;
+                                root.rail-pinned=!root.rail-pinned;root.action("account-settings","");
                             }
                         }
                         Muted{
@@ -452,7 +478,7 @@ export component MainWindow inherits Window {
                                 label:root.sidebar-open ? "Collapse sidebar" : "Keep sidebar open";
                                 clicked=>{
                                     root.rail-hover=false;
-                                    root.sidebar-open=!root.sidebar-open;
+                                    root.sidebar-open=!root.sidebar-open;root.action("account-settings","");
                                 }
                             }
                             Btn{
@@ -685,7 +711,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout{
                     padding:10px;
                     Label{
-                        text:root.view=="projects" ? "◇  Projects" : root.view=="docker" ? "▱  Docker" : root.view=="network" ? "⇄  Network" : root.view=="scripts" ? ">_  Scripts" : root.view=="dashboard" ? "▦  Dashboard" : root.view=="terminal" ? ">_  Terminal workspace" : (root.view=="files" || root.view=="destinations") ? "▱  File manager" : root.view=="ai" ? "◇  AI assistant" : "⌘  MCP integration";
+                        text:root.view=="account" ? "◎  Account & sync" : root.view=="projects" ? "◇  Projects" : root.view=="docker" ? "▱  Docker" : root.view=="network" ? "⇄  Network" : root.view=="scripts" ? ">_  Scripts" : root.view=="dashboard" ? "▦  Dashboard" : root.view=="terminal" ? ">_  Terminal workspace" : (root.view=="files" || root.view=="destinations") ? "▱  File manager" : root.view=="ai" ? "◇  AI assistant" : "⌘  MCP integration";
                         color:#ff9633;
                     }
                     Muted{
@@ -694,6 +720,66 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+            if root.view=="account": ScrollView { VerticalLayout {
+                padding:20px; spacing:12px; min-height:root.account-login=="" && root.account-code=="" && root.account-detail=="" ? 530px : 760px;
+                Label { text:"Your workspace, across devices"; font-size:22px; font-weight:700; height:32px; }
+                Muted { text:"Encrypted configuration in your dedicated private GitHub repository."; wrap:word-wrap; }
+                Rectangle { height:1px; background:#30312c; }
+                Label { text:root.account-login=="" ? "1 · Connect GitHub" : "Connected as " + root.account-login; color:#ff9633; height:24px; }
+                if root.account-login=="": VerticalLayout { spacing:8px;
+                    if !root.account-configured: VerticalLayout { spacing:6px;
+                        Muted { text:"Set up a GitHub App at https://github.com/settings/apps. Enable Device flow and Contents read/write for the selected private config repository."; wrap:word-wrap; }
+                        Field { label:"Public GitHub App client ID"; value<=>root.account-client-id; }
+                    }
+                    Btn { text:root.account-working ? "Connecting…" : "Sign in with GitHub"; accent:true; enabled:!root.account-working && (root.account-configured || root.account-client-id!="") && root.account-code==""; clicked=>{root.action("account-login","");} }
+                    if root.account-code!="": VerticalLayout { spacing:6px;
+                        Label { text:root.account-code; font-size:24px; color:#ff9633; height:32px; }
+                        Muted { text:"Open https://github.com/login/device and enter this code. Waiting for GitHub…"; wrap:word-wrap; }
+                        Btn { text:"Open GitHub device login"; clicked=>{root.action("account-device-link","");} }
+                        Btn { text:"Copy device code"; clicked=>{root.action("account-copy","");} }
+                        Btn { text:"Cancel sign-in"; clicked=>{root.action("account-logout","");} }
+                    }
+                    Muted { text:"Or use a fine-grained personal access token with Contents read/write on this private repository."; wrap:word-wrap; }
+                    Field { label:"Personal access token"; value<=>root.account-token; secret:true; }
+                    Btn { text:"Use token"; enabled:!root.account-working && root.account-token!=""; clicked=>{root.action("account-token","");} }
+                    if root.account-detail=="": Muted { text:"After sign-in, choose your private repository and a separate encryption passphrase. You can review changes before enabling automatic sync."; wrap:word-wrap; }
+                }
+                if root.account-remembered && root.account-login=="": Btn { text:"Forget saved login"; enabled:!root.account-working; clicked=>{root.action("account-logout","");} }
+                if root.account-login!="": VerticalLayout { spacing:9px;
+                    Label { text:root.account-automatic ? "Automatic encrypted sync is on" : "2 · Review encrypted sync"; color:#ff9633; height:24px; }
+                    LineEdit { text<=>root.account-repo; placeholder-text:"owner/rs-termix-config"; enabled:!root.account-working && !root.account-automatic; edited=>{root.action("account-edit","");} }
+                    Muted { text:"Use an existing dedicated private repository. Create one at https://github.com/new."; wrap:word-wrap; }
+                    Btn { text:"Create private repo…"; clicked=>{root.action("account-repo-link","");} }
+                    if !root.account-automatic: VerticalLayout { spacing:8px;
+                        LineEdit { text<=>root.account-passphrase; input-type:InputType.password; placeholder-text:"Encryption passphrase (at least 12 characters)"; enabled:!root.account-working; edited=>{root.action("account-edit","");} }
+                        Btn { text:"Preview changes"; enabled:!root.account-working && root.account-passphrase!=""; clicked=>{root.action("account-preview","");} }
+                    }
+                    Muted { text:"Sync includes settings, SSH profiles, saved scripts (including literal text), remote bookmarks, tunnels and VPN definitions. Review embedded secrets before enabling. Local SQLite stays decrypted. Sync can apply deletions. Ephemeral credentials are excluded; nothing runs automatically."; wrap:word-wrap; }
+                    if root.account-ticket!="": VerticalLayout { spacing:8px;
+                        Label { text:"3 · Approve the reviewed changes"; color:#ff9633; height:24px; }
+                        TextEdit { text:root.account-detail; read-only:true; min-height:180px; }
+                        CheckBox { text:"Remember on this device using the system credential store"; checked<=>root.account-remember; }
+                        Btn { text:"Apply reviewed changes & enable automatic sync"; accent:true; enabled:!root.account-working; clicked=>{root.action("account-enable","");} }
+                    }
+                    HorizontalLayout { height:32px; spacing:8px;
+                        if root.account-automatic: Btn { text:"Sync now"; enabled:!root.account-working; clicked=>{root.action("account-sync","");} }
+                        if root.account-automatic: Btn { text:"Pause & forget credentials"; enabled:!root.account-working; clicked=>{root.action("account-pause","");} }
+                        Btn { text:"Sign out"; enabled:!root.account-working; clicked=>{root.action("account-logout","");} }
+                    }
+                    Muted { text:root.account-last-sync + (root.account-remembered ? " · Remembered on this device" : " · Session only"); wrap:word-wrap; }
+                }
+                if root.account-ticket=="" && root.account-detail!="": VerticalLayout { spacing:6px;
+                    Label { text:root.account-working ? "Working…" : "Sync status"; height:24px; }
+                    TextEdit { text:root.account-detail; read-only:true; min-height:120px; }
+                }
+                Btn { text:"Refresh status"; enabled:!root.account-request-busy; clicked=>{root.action("account-poll","");} }
+                HorizontalLayout { height:32px; spacing:8px;
+                    Muted { text:"Sidebar width (230–460)"; }
+                    Btn { text:"−"; clicked=>{root.sidebar-width=max(230,root.sidebar-width - 10);root.action("account-settings","");} }
+                    Label { text:root.sidebar-width; }
+                    Btn { text:"+"; clicked=>{root.sidebar-width=min(460,root.sidebar-width + 10);root.action("account-settings","");} }
+                }
+            } }
             if root.view=="projects": ScrollView { VerticalLayout {
                 min-height:root.project-review=="" ? 620px : 420px;
                 padding:16px; spacing:8px;
@@ -959,7 +1045,7 @@ export component MainWindow inherits Window {
                                 spacing:10px;
                                 Label { text:"Run a saved command"; font-size:16px; font-weight:700; }
                                 Muted { text:"Select a script to review its command and inputs, or save a new one for this host."; wrap:word-wrap; }
-                                Muted { text:"Scripts stay on this device. Each run opens a separate SSH tab."; wrap:word-wrap; }
+                                Muted { text:"Encrypted workspace sync includes saved commands. Review scripts before running."; wrap:word-wrap; }
                             }
                             if root.script-mode=="edit": VerticalLayout {
                                 spacing:9px;
@@ -995,7 +1081,7 @@ export component MainWindow inherits Window {
                                     Btn { text:root.script-delete ? "Confirm delete" : "Delete"; clicked=>{root.action("script-remove","");} }
                                     if root.script-delete: Btn { text:"Cancel"; clicked=>{root.script-delete=false;} }
                                 }
-                                if root.script-delete: Label { text:"Delete this saved script from this device?"; color:#ffa469; wrap:word-wrap; }
+                                if root.script-delete: Label { text:"Delete this saved script? This also affects synced devices."; color:#ffa469; wrap:word-wrap; }
                                 if !root.script-delete: VerticalLayout {
                                     spacing:10px;
                                     Muted { text:root.script-directory=="" ? "Remote home directory" : root.script-directory; wrap:word-wrap; }
@@ -1655,7 +1741,7 @@ export component MainWindow inherits Window {
                     checked<=>root.edit-pinned;
                 }
                 Muted{
-                    text:root.edit-id=="" ? "Uses your local SSH agent and default identities. SSH verifies the server host key." : "Changing the address, username or port removes this host’s saved folders and local scripts.";
+                    text:root.edit-id=="" ? "Uses your local SSH agent and default identities. SSH verifies the server host key." : "Changing the address, username or port removes this host’s saved folders and scripts.";
                     wrap:word-wrap;
                     height:40px;
                 }
@@ -1706,7 +1792,7 @@ export component MainWindow inherits Window {
                     font-size:18px;
                 }
                 Muted{
-                    text:root.delete-open ? "This also removes the host’s saved folders and local scripts." : root.conflict-message;
+                    text:root.delete-open ? "This also removes the host’s saved folders and scripts." : root.conflict-message;
                     wrap:word-wrap;
                 }
                 HorizontalLayout{

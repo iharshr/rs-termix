@@ -1,0 +1,594 @@
+//! A single sync owner per runtime. Desktop and web use the same service.
+//! Only explicit approval or a previously remembered opt-in starts the worker.
+mod auth;
+mod credentials;
+#[cfg(test)]
+mod tests;
+
+use crate::github_sync::{self, Transport};
+use anyhow::{Context, Result, bail, ensure};
+use auth::{Access, Provider};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State as HttpState,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use rs_termix_core::Store;
+use rs_termix_sync::{Passphrase, Settings};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+const REVIEW_SECS: u64 = 120;
+const CHECK_SECS: u64 = 4;
+const FETCH_SECS: u64 = 90;
+const LOGIN_REQUIRED: &str = "Sign in to GitHub first.";
+const EXPIRED: &str = "Sync preview expired or changed. Preview again.";
+const KEY_ERROR: &str =
+    "Could not remember this device. Unlock the OS credential store or continue without Remember.";
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct Request {
+    pub action: String,
+    pub client_id: String,
+    pub token: String,
+    pub repo: String,
+    pub passphrase: String,
+    pub ticket: String,
+    pub remember: bool,
+    pub settings: Option<Settings>,
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub configured: bool,
+    pub login: String,
+    pub code: String,
+    pub repo: String,
+    pub detail: String,
+    pub automatic: bool,
+    pub remembered: bool,
+    pub busy: bool,
+    pub ticket: String,
+    pub generation: u64,
+    pub last_sync: u64,
+    pub settings: Settings,
+}
+
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+struct Vault {
+    repo: String,
+    passphrase: String,
+}
+impl Vault {
+    fn secret(&self) -> Passphrase {
+        Passphrase::from(self.passphrase.clone())
+    }
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            github_sync::repository(&self.repo)? == self.repo,
+            "Invalid config repository"
+        );
+        ensure!(
+            !self.passphrase.trim().is_empty()
+                && self.passphrase.chars().count() >= 12
+                && self.passphrase.len() <= 4096,
+            "Use a sync passphrase of at least 12 characters, up to 4096 bytes."
+        );
+        Ok(())
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    access: Access,
+    vault: Vault,
+}
+struct Pending {
+    created: Instant,
+    ticket: String,
+    vault: Vault,
+    plan: github_sync::Plan,
+}
+#[derive(Default)]
+struct Session {
+    access: Option<Access>,
+    vault: Option<Vault>,
+    review: Option<Pending>,
+    marker: Option<String>,
+    epoch: u64,
+    last_tick: Option<i64>,
+    last_attempt: Option<Instant>,
+    failed: bool,
+}
+struct Inner {
+    store: Store,
+    db: std::path::PathBuf,
+    provider: Provider,
+    client_id: String,
+    status: StdMutex<Status>,
+    session: Mutex<Session>,
+}
+#[derive(Clone)]
+pub struct Manager {
+    pub enabled: bool,
+    inner: Arc<Inner>,
+}
+pub(super) async fn handle(HttpState(app): HttpState<crate::App>, body: Bytes) -> Response {
+    if !app.account.enabled {
+        return crate::error(
+            StatusCode::FORBIDDEN,
+            "Start with --enable-sync to use Account & Sync.",
+        );
+    }
+    let Ok(req) = serde_json::from_slice::<Request>(&body) else {
+        return crate::error(StatusCode::BAD_REQUEST, "Invalid sync request");
+    };
+    match app.account.request(req).await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => crate::error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+impl Manager {
+    pub fn new(store: Store, db: &Path, enabled: bool) -> Self {
+        let id = std::env::var("RS_TERMIX_GITHUB_CLIENT_ID")
+            .ok()
+            .or_else(|| option_env!("RS_TERMIX_GITHUB_CLIENT_ID").map(str::to_owned))
+            .unwrap_or_default();
+        Self::start(
+            store,
+            db,
+            enabled,
+            Provider::default(),
+            id.trim().to_owned(),
+        )
+    }
+    fn start(
+        store: Store,
+        db: &Path,
+        enabled: bool,
+        provider: Provider,
+        client_id: String,
+    ) -> Self {
+        let status = Status {
+            configured: !client_id.is_empty(),
+            busy: enabled,
+            ..Default::default()
+        };
+        let inner = Arc::new(Inner {
+            store,
+            db: db.to_owned(),
+            provider,
+            client_id,
+            status: StdMutex::new(status),
+            session: Mutex::default(),
+        });
+        if enabled {
+            let task = inner.clone();
+            tokio::spawn(async move {
+                let mut session = task.session.lock().await;
+                let result = task.restore(&mut session).await;
+                let mut view = task.view();
+                view.busy = false;
+                if let Err(e) = result {
+                    view.detail = e.to_string();
+                }
+            });
+        }
+        Self { enabled, inner }
+    }
+    pub async fn request(&self, req: Request) -> Result<Status> {
+        ensure!(self.enabled, "Account & Sync is disabled");
+        let inner = &self.inner;
+        match req.action.as_str() {
+            "status" => {}
+            "settings" => {
+                inner
+                    .store
+                    .save_settings(
+                        req.settings
+                            .as_ref()
+                            .context("Missing workspace settings")?,
+                    )
+                    .await?
+            }
+            _ => {
+                ensure!(
+                    !inner.view().busy,
+                    "Wait for the saved account to finish loading."
+                );
+                // A browser disconnect cannot interrupt publication between the
+                // conditional write and the local transaction.
+                let task = inner.clone();
+                tokio::spawn(async move {
+                    let mut session = task.session.lock().await;
+                    let result = task.perform(&mut session, req).await;
+                    if let Err(ref e) = result {
+                        task.view().detail = e.to_string();
+                    }
+                    result
+                })
+                .await
+                .context("Account operation interrupted")??;
+            }
+        }
+        let settings = inner.store.settings().await?;
+        let mut out = inner.view().clone();
+        out.busy |= inner.session.try_lock().is_err();
+        out.settings = settings;
+        Ok(out)
+    }
+}
+
+impl Inner {
+    fn view(&self) -> std::sync::MutexGuard<'_, Status> {
+        self.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn key(&self, id: &str) -> Result<String> {
+        let path = self
+            .db
+            .canonicalize()
+            .context("Cannot locate this database for device credentials")?;
+        let mut h = Sha256::new();
+        h.update(path.as_os_str().as_encoded_bytes());
+        h.update(id.as_bytes());
+        Ok(format!("{:x}", h.finalize()))
+    }
+    async fn save_credentials(&self, id: &str, access: &Access, vault: &Vault) -> Result<()> {
+        let value = Zeroizing::new(
+            serde_json::to_string(&Saved {
+                access: access.clone(),
+                vault: vault.clone(),
+            })
+            .context(KEY_ERROR)?,
+        );
+        credentials::set(&self.key(id)?, &value)
+            .await
+            .context(KEY_ERROR)
+    }
+    async fn restore(self: &Arc<Self>, s: &mut Session) -> Result<()> {
+        let Some(id) = self.store.remembered_device().await? else {
+            return Ok(());
+        };
+        s.marker = Some(id.clone());
+        self.view().remembered = true;
+        let secret=credentials::get(&self.key(&id)?).await.context("Saved login unavailable. Unlock the credential store and restart or forget this device.")?;
+        let Saved { access, vault } = serde_json::from_str(&secret)
+            .context("Cannot read saved device login. Forget this device and sign in again.")?;
+        vault.validate()?;
+        {
+            let mut v = self.view();
+            v.login = access.login.clone();
+            v.repo = vault.repo.clone();
+            v.automatic = true;
+        }
+        s.access = Some(access);
+        s.vault = Some(vault);
+        self.worker(s);
+        self.attempt(s).await
+    }
+    async fn forget(&self, s: &mut Session, logout: bool) -> Result<()> {
+        s.epoch = s.epoch.wrapping_add(1);
+        s.vault = None;
+        s.review = None;
+        s.last_tick = None;
+        s.last_attempt = None;
+        s.failed = false;
+        if logout {
+            s.access = None
+        }
+        {
+            let mut v = self.view();
+            v.automatic = false;
+            v.ticket.clear();
+            v.code.clear();
+            if logout {
+                v.login.clear();
+                v.repo.clear();
+                v.last_sync = 0;
+            }
+            v.detail = if logout {
+                "Signed out on this device."
+            } else {
+                "Automatic sync paused. Preview to enable again."
+            }
+            .into();
+        }
+        if let Some(id) = s.marker.take() {
+            if let Err(e) = self.store.set_remembered_device(Some(&id), None).await {
+                s.marker = Some(id);
+                return Err(e);
+            }
+            self.view().remembered = false;
+            credentials::delete(&self.key(&id)?).await.context(
+                "Sync stopped. Remove the remaining rs-termix entry in your OS credential store.",
+            )?;
+        }
+        Ok(())
+    }
+    async fn github(&self, s: &mut Session) -> Result<github_sync::Github> {
+        let access = s.access.as_mut().context(LOGIN_REQUIRED)?;
+        if let Some(updated) = self.provider.renew(access).await? {
+            *access = updated;
+            if let (Some(id), Some(vault)) = (&s.marker, &s.vault) {
+                self.save_credentials(id, access, vault).await?;
+            }
+        }
+        self.provider.github(access)
+    }
+    async fn perform(self: &Arc<Self>, s: &mut Session, req: Request) -> Result<()> {
+        match req.action.as_str() {
+            "pause" | "logout" => self.forget(s, req.action == "logout").await?,
+            "login" | "token" => {
+                ensure!(
+                    s.access.is_none() && s.marker.is_none(),
+                    "Sign out or forget the previous device login first."
+                );
+                s.epoch = s.epoch.wrapping_add(1);
+                self.view().code.clear();
+                if req.action == "login" {
+                    let id = if self.client_id.is_empty() {
+                        req.client_id.trim()
+                    } else {
+                        &self.client_id
+                    };
+                    let device = self.provider.start(id).await?;
+                    {
+                        let mut v = self.view();
+                        v.code = device.code.clone();
+                        v.detail = "Complete authorization on github.com using this code.".into();
+                    }
+                    self.watch_device(s.epoch, device);
+                } else {
+                    let auth = self.provider.personal(req.token).await?;
+                    self.signed_in(s, auth);
+                }
+            }
+            "preview" => {
+                ensure!(s.vault.is_none(), "Pause sync before changing the vault.");
+                s.review = None;
+                self.view().ticket.clear();
+                let vault = Vault {
+                    repo: github_sync::repository(req.repo.trim())?,
+                    passphrase: req.passphrase,
+                };
+                vault.validate()?;
+                let github = self.github(s).await?;
+                let plan =
+                    github_sync::prepare(&self.store, &vault.repo, vault.secret(), &github, true)
+                        .await?;
+                let ticket = Uuid::new_v4().simple().to_string();
+                {
+                    let mut v = self.view();
+                    v.repo = vault.repo.clone();
+                    v.ticket = ticket.clone();
+                    v.detail = format!(
+                        "Preview for {}. {} No changes written. Review expires in two minutes.",
+                        vault.repo, plan.summary
+                    );
+                }
+                s.review = Some(Pending {
+                    created: Instant::now(),
+                    ticket: ticket.clone(),
+                    vault,
+                    plan,
+                });
+                let weak = Arc::downgrade(self);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(REVIEW_SECS)).await;
+                    let Some(inner) = weak.upgrade() else { return };
+                    let mut session = inner.session.lock().await;
+                    if session.review.as_ref().is_some_and(|r| r.ticket == ticket) {
+                        session.review = None;
+                        let mut v = inner.view();
+                        v.ticket.clear();
+                        v.detail = EXPIRED.into();
+                    }
+                });
+            }
+            "enable" => {
+                self.view().ticket.clear();
+                let Pending {
+                    created,
+                    ticket,
+                    vault,
+                    plan,
+                } = s.review.take().context(EXPIRED)?;
+                ensure!(
+                    ticket == req.ticket && created.elapsed() < Duration::from_secs(REVIEW_SECS),
+                    EXPIRED
+                );
+                let github = self.github(s).await?;
+                let id = Uuid::new_v4().to_string();
+                let tick = self.store.sync_tick().await?;
+                let incoming = plan.incoming();
+                if req.remember {
+                    self.save_credentials(&id, s.access.as_ref().context(LOGIN_REQUIRED)?, &vault)
+                        .await?;
+                }
+                let result =
+                    github_sync::commit(&self.store, &vault.repo, vault.secret(), &github, plan)
+                        .await;
+                if req.remember {
+                    if result.is_err() {
+                        let _ = credentials::delete(&self.key(&id)?).await;
+                    } else if self
+                        .store
+                        .set_remembered_device(None, Some(&id))
+                        .await
+                        .is_err()
+                    {
+                        let _ = credentials::delete(&self.key(&id)?).await;
+                        bail!(
+                            "Workspace synced once. Could not save the device marker. Preview again to resume."
+                        )
+                    } else {
+                        s.marker = Some(id);
+                    }
+                }
+                result?;
+                s.vault = Some(vault);
+                self.succeeded(s, tick, incoming);
+                self.worker(s);
+            }
+            "sync" => {
+                ensure!(s.vault.is_some(), "Enable sync first.");
+                self.attempt(s).await?;
+            }
+            _ => bail!("Unknown account action"),
+        }
+        Ok(())
+    }
+    fn signed_in(&self, s: &mut Session, access: Access) {
+        let mut v = self.view();
+        v.code.clear();
+        v.login = access.login.clone();
+        v.repo = format!("{}/rs-termix-config", v.login);
+        v.detail =
+            "Signed in. Choose a dedicated private repository and enter your sync passphrase."
+                .into();
+        s.access = Some(access);
+    }
+    fn watch_device(self: &Arc<Self>, epoch: u64, mut device: auth::Device) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let remaining = device.deadline.saturating_duration_since(Instant::now());
+                tokio::time::sleep(remaining.min(Duration::from_secs(device.interval))).await;
+                let Some(inner) = weak.upgrade() else { return };
+                if inner.session.lock().await.epoch != epoch {
+                    return;
+                }
+                let outcome = inner.provider.poll(&mut device).await;
+                let mut s = inner.session.lock().await;
+                if s.epoch != epoch {
+                    return;
+                }
+                match outcome {
+                    Ok(auth::Poll::Waiting) => continue,
+                    Ok(auth::Poll::Authorized(access)) => inner.signed_in(&mut s, access),
+                    Err(error) => {
+                        let mut v = inner.view();
+                        v.code.clear();
+                        v.detail = error.to_string();
+                    }
+                }
+                return;
+            }
+        });
+    }
+    fn succeeded(&self, s: &mut Session, tick: i64, incoming: bool) {
+        s.last_attempt = Some(Instant::now());
+        s.failed = false;
+        s.last_tick = Some(tick);
+        let mut v = self.view();
+        v.last_sync = now();
+        v.automatic = true;
+        v.remembered = s.marker.is_some();
+        if incoming {
+            v.generation = v.generation.wrapping_add(1);
+            v.detail =
+                "Received encrypted workspace changes. Review saved scripts before launching them."
+                    .into();
+        } else {
+            v.detail = "Encrypted workspace is up to date.".into();
+        }
+    }
+
+    // While disabled there is no recurring task. With automatic sync enabled the
+    // local check is one integer, independent of the size of the workspace.
+    fn worker(self: &Arc<Self>, s: &mut Session) {
+        s.epoch = s.epoch.wrapping_add(1);
+        let epoch = s.epoch;
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(CHECK_SECS)).await;
+                let Some(inner) = weak.upgrade() else { return };
+                let Ok(mut session) = inner.session.try_lock() else {
+                    continue;
+                };
+                if session.epoch != epoch || session.vault.is_none() {
+                    return;
+                }
+                if let Some(id) = session.marker.as_ref() {
+                    match inner.store.remembered_device().await {
+                        Ok(marker) if marker.as_ref() != Some(id) => {
+                            session.marker = None;
+                            inner.view().remembered = false;
+                            let _ = inner.forget(&mut session, true).await;
+                            inner.view().detail =
+                                "Saved account changed on this device. Restart to reconnect."
+                                    .into();
+                            return;
+                        }
+                        Err(_) => {
+                            inner.view().detail = "Cannot read sync preferences. Retrying.".into();
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                if session
+                    .last_attempt
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(FETCH_SECS))
+                    && (session.failed || inner.store.sync_tick().await.ok() == session.last_tick)
+                {
+                    continue;
+                }
+                let _ = inner.attempt(&mut session).await;
+            }
+        });
+    }
+    async fn attempt(&self, s: &mut Session) -> Result<()> {
+        let result = self.sync(s).await;
+        if let Err(e) = &result {
+            s.last_attempt = Some(Instant::now());
+            s.failed = true;
+            self.view().detail = format!("Sync needs attention. {e} Retrying in 90 seconds.");
+        }
+        result
+    }
+    async fn sync(&self, s: &mut Session) -> Result<()> {
+        let github = self.github(s).await?;
+        let vault = s.vault.as_ref().context("Enable automatic sync first.")?;
+        let tick = self.store.sync_tick().await?;
+        if s.last_tick == Some(tick) && !s.failed {
+            // Do not run the age passphrase KDF on every idle poll. A matching
+            // base is only trusted after this session has unlocked this vault.
+            github.verify_private(&vault.repo).await?;
+            let (_, base) = self.store.sync_state(&vault.repo).await?;
+            if let (Some(base), Some(remote)) = (base, github.read(&vault.repo).await?)
+                && base == remote.bytes
+                && self.store.sync_tick().await? == tick
+            {
+                self.succeeded(s, tick, false);
+                return Ok(());
+            }
+        }
+        let plan =
+            github_sync::prepare(&self.store, &vault.repo, vault.secret(), &github, true).await?;
+        let incoming = plan.incoming();
+        github_sync::commit(&self.store, &vault.repo, vault.secret(), &github, plan).await?;
+        self.succeeded(s, tick, incoming);
+        Ok(())
+    }
+}

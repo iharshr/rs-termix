@@ -1,0 +1,197 @@
+//! Opt-in, database-scoped operating-system credential storage.
+use anyhow::{Result, bail};
+use zeroize::Zeroizing;
+
+fn validate(key: &str) -> Result<()> {
+    if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Invalid credential identifier");
+    }
+    Ok(())
+}
+
+pub(super) async fn set(key: &str, secret: &str) -> Result<()> {
+    validate(key)?;
+    if secret.is_empty() || secret.len() > 32768 || secret.contains(['\n', '\r', '\0']) {
+        bail!("Invalid device credential");
+    }
+    platform::set(key, secret).await
+}
+pub(super) async fn get(key: &str) -> Result<Zeroizing<String>> {
+    validate(key)?;
+    platform::get(key).await
+}
+pub(super) async fn delete(key: &str) -> Result<()> {
+    validate(key)?;
+    platform::delete(key).await
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+mod platform {
+    use super::*;
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn run(action: &str, key: &str, secret: Option<&str>) -> Result<Zeroizing<String>> {
+        let mut command = tokio::process::Command::new("/usr/bin/secret-tool");
+        command.arg(action);
+        if action == "store" {
+            command.args(["--label", "rs-termix encrypted sync"]);
+        }
+        command
+            .args(["application", "rs-termix", "key", key])
+            .stdin(if secret.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command
+            .spawn()
+            .map_err(|_| anyhow::anyhow!("System credential store unavailable"))?;
+        let operation = async {
+            if let Some(secret) = secret {
+                let mut input = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("System credential store unavailable"))?;
+                input.write_all(secret.as_bytes()).await?;
+                input.write_all(b"\n").await?;
+                input.shutdown().await?;
+            }
+            let mut output = Zeroizing::new(Vec::new());
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("System credential store unavailable"))?;
+            stdout.take(32770).read_to_end(&mut output).await?;
+            if output.len() > 32768 {
+                bail!("System credential response too large");
+            }
+            let status = child.wait().await?;
+            if !status.success() {
+                bail!("System credential store unavailable or credential missing");
+            }
+            let text = std::str::from_utf8(&output)
+                .map_err(|_| anyhow::anyhow!("Invalid system credential"))?;
+            Ok(Zeroizing::new(
+                text.trim_end_matches(['\r', '\n']).to_owned(),
+            ))
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(20), operation).await {
+            Ok(Ok(value)) => Ok(value),
+            _ => {
+                let _ = child.kill().await;
+                bail!("System credential store unavailable or operation cancelled");
+            }
+        }
+    }
+    pub(super) async fn set(key: &str, secret: &str) -> Result<()> {
+        run("store", key, Some(secret)).await.map(|_| ())
+    }
+    pub(super) async fn get(key: &str) -> Result<Zeroizing<String>> {
+        run("lookup", key, None).await
+    }
+    pub(super) async fn delete(key: &str) -> Result<()> {
+        run("clear", key, None).await.map(|_| ())
+    }
+}
+
+#[cfg(all(not(test), any(target_os = "windows", target_os = "macos")))]
+mod platform {
+    use super::*;
+    async fn operation<T: Send + 'static>(
+        key: &str,
+        action: impl FnOnce(keyring::Entry) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let key = key.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let entry = keyring::Entry::new("rs-termix", &key)
+                .map_err(|_| anyhow::anyhow!("System credential store unavailable"))?;
+            action(entry)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("System credential operation interrupted"))?
+    }
+    pub(super) async fn set(key: &str, secret: &str) -> Result<()> {
+        let secret = Zeroizing::new(secret.to_owned());
+        operation(key, move |entry| {
+            entry
+                .set_password(&secret)
+                .map_err(|_| anyhow::anyhow!("Could not remember device credentials"))
+        })
+        .await
+    }
+    pub(super) async fn get(key: &str) -> Result<Zeroizing<String>> {
+        operation(key, |entry| {
+            entry
+                .get_password()
+                .map(Zeroizing::new)
+                .map_err(|_| anyhow::anyhow!("Device credentials unavailable"))
+        })
+        .await
+    }
+    pub(super) async fn delete(key: &str) -> Result<()> {
+        operation(key, |entry| match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => bail!("Could not forget device credentials"),
+        })
+        .await
+    }
+}
+
+#[cfg(not(any(test, target_os = "linux", target_os = "windows", target_os = "macos")))]
+mod platform {
+    use super::*;
+    pub(super) async fn set(_: &str, _: &str) -> Result<()> {
+        bail!("System credential store unsupported")
+    }
+    pub(super) async fn get(_: &str) -> Result<Zeroizing<String>> {
+        bail!("System credential store unsupported")
+    }
+    pub(super) async fn delete(_: &str) -> Result<()> {
+        bail!("System credential store unsupported")
+    }
+}
+
+#[cfg(test)]
+mod platform {
+    use super::*;
+    use std::{
+        collections::BTreeMap,
+        sync::{LazyLock, Mutex},
+    };
+    static ENTRIES: LazyLock<Mutex<BTreeMap<String, Zeroizing<String>>>> =
+        LazyLock::new(Default::default);
+    pub(super) async fn set(key: &str, value: &str) -> Result<()> {
+        ENTRIES
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), Zeroizing::new(value.to_owned()));
+        Ok(())
+    }
+    pub(super) async fn get(key: &str) -> Result<Zeroizing<String>> {
+        ENTRIES
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Missing test credentials"))
+    }
+    pub(super) async fn delete(key: &str) -> Result<()> {
+        ENTRIES.lock().unwrap().remove(key);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn identifiers_are_bounded_hex() {
+        assert!(super::validate("0123abcd").is_ok());
+        for invalid in ["", "bad key", "--option", "not-hex", &"a".repeat(129)] {
+            assert!(super::validate(invalid).is_err());
+        }
+    }
+}

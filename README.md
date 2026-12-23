@@ -29,7 +29,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Launch a saved host or a temporary Quick Connect destination, split two terminal tabs and disconnect individually |
 | MCP | Run a local stdio server exposing a single read-only `list_hosts` tool |
 | AI | Edit a Docker health summary or an infrastructure review prompt before sharing it with a configured HTTPS chat-completions provider. No automatic profile, log, terminal or file attachments |
-| GitHub sync | Preview and apply encrypted profile and bookmark sync with a dedicated private repository. Independent folder changes merge across devices |
+| [Account & sync on main](docs/GITHUB-SYNC.md) | GitHub device sign-in, encrypted automatic sync and optional OS credential storage on desktop and web |
 
 Download a standalone executable from [Releases](https://github.com/iharshr/rs-termix/releases). Run the Windows x64 `.exe` directly. On Linux x64 and Mac (Intel or Apple Silicon), give the downloaded file execute permission with `chmod +x` before launching it. The same release offers Fedora and Debian packages, portable archives and Mac `.app` bundles. See the [package guide](packaging/README.md) for launch instructions and the [manual release workflow](https://github.com/iharshr/rs-termix/actions/workflows/desktop.yml).
 
@@ -52,7 +52,7 @@ Launching the binary without a subcommand opens the same native window. Local de
 ./target/release/rs-termix serve --enable-terminal
 ```
 
-Open the **complete URL printed by the process**, including its temporary token fragment. The UI removes the fragment from the address bar and retains the token in the tab's session storage. Treat the startup link as a secret. Restarting the process changes it. Use plain `serve` to keep terminals, VPN activation, Projects and Docker disabled. Add `--port 0` to choose a free local port.
+Open the **complete URL printed by the process**, including its temporary token fragment. The UI removes the fragment from the address bar and retains the token in the tab's session storage. Treat the startup link as a secret. Restarting the process changes it. Use plain `serve` to keep terminals, VPN activation, Projects, sync and Docker disabled. Add `--port 0` to choose a free local port.
 
 The release executable embeds the web assets at compile time. It can run outside the checkout without Node or a separate web server. A Rust-only development build without `apps/web/dist` shows a minimal fallback page. Rebuild the web assets and then the Rust binary after UI changes.
 
@@ -94,7 +94,7 @@ Choose **Network → New profile**. For SSH, select a saved host, choose the for
 
 For OpenConnect, choose the VPN protocol, gateway and optional username hint. The Linux desktop uses NetworkManager for sign-in and route changes. The browser needs `--enable-terminal` for SSH tunnels and a separate `--enable-vpn` for VPN activation. Enable both with `rs-termix serve --enable-terminal --enable-vpn`.
 
-Closing a browser tab leaves connections active. Stop them from **Network** or exit the runtime normally. Network profiles are local to this SQLite database and excluded from GitHub sync. See the [setup guide and implementation plan](docs/NETWORK.md) for examples, server exposure risks and OS requirements.
+Closing a browser tab leaves connections active. Stop them from **Network** or exit the runtime normally. Encrypted workspace sync includes tunnel and OpenConnect definitions. Connections and VPN credentials stay on the runtime machine. See the [setup guide and implementation plan](docs/NETWORK.md) for examples, server exposure risks and OS requirements.
 
 ## Save a working directory
 
@@ -125,7 +125,7 @@ The app recognizes up to four distinct `$RS_name` or `${RS_name}` references in 
 
 **Only save commands you trust.** Scripts run under the remote account using `/bin/sh` and may change or delete files. A failed directory change stops the script. Output and the exit status appear in the tab. If the connection drops, check the remote outcome before running again. Reconnecting opens a plain SSH shell. Uploads, imports, AI and MCP never launch these scripts.
 
-Scripts stay in the local SQLite database in plaintext. Script inputs are used for that run and excluded from the database and sync. Commands and values can appear in process arguments, so keep credentials out of both. You can manage scripts in catalog-only browser mode, but running requires `--enable-terminal`.
+Saved scripts are readable in local SQLite and included in encrypted workspace sync. Script inputs are used for that run and excluded from the database and sync. Commands and values can appear in process arguments, so keep credentials out of both. You can manage scripts in catalog-only browser mode, but running requires `--enable-terminal`.
 
 [Desktop script preview](docs/images/desktop-scripts.png) · [Browser script preview](docs/images/web-scripts.png)
 
@@ -195,14 +195,17 @@ Enter an endpoint, model and session-only key in the native AI panel, or supply 
 
 Each submitted message is independent. Confirm the provider URL before entering a key. Prompts leave your machine and may incur usage charges. Never paste secrets into chat. The assistant cannot run commands. This preview uses API credentials. See the [DeepSeek API guide](https://api-docs.deepseek.com/) for the default provider.
 
-## Sync profiles and saved folders
+## Sign in and sync across devices
 
-Use an existing **separate private configuration repository**. The preview uses `RS_TERMIX_GITHUB_TOKEN` and `RS_TERMIX_SYNC_PASSPHRASE`. Update all devices before applying the version 2 snapshot. Read the [sync guide](docs/GITHUB-SYNC.md) before applying, especially if either device already has profiles.
+Open **Account & sync** in the desktop app. For browser access, launch the runtime with the following switch.
 
 ```sh
-./target/release/rs-termix sync OWNER/rs-termix-config
-./target/release/rs-termix sync OWNER/rs-termix-config --apply
+./target/release/rs-termix serve --enable-sync
 ```
+
+Use your GitHub App client ID with device flow enabled, or connect with a fine-grained token. Choose a dedicated private repository, enter your sync passphrase, preview and approve. Automatic sync includes navigation and split settings, SSH profiles, bookmarks, saved script text, tunnels and VPN definitions. It never starts a connection or runs a command. **Remember on this device** uses the runtime machine's credential store.
+
+Back up your local data and update all devices before migrating. The manual CLI remains available. Use `sync OWNER/rs-termix-config --workspace` for a full preview. Add `--apply` to commit it. The [sync guide](docs/GITHUB-SYNC.md) covers GitHub setup, second devices, legacy CLI behavior, encryption and recovery.
 
 ## Verification scope
 

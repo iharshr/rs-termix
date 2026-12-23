@@ -1,4 +1,4 @@
-//! Only scripts created locally by the user can be launched. A saved revision
+//! Saved scripts require an explicit reviewed launch. A saved revision
 //! belongs to one SSH endpoint. Inputs and previews never enter SQLite or sync.
 use super::{Host, Store, db_error, valid_directory};
 use anyhow::{Result, ensure};
@@ -83,7 +83,7 @@ fn parameter_names(command: &str) -> Result<Vec<String>> {
 }
 
 impl Script {
-    fn checked(id: String, revision: String, input: NewScript) -> Result<Self> {
+    pub(super) fn checked(id: String, revision: String, input: NewScript) -> Result<Self> {
         let NewScript {
             name,
             command,
@@ -282,6 +282,18 @@ impl Store {
         let script = Script::checked(id, Uuid::new_v4().to_string(), input)?;
         let mut tx = self.script_tx(host, true).await?;
         if let Some((id, revision)) = previous {
+            let existing = sqlx::query("SELECT * FROM host_scripts WHERE host_id=? AND id=? AND revision=? AND address=? AND port=? AND username=?")
+                .bind(&host.id).bind(id).bind(revision).bind(&host.address).bind(host.port).bind(&host.username).fetch_optional(&mut *tx).await.map_err(db_error)?;
+            if let Some(row) = existing {
+                let existing = from_row(row)?;
+                if existing.name == script.name
+                    && existing.command == script.command
+                    && existing.directory == script.directory
+                {
+                    tx.commit().await.map_err(db_error)?;
+                    return Ok(existing);
+                }
+            }
             let changed = sqlx::query(
                 "UPDATE host_scripts SET name=?,command=?,directory=?,revision=?
                  WHERE host_id=? AND id=? AND revision=? AND address=? AND port=? AND username=?",
@@ -437,7 +449,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn changes_invalidate_reviews_and_scripts_stay_local() {
+    async fn changes_invalidate_reviews_and_scripts_sync() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("test.sqlite");
         let store = Store::open(&path).await.unwrap();
@@ -461,9 +473,10 @@ mod tests {
                 .is_err()
         );
         let (after, _) = store.sync_state("repo").await.unwrap();
-        assert_eq!(before, after);
+        assert_ne!(before, after);
+        assert_eq!(after.scripts().len(), 1);
         store
-            .apply_sync("repo", &before, None, &after, b"synthetic")
+            .apply_sync("repo", &after, None, &after, b"synthetic")
             .await
             .unwrap();
         let store = Store::open(&path).await.unwrap();

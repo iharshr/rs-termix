@@ -44,6 +44,8 @@ CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:scripts
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:network
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:docker
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:projects
+CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:account
+CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:account-live
 python3 -B -m unittest discover -s packaging -p 'test_*.py'
 ```
 

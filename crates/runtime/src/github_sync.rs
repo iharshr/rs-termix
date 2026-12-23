@@ -1,4 +1,4 @@
-//! Explicit manual encrypted sync; the transport only ever receives age ciphertext.
+//! Shared reviewed and automatic sync; the transport only ever receives age ciphertext.
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rs_termix_core::{Store, validate_sync};
@@ -6,29 +6,35 @@ use rs_termix_sync::{MAX_CIPHERTEXT_BYTES, Passphrase, Snapshot};
 use serde_json::{Value, json};
 const GITHUB_CIPHERTEXT_LIMIT: usize = 1_000_000;
 const REMOTE_PATH: &str = "rs-termix/profiles.age";
-struct Remote {
+#[derive(PartialEq, Eq)]
+pub(super) struct Remote {
     sha: String,
-    bytes: Vec<u8>,
+    pub(super) bytes: Vec<u8>,
 }
-trait Transport {
+pub(super) trait Transport {
     async fn verify_private(&self, repo: &str) -> Result<()>;
     async fn read(&self, repo: &str) -> Result<Option<Remote>>;
     async fn publish(&self, repo: &str, previous: Option<&str>, bytes: &[u8]) -> Result<()>;
 }
-struct Github {
-    client: reqwest::Client,
-    token: String,
+pub(super) struct Github {
+    pub(super) client: reqwest::Client,
+    pub(super) token: zeroize::Zeroizing<String>,
+    #[cfg(test)]
+    pub(super) origin: Option<String>,
 }
 impl Github {
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+    pub(super) fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let origin = "https://api.github.com";
+        #[cfg(test)]
+        let origin = self.origin.as_deref().unwrap_or(origin);
         self.client
-            .request(method, format!("https://api.github.com/{path}"))
-            .bearer_auth(&self.token)
+            .request(method, format!("{origin}/{path}"))
+            .bearer_auth(&*self.token)
             .header("accept", "application/vnd.github+json")
             .header("x-github-api-version", "2022-11-28")
     }
 }
-async fn bounded_json(mut response: reqwest::Response) -> Result<Value> {
+pub(super) async fn bounded_json(mut response: reqwest::Response) -> Result<Value> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -56,6 +62,7 @@ impl Transport for Github {
         }
         let data = bounded_json(response).await?;
         if data["private"] != true
+            || data.get("visibility").is_some_and(|v| v != "private")
             || data["archived"] == true
             || data["disabled"] == true
             || data["full_name"]
@@ -135,7 +142,7 @@ impl Transport for Github {
         Ok(())
     }
 }
-fn repository(input: &str) -> Result<String> {
+pub(super) fn repository(input: &str) -> Result<String> {
     let repo = input.to_ascii_lowercase();
     let parts: Vec<_> = repo.split('/').collect();
     if parts.len() != 2
@@ -156,7 +163,7 @@ fn repository(input: &str) -> Result<String> {
     }
     Ok(repo)
 }
-pub async fn run(store: &Store, repo: &str, apply: bool) -> Result<String> {
+pub async fn run(store: &Store, repo: &str, apply: bool, workspace: bool) -> Result<String> {
     let repo = repository(repo)?;
     let token = std::env::var("RS_TERMIX_GITHUB_TOKEN")
         .ok()
@@ -175,7 +182,21 @@ pub async fn run(store: &Store, repo: &str, apply: bool) -> Result<String> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
-    synchronize(store, &repo, apply, passphrase, &Github { client, token }).await
+    let transport = Github {
+        client,
+        token: zeroize::Zeroizing::new(token),
+        #[cfg(test)]
+        origin: None,
+    };
+    let plan = prepare(store, &repo, passphrase.clone(), &transport, workspace).await?;
+    if apply {
+        commit(store, &repo, passphrase, &transport, plan).await
+    } else {
+        Ok(format!(
+            "Preview. {} No changes written. Use --apply to commit.",
+            plan.summary
+        ))
+    }
 }
 async fn decrypt(bytes: Vec<u8>, passphrase: Passphrase) -> Result<Snapshot> {
     tokio::task::spawn_blocking(move || rs_termix_sync::decrypt(&bytes, passphrase))
@@ -183,19 +204,35 @@ async fn decrypt(bytes: Vec<u8>, passphrase: Passphrase) -> Result<Snapshot> {
         .context("Snapshot worker failed")?
         .map_err(Into::into)
 }
-async fn synchronize(
+/// A user approval is tied to the exact three-way merge shown in the preview.
+/// No source, credentials or decrypted values are exposed to the frontends.
+pub(super) struct Plan {
+    local: Snapshot,
+    base_bytes: Option<Vec<u8>>,
+    remote: Option<Remote>,
+    merged: Snapshot,
+    remote_changed: bool,
+    pub(super) summary: String,
+}
+impl Plan {
+    pub(super) fn incoming(&self) -> bool {
+        self.local != self.merged
+    }
+}
+
+pub(super) async fn prepare(
     store: &Store,
     repo: &str,
-    apply: bool,
     passphrase: Passphrase,
     transport: &impl Transport,
-) -> Result<String> {
+    workspace: bool,
+) -> Result<Plan> {
     transport.verify_private(repo).await?;
     let (local, base_bytes) = store.sync_state(repo).await?;
     let remote = transport.read(repo).await?;
     if base_bytes.is_some() && remote.is_none() {
         bail!(
-            "Remote snapshot is missing but a prior sync exists; restore the remote file before syncing"
+            "Remote snapshot is missing but a prior sync exists. Restore the remote file before syncing."
         )
     }
     let empty = Snapshot::new(vec![])?;
@@ -203,19 +240,33 @@ async fn synchronize(
         Some(bytes) => decrypt(bytes.clone(), passphrase.clone()).await?,
         None => empty.clone(),
     };
-    // A v1 base has no saved folders. Keep both devices' local paths as new
-    // additions until each has synchronized against a shared v2 snapshot.
     let remote_snapshot = match &remote {
-        Some(r) => decrypt(r.bytes.clone(), passphrase.clone()).await?,
+        Some(r) if base_bytes.as_ref() == Some(&r.bytes) => base.clone(),
+        Some(r) => decrypt(r.bytes.clone(), passphrase).await?,
         None => empty,
     };
-    let remote_legacy = remote_snapshot.is_legacy();
-    if remote_legacy && base_bytes.is_some() && !base.is_legacy() {
+    if !workspace && (remote_snapshot.has_workspace_data() || base.has_workspace_data()) {
         bail!(
-            "Remote snapshot predates saved-folder sync; restore the current snapshot before syncing"
+            "This vault includes workspace definitions. Review with sync OWNER/REPO --workspace before applying."
+        )
+    }
+    let remote_legacy = remote_snapshot.is_legacy();
+    if base_bytes.is_some()
+        && ((remote_legacy && !base.is_legacy())
+            || (base.has_workspace_data() && !remote_snapshot.has_workspace_data()))
+    {
+        bail!(
+            "Remote snapshot predates the saved sync format. Restore the latest snapshot before syncing."
         );
     }
-    let local_for_merge = local.clone();
+    validate_sync(&remote_snapshot)?;
+    let local_for_merge = if workspace {
+        local.clone()
+    } else {
+        // Existing scripts invoking the v2 CLI never start publishing commands
+        // or network definitions without a new, explicit --workspace opt-in.
+        Snapshot::with_bookmarks(local.profiles().to_vec(), local.bookmarks().clone())?
+    };
     let remote_for_merge = remote_snapshot.clone();
     let merged = tokio::task::spawn_blocking(move || {
         rs_termix_sync::merge(&base, &local_for_merge, &remote_for_merge)
@@ -224,7 +275,7 @@ async fn synchronize(
     .context("Merge worker failed")??;
     if !merged.conflicts().is_empty() {
         bail!(
-            "Sync has {} unresolved profile conflicts; no publication or local changes. Resolve profiles against the common base before retrying",
+            "Sync has {} unresolved conflicts. Nothing was published or applied. Reconcile the edits on the devices and retry.",
             merged.conflicts().len()
         )
     }
@@ -244,23 +295,10 @@ async fn synchronize(
         let a = paths(after);
         (a.difference(&b).count(), b.difference(&a).count())
     };
-    let local_folders = path_counts(&local, &merged);
-    let remote_folders = path_counts(&remote_snapshot, &merged);
-    let folder_summary = format!(
-        " Saved folders: local {} added, {} deleted; remote {} added, {} deleted.{}",
-        local_folders.0,
-        local_folders.1,
-        remote_folders.0,
-        remote_folders.1,
-        if local_folders.1 + remote_folders.1 > 0 {
-            " WARNING: applying removes saved folders."
-        } else {
-            ""
-        }
-    );
-    let summary = format!(
-        "{}: {} merged profiles. Local: {} added, {} changed, {} deleted. Remote: {} added, {} changed, {} deleted.{}",
-        if apply { "Applied" } else { "Preview" },
+    let folders = path_counts(&local, &merged);
+    let published = path_counts(&remote_snapshot, &merged);
+    let mut summary = format!(
+        "{} merged profiles. Local {} added, {} changed, {} deleted. Remote {} added, {} changed, {} deleted. Saved folders local {} added, {} deleted; remote {} added, {} deleted.",
         merged.profiles().len(),
         local_counts.0,
         local_counts.1,
@@ -268,29 +306,95 @@ async fn synchronize(
         remote_counts.0,
         remote_counts.1,
         remote_counts.2,
-        if local_counts.2 + remote_counts.2 > 0 {
-            " WARNING: applying removes profiles."
-        } else {
-            ""
-        }
+        folders.0,
+        folders.1,
+        published.0,
+        published.1
     );
-    let mut summary = format!("{summary}{folder_summary}");
-    if remote_legacy {
-        summary.push_str(
-            " Applying upgrades the snapshot to version 2. Update all devices before syncing.",
-        );
+    if local_counts.2 + remote_counts.2 + folders.1 + published.1 > 0 {
+        summary.push_str(" Applying removes profiles or saved folders.");
     }
-    let affected = store.script_removals(&merged).await?;
-    if affected > 0 {
+    if workspace {
+        let vpn = merged
+            .networks()
+            .iter()
+            .filter(|n| n.spec.kind == rs_termix_sync::NetworkKind::Openconnect)
+            .count();
         summary.push_str(&format!(
-            " WARNING: changed or deleted destinations remove {affected} local script(s)."
+            " {} scripts, {} tunnels, {} VPN profiles.",
+            merged.scripts().len(),
+            merged.networks().len() - vpn,
+            vpn
+        ));
+        for (side, before) in [("Local", &local), ("Remote", &remote_snapshot)] {
+            let script_delta = delta(before.scripts(), merged.scripts(), |s| &s.id);
+            let network_delta = delta(before.networks(), merged.networks(), |n| &n.id);
+            let preferences = if before.settings() != merged.settings() {
+                "changed"
+            } else {
+                "unchanged"
+            };
+            summary.push_str(&format!(
+                " {side} settings {preferences}. Scripts {script_delta}. Network {network_delta}."
+            ));
+        }
+    } else {
+        let affected = store.script_removals(&merged).await?;
+        if affected > 0 {
+            summary.push_str(&format!(
+                " Changed or deleted destinations remove {affected} local script(s)."
+            ))
+        }
+    }
+    if remote.is_some() && (remote_legacy || (workspace && !remote_snapshot.has_workspace_data())) {
+        summary.push_str(&format!(
+            " Applying upgrades the snapshot to version {}. Update all devices first.",
+            merged.version()
         ));
     }
-    if !apply {
-        return Ok(format!(
-            "{summary} No changes written. Use --apply to commit."
-        ));
+    Ok(Plan {
+        local,
+        base_bytes,
+        remote,
+        merged,
+        remote_changed,
+        summary,
+    })
+}
+
+fn delta<T: PartialEq>(before: &[T], after: &[T], id: fn(&T) -> &str) -> String {
+    let prior: std::collections::BTreeMap<_, _> = before.iter().map(|x| (id(x), x)).collect();
+    let mut added = 0;
+    let mut changed = 0;
+    for row in after {
+        match prior.get(id(row)) {
+            None => added += 1,
+            Some(v) if *v != row => changed += 1,
+            _ => (),
+        }
     }
+    format!(
+        "+{added} / {changed} edited / {} deleted",
+        before.len() + added - after.len()
+    )
+}
+
+pub(super) async fn commit(
+    store: &Store,
+    repo: &str,
+    passphrase: Passphrase,
+    transport: &impl Transport,
+    plan: Plan,
+) -> Result<String> {
+    let Plan {
+        local,
+        base_bytes,
+        remote,
+        merged,
+        remote_changed,
+        summary,
+    } = plan;
+    let summary = format!("Applied. {summary}");
     if !remote_changed && remote.is_none() {
         return Ok(summary);
     }
@@ -300,24 +404,33 @@ async fn synchronize(
             .await
             .context("Encryption worker failed")??
     } else {
-        remote.as_ref().unwrap().bytes.clone()
+        remote
+            .as_ref()
+            .context("Missing encrypted snapshot")?
+            .bytes
+            .clone()
     };
     check_ciphertext(&ciphertext)?;
+    // A review may have been on screen for two minutes. Require both the
+    // observed SHA and the exact encrypted bytes even for pull-only changes.
+    transport.verify_private(repo).await?;
+    if transport.read(repo).await? != remote {
+        bail!("GitHub changed after review. Nothing was written. Preview again.")
+    }
+    let (current, current_base) = store.sync_state(repo).await?;
+    if current != local || current_base != base_bytes {
+        bail!("Local workspace or sync base changed. Nothing was written. Preview again.")
+    }
     if remote_changed {
-        transport.verify_private(repo).await?;
-        // Encryption can take seconds. Recheck local edits before the conditional
-        // write as well as inside the final SQLite transaction.
-        let (current, current_base) = store.sync_state(repo).await?;
-        if current != local || current_base != base_bytes {
-            bail!(
-                "Local profiles, saved folders or sync base changed. Nothing published. Retry the preview."
-            );
-        }
         transport
             .publish(repo, remote.as_ref().map(|r| r.sha.as_str()), &ciphertext)
             .await?;
     }
-    if merged == local && base_bytes.as_deref() == Some(ciphertext.as_slice()) {
+    let unchanged = merged == local
+        || (!merged.has_workspace_data()
+            && merged.profiles() == local.profiles()
+            && merged.bookmarks() == local.bookmarks());
+    if unchanged && base_bytes.as_deref() == Some(ciphertext.as_slice()) {
         return Ok(summary);
     }
     if store
@@ -327,14 +440,28 @@ async fn synchronize(
     {
         if remote_changed {
             bail!(
-                "Encrypted snapshot was published, but local state changed or could not be saved. Keep the same passphrase and database; rerun preview to reconcile. Do not delete the saved base."
+                "Encrypted snapshot was published but local state changed. Keep this database and passphrase and retry to reconcile."
             )
         }
-        bail!(
-            "Local state changed or could not be saved; no remote update was needed. Rerun preview."
-        )
+        bail!("Local state changed. No remote update was needed. Retry the preview.")
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+async fn synchronize(
+    store: &Store,
+    repo: &str,
+    apply: bool,
+    passphrase: Passphrase,
+    transport: &impl Transport,
+) -> Result<String> {
+    let plan = prepare(store, repo, passphrase.clone(), transport, true).await?;
+    if apply {
+        commit(store, repo, passphrase, transport, plan).await
+    } else {
+        Ok(format!("Preview. {}", plan.summary))
+    }
 }
 
 fn check_ciphertext(bytes: &[u8]) -> Result<()> {
@@ -439,7 +566,8 @@ mod tests {
         }
         let transport = Github {
             client: reqwest::Client::new(),
-            token: "secret-token-value".into(),
+            token: zeroize::Zeroizing::new("secret-token-value".into()),
+            origin: None,
         };
         let req = transport
             .request(reqwest::Method::GET, "repos/owner/config")
@@ -542,7 +670,20 @@ mod tests {
             private: true,
             remote: Mutex::new(Some(Remote {
                 sha: "1".repeat(40),
-                bytes: rs_termix_sync::encrypt(&Snapshot::new(vec![]).unwrap(), pass()).unwrap(),
+                // A host deletion on a peer using the same schema must reach
+                // the conflict check, independently of downgrade protection.
+                bytes: rs_termix_sync::encrypt(
+                    &Snapshot::with_workspace(
+                        vec![],
+                        Default::default(),
+                        vec![],
+                        vec![],
+                        Default::default(),
+                    )
+                    .unwrap(),
+                    pass(),
+                )
+                .unwrap(),
             })),
             ..Default::default()
         };
@@ -578,7 +719,7 @@ mod tests {
         let summary = synchronize(&store, repo, false, pass(), &remote)
             .await
             .unwrap();
-        assert!(summary.contains("version 2") && summary.contains("remote 1 added, 0 deleted"));
+        assert!(summary.contains("version 3") && summary.contains("remote 1 added, 0 deleted"));
         assert_eq!(*remote.puts.lock().unwrap(), 0);
         synchronize(&store, repo, true, pass(), &remote)
             .await
@@ -661,6 +802,51 @@ mod tests {
         assert_eq!(counts(&populated, &empty), (0, 0, 1));
         assert_eq!(counts(&empty, &populated), (1, 0, 0));
     }
+    #[tokio::test]
+    async fn legacy_cli_requires_explicit_workspace_opt_in_and_never_downgrades() {
+        let (s, path) = store().await;
+        let repo = "owner/config";
+        let user = s.add_host(host("Example")).await.unwrap();
+        s.save_script(
+            &user,
+            None,
+            rs_termix_core::NewScript {
+                name: "Cleanup".into(),
+                command: "echo local".into(),
+                directory: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let mock = Mock {
+            private: true,
+            ..Default::default()
+        };
+        let legacy = prepare(&s, repo, pass(), &mock, false).await.unwrap();
+        assert_eq!(legacy.merged.version(), 2);
+        assert!(legacy.merged.scripts().is_empty());
+        commit(&s, repo, pass(), &mock, legacy).await.unwrap();
+        let old_snapshot = mock.remote.lock().unwrap().as_ref().unwrap().bytes.clone();
+        assert_eq!(s.list_scripts(&user).await.unwrap().len(), 1);
+        let preview = prepare(&s, repo, pass(), &mock, true).await.unwrap();
+        assert!(preview.summary.contains("version 3"));
+        assert_eq!(preview.merged.scripts().len(), 1);
+        commit(&s, repo, pass(), &mock, preview).await.unwrap();
+        assert!(prepare(&s, repo, pass(), &mock, false).await.is_err());
+        mock.remote.lock().unwrap().as_mut().unwrap().bytes = old_snapshot;
+        assert!(
+            prepare(&s, repo, pass(), &mock, true)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("predates")
+        );
+        assert_eq!(*mock.puts.lock().unwrap(), 2);
+        drop(s);
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
     #[tokio::test]
     async fn refuses_non_private_repository() {
         let (store, path) = store().await;
