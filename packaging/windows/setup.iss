@@ -28,7 +28,7 @@ procedure ServiceAction(Script, Action: String);
 var Code: Integer;
 begin
   if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '" -Action ' + Action,
+    '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "' + Script + '" -Action ' + Action,
     '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
     RaiseException('VPN service ' + Action + ' failed; setup cannot continue.');
 end;
@@ -51,13 +51,8 @@ begin
   if CurStep = ssPostInstall then
     ServiceAction(ExpandConstant('{app}\service.ps1'), 'Install');
 end;
-function InitializeUninstall(): Boolean;
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  Result := False;
-  try
+  if CurUninstallStep = usUninstall then
     ServiceAction(ExpandConstant('{app}\service.ps1'), 'Remove');
-    Result := True;
-  except
-    MsgBox(GetExceptionMessage, mbError, MB_OK);
-  end;
 end;

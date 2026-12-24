@@ -91,9 +91,11 @@ def main():
         shutil.copyfile(ROOT / 'dependencies.json', source_dir / 'dependencies.json')
         shutil.copyfile(ROOT / 'service.ps1', stage / 'service.ps1')
         # Validate the Authenticode chain on the exact upstream driver before bundling.
-        subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive',
-                        '-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'verify-driver.ps1'),
-                        '-Path', str(vpn / 'wintun.dll')], check=True)
+        powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0'
+        subprocess.run([str(powershell / 'powershell.exe'), '-NoProfile', '-NonInteractive',
+                        '-ExecutionPolicy', 'RemoteSigned', '-File', str(ROOT / 'verify-driver.ps1'),
+                        '-Path', str(vpn / 'wintun.dll')],
+                       env={**os.environ, 'PSModulePath': str(powershell / 'Modules')}, check=True)
         subprocess.run([iscc, '/DStage=' + str(stage), '/DVersion=' + args.version,
                         '/DOutputDir=' + str(output.parent), '/DOutputName=' + output.stem,
                         str(ROOT / 'setup.iss')], check=True)

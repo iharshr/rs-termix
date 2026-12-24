@@ -158,11 +158,15 @@ class LinuxVpnTests(unittest.TestCase):
         self.assertNotIn('--allowerasing', command)
 
     def test_unsigned_or_untrusted_rpm_rejected(self):
-        for report in ('digests OK', 'Header Signature: NOKEY', 'Header Signature: NOT OK'):
+        for report in ('digests OK', 'Header Signature: NOKEY', 'Header Signature: NOT OK',
+                       'Header signature: UNKNOWN\nPayload SHA256 digest: OK'):
             with patch.object(vpn, 'run', return_value=subprocess.CompletedProcess([], 0, report, '')), self.assertRaises(ValueError):
                 vpn.signature(Path('synthetic.rpm'))
         with patch.object(vpn, 'run', return_value=subprocess.CompletedProcess([], 0, 'Header Signature: OK\nPayload digest: OK', '')):
             vpn.signature(Path('synthetic.rpm'))
+        report = '    Header OpenPGP V4 RSA/SHA256 signature, key fingerprint: 1234abcd: OK\n    Header SHA256 digest: OK\n'
+        with patch.object(vpn, 'run', return_value=subprocess.CompletedProcess([], 0, report, '')):
+            vpn.signature(Path('rpm6.rpm'))
 
     def test_download_uses_authenticated_native_repository_paths(self):
         with tempfile.TemporaryDirectory() as temporary:

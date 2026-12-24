@@ -1,5 +1,7 @@
 param([Parameter(Mandatory=$true)][ValidateSet('Prepare','Install','Remove')][string]$Action)
 $ErrorActionPreference = 'Stop'
+# Only load inbox modules, even if setup was invoked from a PowerShell 7 session.
+$env:PSModulePath = "$PSHOME\Modules"
 $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'rs-termix'
 $exe = Join-Path $root 'rs-termix.exe'
 $image = '"' + $exe + '" --vpn-service'

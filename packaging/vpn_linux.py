@@ -80,8 +80,10 @@ def metadata(path, kind):
 def signature(path):
     result = run(['/usr/bin/rpmkeys', '--checksig', '--verbose', path])
     report = result.stdout + result.stderr
-    if ('Signature' not in report or 'OK' not in report
-            or any(word in report for word in ('NOKEY', 'NOT OK', 'NOTTRUSTED', 'BAD'))):
+    # RPM 6 prints "OpenPGP ... signature, key fingerprint: ...: OK".
+    # Require OK on a signature line itself, never a digest alone.
+    if (not re.search(r'(?im)^\s*(?:header )?[^\n:]*\bsignature\b[^\n]*:\s*OK\s*$', report)
+            or re.search(r'(?i)\b(?:NOKEY|NOT OK|NOTTRUSTED|BAD|UNTRUSTED|NOTFOUND)\b', report)):
         raise ValueError('Distro RPM signature is missing or untrusted.')
 
 
