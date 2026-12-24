@@ -221,14 +221,18 @@ async fn execute(
         data,
         replace,
     };
-    crate::files::execute(fresh, req).await
+    crate::files::execute(&store, fresh, req).await
 }
 fn failure(ui: &MainWindow, context: &str) {
     ui.set_status(format!("{context} failed. Check host profile, authentication, host trust, path and permissions. Reopen Files if the profile changed.").into());
 }
 impl Client {
     pub(super) fn dropped(&self, ui: &MainWindow, path: PathBuf) {
-        if ui.get_view() != "files" && !ui.get_editor_open() && !ui.get_overwrite_open() {
+        if ui.get_view() != "files"
+            && ui.get_secondary_view() != "files"
+            && !ui.get_editor_open()
+            && !ui.get_overwrite_open()
+        {
             ui.set_sidebar("hosts".into());
             ui.invoke_navigate("destinations".into());
         }

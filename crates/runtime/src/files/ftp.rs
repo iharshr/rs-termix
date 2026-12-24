@@ -278,7 +278,10 @@ mod tests {
             },
             replace,
         };
-        let result = execute(host, req).await;
+        let store = rs_termix_core::Store::open(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        let result = execute(&store, host, req).await;
         if upload && !replace {
             assert!(is_conflict(&result.err().unwrap()));
         } else if upload {

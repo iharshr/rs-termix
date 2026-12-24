@@ -9,6 +9,7 @@ export async function launchApp({
   terminal = false,
   projects = false,
   sync = false,
+  isolatedHome = false,
 } = {}) {
   const scratch = await mkdtemp(join(tmpdir(), 'rs-termix-browser-'));
   const server = spawn(
@@ -25,7 +26,7 @@ export async function launchApp({
     ],
     {
       env:
-        projects || sync
+        projects || sync || isolatedHome
           ? {
               PATH: process.env.PATH,
               HOME: scratch,

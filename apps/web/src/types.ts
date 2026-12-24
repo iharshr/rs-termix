@@ -7,8 +7,13 @@ export type Host = {
   folder: string;
   tags: string[];
   pinned: boolean;
+  hasPrivateKey?: boolean;
 };
-export type NewHost = Omit<Host, 'id'>;
+export type NewHost = Omit<Host, 'id' | 'hasPrivateKey'>;
+export type HostWrite = NewHost & {
+  privateKey?: string;
+  removePrivateKey?: boolean;
+};
 export type RuntimeInfo = {
   version: string;
   uptimeSeconds: number;

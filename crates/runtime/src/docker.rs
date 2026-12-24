@@ -121,6 +121,7 @@ pub struct Reply {
 
 struct Target {
     host: Option<Endpoint>,
+    identity: Option<crate::identity::Identity>,
     dir: PathBuf,
 }
 
@@ -400,6 +401,12 @@ impl Manager {
             );
         }
         let target = Target {
+            identity: match &host {
+                Some(remote) => crate::identity::resolve(store, remote)
+                    .await
+                    .context("Check the SSH profile and its private key.")?,
+                None => None,
+            },
             host,
             dir: self.dir.clone(),
         };
@@ -497,6 +504,7 @@ mod tests {
 
     fn target() -> Target {
         Target {
+            identity: None,
             host: None,
             dir: PathBuf::from("docker-backups"),
         }

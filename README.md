@@ -15,6 +15,8 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | Capability | Current scope |
 | --- | --- |
 | Dashboard | Connect, browse files, open saved scripts or edit a profile from its row. On narrow desktop windows, select a host in the sidebar to reach Scripts. Opening Scripts leaves commands waiting for review |
+| [Workspace tabs](#switch-and-split-tabs) | Open AI and Account from the header. Keep tools beside SSH sessions and Shift-click tabs to split the workspace |
+| [SSH private keys](#attach-an-ssh-key-to-a-host) | Paste a private key or select a PEM or OpenSSH file when adding or editing a host. Attachments are encrypted on the runtime machine and excluded from GitHub sync |
 | Browser workspace | Switch between Dashboard and Homepage. Keep the host tree, Quick Connect or Connections beside the current tab. Search hosts and actions from the command palette |
 | Sidebar | Hover over the left icons to reveal labels. Collapse the host list for more terminal space and preview it by hovering. Pin the navigation labels on wide windows |
 | Profiles | Create, edit, delete, search, pin and organize SSH destinations in SQLite. Filter by tag, expand nested folders and copy a shell-quoted SSH command |
@@ -61,6 +63,29 @@ The HTTP server binds to `127.0.0.1`. Use the exact printed address. Never forwa
 
 The CLI stores the database at `$XDG_DATA_HOME/rs-termix/hosts.sqlite3`, then under `%LOCALAPPDATA%` if defined, otherwise under `~/.local/share/rs-termix/`. Use `--db PATH` before the subcommand to select a different database. Protect this file and its backups. Profile metadata is plaintext locally.
 
+## Attach an SSH key to a host
+
+These controls and the workspace tabs below are available from source on `main`. The v0.3.0 downloads predate them.
+
+1. Open **Hosts → +** or **Edit**. Enter the hostname or IP, username and SSH port. Leave the display name blank to use the address.
+2. In **SSH authentication** on desktop, copy the whole private key including both delimiter lines and click **Paste key**, or use **Choose key file**. In the browser, use **SSH private key** and paste into the password field or select a file. A status message confirms the selection without displaying the key.
+3. Save the host, then open its terminal. Check the server fingerprint independently. If prompted for a key passphrase, enter it in the terminal.
+
+Use one UTF-8 PEM or OpenSSH private key up to 64 KiB. The runtime uses the system OpenSSH `ssh-keygen` to check the key. Keep the original in a safe place. Each device needs its own attachment. Only the machine running rs-termix stores it. The browser sends pasted or chosen key material to that local runtime when you save. Clear your clipboard after pasting.
+
+Renaming, pinning and moving a host preserve the attachment. Editing the username, address or port clears it unless you attach a new key in the same edit. To switch back to the agent or default identities, choose **Remove** in the host editor and save. An explicit launch option `--identity-file` overrides per-host keys for that process. Background SFTP, forwarding and remote Docker need noninteractive authentication. For a passphrase-protected key, load it into your SSH agent and leave the profile attachment empty for those operations.
+
+## Switch and split tabs
+
+Open **AI** or **Sign in** from the header. Signing in uses **Account & sync**. Start the browser runtime with `serve --enable-terminal --enable-sync` to enable both SSH and GitHub login. These controls use icons on smaller screens.
+
+- **Desktop** — Click a tab, then hold Shift and click a second tab. The pair opens immediately. Drag the divider or use the orientation control. Click a tab normally to show it alone. Each tool has one tab, so reopening Files or Scripts for another host changes that tool's target.
+- **Browser** — Activate a tab, Shift-click one to three more and choose **Split selected tabs**. On a touchscreen use **Select multiple tabs** instead of Shift. Two panes have a draggable divider. Choose **Exit split view** to keep all the tabs open. Files and Scripts have separate tabs per host.
+
+Try a terminal beside Files, Scripts beside AI, or two SSH sessions. Switching tabs leaves sessions connected. Closing a terminal tab ends its connection. Narrow windows stack tools automatically.
+
+![Native assistant beside a connected synthetic SSH terminal](docs/images/workspace-tabs.png)
+
 ## Expand or collapse the sidebar
 
 On desktop and web, hover over the left icon strip to see the action names. Click the **‹** chevron beside Hosts or Quick Connect to give that space to the workspace. Hover over the icon strip again to preview the collapsed sidebar. Move into the preview to use it, or move away to dismiss it. The preview leaves the terminal size unchanged.
@@ -71,7 +96,7 @@ To keep the panel open, use the **›** chevron inside the preview or the sideba
 
 Click **+ Add Host**, **Import Termix** or **Quick Connect**. Search by host, user, address, folder or tag. Click the terminal icon on a dashboard row to start SSH. Click the host name in the sidebar for edit and pin actions. A temporary Quick Connect destination is saved only if you choose **Save as Host**.
 
-The split button in the top right reuses a second open tab, or opens a second SSH connection when only one tab exists. The adjacent button changes orientation. Drag the divider and click a pane to focus it. Use `Ctrl+Shift+C` for the visible screen and `Ctrl+Shift+V` to paste. A closed connection leaves a readable tab. Closing a tab ends its session. The native preview supports twelve tabs and two visible panes.
+With a terminal active, the split button in the top right reuses another open terminal, or opens a second SSH connection when there is only one terminal. Use Shift-click to pair specific tabs without connecting again. Click a pane to focus it. Use `Ctrl+Shift+C` for the visible screen and `Ctrl+Shift+V` to paste. A disconnected session leaves a readable tab. The native preview supports twelve terminal tabs and two visible panes.
 
 Use **AI assistant** for a typed message and **MCP integration** to copy the stdio client configuration for this executable and database.
 

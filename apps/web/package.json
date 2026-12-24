@@ -9,6 +9,8 @@
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
+    "test:workspace": "node tests/workspace.mjs",
+    "test:identity": "node tests/identity.mjs",
     "test:smoke": "node tests/smoke.mjs",
     "test:terminal": "node tests/terminal-smoke.mjs",
     "test:files": "node tests/files.mjs",

@@ -5,20 +5,23 @@ edition = "2024"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:slint", "dep:slint-build", "dep:fontique", "dep:vt100", "dep:ab_glyph", "dep:rfd", "dep:arboard", "dep:rustix"]
+desktop = ["dep:slint", "dep:slint-build", "dep:fontique", "dep:vt100", "dep:ab_glyph", "dep:rfd", "dep:arboard"]
 
 [build-dependencies]
 miniz_oxide = "0.9"
 slint-build = { version = "=1.19.1", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["fs"], optional = true }
+rustix = { version = "1", features = ["fs", "process"] }
 fontique = { version = "0.12", features = ["fontconfig-dlopen"], default-features = false, optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native"] }
+tempfile = "3"
 
 [dependencies]
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+getrandom = "0.4"
 zeroize = { version = "1", features = ["derive"] }
 miniz_oxide = "0.9"
 arboard = { version = "3.7", default-features = false, optional = true }

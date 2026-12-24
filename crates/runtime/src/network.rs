@@ -85,7 +85,7 @@ struct Job {
 type Outcome = Result<(), &'static str>;
 
 impl Job {
-    fn launch(profile: NetworkProfile) -> Self {
+    fn launch(profile: NetworkProfile, store: Store) -> Self {
         let spec = profile.spec.clone();
         let (stop, cancel) = oneshot::channel();
         let (tx, status) = watch::channel(Status::Starting);
@@ -93,7 +93,7 @@ impl Job {
             let result = if spec.kind == NetworkKind::Openconnect {
                 vpn::run(&spec, &tx, cancel).await
             } else {
-                ssh::run(&spec, &tx, cancel).await
+                ssh::run(&spec, &tx, cancel, &store).await
             };
             tx.send_replace(match result {
                 Ok(()) => Status::Stopped,
@@ -291,7 +291,7 @@ impl Manager {
                             anyhow!("Local port unavailable. Choose a different listen port.")
                         })?;
                 }
-                jobs.insert(id, Job::launch(profile));
+                jobs.insert(id, Job::launch(profile, store.clone()));
             }
             Action::Stop { id, revision } => {
                 let job = jobs

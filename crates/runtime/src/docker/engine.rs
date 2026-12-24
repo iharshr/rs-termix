@@ -42,28 +42,29 @@ impl Target {
         cmd.env("PATH", "/usr/bin:/bin");
         #[cfg(windows)]
         cmd.env("PATH", r"C:\Windows\System32");
-        cmd.args(terminal::flags()).args([
-            "-F",
-            "none",
-            "-T",
-            "-oBatchMode=yes",
-            "-oStrictHostKeyChecking=yes",
-            "-oUpdateHostKeys=no",
-            "-oForwardAgent=no",
-            "-oPermitLocalCommand=no",
-            "-oClearAllForwardings=yes",
-            "-oEscapeChar=none",
-            "-oConnectTimeout=12",
-            "-oServerAliveInterval=15",
-            "-oServerAliveCountMax=3",
-            "-p",
-            &host.port.to_string(),
-            "-l",
-            &host.username,
-            "--",
-            &host.address,
-            script,
-        ]);
+        cmd.args(crate::identity::flags(self.identity.as_ref()))
+            .args([
+                "-F",
+                "none",
+                "-T",
+                "-oBatchMode=yes",
+                "-oStrictHostKeyChecking=yes",
+                "-oUpdateHostKeys=no",
+                "-oForwardAgent=no",
+                "-oPermitLocalCommand=no",
+                "-oClearAllForwardings=yes",
+                "-oEscapeChar=none",
+                "-oConnectTimeout=12",
+                "-oServerAliveInterval=15",
+                "-oServerAliveCountMax=3",
+                "-p",
+                &host.port.to_string(),
+                "-l",
+                &host.username,
+                "--",
+                &host.address,
+                script,
+            ]);
         Ok(cmd)
     }
 
@@ -424,6 +425,7 @@ mod tests {
     #[test]
     fn ssh_is_noninteractive_and_cannot_inherit_a_remote_docker_context() {
         let target = Target {
+            identity: None,
             host: Some(Endpoint {
                 id: "fixture".into(),
                 address: "127.0.0.1".into(),

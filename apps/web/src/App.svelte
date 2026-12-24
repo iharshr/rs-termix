@@ -43,6 +43,7 @@
   import type { ScriptRun } from './types';
   import type {
     Host,
+    HostWrite,
     NewHost,
     Session,
     Activity,
@@ -169,16 +170,63 @@
       inline: 'nearest',
     });
   });
+  let selectedTabs = $state<string[]>([]);
+  let splitTabs = $state<string[]>([]);
+  let selecting = $state(false);
+  const inSplit = $derived(split && splitTabs.includes(active));
+  const visibleTabs = $derived(inSplit ? splitTabs : [active]);
+  const exitSplit = $derived(inSplit && selectedTabs.length < 2);
   const selectedSessions = $derived(
-    activeTab?.kind === 'terminal'
-      ? split
-        ? [
-            sessions.find((s) => s.id === active),
-            sessions.find((s) => s.id !== active),
-          ].filter((s): s is Session => !!s)
-        : sessions.filter((s) => s.id === active)
-      : [],
+    sessions.filter((session) => visibleTabs.includes(session.id)),
   );
+  function isVisible(id: string) {
+    return visibleTabs.includes(id);
+  }
+  function activateTab(id: string) {
+    selectedTabs = [];
+    selecting = false;
+    active = id;
+  }
+  function selectTab(id: string, extend = false) {
+    if (extend || selecting) {
+      const current = selectedTabs.length ? selectedTabs : [active];
+      if (current.includes(id))
+        selectedTabs = current.filter((value) => value !== id);
+      else if (current.length < 4) selectedTabs = [...current, id];
+      else {
+        notice =
+          'Select up to four tabs for a split. Deselect a tab before adding another.';
+        return;
+      }
+    } else selectedTabs = [];
+    active = selectedTabs.at(-1) ?? id;
+    allTabs = false;
+  }
+  function toggleSplit() {
+    if (exitSplit) {
+      split = false;
+      activateTab(active);
+      return;
+    }
+    const candidates =
+      selectedTabs.length >= 2
+        ? selectedTabs
+        : activeTab?.kind === 'terminal'
+          ? [
+              active,
+              ...sessions.filter((s) => s.id !== active).map((s) => s.id),
+            ].slice(0, 2)
+          : [];
+    if (candidates.length < 2) {
+      selecting = true;
+      notice = 'Select two to four tabs, then choose Split selected tabs.';
+      return;
+    }
+    splitTabs = candidates.slice(0, 4);
+    split = true;
+    activateTab(splitTabs[0]);
+    splitSize = 50;
+  }
   const matches = $derived(
     hosts
       .filter((h) =>
@@ -331,7 +379,7 @@
     if (!tabs.some((t) => t.id === kind))
       tabs = [...tabs, { id: kind, kind, title }];
     else tabs = tabs.map((tab) => (tab.id === kind ? { ...tab, title } : tab));
-    active = kind;
+    activateTab(kind);
     closeDrawer();
     allTabs = false;
   }
@@ -361,7 +409,7 @@
           startingFolder,
         },
       ];
-    active = id;
+    activateTab(id);
     closeDrawer();
   }
   function openScripts(host: Host, startingFolder?: string) {
@@ -382,7 +430,7 @@
           title: `Scripts · ${host.name}`,
         },
       ];
-    active = id;
+    activateTab(id);
     closeDrawer();
   }
   function runScript(host: Host, script: ScriptRun) {
@@ -399,7 +447,7 @@
       { id, host, takeScript, quick: false, status: 'Requesting session…' },
     ];
     tabs = [...tabs, { id, kind: 'terminal', title: `${host.name} · Script` }];
-    active = id;
+    activateTab(id);
   }
   function close(id: string) {
     if (id === 'dashboard') return;
@@ -410,9 +458,11 @@
     }
     const index = tabs.findIndex((tab) => tab.id === id);
     const partner =
-      split && sessions.some((session) => session.id === id)
-        ? sessions.find((session) => session.id !== id)?.id
+      split && splitTabs.includes(id)
+        ? splitTabs.find((value) => value !== id)
         : undefined;
+    selectedTabs = selectedTabs.filter((value) => value !== id);
+    splitTabs = splitTabs.filter((value) => value !== id);
     if (id === 'import') clearImport();
     tabs = tabs.filter((tab) => tab.id !== id);
     sessions = sessions.filter((session) => session.id !== id);
@@ -422,7 +472,7 @@
         tabs[Math.max(0, index - 1)]?.id ||
         tabs[0]?.id ||
         'dashboard';
-    if (sessions.length < 2) split = false;
+    if (splitTabs.length < 2) split = false;
   }
   function add(seed?: NewHost) {
     draft = seed ? { ...seed, tags: [...seed.tags] } : emptyHost();
@@ -436,7 +486,7 @@
     draftVersion++;
     open('manage', 'Edit host');
   }
-  async function save(host: NewHost) {
+  async function save(host: HostWrite) {
     busy = true;
     error = '';
     try {
@@ -518,7 +568,7 @@
           : host.name || host.address,
       },
     ];
-    active = id;
+    activateTab(id);
     closeDrawer();
     confirmation = null;
     record(
@@ -593,7 +643,9 @@
     );
   }
   function resizeSplit(e: PointerEvent) {
-    const parent = (e.currentTarget as HTMLElement).parentElement!;
+    const parent = (e.currentTarget as HTMLElement).closest(
+      '.workspace-content',
+    )!;
     const bounds = parent.getBoundingClientRect();
     const move = (event: PointerEvent) => {
       splitSize = Math.max(
@@ -740,7 +792,7 @@
           ? tabs.length - 1
           : (index + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) %
             tabs.length;
-    active = tabs[next].id;
+    selectTab(tabs[next].id, e.shiftKey);
     requestAnimationFrame(() =>
       document
         .querySelector<HTMLButtonElement>(`[data-tab="${active}"] [role="tab"]`)
@@ -755,7 +807,7 @@
         (account?.automatic ||
           account?.code ||
           account?.busy ||
-          active === 'account')
+          isVisible('account'))
       )
         void accountRequest({ action: 'status' });
     }, 5000);
@@ -778,6 +830,8 @@
         confirmation = null;
         deleting = null;
         allTabs = false;
+        selecting = false;
+        selectedTabs = [];
         if (active === 'import') clearImport();
         closeDrawer();
         return;
@@ -800,6 +854,8 @@
     };
     const dismissPreview = () => (railHover = false);
     const dismissTabs = (event: PointerEvent | FocusEvent) => {
+      // Shift+click is not a double-Shift palette gesture.
+      if (event.type === 'pointerdown') shift = 0;
       if (
         allTabs &&
         event.target instanceof Element &&
@@ -812,7 +868,7 @@
       dismissPreview();
       // Keep account approvals accessible while resizing without changing
       // drawer behavior in other tools such as Quick Connect.
-      if (narrow.matches && active === 'account') {
+      if (narrow.matches && isVisible('account')) {
         wideSidebar = sidebarOpen;
         closeDrawer();
       } else if (!narrow.matches && wideSidebar !== undefined) {
@@ -986,7 +1042,7 @@
       onquick={quick}
       onimport={() => open('import', 'Import')}
       onselect={(id) => {
-        active = id;
+        activateTab(id);
         closeDrawer();
       }}
       onclose={close}
@@ -1011,7 +1067,12 @@
       }}
     ></div>{/if}
   <main class="main-workspace">
-    <div class="workspace-tabs" role="tablist" aria-label="Workspace tabs">
+    <div
+      class="workspace-tabs"
+      role="tablist"
+      aria-multiselectable="true"
+      aria-label="Workspace tabs"
+    >
       {#if !sidebarOpen}<button
           class="icon-button sidebar-toggle"
           aria-label="Open sidebar"
@@ -1024,20 +1085,25 @@
         </button>{/if}
       <div class="tab-scroll" bind:this={tabStrip}>
         {#each tabs as tab (tab.id)}<div
-            class={['workspace-tab', { selected: active === tab.id }]}
+            class={[
+              'workspace-tab',
+              {
+                selected: active === tab.id,
+                'multi-selected':
+                  selectedTabs.includes(tab.id) ||
+                  (inSplit && isVisible(tab.id)),
+              },
+            ]}
             data-tab={tab.id}
           >
             <button
               role="tab"
-              title={tab.title}
+              title={`${tab.title} · Shift+click to select for split`}
               aria-label={tab.title}
               onkeydown={tabKeyboard}
-              aria-selected={active === tab.id}
+              aria-selected={isVisible(tab.id) || selectedTabs.includes(tab.id)}
               aria-controls={`panel-${tab.id}`}
-              onclick={() => {
-                active = tab.id;
-                allTabs = false;
-              }}
+              onclick={(event) => selectTab(tab.id, event.shiftKey)}
             >
               {#if tab.kind === 'dashboard'}<LayoutGrid
                 />{:else if tab.kind === 'terminal' || tab.kind === 'scripts'}<TerminalIcon
@@ -1060,27 +1126,75 @@
           </div>{/each}
       </div>
       <div class="tab-tools">
+        {#if selectedTabs.length || selecting}<span
+            class="selection-count"
+            role="status"
+            title="Shift+click or use Select multiple tabs to choose up to four panes"
+          >
+            {selectedTabs.length}/4 selected
+          </span>{/if}
+        <button
+          class="header-shortcut"
+          title={runtime?.aiConfigured
+            ? 'AI assistant ready'
+            : 'Configure AI assistant'}
+          aria-label="Open AI assistant"
+          onclick={() => open('ai', 'Assistant')}
+        >
+          <Bot /><span>AI</span><i class={{ ready: runtime?.aiConfigured }}></i>
+        </button>
+        <button
+          class="header-shortcut"
+          title={account?.detail || 'Account & sync'}
+          aria-label="Open account and login"
+          onclick={() => open('account', 'Account & sync')}
+        >
+          <ShieldCheck /><span>{account?.login || 'Sign in'}</span><i
+            class={{ ready: !!account?.login }}
+          ></i>
+        </button>
         <button
           class="icon-button"
-          aria-label="Split two sessions"
-          title={sessions.length < 2
-            ? 'Open two terminals to split'
-            : activeTab?.kind !== 'terminal'
-              ? 'Select a terminal to split'
-              : split
-                ? 'Exit split view'
-                : 'Split two sessions'}
-          aria-pressed={split}
-          disabled={sessions.length < 2 || activeTab?.kind !== 'terminal'}
-          onclick={() => (split = !split)}
+          title="Select tabs for split"
+          aria-label="Select multiple tabs"
+          aria-pressed={selecting}
+          onclick={() => {
+            selecting = !selecting;
+            if (!selecting) selectedTabs = [];
+          }}
+        >
+          <LayoutGrid />
+        </button>
+        <button
+          class="icon-button"
+          aria-label={exitSplit
+            ? 'Exit split view'
+            : selectedTabs.length >= 2
+              ? 'Split selected tabs'
+              : activeTab?.kind === 'terminal'
+                ? 'Split two sessions'
+                : 'Select tabs to split'}
+          title={exitSplit
+            ? 'Exit split view'
+            : 'Split selected tabs (Shift+click to select up to four)'}
+          aria-pressed={inSplit}
+          onclick={toggleSplit}
         >
           <Columns2 />
-        </button>{#if split && activeTab?.kind === 'terminal'}<button
+        </button>{#if inSplit}<button
             class="icon-button split-orientation"
-            title={splitStacked ? 'Arrange side by side' : 'Stack terminals'}
+            title={splitStacked ? 'Arrange side by side' : 'Stack panes'}
             aria-label={splitStacked
-              ? 'Arrange terminals side by side'
-              : 'Stack terminals'}
+              ? splitTabs.every((id) =>
+                  sessions.some((session) => session.id === id),
+                )
+                ? 'Arrange terminals side by side'
+                : 'Arrange panes side by side'
+              : splitTabs.every((id) =>
+                    sessions.some((session) => session.id === id),
+                  )
+                ? 'Stack terminals'
+                : 'Stack panes'}
             onclick={() => {
               splitStacked = !splitStacked;
               persistSettings();
@@ -1101,10 +1215,7 @@
       {#if allTabs}<div class="all-tabs" role="group" aria-label="Open tabs">
           {#each tabs as tab}<button
               aria-current={active === tab.id ? 'page' : undefined}
-              onclick={() => {
-                active = tab.id;
-                allTabs = false;
-              }}
+              onclick={(event) => selectTab(tab.id, event.shiftKey)}
             >
               <span>{tab.title}</span>{#if active === tab.id}<small>
                   Active
@@ -1125,11 +1236,22 @@
           <X />
         </button>
       </div>{/if}
-    <div class="workspace-content">
+    <div
+      class={[
+        'workspace-content',
+        {
+          'pane-split': inSplit,
+          stacked: splitStacked,
+          'two-panes': visibleTabs.length === 2,
+        },
+      ]}
+      style={`--pane-count:${visibleTabs.length};--split-size:${splitSize}%`}
+    >
       {#each tabs.filter((t) => t.kind === 'account') as tab (tab.id)}
         <div
           id={`panel-${tab.id}`}
-          class={['workspace-panel', { hidden: active !== 'account' }]}
+          style:order={visibleTabs.indexOf(tab.id)}
+          class={['workspace-panel', { hidden: !isVisible('account') }]}
           role="tabpanel"
           aria-label="Account & sync"
         >
@@ -1150,7 +1272,8 @@
       {/each}
       <div
         id="panel-dashboard"
-        class={['workspace-panel', { hidden: active !== 'dashboard' }]}
+        style:order={visibleTabs.indexOf('dashboard')}
+        class={['workspace-panel', { hidden: !isVisible('dashboard') }]}
         role="tabpanel"
         aria-label="Dashboard"
       >
@@ -1173,7 +1296,8 @@
       {#each tabs.filter((t) => t.kind === 'projects') as tab (tab.id)}
         <div
           id={`panel-${tab.id}`}
-          class={['workspace-panel', { hidden: active !== tab.id }]}
+          style:order={visibleTabs.indexOf(tab.id)}
+          class={['workspace-panel', { hidden: !isVisible(tab.id) }]}
           role="tabpanel"
           aria-label="Projects"
         >
@@ -1202,7 +1326,8 @@
       {#each tabs.filter((t) => t.kind === 'docker') as tab (tab.id)}
         <div
           id={`panel-${tab.id}`}
-          class={['workspace-panel', { hidden: active !== tab.id }]}
+          style:order={visibleTabs.indexOf(tab.id)}
+          class={['workspace-panel', { hidden: !isVisible(tab.id) }]}
           role="tabpanel"
           aria-label="Docker"
         >
@@ -1223,7 +1348,7 @@
                 ondownload={downloadSupported ? downloadDocker : undefined}
                 {hosts}
                 {request}
-                visible={active === tab.id}
+                visible={isVisible(tab.id)}
                 onprepare={(draft: string) => {
                   prompt = draft;
                   open('ai', 'Assistant');
@@ -1236,7 +1361,8 @@
       {/each}
       {#each tabs.filter((t) => t.kind === 'network') as tab (tab.id)}<div
           id={`panel-${tab.id}`}
-          class={['workspace-panel', { hidden: active !== tab.id }]}
+          style:order={visibleTabs.indexOf(tab.id)}
+          class={['workspace-panel', { hidden: !isVisible(tab.id) }]}
           role="tabpanel"
           aria-label="Network"
         >
@@ -1244,13 +1370,14 @@
             refresh={accountGeneration}
             {hosts}
             {request}
-            visible={active === tab.id}
+            visible={isVisible(tab.id)}
           />
         </div>{/each}
       {#each tabs.filter((t) => t.kind === 'scripts') as tab (tab.id)}
         <div
           id={`panel-${tab.id}`}
-          class={['workspace-panel', { hidden: active !== tab.id }]}
+          style:order={visibleTabs.indexOf(tab.id)}
+          class={['workspace-panel', { hidden: !isVisible(tab.id) }]}
           role="tabpanel"
           aria-label={tab.title}
         >
@@ -1261,7 +1388,7 @@
                 {hosts}
                 {request}
                 enabled={runtime?.terminalEnabled ?? false}
-                visible={active === tab.id}
+                visible={isVisible(tab.id)}
                 onrun={runScript}
               />{/key}{/if}
         </div>
@@ -1269,7 +1396,8 @@
       {#each tabs.filter((t) => t.kind === 'files') as tab (tab.id)}
         <div
           id={`panel-${tab.id}`}
-          class={['workspace-panel', { hidden: active !== tab.id }]}
+          style:order={visibleTabs.indexOf(tab.id)}
+          class={['workspace-panel', { hidden: !isVisible(tab.id) }]}
           role="tabpanel"
           aria-label={tab.title}
         >
@@ -1287,7 +1415,8 @@
       {/each}
       {#if tabs.some((t) => t.id === 'manage')}<div
           id="panel-manage"
-          class={['workspace-panel', { hidden: active !== 'manage' }]}
+          style:order={visibleTabs.indexOf('manage')}
+          class={['workspace-panel', { hidden: !isVisible('manage') }]}
           role="tabpanel"
           aria-label="Manage host"
         >
@@ -1301,10 +1430,11 @@
         </div>{/if}
       {#if tabs.some((t) => t.id === 'import')}<div
           id="panel-import"
+          style:order={visibleTabs.indexOf('import')}
           class={[
             'workspace-panel',
             'flow-panel',
-            { hidden: active !== 'import' },
+            { hidden: !isVisible('import') },
           ]}
           role="tabpanel"
           aria-label="Import"
@@ -1376,7 +1506,12 @@
         </div>{/if}
       {#if tabs.some((t) => t.id === 'ai')}<div
           id="panel-ai"
-          class={['workspace-panel', 'flow-panel', { hidden: active !== 'ai' }]}
+          style:order={visibleTabs.indexOf('ai')}
+          class={[
+            'workspace-panel',
+            'flow-panel',
+            { hidden: !isVisible('ai') },
+          ]}
           role="tabpanel"
           aria-label="Assistant"
         >
@@ -1389,40 +1524,43 @@
           </div>
           <Assistant {runtime} {request} bind:prompt />
         </div>{/if}
+      {#if inSplit && visibleTabs.length === 2}<div
+          class="split-divider"
+          role="slider"
+          aria-label={selectedSessions.length === 2
+            ? 'Resize terminal split'
+            : 'Resize split panes'}
+          aria-valuemin="20"
+          aria-valuemax="80"
+          aria-valuenow={splitSize}
+          aria-orientation={splitStacked ? 'vertical' : 'horizontal'}
+          tabindex="0"
+          onpointerdown={resizeSplit}
+          onkeydown={(e) => {
+            if (['ArrowLeft', 'ArrowUp'].includes(e.key)) {
+              e.preventDefault();
+              splitSize = Math.max(20, splitSize - 5);
+            }
+            if (['ArrowRight', 'ArrowDown'].includes(e.key)) {
+              e.preventDefault();
+              splitSize = Math.min(80, splitSize + 5);
+            }
+          }}
+        ></div>{/if}
       <div
         style={`--split-size:${splitSize}%`}
         class={[
           'terminal-workspace',
           {
-            hidden: activeTab?.kind !== 'terminal',
+            hidden: !selectedSessions.length,
             split: split && selectedSessions.length > 1,
             stacked: splitStacked,
           },
         ]}
       >
-        {#if split && selectedSessions.length > 1}<div
-            class="split-divider"
-            role="slider"
-            aria-label="Resize terminal split"
-            aria-valuemin="20"
-            aria-valuemax="80"
-            aria-valuenow={splitSize}
-            aria-orientation={splitStacked ? 'vertical' : 'horizontal'}
-            tabindex="0"
-            onpointerdown={resizeSplit}
-            onkeydown={(e) => {
-              if (['ArrowLeft', 'ArrowUp'].includes(e.key)) {
-                e.preventDefault();
-                splitSize = Math.max(20, splitSize - 5);
-              }
-              if (['ArrowRight', 'ArrowDown'].includes(e.key)) {
-                e.preventDefault();
-                splitSize = Math.min(80, splitSize + 5);
-              }
-            }}
-          ></div>{/if}
         {#each sessions as session (session.id)}<div
             id={`panel-${session.id}`}
+            style:order={visibleTabs.indexOf(session.id)}
             data-session={session.id}
             class={[
               'terminal-pane',
@@ -1621,8 +1759,9 @@
         </div>
       </dl>
       <p class="muted">
-        Open connections stay in their tabs while you navigate. Use split view
-        for two terminals. Close a tab to end its session.
+        Open connections stay in their tabs while you navigate. Shift+click two
+        to four tabs, then choose Split selected tabs. Use Select multiple tabs
+        on touch screens. Close a tab to end its session.
       </p>
       <p class="muted">
         Imports contain profile metadata only. The assistant receives only what

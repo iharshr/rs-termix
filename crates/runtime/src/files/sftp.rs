@@ -131,6 +131,7 @@ pub(super) async fn run(
     host: &rs_termix_core::Host,
     req: &FileRequest,
     bytes: &[u8],
+    identity: Option<&crate::identity::Identity>,
 ) -> anyhow::Result<FileReply> {
     #[cfg(windows)]
     let binary = r"C:\Windows\System32\OpenSSH\ssh.exe";
@@ -149,7 +150,7 @@ pub(super) async fn run(
             cmd.env(key, v);
         }
     }
-    cmd.args(crate::terminal::flags());
+    cmd.args(crate::identity::flags(identity));
     cmd.args([
         "-F",
         "none",

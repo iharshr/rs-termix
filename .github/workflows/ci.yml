@@ -45,6 +45,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/forwarding"
           source "$RUNNER_TEMP/forwarding/bin/activate"
           python -m pip install -r scripts/requirements-test.txt
+          python -B scripts/test-identity.py target/debug/rs-termix
           python -B scripts/test-network.py target/debug/rs-termix --browser
           python -B scripts/test-docker.py target/debug/rs-termix
           python -B scripts/test-compose-ssh.py target/debug/rs-termix
@@ -96,7 +97,7 @@ jobs:
         working-directory: apps/web
         env:
           CHROME_PATH: /usr/bin/google-chrome
-      - run: npm run test:smoke
+      - run: npm run test:smoke && npm run test:workspace && npm run test:identity
         working-directory: apps/web
         env:
           CHROME_PATH: /usr/bin/google-chrome

@@ -38,6 +38,8 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo build --locked -p rs-termix
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:smoke
+CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:workspace
+CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:identity
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:terminal
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:files
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:scripts
@@ -46,10 +48,13 @@ CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:docker
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:projects
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:account
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:account-live
+CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:ai
 python3 -B -m unittest discover -s packaging -p 'test_*.py'
 ```
 
 Set `CHROME_PATH` to a local Chromium-compatible browser. The terminal smoke test uses a system OpenSSH client and a loopback fixture that disconnects before authentication. Set `RS_TERMIX_BINARY` to a standalone copy of the release executable for the catalog and terminal tests. The file and script browser suites use mock transports. For the embedded script UI with authenticated OpenSSH, use `scripts/test-loopback.py BINARY --browser` with the isolated test environment described in verification.
+
+Use `python -B scripts/test-identity.py BINARY` on Linux for synthetic per-host Ed25519 and RSA PEM checks. Run `scripts/test-native-ssh.py BINARY OUTPUT --paste-key` with tkinter on a private Xvfb display to add a host, paste a synthetic key and reopen the saved profile. The default mode verifies the launch-time identity override.
 
 For Projects, run `python -B scripts/test-projects.py BINARY` in the isolated Linux test environment with Terraform and ansible-playbook on PATH. Run `npm --prefix apps/web run test:projects-live` with the same tool PATH, Chrome and `RS_TERMIX_BINARY` set to a build that embeds the current UI. Keep the real CLI fixtures limited to built-in local Terraform resources and a temporary localhost Ansible inventory. Never execute downloaded projects in CI.
 

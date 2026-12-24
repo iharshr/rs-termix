@@ -75,6 +75,16 @@ impl Client {
 
     pub(super) fn script_action(&self, ui: &MainWindow, action: &str, arg: &str) {
         if action == "scripts" {
+            if self
+                .scripts
+                .borrow()
+                .host
+                .as_ref()
+                .is_some_and(|host| arg.is_empty() || host.id == arg)
+            {
+                ui.invoke_navigate("scripts".into());
+                return;
+            }
             if let Some(host) = self.host(arg) {
                 self.load_scripts(ui, host, None);
             } else {

@@ -74,6 +74,7 @@ impl Client {
                 })
                 .collect(),
         ));
+        self.workspace_refresh(ui);
         for pane in 0..2 {
             let id = pane_id(ui, pane);
             if let Some(tab) = tabs.iter().find(|t| t.id == id.as_str()) {
@@ -93,25 +94,35 @@ impl Client {
                 } else {
                     ui.set_secondary_title(label.into());
                     ui.set_secondary_status(tab.status.into());
+                    if ui.get_view() != "terminal" {
+                        ui.set_selected_host(tab.host.id.as_str().into());
+                    }
                 }
             }
         }
     }
-    fn show_session(&self, ui: &MainWindow, id: &str, second: bool) {
-        if second {
-            ui.set_secondary_session(id.into());
-            ui.set_split(true);
+    pub(super) fn duplicate_active_terminal(&self, ui: &MainWindow) {
+        let target = self
+            .sessions
+            .borrow()
+            .iter()
+            .find(|t| t.id == ui.get_active_session().as_str())
+            .map(|t| (t.host.clone(), t.directory.clone()));
+        if let Some((host, directory)) = target {
+            self.connect(ui, host, true, directory);
         } else {
-            if ui.get_secondary_session() == id {
-                ui.set_secondary_session(ui.get_active_session());
-            }
-            ui.set_active_session(id.into());
+            ui.set_status("Open another tab, then Shift-click it to split.".into());
         }
-        ui.invoke_navigate("terminal".into());
-        for t in self.sessions.borrow_mut().iter_mut() {
-            t.dirty = true;
+    }
+    pub(super) fn refresh_terminal_selection(&self, ui: &MainWindow) {
+        for tab in self.sessions.borrow_mut().iter_mut() {
+            tab.dirty = true;
         }
         self.list_sessions(ui);
+    }
+    fn show_session(&self, ui: &MainWindow, id: &str, second: bool) {
+        self.list_sessions(ui);
+        self.workspace_open_session(ui, id, second);
         ui.invoke_focus_terminal(i32::from(second));
         ui.window().request_redraw();
     }
@@ -167,12 +178,13 @@ impl Client {
                         "Profile changed"
                     );
                 }
+                let key = crate::identity::resolve(&store, &(&host).into()).await?;
                 if let Some(run) = run {
                     let prepared = store.prepare_script(&host, &run).await?;
-                    tokio::task::spawn_blocking(move || terminal::open_script(&host, &prepared))
+                    tokio::task::spawn_blocking(move || terminal::open_script(&host, &prepared,key))
                         .await?
                 } else {
-                    tokio::task::spawn_blocking(move || terminal::open(&host, directory.as_deref()))
+                    tokio::task::spawn_blocking(move || terminal::open(&host, directory.as_deref(),key))
                         .await?
                 }
             },
@@ -189,7 +201,7 @@ impl Client {
                 let Ok((session, mut receiver)) = opened else {
                     tab.status = "Unable to start";
                     tab.screen.process(
-                        b"Cannot start SSH. Check OpenSSH and reopen the current profile.\r\n",
+                        b"Cannot start SSH. Check OpenSSH and your host profile. Reattach any missing private key.\r\n",
                     );
                     tab.dirty = true;
                     drop(tabs);
@@ -226,7 +238,9 @@ impl Client {
                             }
                             tab.dirty = true;
                         }
-                        if window.get_view() == "terminal" {
+                        if window.get_view() == "terminal"
+                            || window.get_secondary_view() == "terminal"
+                        {
                             window.window().request_redraw();
                         }
                         // Give resize, input and paint events a turn even during a flood.
@@ -280,15 +294,13 @@ impl Client {
         }
         if tabs.is_empty() {
             ui.set_terminal_image(Default::default());
-            if ui.get_view() == "terminal" {
-                ui.invoke_navigate("dashboard".into());
-            }
         }
         for tab in tabs.iter_mut() {
             tab.dirty = true;
         }
         drop(tabs);
         self.list_sessions(ui);
+        self.workspace_forget(ui, id);
         if ui.get_view() == "terminal" {
             ui.invoke_focus_terminal(0);
         }
@@ -320,34 +332,7 @@ impl Client {
                 }
             }
             "split" => {
-                if ui.get_split() {
-                    ui.set_split(false);
-                    ui.set_secondary_session("".into());
-                    ui.set_secondary_image(Default::default());
-                    self.show_session(ui, &ui.get_active_session(), false);
-                    return;
-                }
-                let tabs = self.sessions.borrow();
-                let Some(active) = tabs
-                    .iter()
-                    .find(|t| t.id == ui.get_active_session().as_str())
-                else {
-                    ui.set_status("Open an SSH session to start a split.".into());
-                    return;
-                };
-                let target = active.host.clone();
-                let directory = active.directory.clone();
-                let other = tabs
-                    .iter()
-                    .rev()
-                    .find(|t| t.id != active.id)
-                    .map(|t| t.id.clone());
-                drop(tabs);
-                if let Some(id) = other {
-                    self.show_session(ui, &id, true);
-                } else {
-                    self.connect(ui, target, true, directory);
-                }
+                self.workspace_toggle_split(ui);
             }
             "copy-terminal" | "paste-terminal" => {
                 let id = pane_id(ui, i32::from(arg == "1"));
@@ -383,7 +368,7 @@ impl Client {
             let Some(window) = client.ui.upgrade() else {
                 return false;
             };
-            if window.get_view() != "terminal"
+            if (window.get_view() != "terminal" && window.get_secondary_view() != "terminal")
                 || window.get_editor_open()
                 || window.get_overwrite_open()
             {
@@ -441,7 +426,7 @@ impl Client {
     }
 
     pub(super) fn draw_terminals(&self, ui: &MainWindow) {
-        if ui.get_view() != "terminal" {
+        if ui.get_view() != "terminal" && ui.get_secondary_view() != "terminal" {
             return;
         }
         let mut tabs = self.sessions.borrow_mut();

@@ -8,7 +8,7 @@ use tokio::{
     process::Command,
 };
 
-fn command(spec: &NetworkSpec) -> Command {
+fn command(spec: &NetworkSpec, identity: Option<&crate::identity::Identity>) -> Command {
     let host = spec.host.as_ref().expect("validated SSH profile");
     let mut bind = format!("127.0.0.1:{}", spec.listen_port);
     let flag = match spec.kind {
@@ -37,7 +37,7 @@ fn command(spec: &NetworkSpec) -> Command {
         .env("WINDIR", r"C:\Windows")
         .env("PATH", r"C:\Windows\System32")
         .creation_flags(0x08000000); // CREATE_NO_WINDOW
-    cmd.args(terminal::flags()).args([
+    cmd.args(crate::identity::flags(identity)).args([
         "-F",
         "none",
         "-N",
@@ -133,11 +133,15 @@ pub(super) async fn run(
     spec: &NetworkSpec,
     status: &watch::Sender<Status>,
     mut cancel: oneshot::Receiver<()>,
+    store: &rs_termix_core::Store,
 ) -> Outcome {
     if cancel.try_recv().is_ok() {
         return Ok(());
     }
-    let mut child = command(spec)
+    let identity = crate::identity::resolve(store, spec.host.as_ref().ok_or(EXIT)?)
+        .await
+        .map_err(|_| "SSH key unavailable. Review the saved host and its private key.")?;
+    let mut child = command(spec, identity.as_ref())
         .spawn()
         .map_err(|_| "Unable to launch system OpenSSH.")?;
     let stderr = child.stderr.take().ok_or(EXIT)?;
@@ -182,7 +186,7 @@ mod tests {
             ("remote", "-R", "127.0.0.1:8080:[2001:db8::1]:443"),
             ("dynamic", "-D", "127.0.0.1:8080"),
         ] {
-            let cmd = command(&spec(kind));
+            let cmd = command(&spec(kind), None);
             let args = cmd
                 .as_std()
                 .get_args()

@@ -275,7 +275,25 @@ pub async fn upgrade(
                 },
                 None => None,
             };
-            crate::terminal::run(socket, target.host, target.directory, script).await;
+            let key = if target.saved {
+                match crate::identity::resolve(&app.store, &(&target.host).into()).await {
+                    Ok(identity) => identity,
+                    Err(_) => {
+                        let _ = socket
+                            .send(Message::Binary(
+                                b"\r\nCannot unlock SSH key. Reattach it in Edit Host.\r\n"
+                                    .to_vec()
+                                    .into(),
+                            ))
+                            .await;
+                        let _ = socket.close().await;
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            crate::terminal::run(socket, target.host, target.directory, script, key).await;
         })
         .into_response()
 }

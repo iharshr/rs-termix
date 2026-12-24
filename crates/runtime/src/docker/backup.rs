@@ -471,6 +471,7 @@ mod tests {
         assert_eq!(row(&name, true).unwrap().kind, "vol_remote");
         verified_file(&dir, &name).await.unwrap();
         let target = Target {
+            identity: None,
             host: None,
             dir: dir.clone(),
         };

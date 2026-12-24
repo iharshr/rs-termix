@@ -3,7 +3,9 @@ mod network;
 pub use network::*;
 mod account;
 mod inventory;
+mod local_keys;
 pub use inventory::WorkspaceCounts;
+pub use local_keys::KeyChange;
 mod scripts;
 mod workspace;
 pub use scripts::*;
@@ -150,6 +152,7 @@ impl Store {
         scripts::init(&pool).await?;
         network::init(&pool).await?;
         workspace::init(&pool).await?;
+        local_keys::init(&pool).await?;
         Ok(Self { pool })
     }
     pub async fn list_hosts(&self) -> Result<Vec<Host>> {
@@ -197,17 +200,15 @@ impl Store {
             .transpose()
     }
     pub async fn add_host(&self, host: NewHost) -> Result<Host> {
-        validate(&host)?;
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
-        let saved = insert(&mut tx, host).await?;
-        tx.commit().await.map_err(db_error)?;
-        Ok(saved)
+        self.save_host(None, host, |_| Ok(KeyChange::Keep)).await
     }
     pub async fn update_host(&self, id: &str, h: NewHost) -> Result<Host> {
-        validate(&h)?;
+        self.save_host(Some(id), h, |_| Ok(KeyChange::Keep)).await
+    }
+    async fn update_in(tx: &mut Transaction<'_, Sqlite>, id: &str, h: NewHost) -> Result<Host> {
         let tags = serde_json::to_string(&h.tags).map_err(|_| anyhow!("Invalid profile tags"))?;
         let result = sqlx::query("UPDATE hosts SET name=?,address=?,port=?,username=?,folder=?,tags=?,pinned=? WHERE id=?")
-            .bind(&h.name).bind(&h.address).bind(i64::from(h.port)).bind(&h.username).bind(&h.folder).bind(tags).bind(h.pinned).bind(id).execute(&self.pool).await.map_err(db_error)?;
+            .bind(&h.name).bind(&h.address).bind(i64::from(h.port)).bind(&h.username).bind(&h.folder).bind(tags).bind(h.pinned).bind(id).execute(&mut **tx).await.map_err(db_error)?;
         if result.rows_affected() == 0 {
             bail!("Profile not found");
         }
@@ -241,6 +242,7 @@ impl Store {
             .rows_affected()
             != 0;
         scripts::reconcile(&mut tx).await?;
+        local_keys::reconcile(&mut tx).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(deleted)
     }
@@ -376,6 +378,7 @@ impl Store {
         workspace::apply(&mut tx, merged, &local).await?;
         if hosts_changed {
             scripts::reconcile(&mut tx).await?;
+            local_keys::reconcile(&mut tx).await?;
         }
         if hosts_changed || local.bookmarks() != merged.bookmarks() {
             sqlx::query("DELETE FROM directory_bookmarks")

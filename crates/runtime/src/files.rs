@@ -135,7 +135,7 @@ pub(super) async fn handle(State(app): State<App>, Json(req): Json<FileRequest>)
             );
         }
     };
-    match execute(host, req).await {
+    match execute(&app.store, host, req).await {
         Ok(reply) => Json(reply).into_response(),
         Err(e) if is_conflict(&e) => error(StatusCode::CONFLICT, "Destination already exists"),
         Err(_) => error(
@@ -145,6 +145,7 @@ pub(super) async fn handle(State(app): State<App>, Json(req): Json<FileRequest>)
     }
 }
 pub(super) async fn execute(
+    store: &rs_termix_core::Store,
     host: rs_termix_core::Host,
     req: FileRequest,
 ) -> anyhow::Result<FileReply> {
@@ -184,7 +185,8 @@ pub(super) async fn execute(
                     req.password.is_empty(),
                     "SFTP requires key or agent authentication"
                 );
-                sftp::run(&host, &req, &bytes).await
+                let key = crate::identity::resolve(store, &(&host).into()).await?;
+                sftp::run(&host, &req, &bytes, key.as_ref()).await
             }
             "ftp" => ftp::run(&host, &req, &bytes).await,
             _ => anyhow::bail!("Select SFTP or explicit plain FTP"),
@@ -220,6 +222,9 @@ mod tests {
             data: String::new(),
             replace: false,
         };
-        assert!(execute(host, req).await.is_err());
+        let store = rs_termix_core::Store::open(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        assert!(execute(&store, host, req).await.is_err());
     }
 }

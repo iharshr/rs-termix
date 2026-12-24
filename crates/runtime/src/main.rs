@@ -5,6 +5,7 @@ mod desktop;
 mod docker;
 mod files;
 mod github_sync;
+mod identity;
 mod network;
 mod projects;
 mod scripts;
@@ -307,10 +308,17 @@ async fn shutdown_signal() {
 fn router(app: App) -> Router {
     let router = Router::new()
         .route("/api/runtime", get(runtime_info))
-        .route("/api/hosts", get(hosts).post(add_host))
+        .route(
+            "/api/hosts",
+            get(hosts)
+                .post(add_host)
+                .layer(DefaultBodyLimit::max(192 * 1024)),
+        )
         .route(
             "/api/hosts/{id}",
-            axum::routing::put(update_host).delete(delete_host),
+            axum::routing::put(update_host)
+                .delete(delete_host)
+                .layer(DefaultBodyLimit::max(192 * 1024)),
         )
         .route(
             "/api/terminal-ticket",
@@ -463,22 +471,71 @@ async fn runtime_info(State(app): State<App>) -> Response {
     }))
     .into_response()
 }
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostView {
+    #[serde(flatten)]
+    host: rs_termix_core::Host,
+    has_private_key: bool,
+}
+
+// The write-only key is never part of the domain object, ticket or clipboard export.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostInput {
+    private_key: Option<String>,
+    #[serde(default)]
+    remove_private_key: bool,
+    #[serde(flatten)]
+    profile: NewHost,
+}
+
 async fn hosts(State(app): State<App>) -> Response {
-    match app.store.list_hosts().await {
-        Ok(v) => Json(v).into_response(),
+    match tokio::try_join!(app.store.list_hosts(), app.store.private_key_hosts()) {
+        Ok((hosts, keys)) => Json(
+            hosts
+                .into_iter()
+                .map(|host| HostView {
+                    has_private_key: keys.contains(&host.id),
+                    host,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load hosts"),
     }
 }
 async fn add_host(State(app): State<App>, bytes: Bytes) -> Response {
-    let host: NewHost = match serde_json::from_slice(&bytes) {
+    save_host(app, "", bytes).await
+}
+async fn save_host(app: App, id: &str, bytes: Bytes) -> Response {
+    let input: HostInput = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid host JSON"),
     };
-    match app.store.add_host(host).await {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+    let key = input.private_key.map(zeroize::Zeroizing::new);
+    drop(bytes);
+    let host =
+        match identity::save(&app.store, id, input.profile, key, input.remove_private_key).await {
+            Ok(v) => v,
+            Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+    match app.store.has_private_key(&host.id).await {
+        Ok(has_private_key) => (
+            if id.is_empty() {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            },
+            Json(HostView {
+                host,
+                has_private_key,
+            }),
+        )
+            .into_response(),
         Err(_) => error(
-            StatusCode::BAD_REQUEST,
-            "Could not add host; check host fields",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Host saved. Reload to verify the attached key.",
         ),
     }
 }
@@ -555,14 +612,7 @@ async fn update_host(
     axum::extract::Path(id): axum::extract::Path<String>,
     bytes: Bytes,
 ) -> Response {
-    let value: NewHost = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid host JSON"),
-    };
-    match app.store.update_host(&id, value).await {
-        Ok(v) => Json(v).into_response(),
-        Err(_) => error(StatusCode::BAD_REQUEST, "Could not update host"),
-    }
+    save_host(app, &id, bytes).await
 }
 async fn delete_host(
     State(app): State<App>,

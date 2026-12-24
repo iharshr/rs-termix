@@ -231,6 +231,7 @@ kbd {
   flex-direction: column;
 }
 .workspace-tabs {
+  container: workspace-tabs / inline-size;
   height: var(--bar-height);
   min-height: var(--bar-height);
   border-bottom: 1px solid var(--line);
@@ -1058,5 +1059,123 @@ dd {
   }
   .split-orientation {
     display: none;
+  }
+}
+/* All workspace tools remain mounted as sibling grid items, including terminals. */
+.workspace-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+}
+.terminal-workspace:not(.hidden) {
+  display: contents;
+}
+.workspace-content > .workspace-panel {
+  min-width: 0;
+}
+.workspace-content.pane-split {
+  gap: 5px;
+  background: var(--line);
+  grid-template-columns: repeat(var(--pane-count), minmax(0, 1fr));
+}
+.workspace-content.pane-split > .workspace-panel {
+  background: var(--bg);
+}
+.workspace-content.pane-split.stacked {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: repeat(var(--pane-count), minmax(0, 1fr));
+}
+.workspace-content.pane-split.two-panes:not(.stacked) {
+  grid-template-columns: minmax(0, var(--split-size)) minmax(0, 1fr);
+}
+.workspace-content.pane-split.two-panes.stacked {
+  grid-template-rows: minmax(0, var(--split-size)) minmax(0, 1fr);
+}
+.workspace-tab.multi-selected {
+  box-shadow: inset 0 -3px var(--accent);
+  background: #f591451a;
+}
+.tab-tools > .header-shortcut {
+  width: auto;
+  justify-content: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 7px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.header-shortcut svg {
+  width: 15px;
+  height: 15px;
+}
+.header-shortcut span {
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.header-shortcut i {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.header-shortcut i.ready {
+  background: #7cc999;
+}
+@container workspace-tabs (max-width: 580px) {
+  .header-shortcut span {
+    display: none;
+  }
+  .tab-tools > .header-shortcut {
+    width: 36px;
+    padding: 5px;
+  }
+  .tab-tools .selection-count {
+    font-size: 9px;
+    padding-inline: 4px;
+  }
+}
+@media (max-width: 700px) {
+  .workspace-content.pane-split,
+  .workspace-content.pane-split.two-panes:not(.stacked) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: repeat(var(--pane-count), minmax(160px, 1fr));
+    overflow: auto;
+  }
+}
+.selection-count {
+  align-self: center;
+  padding-inline: 8px;
+  font-size: 10px;
+  color: var(--accent);
+  white-space: nowrap;
+}
+@media (max-width: 700px) {
+  .workspace-tabs {
+    height: auto;
+    min-height: var(--bar-height);
+    flex-wrap: wrap;
+    flex: none;
+  }
+  .workspace-tabs > .tab-scroll {
+    min-height: var(--bar-height);
+  }
+  .tab-tools {
+    flex-basis: 100%;
+    justify-content: flex-end;
+    min-height: 34px;
+    border-top: 1px solid var(--line);
+  }
+  .tab-tools .selection-count {
+    margin-right: auto;
+  }
+  .workspace-tab {
+    max-width: min(246px, 100%);
+  }
+  .workspace-tab > button[role='tab'] {
+    flex: 1;
   }
 }

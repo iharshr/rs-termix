@@ -1,3 +1,4 @@
+use crate::identity::Identity;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -82,8 +83,16 @@ fn directory_command(directory: &str) -> anyhow::Result<String> {
     ))
 }
 
-fn ssh_command(host: &Host, directory: Option<&str>) -> anyhow::Result<CommandBuilder> {
-    ssh_with_remote_command(host, directory.map(directory_command).transpose()?)
+fn ssh_command(
+    host: &Host,
+    directory: Option<&str>,
+    identity: Option<&Identity>,
+) -> anyhow::Result<CommandBuilder> {
+    ssh_with_remote_command(
+        host,
+        directory.map(directory_command).transpose()?,
+        identity,
+    )
 }
 
 // Send the reviewed source as a single, quoted argument to the remote shell.
@@ -96,7 +105,11 @@ fn script_command(body: &str) -> String {
     )
 }
 
-fn ssh_with_remote_command(host: &Host, remote: Option<String>) -> anyhow::Result<CommandBuilder> {
+fn ssh_with_remote_command(
+    host: &Host,
+    remote: Option<String>,
+    identity: Option<&Identity>,
+) -> anyhow::Result<CommandBuilder> {
     anyhow::ensure!(
         rs_termix_core::valid_address(&host.address)
             && rs_termix_core::valid_username(&host.username)
@@ -120,7 +133,7 @@ fn ssh_with_remote_command(host: &Host, remote: Option<String>) -> anyhow::Resul
         cmd.env("WINDIR", r"C:\Windows");
         cmd.env("PATH", r"C:\Windows\System32");
     }
-    cmd.args(flags());
+    cmd.args(crate::identity::flags(identity));
     if remote.is_some() {
         // OpenSSH normally disables PTYs when given a remote command.
         cmd.arg("-t");
@@ -165,6 +178,7 @@ enum Input {
 pub(super) struct Session {
     input: mpsc::Sender<Input>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
+    _identity: Option<Identity>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -186,19 +200,27 @@ impl Session {
 pub(super) fn open(
     host: &Host,
     directory: Option<&str>,
+    identity: Option<Identity>,
 ) -> anyhow::Result<(Session, mpsc::Receiver<Vec<u8>>)> {
-    start(ssh_command(host, directory)?)
+    start(ssh_command(host, directory, identity.as_ref())?, identity)
 }
 
 pub(super) fn open_script(
     host: &Host,
     script: &PreparedScript,
+    identity: Option<Identity>,
 ) -> anyhow::Result<(Session, mpsc::Receiver<Vec<u8>>)> {
     let command = script_command(script.command_for(host)?);
-    start(ssh_with_remote_command(host, Some(command))?)
+    start(
+        ssh_with_remote_command(host, Some(command), identity.as_ref())?,
+        identity,
+    )
 }
 
-fn start(command: CommandBuilder) -> anyhow::Result<(Session, mpsc::Receiver<Vec<u8>>)> {
+fn start(
+    command: CommandBuilder,
+    identity: Option<Identity>,
+) -> anyhow::Result<(Session, mpsc::Receiver<Vec<u8>>)> {
     let pair = native_pty_system().openpty(PtySize {
         rows: 24,
         cols: 80,
@@ -247,6 +269,7 @@ fn start(command: CommandBuilder) -> anyhow::Result<(Session, mpsc::Receiver<Vec
         Session {
             input: input_tx,
             child,
+            _identity: identity,
         },
         output_rx,
     ))
@@ -257,10 +280,11 @@ pub async fn run(
     host: Host,
     directory: Option<String>,
     script: Option<PreparedScript>,
+    identity: Option<Identity>,
 ) {
     let Ok(Ok((session, mut output_rx))) = tokio::task::spawn_blocking(move || match script {
-        Some(script) => open_script(&host, &script),
-        None => open(&host, directory.as_deref()),
+        Some(script) => open_script(&host, &script, identity),
+        None => open(&host, directory.as_deref(), identity),
     })
     .await
     else {
@@ -351,7 +375,7 @@ mod tests {
         };
         let script = store.prepare_script(&host, &run).await.unwrap();
         let remote = script_command(script.command_for(&host).unwrap());
-        let argv = ssh_with_remote_command(&host, Some(remote.clone())).unwrap();
+        let argv = ssh_with_remote_command(&host, Some(remote.clone()), None).unwrap();
         assert!(argv.get_argv().iter().any(|arg| arg == "-t"));
         assert_eq!(argv.get_argv().last().unwrap().to_string_lossy(), remote);
         let run = || {
@@ -451,7 +475,7 @@ mod tests {
             tags: vec![],
             pinned: false,
         };
-        let cmd = ssh_command(&h, None).unwrap();
+        let cmd = ssh_command(&h, None, None).unwrap();
         assert_eq!(
             cmd.get_env("TERM"),
             Some(std::ffi::OsStr::new("xterm-256color"))
@@ -461,7 +485,7 @@ mod tests {
         assert_eq!(cmd.get_argv()[0], ssh_binary());
         assert_eq!(cmd.get_argv().last().unwrap(), "example.invalid");
         assert!(!cmd.get_argv().iter().any(|arg| arg == "-t"));
-        let in_folder = ssh_command(&h, Some("a folder")).unwrap();
+        let in_folder = ssh_command(&h, Some("a folder"), None).unwrap();
         let args = in_folder.get_argv();
         assert!(args.iter().any(|arg| arg == "-t"));
         assert_eq!(args[args.len() - 2], "example.invalid");
@@ -469,9 +493,9 @@ mod tests {
             args.last().unwrap().to_string_lossy(),
             directory_command("a folder").unwrap()
         );
-        assert!(ssh_command(&h, Some("/bad\npath")).is_err());
+        assert!(ssh_command(&h, Some("/bad\npath"), None).is_err());
         let mut invalid = h;
         invalid.address = "user@host".into();
-        assert!(ssh_command(&invalid, None).is_err());
+        assert!(ssh_command(&invalid, None, None).is_err());
     }
 }

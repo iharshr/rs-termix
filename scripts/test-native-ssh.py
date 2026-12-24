@@ -93,6 +93,21 @@ class Input:
                 event(sym, False)
             self.x.x.XSync(self.x.d, False)
 
+    async def shift_click(self, point):
+        GUI.display_guard()
+        xt = self.x.xt
+        xt.XTestFakeKeyEvent.argtypes = [self.p, C.c_uint, C.c_int, self.w]
+        shift = self.x.x.XKeysymToKeycode(self.x.d, 0xffe1)
+        xt.XTestFakeKeyEvent(self.x.d, shift, True, 0)
+        self.x.x.XSync(self.x.d, False)
+        try:
+            await asyncio.sleep(.1)
+            self.x.click(point)
+            await asyncio.sleep(.15)
+        finally:
+            xt.XTestFakeKeyEvent(self.x.d, shift, False, 0)
+            self.x.x.XSync(self.x.d, False)
+
     async def text(self, text):
         for ch in text:
             assert ch.isascii() and ch.islower() or ch.isdigit()
@@ -166,7 +181,7 @@ async def verify_sidebar(x, proc, output):
     await check((750, 200), full)
 
 
-async def verify_page_hints(x, proc, plan):
+async def verify_page_hints(x, proc, inputs, output):
     # Compare the rendered status text with this run's initial footer, without
     # depending on the particular font or antialiasing on the test machine.
     def footer():
@@ -175,14 +190,63 @@ async def verify_page_hints(x, proc, plan):
     initial = footer()
     x.click((1220, 186))  # First host's Scripts shortcut
     await until(lambda: footer() != initial, proc, timeout=5)
-    x.click(next(step["click"] for step in plan if step.get("screenshot") == "ai"))
+    await inputs.focus((1080, 19))  # Header AI
     x.move((750, 200))
     await until(lambda: footer() == initial, proc, timeout=5)
+    await inputs.shift_click((462, 19))  # Scripts
+    divider = (52, 57, 44)
+    await until(lambda: x.read().getpixel((805, 340)) == divider, proc, timeout=5)
+    x.read().save(output / "tool-split.png")
+    x.click((1260, 19))  # Stack tools
+    await until(lambda: x.read().getpixel((650, 407)) == divider, proc, timeout=5)
+    x.click((1260, 19))
+    await until(lambda: x.read().getpixel((805, 340)) == divider, proc, timeout=5)
+    x.click((1154, 19))  # Header sign-in shortcut, no GitHub request
+    await until(lambda: x.read().getpixel((805, 340)) != divider, proc, timeout=5)
+    x.read().save(output / "account-header.png")
     x.click((389, 19))  # Return to the dashboard before connecting.
     await asyncio.sleep(.25)
 
 
-async def verify(binary, output, x):
+async def add_local_key(inputs, proc, db, client, port):
+    # Tk owns a synthetic clipboard only on our private, disposable X server.
+    import tkinter
+    GUI.display_guard()
+    x = inputs.x
+    x.click((306, 19))
+    await asyncio.sleep(.3)
+    await inputs.focus((506, 286))
+    for ch in "127.0.0.1":
+        inputs.key(ord(ch))
+        await asyncio.sleep(.02)
+    await inputs.focus((506, 344))
+    await inputs.text("synthetic")
+    await inputs.focus((823, 344))
+    inputs.key(ord("a"), (0xffe3,))
+    await inputs.text(str(port))
+    clipboard = tkinter.Tk()
+    try:
+        clipboard.withdraw()
+        clipboard.clipboard_clear()
+        clipboard.clipboard_append(client.export_private_key("openssh").decode())
+        clipboard.update()
+        x.click((429, 541))
+        for _ in range(40):
+            clipboard.update()
+            await asyncio.sleep(.01)
+    finally:
+        clipboard.destroy()
+    x.click((846, 628))
+    with sqlite3.connect(db) as conn:
+        def saved():
+            return conn.execute("SELECT name,address,port,username FROM hosts").fetchall()
+        await until(saved, proc, timeout=6)
+        assert saved() == [("127.0.0.1", "127.0.0.1", port, "synthetic")]
+        assert conn.execute("SELECT count(*) FROM local_ssh_keys").fetchone() == (1,)
+    await asyncio.sleep(.3)
+
+
+async def verify(binary, output, x, paste_key):
     # All cryptographic keys and profile state disappear after this context exits.
     with tempfile.TemporaryDirectory(prefix="rs-termix-native-auth-") as tmp:
         root = Path(tmp)
@@ -241,7 +305,7 @@ async def verify(binary, output, x):
         trust.chmod(0o600)
         env = GUI.environment(home)
         db = root / "synthetic.sqlite3"
-        GUI.database(binary, db, env, 1, port)
+        GUI.database(binary, db, env, 0 if paste_key else 1, port)
         with sqlite3.connect(db) as connection:
             # Match the generated catalog ID format required by tunnel definitions.
             connection.execute("UPDATE hosts SET username='synthetic', id='67f86a2c-79be-4db3-a5e8-83b156030030'")
@@ -253,16 +317,27 @@ async def verify(binary, output, x):
             # An earlier smoke test may have left the pointer over the rail.
             x.move((x.width // 2, x.height // 2))
             with (output / "native.log").open("wb") as log:
-                proc = subprocess.Popen([str(binary), "--db", str(db), "--identity-file", str(identity),
+                key_flags = [] if paste_key else ["--identity-file", str(identity)]
+                proc = subprocess.Popen([str(binary), "--db", str(db), *key_flags,
                                          "--known-hosts", str(trust), "desktop"], env=env,
                                         stdout=log, stderr=log, start_new_session=True)
-                await until(lambda: GUI.meaningful(x.read(), [(50,90,260,75),(400,130,420,350)]), proc)
+                await until(lambda: GUI.meaningful(x.read(), [(40,0,290,180),(400,45,520,350)]), proc)
                 await asyncio.sleep(.6)
+                inputs = Input(x)
+                if paste_key:
+                    await add_local_key(inputs, proc, db, client, port)
+                    # Restart against the saved profile. No identity argument or clipboard remains.
+                    GUI.stop(proc)
+                    x.clear()
+                    proc = subprocess.Popen([str(binary), "--db", str(db), "--known-hosts",
+                                             str(trust), "desktop"], env=env, stdout=log,
+                                            stderr=log, start_new_session=True)
+                    await until(lambda: GUI.meaningful(x.read(), [(50,90,260,75),(400,130,420,350)]), proc)
+                    await asyncio.sleep(.6)
                 x.read().save(output / "dashboard.png")
                 await verify_sidebar(x, proc, output)
-                await verify_page_hints(x, proc, plan)
+                await verify_page_hints(x, proc, inputs, output)
                 assert counts["shells"] == 0
-                inputs = Input(x)
                 # Reviewed first-host connect and split controls from the existing plan.
                 x.click(plan[0]["click"])
                 await until(lambda: counts["shells"] == 1, proc)
@@ -294,6 +369,20 @@ async def verify(binary, output, x):
                             await asyncio.sleep(.05)
                     (output / f"pane-{index}.txt").write_text(rendered)
                 x.read().save(output / "authenticated-split.png")
+                # Move an already authenticated terminal to the right of AI.
+                # Both original connections and the original screen must survive.
+                x.click((550, 19))
+                await until(lambda: x.read().getpixel((805, 340)) != (52, 57, 44), proc)
+                await inputs.shift_click((730, 19))
+                await until(lambda: x.read().getpixel((805, 340)) == (52, 57, 44), proc)
+                await inputs.focus((900, 200))
+                await inputs.text("mixed")
+                await until(lambda: b"mixed" in streams[0], proc)
+                inputs.key(ord("c"), (0xffe3, 0xffe1))
+                await asyncio.sleep(.25)
+                assert "nativepane0proof" in await inputs.clipboard()
+                assert counts["shells"] == 2 and b"mixed" not in streams[1]
+                x.read().save(output / "assistant-ssh.png")
                 # File rail opens the selected authenticated saved host through shared SFTP.
                 x.click(next(step["click"] for step in plan if step.get("screenshot") == "files"))
                 await asyncio.sleep(.25)
@@ -438,6 +527,9 @@ async def verify(binary, output, x):
                 result = {"result":"passed", "authenticated_shells":counts["shells"],
                           "sftp_listings":counts["listings"], "checks":["navigation hover, collapse, preview and pin",
                           "opening Scripts without SSH and clearing its hint in Assistant",
+                          "header AI and Account, Shift-click tool split and orientation",
+                          "retained terminal screen and input alongside AI",
+                          "pasted per-host key" if paste_key else "process-wide identity file",
                           "two encrypted authenticated native PTYs",
                           "per-pane printable input and Return", "application Up arrow", "Ctrl+L", "Alt+X",
                           "per-pane native VT output via actual clipboard action", "native SFTP list",
@@ -459,6 +551,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary",type=Path)
     parser.add_argument("output_dir",type=Path)
+    parser.add_argument("--paste-key", action="store_true",
+                        help="Create the host and paste its synthetic SSH key in the editor (requires tkinter).")
     args=parser.parse_args()
     GUI.display_guard()
     binary=args.binary.resolve(strict=True)
@@ -470,7 +564,7 @@ def main():
     try:
         if (x.width,x.height)!=(1280,800):
             parser.error("reviewed test coordinates require a private 1280x800 display")
-        asyncio.run(asyncio.wait_for(verify(binary,output,x),90))
+        asyncio.run(asyncio.wait_for(verify(binary,output,x,args.paste_key),90))
     finally:
         x.close()
 

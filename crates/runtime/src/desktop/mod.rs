@@ -9,6 +9,7 @@ mod projects;
 mod screen;
 mod scripts;
 mod sessions;
+mod workspace;
 
 use rs_termix_core::{Host, Store};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
@@ -43,6 +44,8 @@ struct Client {
     store: Store,
     hosts: Rc<RefCell<Vec<Host>>>,
     saving: Rc<Cell<bool>>,
+    edit_private_key: Rc<RefCell<Option<zeroize::Zeroizing<String>>>>,
+    workspace: Rc<RefCell<workspace::Workspace>>,
     sessions: Rc<RefCell<Vec<sessions::Tab>>>,
     manager: Rc<RefCell<manager::Manager>>,
     clipboard: Rc<RefCell<Option<arboard::Clipboard>>>,
@@ -108,6 +111,12 @@ impl Client {
 
     fn action(&self, ui: &MainWindow, action: &str, arg: &str) {
         match action {
+            "workspace-select" | "workspace-split" | "workspace-close" => {
+                self.workspace_action(ui, action, arg)
+            }
+            "key-paste" | "key-file" | "key-remove" | "key-keep" | "editor-cancel" => {
+                self.catalog_action(ui, action, arg)
+            }
             "new-host" | "edit" | "pin" | "save" | "delete" | "confirm-delete" | "quick-save"
             | "search" | "hosts-prev" | "hosts-next" | "import" => {
                 self.catalog_action(ui, action, arg)
@@ -339,6 +348,8 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         store: store.clone(),
         hosts: Rc::new(RefCell::new(hosts)),
         saving: Default::default(),
+        edit_private_key: Default::default(),
+        workspace: Default::default(),
         sessions: Default::default(),
         manager: Default::default(),
         clipboard: Default::default(),
@@ -360,6 +371,7 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         account_generation: Default::default(),
     };
     client.show_hosts(&ui, "", 0);
+    client.workspace_action(&ui, "open-page", "dashboard");
     ui.set_version_text(concat!("v", env!("CARGO_PKG_VERSION")).into());
     ui.set_uptime_text("0m".into());
     let tick = slint::Timer::default();
@@ -400,6 +412,14 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         .into(),
     );
     client.refresh_mcp(&ui);
+    let controller = client.clone();
+    // A tool command can open a tab synchronously. Slint callback handlers are
+    // not reentrant, so navigation must have its own callback.
+    ui.on_navigate(move |page| {
+        if let Some(window) = controller.ui.upgrade() {
+            controller.workspace_action(&window, "open-page", &page);
+        }
+    });
     let controller = client.clone();
     ui.on_action(move |action, arg| {
         if let Some(window) = controller.ui.upgrade() {

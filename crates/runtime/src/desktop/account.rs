@@ -107,8 +107,9 @@ impl Client {
                 ui.set_account_request_busy(false);
                 match result {
                     Ok(status) => {
-                        let open =
-                            start_login && !status.code.is_empty() && ui.get_view() == "account";
+                        let open = start_login
+                            && !status.code.is_empty()
+                            && (ui.get_view() == "account" || ui.get_secondary_view() == "account");
                         this.account_status(ui, status);
                         if open {
                             this.account_action(ui, "account-device-link");

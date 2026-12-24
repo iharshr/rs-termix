@@ -24,6 +24,9 @@ fn form(ui: &MainWindow, host: Option<&Host>) {
     ui.set_edit_folder(host.map_or("", |h| h.folder.as_str()).into());
     ui.set_edit_tags(host.map(|h| h.tags.join(", ")).unwrap_or_default().into());
     ui.set_edit_pinned(host.is_some_and(|h| h.pinned));
+    ui.set_edit_key_attached(false);
+    ui.set_edit_key_new(false);
+    ui.set_edit_key_remove(false);
     ui.set_status("".into());
     ui.set_delete_open(false);
     ui.set_editor_open(true);
@@ -95,19 +98,121 @@ impl Client {
             "hosts-next" => return self.show_hosts(ui, &ui.get_search(), ui.get_host_page() + 1),
             _ => {}
         }
+        if action == "editor-cancel" {
+            self.edit_private_key.borrow_mut().take();
+            ui.set_edit_key_new(false);
+            ui.set_edit_key_remove(false);
+            ui.set_editor_open(false);
+            ui.set_delete_open(false);
+            ui.set_status("".into());
+            return;
+        }
         if self.saving.get() {
             return;
         }
         let (id, change) = match action {
             "import" => return self.import_profiles(ui),
-            "new-host" => return form(ui, None),
+            "key-remove" | "key-keep" => {
+                self.edit_private_key.borrow_mut().take();
+                ui.set_edit_key_new(false);
+                ui.set_edit_key_remove(action == "key-remove");
+                ui.set_status("".into());
+                return;
+            }
+            "key-paste" => {
+                let mut slot = self.clipboard.borrow_mut();
+                if slot.is_none() {
+                    *slot = arboard::Clipboard::new().ok();
+                }
+                match slot
+                    .as_mut()
+                    .and_then(|c| c.get_text().ok())
+                    .map(zeroize::Zeroizing::new)
+                {
+                    Some(text) if !text.trim().is_empty() && text.len() <= 65536 => {
+                        *self.edit_private_key.borrow_mut() = Some(text);
+                        ui.set_edit_key_new(true);
+                        ui.set_edit_key_remove(false);
+                        ui.set_status("".into());
+                    }
+                    _ => ui.set_status("Could not paste a key. Use text up to 64 KiB.".into()),
+                }
+                return;
+            }
+            "key-file" => {
+                let id = ui.get_edit_id();
+                self.saving.set(true);
+                self.task(
+                    async move {
+                        use std::io::Read;
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .set_title("Choose SSH private key")
+                            .pick_file()
+                            .await
+                        else {
+                            return Ok::<_, anyhow::Error>(None);
+                        };
+                        let path = file.path().to_owned();
+                        tokio::task::spawn_blocking(move || {
+                            let mut text = zeroize::Zeroizing::new(String::new());
+                            std::fs::File::open(path)?
+                                .take(65537)
+                                .read_to_string(&mut text)?;
+                            anyhow::ensure!(
+                                !text.trim().is_empty() && text.len() <= 65536,
+                                "Invalid size"
+                            );
+                            Ok(Some(text))
+                        })
+                        .await?
+                    },
+                    move |this, ui, result| {
+                        this.saving.set(false);
+                        if !ui.get_editor_open() || ui.get_edit_id() != id {
+                            return;
+                        }
+                        match result {
+                            Ok(Some(text)) => {
+                                *this.edit_private_key.borrow_mut() = Some(text);
+                                ui.set_edit_key_new(true);
+                                ui.set_edit_key_remove(false);
+                                ui.set_status("".into());
+                            }
+                            Ok(None) => {}
+                            Err(_) => ui.set_status(
+                                "Could not read key. Choose a UTF-8 file up to 64 KiB.".into(),
+                            ),
+                        }
+                    },
+                );
+                return;
+            }
+            "new-host" => {
+                self.edit_private_key.borrow_mut().take();
+                return form(ui, None);
+            }
             "edit" => {
                 if let Some(h) = self.host(arg) {
+                    self.edit_private_key.borrow_mut().take();
                     form(ui, Some(&h));
+                    let store = self.store.clone();
+                    let id = h.id.clone();
+                    self.task(
+                        async move { store.has_private_key(&id).await.map(|has| (id, has)) },
+                        |_, ui, result| {
+                            if let Ok((id, has)) = result
+                                && ui.get_editor_open()
+                                && ui.get_edit_id().as_str() == id
+                            {
+                                ui.set_edit_key_attached(has);
+                            }
+                        },
+                    );
                 }
                 return;
             }
             "quick-save" => {
+                self.edit_private_key.borrow_mut().take();
                 form(ui, None);
                 ui.set_edit_name(ui.get_quick_address());
                 ui.set_edit_address(ui.get_quick_address());
@@ -134,7 +239,11 @@ impl Client {
             }
             "save" => {
                 let next = NewHost {
-                    name: ui.get_edit_name().trim().into(),
+                    name: if ui.get_edit_name().trim().is_empty() {
+                        ui.get_edit_address().trim().into()
+                    } else {
+                        ui.get_edit_name().trim().into()
+                    },
                     address: ui.get_edit_address().trim().into(),
                     username: ui.get_edit_user().trim().into(),
                     port: ui.get_edit_port().trim().parse().unwrap_or(0),
@@ -154,7 +263,7 @@ impl Client {
                     || next.port == 0
                 {
                     ui.set_status(
-                        "Enter a name, valid hostname or IP, port (1–65535) and username.".into(),
+                        "Enter a valid hostname or IP, port (1–65535) and username.".into(),
                     );
                     return;
                 }
@@ -166,11 +275,19 @@ impl Client {
         self.saving.set(true);
         let pin = action == "pin";
         let deleting = change.is_none();
+        let key = if action == "save" {
+            // Retain the staged key until the edit commits or the user cancels.
+            // A failed edit must never silently fall back to the agent on retry.
+            self.edit_private_key.borrow().clone()
+        } else {
+            None
+        };
+        let remove = action == "save" && ui.get_edit_key_remove();
         self.task(
             async move {
                 let selected = match change {
-                    Some(host) if id.is_empty() => store.add_host(host).await?.id,
-                    Some(host) => store.update_host(&id, host).await?.id,
+                    Some(host) if pin => store.update_host(&id, host).await?.id,
+                    Some(host) => crate::identity::save(&store, &id, host, key, remove).await?.id,
                     None => {
                         anyhow::ensure!(store.delete_host(&id).await?, "Missing host");
                         String::new()
@@ -185,6 +302,9 @@ impl Client {
                     Ok((hosts, selected)) => {
                         *this.hosts.borrow_mut() = hosts;
                         if !pin {
+                            this.edit_private_key.borrow_mut().take();
+                            ui.set_edit_key_new(false);
+                            ui.set_edit_key_remove(false);
                             ui.set_editor_open(false);
                             ui.set_sidebar("hosts".into());
                             ui.set_search("".into());
@@ -199,9 +319,13 @@ impl Client {
                         ui.set_status(message.into());
                         ui.set_activity(message.into());
                     }
-                    Err(_) => ui.set_status(
-                        "Could not save. Check for a duplicate username, address and port.".into(),
-                    ),
+                    Err(_) => ui.set_status(if deleting {
+                        "Could not delete this host."
+                    } else if ui.get_edit_key_new() {
+                        "Check the private key, OpenSSH installation and duplicate hosts. The key is still staged."
+                    } else {
+                        "Could not save. Check for an existing host with the same address, user and port."
+                    }.into()),
                 }
             },
         );

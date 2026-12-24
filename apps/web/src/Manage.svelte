@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { flushSync, untrack } from 'svelte';
+  import { flushSync, onDestroy, untrack } from 'svelte';
   import { Search, Server, Terminal, Settings2, Pin, X } from '@lucide/svelte';
-  import type { NewHost } from './types';
+  import type { HostWrite, NewHost } from './types';
   let {
     draft,
     editing,
@@ -9,10 +9,10 @@
     onsave,
     oncancel,
   }: {
-    draft: NewHost;
+    draft: NewHost & { hasPrivateKey?: boolean };
     editing: boolean;
     busy: boolean;
-    onsave: (h: NewHost) => void;
+    onsave: (h: HostWrite) => void;
     oncancel: () => void;
   } = $props();
   let name = $state(untrack(() => draft.name)),
@@ -24,6 +24,54 @@
     pinned = $state(untrack(() => draft.pinned));
   let search = $state(''),
     active = $state('general');
+  let privateKey = $state('');
+  let removePrivateKey = $state(false);
+  let keyError = $state('');
+  let keyReading = $state(false);
+  let keyInput: HTMLInputElement;
+  let keyRead = 0;
+  function resetKey() {
+    keyRead++;
+    keyReading = false;
+    privateKey = '';
+    removePrivateKey = false;
+    keyError = '';
+    if (keyInput) keyInput.value = '';
+  }
+  onDestroy(resetKey);
+  function acceptKey(value: string) {
+    keyReading = false;
+    if (!value.trim() || new TextEncoder().encode(value).length > 65536) {
+      keyError = 'Choose a private key up to 64 KiB.';
+      return;
+    }
+    privateKey = value;
+    removePrivateKey = false;
+    keyError = '';
+  }
+  async function chooseKey(e: Event) {
+    const file = (e.currentTarget as HTMLInputElement).files?.[0];
+    const read = ++keyRead;
+    if (!file) {
+      keyReading = false;
+      return;
+    }
+    keyReading = true;
+    if (file.size > 65536) {
+      keyError = 'Choose a private key up to 64 KiB.';
+    } else {
+      try {
+        const value = await file.text();
+        if (read === keyRead) acceptKey(value);
+      } catch {
+        if (read === keyRead) keyError = 'Could not read the private key file.';
+      }
+    }
+    if (read === keyRead) {
+      keyReading = false;
+      if (keyInput) keyInput.value = '';
+    }
+  }
   let general: HTMLElement, ssh: HTMLElement;
   let showGeneral = $derived(
     !search ||
@@ -33,7 +81,7 @@
   );
   let showSsh = $derived(
     !search ||
-      'ssh connection protocol port username authentication'.includes(
+      'ssh connection protocol port username authentication private key identity'.includes(
         search.toLowerCase(),
       ),
   );
@@ -49,7 +97,7 @@
   }
   function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (busy) return;
+    if (busy || keyReading || keyError) return;
     // Reveal required controls before the browser focuses a validation error.
     flushSync(() => {
       search = '';
@@ -70,6 +118,11 @@
         ),
       ],
       pinned,
+      ...(privateKey
+        ? { privateKey }
+        : removePrivateKey
+          ? { removePrivateKey: true }
+          : {}),
     });
   }
 </script>
@@ -240,13 +293,81 @@
             <p class="hint">The user account used to connect to this server.</p>
             <div class="authentication">
               <Terminal size={15} />
-              <div>
-                <strong>System OpenSSH authentication</strong>
+              <div class="key-controls">
+                <strong>SSH private key</strong>
                 <p>
-                  Your default SSH identity files and interactive authentication
-                  prompts are available when you connect. No credentials are
-                  stored in this host profile.
+                  Choose a PEM or OpenSSH key up to 64 KiB. Keys stay on the
+                  machine running rs-termix and are excluded from sync.
+                  Encrypted keys can prompt in a terminal.
                 </p>
+                <p role="status">
+                  {keyReading
+                    ? 'Reading private key…'
+                    : privateKey
+                      ? 'New private key attached'
+                      : removePrivateKey
+                        ? 'Private key will be removed'
+                        : draft.hasPrivateKey &&
+                            (address.trim() !== draft.address ||
+                              username.trim() !== draft.username ||
+                              Number(port) !== draft.port)
+                          ? 'Changing the server, username or port will remove the existing key'
+                          : draft.hasPrivateKey
+                            ? 'Private key attached'
+                            : 'Uses SSH agent and default identities'}
+                </p>
+                <div class="key-actions">
+                  <label class="key-file">
+                    Choose key file<input
+                      bind:this={keyInput}
+                      type="file"
+                      aria-label="Choose private key file"
+                      onchange={chooseKey}
+                      disabled={busy}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onclick={() => {
+                      keyRead++;
+                      keyReading = false;
+                      privateKey = '';
+                      removePrivateKey = !!draft.hasPrivateKey;
+                      keyError = '';
+                    }}
+                  >
+                    Remove key
+                  </button>
+                  {#if privateKey || removePrivateKey}<button
+                      type="button"
+                      disabled={busy}
+                      onclick={resetKey}
+                    >
+                      {draft.hasPrivateKey ? 'Keep existing key' : 'Clear key'}
+                    </button>{/if}
+                </div>
+                <label for="private-key-paste">
+                  Paste private key (hidden after paste)
+                </label>
+                <input
+                  id="private-key-paste"
+                  aria-label="Paste private key"
+                  type="password"
+                  autocomplete="new-password"
+                  placeholder="Paste key here"
+                  value=""
+                  disabled={busy}
+                  onpaste={(event) => {
+                    event.preventDefault();
+                    keyRead++;
+                    acceptKey(event.clipboardData?.getData('text/plain') ?? '');
+                  }}
+                  oninput={(event) => {
+                    event.currentTarget.value = '';
+                  }}
+                />
+                {#if keyError}<p role="alert">{keyError}</p>{/if}
               </div>
             </div>
           </section>
@@ -272,11 +393,24 @@
           class="cancel"
           type="button"
           disabled={busy}
-          onclick={oncancel}
+          onclick={() => {
+            resetKey();
+            oncancel();
+          }}
         >
           Cancel
-        </button><button class="save" type="submit" disabled={busy}>
-          {busy ? 'Saving…' : editing ? 'Save Changes' : 'Add Host'}
+        </button><button
+          class="save"
+          type="submit"
+          disabled={busy || keyReading || !!keyError}
+        >
+          {keyReading
+            ? 'Reading key…'
+            : busy
+              ? 'Saving…'
+              : editing
+                ? 'Save Changes'
+                : 'Add Host'}
         </button>
       </footer>
     </form>
@@ -561,6 +695,33 @@
     flex-shrink: 0;
     margin-top: 1px;
     color: #b49975;
+  }
+  .key-controls {
+    min-width: 0;
+    flex: 1;
+  }
+  .key-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 10px 0;
+  }
+  .key-actions button,
+  .key-file {
+    border: 1px solid var(--line);
+    background: var(--field);
+    color: var(--text);
+    padding: 7px;
+    font: inherit;
+    cursor: pointer;
+    margin: 0;
+  }
+  .key-file input {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    padding: 4px 0;
+    border: 0;
   }
   .authentication strong {
     font-size: 11px;

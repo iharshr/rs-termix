@@ -26,5 +26,29 @@ codegen-units = 1
 opt-level = "z"
 codegen-units = 1
 
+[profile.release.package.winit]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.i-slint-backend-winit]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.x11rb-protocol]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.reqwest]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.sqlx-sqlite]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.rs-termix-core]
+opt-level = "z"
+codegen-units = 1
+
 [profile.dev]
 debug = 0
