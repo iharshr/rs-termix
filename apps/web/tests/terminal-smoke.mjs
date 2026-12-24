@@ -82,7 +82,7 @@ try {
     .getByText('Terminal open', { exact: true })
     .waitFor();
   assert.equal(identifications, 2);
-  // Select a tool alongside an existing PTY. The background PTY stays mounted.
+  // Dock the assistant alongside an existing PTY. Both sessions stay mounted.
   await page
     .getByRole('button', { name: 'Open AI assistant', exact: true })
     .click();
@@ -103,6 +103,15 @@ try {
     .click();
   assert.equal(await page.locator('.terminal-pane:not(.hidden)').count(), 2);
   await screenshot('terminal-split-1280');
+  const layouts = page.getByRole('button', { name: 'All tabs', exact: true });
+  await layouts.click();
+  await page.getByLabel('Layout name', { exact: true }).fill('SSH pair');
+  await page.getByRole('button', { name: 'Save layout', exact: true }).click();
+  await page
+    .getByRole('button', { name: 'Restore SSH pair', exact: true })
+    .click();
+  assert.equal(sockets.size, 2);
+  assert.equal(identifications, 2);
   async function assertFitted() {
     const layout = await page.evaluate(async () => {
       await new Promise((done) =>
@@ -299,6 +308,39 @@ try {
     .click();
   await until(() => sockets.size === 0, 'Quick Connect cleanup');
   assert.equal((await (await api('/api/hosts')).json()).length, 2);
+  // The second host changed after the save. Only one disconnected tab
+  // should come back, and its Connect button must reuse the existing tab.
+  await page.reload();
+  await page
+    .getByRole('button', { name: 'Connect to smokeone', exact: true })
+    .last()
+    .waitFor();
+  await layouts.click();
+  await page
+    .getByRole('button', { name: 'Restore SSH pair', exact: true })
+    .click();
+  const parked = page.getByRole('tabpanel', { name: 'smokeone', exact: true });
+  await parked.getByText('Disconnected · Restored layout').waitFor();
+  assert.equal(
+    await page.getByRole('tab', { name: 'smoketwo', exact: true }).count(),
+    0,
+  );
+  assert.equal(sockets.size, 0);
+  await parked.getByRole('button', { name: 'Connect', exact: true }).click();
+  assert.equal(identifications, 3);
+  await consent.getByRole('button', { name: 'Connect', exact: true }).click();
+  await until(
+    () => sockets.size === 1 && identifications === 4,
+    'explicit restored connection',
+  );
+  assert.equal(
+    await page.getByRole('tab', { name: 'smokeone', exact: true }).count(),
+    1,
+  );
+  await page
+    .getByRole('button', { name: 'Close smokeone tab', exact: true })
+    .click();
+  await until(() => sockets.size === 0, 'restored terminal cleanup');
   app.assertClean();
   console.log(
     'Terminal smoke passed: local OpenSSH, consent, retained tabs, split/mobile fitting, close/disconnect cleanup, ephemeral Quick Connect, no external requests.',

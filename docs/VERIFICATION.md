@@ -1,5 +1,32 @@
 # Linux preview verification
 
+## Four-pane workspace and Termix key repair
+
+[6d3e1f4](https://github.com/iharshr/rs-termix/commit/6d3e1f425717e3c91ba03096f2f1e1b19573902d) covers M2.5d, M1.5f and M1.3d. These checks used temporary SQLite catalogs, generated keys, disposable loopback servers and a private Xvfb display on Fedora 45 x86-64.
+
+- **Native workspace** — [The native test](../scripts/test-native-ssh.py) with `--workspace` opened four authenticated PTYs, sent distinct input to each, dragged a tab, saved a named layout with the assistant open and restarted. All four panes came back offline without sending a new connection request. A separate two-host layout retained independent script drafts in memory. The layout rows excluded the drafts. [Four-pane screenshot](images/workspace-four.png)
+- **Key repair** — [Two synthetic servers](../scripts/test-identity.py) accepted Ed25519 and RSA identities. Importing just the profiles left both keys absent. A second, explicit key import attached the inline OpenSSH key and the linked RSA PEM to the existing profiles. SSH and SFTP succeeded on both. A third import kept the existing attachments. The native `--repair` case started with an unauthorized test key imported from JSON. OpenSSH rejected it. Editing the key in the disconnected pane and saving did not connect until Retry. The `--paste-key` case also checked the saved profile after a restart.
+- **Browser** — [The workspace suite](../apps/web/tests/workspace.mjs) drove pointer and keyboard reorder, a four-pane grid, assistant expansion and draft retention, two-host Files and Scripts, and layout restoration after reload. Changing one host address excluded both of its saved tabs. Restoration made no file or terminal requests. Mocked transfers and prompts are separate from the authenticated loopback fixtures.
+- **Reconnect** — [The embedded terminal suite](../apps/web/tests/terminal-smoke.mjs) saved a split with two live OpenSSH clients. Restoring it reused both connections. A reload after an endpoint change restored only the unchanged terminal. It waited for confirmation, reused the original tab and released the socket on close.
+- **Regression checks** — 148 Rust tests including doctests, 12 browser suites, 15 packaging tests, formatting, strict Clippy, Svelte checks and the headless build passed. The desktop smoke plan, authenticated SFTP and forwarding fixtures, mock AI providers and local and SSH Docker CLI fixtures passed. Browser checks used Google Chrome on Linux. The manual live GitHub device grant test was left disabled.
+
+These tests did not use personal exports, keys, accounts or servers. Native Windows and macOS interactions, physical OS file drops and the real file picker still need platform checks. No private keys appear in the screenshots.
+
+### Four-pane desktop measurements
+
+The test used a Ryzen 5 3600, Slint software rendering, 1,000 synthetic hosts and a private 1280 × 800 display. A cold trial launches a private copy of the executable after a cache eviction hint. Libraries and fonts may remain cached. The interactive time includes clicking a host and seeing its actions. The idle test has no open sessions or running browser.
+
+| [Final build](benchmarks/fedora-6d3e1f4.csv) | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold copy | 256 ms | 282 ms | 545 ms | 1,486 ms | 28/30 |
+| Warm | 120 ms | 147 ms | 155 ms | 155 ms | 10/10 |
+
+The stripped Linux executable with the embedded browser UI measured **29,676,360 bytes**. The largest idle RSS across the 41 trials was **41,627,648 bytes**. In a separate 65-second sample the app used **41,332,736 bytes**, **0.0308%** of one CPU core and zero child processes.
+
+The cold startup target remains open under M0.8b. Cold trials 9 and 10 took 1,486 and 545 ms. Each used 170 ms of process CPU before the first frame. System I/O pressure overlapped for 405 and 161 ms, compared with a 35 ms median. All 40 host selections produced a visible response in less than 30 ms after the first frame.
+
+Before shortening the tool labels and fitting both upload bars into the grid, [two cold runs](benchmarks/fedora-6d3e1f4-before-tab-polish.csv) took 298 ms and 302 ms at the median. Five of 60 launches exceeded 500 ms. These five trials recorded 122–637 ms of system-wide I/O pressure before the first frame and 130–160 ms of process CPU. The host action after that frame took under 38 ms in all 60 trials. System-wide pressure indicates concurrent storage contention and cannot establish which process caused the delay. The provisional executable measured 29,653,704 bytes.
+
 ## Workspace tabs and SSH keys
 
 The [workspace and key changes](https://github.com/iharshr/rs-termix/commit/26a640135d45f029fa5f4ee361a2b74fa112d7c4) cover M1.5e, M2.5c and M1.3c. All SSH servers, keys, profiles, directories and command responses in these checks were disposable fixtures.
