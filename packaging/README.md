@@ -13,11 +13,11 @@ The standalone executable contains both the native desktop and browser workspace
 | Mac with Intel | `-macos-x64` | Run the file from Terminal |
 
 For a standalone Linux or Mac download, open a terminal in the download folder
-and use the actual filename in both commands. For example, on Linux with v0.3.0 run
+and use the actual filename in both commands. For example, on Linux with v0.3.1 run
 
 ```sh
-chmod +x rs-termix-0.3.0-linux-x64
-./rs-termix-0.3.0-linux-x64
+chmod +x rs-termix-0.3.1-linux-x64
+./rs-termix-0.3.1-linux-x64
 ```
 
 The optional archives bundle usage notes and the font license. The Mac archive
@@ -39,7 +39,7 @@ and pull requests still run CI tests.
 | `publish` | Publish a regular release immediately after all builds and checksum checks succeed. |
 
 The version comes from `crates/runtime/Cargo.toml`. Both `draft` and `publish`
-use `v<version>`, currently `v0.3.0`. Each run targets the exact commit selected
+use `v<version>`, currently `v0.3.1`. Each run targets the exact commit selected
 when the run starts. An existing tag, release or draft with the same name
 stops creation. To finish a draft, publish that draft in GitHub. For the
 next stable version, update the runtime version and commit the corresponding

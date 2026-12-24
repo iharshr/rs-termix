@@ -65,7 +65,7 @@ The CLI stores the database at `$XDG_DATA_HOME/rs-termix/hosts.sqlite3`, then un
 
 ## Attach an SSH key to a host
 
-These controls and the workspace tabs below are available from source on `main`. The v0.3.0 downloads predate them.
+Use [v0.3.1](https://github.com/iharshr/rs-termix/releases/tag/v0.3.1) or later for per-host keys and saved workspaces.
 
 1. Open **Hosts → +** or **Edit**. Enter the hostname or IP, username and SSH port. Leave the display name blank to use the address.
 2. In **SSH authentication** on desktop, copy the whole private key including both delimiter lines and click **Paste key**, or use **Choose key file**. In the browser, use **SSH private key** and paste into the password field or select a file. A status message confirms the selection without displaying the key.
@@ -211,7 +211,7 @@ Open **MCP integration** on desktop or **Assistant → MCP** in the browser and 
 
 ## Configure AI
 
-**Available from source on main.** The v0.3.0 downloads predate the new assistant. Build from this checkout using the instructions above. On the runtime machine, sign in with the native Codex CLI using `codex login` or Claude Code using `claude auth login`. Existing logins work through the official clients. Account limits and billing apply. For DeepSeek, supply `RS_TERMIX_DEEPSEEK_API_KEY` or a session key in the native app.
+On the runtime machine, sign in with the native Codex CLI using `codex login` or Claude Code using `claude auth login`. Existing logins work through the official clients. Account limits and billing apply. For DeepSeek, supply `RS_TERMIX_DEEPSEEK_API_KEY` or a session key in the native app.
 
 Choose a provider in **AI assistant**. To allow the same local clients in the browser, run
 
