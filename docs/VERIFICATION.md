@@ -12,6 +12,21 @@ Run `python3 -B scripts/test-vpn.py target/debug/rs-termix` on Linux with OpenCo
 
 The tests used no personal account or production gateway. They did not create a real interface, change routes or DNS, or test a live OS authorization dialog. These checks remain in M7.3b.
 
+### VPN build measurements
+
+The optimized [82ca61e build](https://github.com/iharshr/rs-termix/commit/82ca61eb68819728297d573db5f9ea4416b08902) included the embedded web app. I tested with 1,000 synthetic hosts, the Slint software renderer and a 1280 × 800 Xvfb display on a Ryzen 5 3600. The interactive measurement includes selecting a host and waiting for its actions. Cold copies request eviction of executable pages. System libraries and fonts may still be cached.
+
+| Launch | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold copy | 278 ms | 305 ms | 454 ms | 715 ms | 29/30 |
+| Warm | 127 ms | 159 ms | 168 ms | 168 ms | 10/10 |
+
+Cold trial 15 reached its first frame in 684 ms and showed host actions 31 ms later. The saved frames showed the expected list and actions. Before the first frame the process used 150 ms of CPU, close to the 155 ms median. System I/O pressure overlapped for 228 ms versus the 28 ms median. The measurements cannot establish the cause of the delay. M0.8b remains open.
+
+The executable measured **29,640,392 bytes**. The [41 samples](benchmarks/fedora-82ca61e.csv) include a separate 65-second idle run with 41,406,464 bytes RSS, 0.0154% of one logical CPU and zero children. Peak sampled idle RSS was 41,881,600 bytes. The first idle measurement was interrupted before recording results, so the 65-second run was repeated on its own. No VPN was active during the performance trials.
+
+All 158 active Rust tests including doctests, 12 browser suites, the native smoke and SSH fixtures, 15 packaging tests, formatting, Svelte checks, strict Clippy and headless compilation passed. The separate live GitHub sync test remained opt-in.
+
 ## Layout sync and startup restore
 
 M1.5g, M2.5e and M4.2g were exercised on Fedora 45 x86-64 with temporary databases, generated keys, Chrome and a private Xvfb display.
