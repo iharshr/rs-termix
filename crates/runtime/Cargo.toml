@@ -20,6 +20,17 @@ fontique = { version = "0.12", features = ["fontconfig-dlopen"], default-feature
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native"] }
 tempfile = "3"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_Console",
+    "Win32_Security_Credentials", "Win32_System_Registry",
+    "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+
 [dependencies]
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4"

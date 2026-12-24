@@ -1,24 +1,59 @@
-//! Linux delegates authorization, DNS and routes to NetworkManager.
-//! Never import a system VPN, change an existing profile, or run as root.
-#[cfg(target_os = "linux")]
+//! Authentication and the device vault stay in the user session. Only the
+//! authenticated tunnel crosses into NetworkManager or the OS helper.
 mod login;
+#[cfg(target_os = "linux")]
+mod network_manager;
+#[cfg(any(windows, target_os = "macos", test))]
+mod tunnel;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use tunnel::tunnel_helper;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as platform;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as platform;
 mod vault;
 use super::{NetworkKind, NetworkSpec, Outcome, Status, mpsc, oneshot, watch};
-use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{
-    process::Command,
-    time::{sleep, timeout},
-};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::{path::PathBuf, process::Stdio, time::Duration};
+#[cfg(any(test, target_os = "linux"))]
+use tokio::time::sleep;
+use tokio::{process::Command, time::timeout};
 pub(super) use vault::{Login, check_edit, current, forget};
 
+#[cfg(target_os = "linux")]
 const NMCLI: &str = "/usr/bin/nmcli";
-pub(super) fn executable() -> Option<&'static str> {
-    ["/usr/bin/openconnect", "/usr/sbin/openconnect"]
+pub(super) const KEYRING_LABEL: &str = if cfg!(windows) {
+    "Windows Credential Manager"
+} else if cfg!(target_os = "macos") {
+    "macOS Keychain"
+} else {
+    "OS keyring"
+};
+
+pub(super) fn keyring_available() -> bool {
+    #[cfg(target_os = "linux")]
+    return Path::new("/usr/bin/secret-tool").is_file();
+    #[cfg(not(target_os = "linux"))]
+    cfg!(any(windows, target_os = "macos"))
+}
+pub(super) fn executable() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    return ["/usr/bin/openconnect", "/usr/sbin/openconnect"]
         .into_iter()
-        .find(|p| Path::new(p).is_file())
+        .map(PathBuf::from)
+        .find(|p| p.is_file());
+    #[cfg(any(windows, target_os = "macos"))]
+    return platform::executable();
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    None
 }
 
-// A one-use login argument, deliberately neither serializable nor printable.
+// A password submitted to this connection, deliberately neither serializable nor printable.
 #[derive(serde::Deserialize, zeroize::ZeroizeOnDrop)]
 pub struct Password(pub String);
 
@@ -47,10 +82,13 @@ pub(super) fn default_name(spec: &mut NetworkSpec) {
             .collect();
     }
 }
+#[cfg(target_os = "linux")]
 const ID: &str = "/usr/bin/id";
+#[cfg(target_os = "linux")]
 const UNAVAILABLE: &str = "VPN activation requires Linux NetworkManager, its OpenConnect plugin and a desktop authentication agent.";
 const CLEANUP: &str =
     "VPN cleanup unconfirmed. Check the rs-termix connection in the OS network panel.";
+#[cfg(any(test, target_os = "linux"))]
 const AUTH: &str =
     "VPN activation failed. Check the gateway, OS sign-in and NetworkManager permissions.";
 
@@ -58,11 +96,35 @@ pub(super) fn capability(enabled: bool) -> (bool, &'static str) {
     if !enabled {
         return (
             false,
-            "VPN activation is disabled. Use serve --enable-vpn on a supported Linux desktop.",
+            "VPN activation is disabled. Use serve --enable-vpn on the runtime computer.",
         );
     }
-    if !cfg!(target_os = "linux")
-        || !Path::new(NMCLI).is_file()
+    #[cfg(target_os = "linux")]
+    return linux_capability();
+    #[cfg(any(windows, target_os = "macos"))]
+    if executable().is_some() {
+        (
+            true,
+            "Approve the system VPN prompt to change routes and DNS on this computer.",
+        )
+    } else if cfg!(windows) {
+        (
+            false,
+            "Install the OpenConnect CLI, vpnc-script-win.js and VPN driver under Program Files.",
+        )
+    } else {
+        (
+            false,
+            "Install the MacPorts openconnect and vpnc-scripts ports under /opt/local.",
+        )
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    (false, "System VPN is unavailable on this platform.")
+}
+
+#[cfg(target_os = "linux")]
+fn linux_capability() -> (bool, &'static str) {
+    if !Path::new(NMCLI).is_file()
         || ![
             "/usr/libexec/nm-openconnect-service",
             "/usr/lib/NetworkManager/nm-openconnect-service",
@@ -86,6 +148,7 @@ pub(super) fn capability(enabled: bool) -> (bool, &'static str) {
     )
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn add_args(spec: &NetworkSpec, id: &str, user: &str) -> Vec<String> {
     let gateway = spec
         .gateway
@@ -127,6 +190,7 @@ fn add_args(spec: &NetworkSpec, id: &str, user: &str) -> Vec<String> {
     args
 }
 
+#[cfg(target_os = "linux")]
 async fn execute(program: &str, args: Vec<String>) -> Result<String, ()> {
     let output = Command::new(program)
         .env_clear()
@@ -155,12 +219,30 @@ pub(super) async fn run(
     login: Option<Login>,
     approvals: mpsc::Receiver<(String, bool)>,
 ) -> Outcome {
-    if !capability(true).0 {
-        return Err(UNAVAILABLE);
+    let (available, note) = capability(true);
+    if !available {
+        return Err(note);
     }
+    if let Some(login) = login {
+        return login::connect(login, status, cancel, approvals).await;
+    }
+    #[cfg(target_os = "linux")]
+    return manage(spec, status, cancel, &local_user().await?, |args| {
+        execute(NMCLI, args)
+    })
+    .await;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = spec;
+        Err("Use Connect to sign in to this VPN.")
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn local_user() -> Result<String, &'static str> {
     // Restrict the temporary profile to the OS account, independently of the
     // optional VPN user hint. Never use an HTTP-supplied connection UUID.
-    let user = timeout(Duration::from_secs(3), execute(ID, vec!["-un".into()]))
+    timeout(Duration::from_secs(3), execute(ID, vec!["-un".into()]))
         .await
         .ok()
         .and_then(Result::ok)
@@ -169,19 +251,10 @@ pub(super) async fn run(
                 && u.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
         })
-        .ok_or("Unable to determine the local desktop account.")?;
-    if let Some(login) = login {
-        #[cfg(target_os = "linux")]
-        return login::connect(login, &user, status, cancel, approvals).await;
-        #[cfg(not(target_os = "linux"))]
-        {
-            drop((login, approvals));
-            return Err(UNAVAILABLE);
-        }
-    }
-    manage(spec, status, cancel, &user, |args| execute(NMCLI, args)).await
+        .ok_or("Unable to determine the local desktop account.")
 }
 
+#[cfg(any(test, target_os = "linux"))]
 async fn manage<F, Fut>(
     spec: &NetworkSpec,
     status: &watch::Sender<Status>,

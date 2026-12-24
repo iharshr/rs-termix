@@ -19,9 +19,31 @@ async fn store(key: &str, secret: &str, label: &str) -> Result<()> {
 pub(super) async fn set(key: &str, secret: &str) -> Result<()> {
     store(key, secret, "rs-termix encrypted sync").await
 }
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+mod windows_vpn;
+
+#[cfg(all(not(test), windows))]
+pub(super) async fn set_vpn(key: &str, secret: &str) -> Result<()> {
+    validate(key)?;
+    windows_vpn::set(key, secret).await
+}
+#[cfg(any(test, not(windows)))]
 pub(super) async fn set_vpn(key: &str, secret: &str) -> Result<()> {
     store(key, secret, "rs-termix VPN login").await
+}
+pub(super) async fn get_vpn(key: &str) -> Result<Zeroizing<String>> {
+    validate(key)?;
+    #[cfg(all(not(test), windows))]
+    return windows_vpn::get(key).await;
+    #[cfg(any(test, not(windows)))]
+    platform::get(key).await
+}
+pub(super) async fn delete_vpn(key: &str) -> Result<()> {
+    validate(key)?;
+    #[cfg(all(not(test), windows))]
+    return windows_vpn::delete(key).await;
+    #[cfg(any(test, not(windows)))]
+    platform::delete(key).await
 }
 pub(super) async fn get(key: &str) -> Result<Zeroizing<String>> {
     validate(key)?;
@@ -140,7 +162,10 @@ mod platform {
 }
 
 #[cfg(all(not(test), any(target_os = "windows", target_os = "macos")))]
-mod platform {
+use system as platform;
+
+#[cfg(any(target_os = "macos", all(windows, not(test))))]
+mod system {
     use super::*;
     async fn operation<T: Send + 'static>(
         key: &str,
@@ -179,6 +204,24 @@ mod platform {
             Err(_) => bail!("Could not forget device credentials"),
         })
         .await
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[tokio::test]
+    #[ignore = "Only on a disposable macOS runner with a throwaway default keychain"]
+    async fn native_vpn_keyring_roundtrip() {
+        let key = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let value = "Synthetic VPN login · café";
+        set(&key, value, "rs-termix VPN login").await.unwrap();
+        let read = get(&key).await;
+        delete(&key).await.unwrap();
+        assert_eq!(read.unwrap().as_str(), value);
+        assert!(get(&key).await.is_err());
+        delete(&key).await.unwrap();
     }
 }
 

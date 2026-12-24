@@ -27,6 +27,9 @@ try {
     calls = [],
     vpnAvailable = false,
     vpnPasswordAvailable = false,
+    vpnOsLogin = true,
+    keyringLabel = 'OS keyring',
+    vpnNote = 'Linux NetworkManager required.',
     hosts = [host],
     failStart = false;
   let holdList = false,
@@ -35,9 +38,11 @@ try {
     rows,
     vpnAvailable,
     vpnPasswordAvailable,
+    vpnOsLogin,
+    keyringLabel,
     keyringAvailable: vpnPasswordAvailable,
     tunnelsEnabled: true,
-    vpnNote: 'Linux NetworkManager required.',
+    vpnNote,
   });
   await page.route('**/api/**', async (route) => {
     if (new URL(route.request().url()).pathname === '/api/layouts')
@@ -425,6 +430,50 @@ try {
   assert.equal(await password.inputValue(), '');
   assert.equal(await remember.isChecked(), false);
   assert.equal(calls.filter((c) => c.action === 'connectSavedVpn').length, 1);
+  // The runtime platform controls sign-in and storage, regardless of browser OS.
+  for (const [label, note] of [
+    [
+      'Windows Credential Manager',
+      'Windows VPN requires administrator permission.',
+    ],
+    ['macOS Keychain', 'macOS VPN requires administrator permission.'],
+  ]) {
+    vpnOsLogin = false;
+    keyringLabel = label;
+    vpnNote = note;
+    await button('Refresh status').click();
+    await view.getByText(note, { exact: true }).waitFor();
+    assert.equal(await button('OS sign-in').count(), 0);
+    assert.ok((await view.innerText()).includes(note));
+    assert.ok(
+      (
+        await view
+          .getByText('Remember password in ' + label, { exact: false })
+          .innerText()
+      ).includes(label),
+    );
+    await remember.check();
+    await password.fill('fixture-password');
+    await button('Connect VPN').click();
+    await button('Trust & remember').click();
+    await button('Disconnect').click();
+    assert.ok((await view.innerText()).includes('Password in ' + label));
+    await button('Connect').click();
+    await button('Disconnect').click();
+    await button('Forget login').click();
+    await button('Confirm forget login').click();
+    await button('Connect VPN').waitFor();
+    assert.equal(await password.inputValue(), '');
+    assert.equal(await remember.isChecked(), false);
+    assert.equal(await button('OS sign-in').count(), 0);
+    vpnAvailable = false;
+    vpnPasswordAvailable = false;
+    await button('Refresh status').click();
+    assert.ok((await view.innerText()).includes(note));
+    assert.equal(await button('OS sign-in').count(), 0);
+    vpnAvailable = true;
+    vpnPasswordAvailable = true;
+  }
   assert.deepEqual(errors, []);
   console.log(
     'Network UI passed for forwarding, OS sign-in, GlobalProtect, certificate decisions, disconnect and mobile.',

@@ -30,8 +30,9 @@ component Muted inherits Label {
 }
 component NetworkSummary inherits VerticalLayout {
     in property <NetworkRow> entry;
+    in property <string> credential-label;
     horizontal-stretch:1;
-    Label { text:entry.name+"  ·  "+entry.state+(entry.saved-password ? "  ·  Keyring" : "")+(entry.saved-pins>0 ? "  ·  Trusted servers "+entry.saved-pins : ""); font-weight:700; overflow:elide; color:entry.state=="failed" ? #ff977b : entry.state=="running" ? #94d9ab : entry.active ? #ffab66 : #e4e5df; }
+    Label { text:entry.name+"  ·  "+entry.state+(entry.saved-password ? "  ·  " + credential-label : "")+(entry.saved-pins>0 ? "  ·  Trusted servers "+entry.saved-pins : ""); font-weight:700; overflow:elide; color:entry.state=="failed" ? #ff977b : entry.state=="running" ? #94d9ab : entry.active ? #ffab66 : #e4e5df; }
     Muted { text:entry.detail; overflow:elide; }
 }
 
@@ -556,6 +557,8 @@ export component MainWindow inherits Window {
     in-out property <string> network-password;
     in property <bool> network-password-available;
     in property <bool> network-keyring;
+    in property <bool> network-os-login;
+    in property <string> network-keyring-label;
     in property <bool> network-can-pin;
     in property <bool> network-changed-pin;
     in-out property <bool> network-remember;
@@ -1359,7 +1362,7 @@ export component MainWindow inherits Window {
                         }
                     }
                     HorizontalLayout { height:root.network-kind==3 ? 44px : 32px; spacing:8px;
-                        Muted { horizontal-stretch:1; text:root.network-kind==3 ? (root.network-password-available ? (root.network-remember ? (root.page-width("network")<620px ? "OS keyring only" : "Saved in your OS keyring after connecting. Never synced.") : "Session only") : "Save a profile to use OS sign-in on Linux.") : root.network-kind==1 ? "SSH server listens → this device reaches the target" : root.network-kind==2 ? "Connect your SOCKS client to 127.0.0.1 on this device." : "This device listens → the SSH host reaches the target"; wrap:word-wrap; }
+                        Muted { horizontal-stretch:1; text:root.network-kind==3 ? (root.network-password-available ? (root.network-remember ? (root.page-width("network")<620px ? root.network-keyring-label : "Saved in " + root.network-keyring-label + " on this computer. Never synced.") : "Session only · " + root.network-keyring-label) : (root.network-os-login ? "Save a profile to use OS sign-in." : "Save a profile; see connection requirements above.")) : root.network-kind==1 ? "SSH server listens → this device reaches the target" : root.network-kind==2 ? "Connect your SOCKS client to 127.0.0.1 on this device." : "This device listens → the SSH host reaches the target"; wrap:word-wrap; }
                         Btn { text:"Cancel"; clicked=>{root.network-editing=false;root.network-password="";root.network-remember=false;} }
                         Btn { text:"Save profile"; accent:root.network-kind!=3 || !root.network-password-available; clicked=>{root.action("network-save","");} }
                         if root.network-kind==3 && root.network-password-available: Btn { text:"Save & connect"; primary:true; clicked=>{root.action("network-connect","");} }
@@ -1371,12 +1374,12 @@ export component MainWindow inherits Window {
                         private property <bool> stacked:root.page-width("network")<770px && n.vpn && !n.active;
                         height:stacked ? 92px : 64px; background:#1b1c18; border-color:#34352e; border-width:1px;
                         VerticalLayout { padding-left:8px; padding-right:8px; padding-top:stacked ? 10px : 16px; padding-bottom:stacked ? 10px : 16px; spacing:8px;
-                            if stacked: NetworkSummary { entry:n; }
+                            if stacked: NetworkSummary { entry:n; credential-label:root.network-keyring-label; }
                             HorizontalLayout { height:32px; spacing:stacked ? 4px : 8px;
-                                if !stacked: NetworkSummary { entry:n; }
+                                if !stacked: NetworkSummary { entry:n; credential-label:root.network-keyring-label; }
                                 if stacked: Rectangle {}
                                 if n.active && n.state!="verify": Btn { text:n.vpn ? (n.state=="running" ? "Disconnect" : "Cancel") : "Stop / cancel"; clicked=>{root.action("network-stop",n.id);} }
-                                if !n.active && n.can-start: Btn { text:n.vpn ? "OS sign-in" : "Review start"; accent:!n.vpn || !root.network-password-available; clicked=>{root.action("network-start",n.id);} }
+                                if !n.active && n.can-start && (!n.vpn || root.network-os-login): Btn { text:n.vpn ? "OS sign-in" : "Review start"; accent:!n.vpn || !root.network-password-available; clicked=>{root.action("network-start",n.id);} }
                                 if !n.active && n.saved-password && root.network-password-available: Btn { text:"Connect"; primary:true; clicked=>{root.action("network-reconnect",n.id);} }
                                 if !n.active: Btn { text:n.vpn && root.network-password-available && !n.saved-password ? "Connect…" : "Edit"; accent:n.vpn && root.network-password-available && !n.saved-password; clicked=>{root.action("network-edit",n.id);} }
                                 if !n.active && (n.saved-password || n.saved-pins>0): Btn { text:"Forget login"; clicked=>{root.action("network-forget",n.id);} }

@@ -2,11 +2,13 @@
 use super::{NetworkKind, NetworkSpec, Password};
 use crate::credentials;
 use anyhow::{Result, anyhow, ensure};
+use rs_termix_core::VpnLogin;
 use rs_termix_core::{NetworkProfile, Store};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::{path::Path, sync::Arc};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct Login {
     pub db: Arc<Path>,
     pub store: Store,
@@ -76,7 +78,7 @@ fn binding(profile: &NetworkProfile, marker: &str) -> String {
 // Run only on explicit VPN keyring use, never as a side effect of listing or sync.
 async fn reap(store: &Store, db: &Path) -> Result<()> {
     for (marker, binding) in store.retired_vpn_logins().await? {
-        credentials::delete(&key(db, &binding)?).await?;
+        credentials::delete_vpn(&key(db, &binding)?).await?;
         store.clear_retired_vpn_login(&marker).await?;
     }
     Ok(())
@@ -91,7 +93,7 @@ pub(crate) async fn forget(store: &Store, db: &Path, id: &str, revision: &str) -
         binding(&profile, &entry.marker) == entry.binding,
         "VPN profile changed. Refresh and retry."
     );
-    credentials::delete(&key(db, &entry.binding)?)
+    credentials::delete_vpn(&key(db, &entry.binding)?)
         .await
         .map_err(|_| {
             anyhow!("Couldn't clear the VPN login. Unlock your OS keyring and try again.")
@@ -103,97 +105,154 @@ pub(crate) async fn forget(store: &Store, db: &Path, id: &str, revision: &str) -
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
-    use super::*;
-    use rs_termix_core::VpnLogin;
-    use std::collections::BTreeMap;
-    use zeroize::{ZeroizeOnDrop, Zeroizing};
+pub(super) fn peer(host: &str, port: u16) -> String {
+    let endpoint = format!("{}:{port}", host.to_ascii_lowercase());
+    // Bound Windows records even for eight full-length hostnames.
+    #[cfg(windows)]
+    return format!("{:x}", Sha256::digest(endpoint.as_bytes()));
+    #[cfg(not(windows))]
+    endpoint
+}
 
-    #[derive(Default, serde::Serialize, serde::Deserialize, ZeroizeOnDrop)]
-    #[serde(deny_unknown_fields)]
-    pub(crate) struct Secret {
-        pub password: Option<String>,
-        #[zeroize(skip)]
-        pub pins: BTreeMap<String, String>,
-        #[serde(skip)]
-        pub dirty: bool,
-        #[serde(skip)]
-        pub previous: Option<String>,
+// Credential Manager has a 2,560-byte blob limit. Base64 here bounds the
+// worst-case JSON escape overhead for a 1,024-byte password. The OS protects it.
+#[cfg(windows)]
+mod windows_password {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use zeroize::Zeroizing;
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<String>,
+        out: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            None => out.serialize_none(),
+            Some(p) => out.serialize_str(&Zeroizing::new(STANDARD.encode(p))),
+        }
     }
-
-    impl Login {
-        pub async fn load(&mut self) -> Result<Secret> {
-            let Some(entry) = self.store.vpn_logins().await?.remove(&self.profile.id) else {
-                ensure!(self.password.is_some(), "No saved VPN login");
-                return Ok(Secret::default());
-            };
-            ensure!(
-                binding(&self.profile, &entry.marker) == entry.binding,
-                "VPN profile changed"
-            );
-            let id = key(&self.db, &entry.binding)?;
-            let value = credentials::get(&id).await?;
-            let mut saved: Secret = serde_json::from_str(&value)?;
-            ensure!(
-                saved.pins.len() == usize::from(entry.pin_count)
-                    && saved.pins.len() <= 8
-                    && saved.password.is_some() == entry.has_password,
-                "Invalid VPN login"
-            );
-            saved.previous = Some(entry.marker);
-            if self.password.is_none() {
-                let password = Password(
-                    saved
-                        .password
-                        .clone()
-                        .ok_or_else(|| anyhow!("No saved password"))?,
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        input: D,
+    ) -> Result<Option<String>, D::Error> {
+        Option::<&str>::deserialize(input)?
+            .map(|s| {
+                let bytes = Zeroizing::new(
+                    STANDARD
+                        .decode(s)
+                        .map_err(|_| D::Error::custom("Invalid VPN credential"))?,
                 );
-                password.validate()?;
-                self.password = Some(password);
-            }
-            // The keyring may have waited for an unlock while sync changed the target.
-            current(&self.store, &self.profile.id, &self.profile.revision).await?;
-            Ok(saved)
-        }
-
-        pub async fn save(&self, saved: &Secret) -> Result<()> {
-            if !saved.dirty {
-                if saved.previous.is_some() {
-                    let _ = reap(&self.store, &self.db).await;
-                }
-                return Ok(());
-            }
-            let marker = uuid::Uuid::new_v4().to_string();
-            let entry = VpnLogin {
-                binding: binding(&self.profile, &marker),
-                marker,
-                has_password: saved.password.is_some(),
-                pin_count: saved.pins.len().try_into()?,
-            };
-            let id = key(&self.db, &entry.binding)?;
-            let value = Zeroizing::new(serde_json::to_string(saved)?);
-            credentials::set_vpn(&id, &value).await?;
-            // Swap only after a successful write. A concurrent edit must not
-            // attach this login to a replacement target.
-            if let Err(e) = self
-                .store
-                .set_vpn_login(&self.profile, saved.previous.as_deref(), Some(&entry))
-                .await
-            {
-                let _ = credentials::delete(&id).await;
-                return Err(e);
-            }
-            reap(&self.store, &self.db).await
-        }
+                std::str::from_utf8(&bytes)
+                    .map(str::to_owned)
+                    .map_err(|_| D::Error::custom("Invalid VPN credential"))
+            })
+            .transpose()
     }
 }
-#[cfg(target_os = "linux")]
-pub(super) use linux::Secret;
 
-#[cfg(all(test, target_os = "linux"))]
+#[derive(Default, serde::Serialize, serde::Deserialize, ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Secret {
+    #[cfg_attr(windows, serde(with = "windows_password"))]
+    pub password: Option<String>,
+    #[zeroize(skip)]
+    pub pins: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub dirty: bool,
+    #[serde(skip)]
+    pub previous: Option<String>,
+}
+
+impl Login {
+    pub async fn load(&mut self) -> Result<Secret> {
+        let Some(entry) = self.store.vpn_logins().await?.remove(&self.profile.id) else {
+            ensure!(self.password.is_some(), "No saved VPN login");
+            return Ok(Secret::default());
+        };
+        ensure!(
+            binding(&self.profile, &entry.marker) == entry.binding,
+            "VPN profile changed"
+        );
+        let id = key(&self.db, &entry.binding)?;
+        let value = credentials::get_vpn(&id).await?;
+        let mut saved: Secret = serde_json::from_str(&value)?;
+        ensure!(
+            saved.pins.len() == usize::from(entry.pin_count)
+                && saved.pins.len() <= 8
+                && saved.password.is_some() == entry.has_password,
+            "Invalid VPN login"
+        );
+        saved.previous = Some(entry.marker);
+        if self.password.is_none() {
+            let password = Password(
+                saved
+                    .password
+                    .clone()
+                    .ok_or_else(|| anyhow!("No saved password"))?,
+            );
+            password.validate()?;
+            self.password = Some(password);
+        }
+        // The keyring may have waited for an unlock while sync changed the target.
+        current(&self.store, &self.profile.id, &self.profile.revision).await?;
+        Ok(saved)
+    }
+
+    pub async fn save(&self, saved: &Secret) -> Result<()> {
+        if !saved.dirty {
+            if saved.previous.is_some() {
+                let _ = reap(&self.store, &self.db).await;
+            }
+            return Ok(());
+        }
+        let marker = uuid::Uuid::new_v4().to_string();
+        let entry = VpnLogin {
+            binding: binding(&self.profile, &marker),
+            marker,
+            has_password: saved.password.is_some(),
+            pin_count: saved.pins.len().try_into()?,
+        };
+        let id = key(&self.db, &entry.binding)?;
+        let value = Zeroizing::new(serde_json::to_string(saved)?);
+        credentials::set_vpn(&id, &value).await?;
+        // Swap only after a successful write. A concurrent edit must not
+        // attach this login to a replacement target.
+        if let Err(e) = self
+            .store
+            .set_vpn_login(&self.profile, saved.previous.as_deref(), Some(&entry))
+            .await
+        {
+            let _ = credentials::delete_vpn(&id).await;
+            return Err(e);
+        }
+        reap(&self.store, &self.db).await
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn largest_login_fits_one_local_credential() {
+        let secret = Secret {
+            password: Some("\\".repeat(1024)),
+            pins: (0..8)
+                .map(|i| {
+                    (
+                        peer(&"a".repeat(253), 443 + i),
+                        format!("sha256:{}", "a".repeat(64)),
+                    )
+                })
+                .collect(),
+            previous: None,
+            dirty: false,
+        };
+        let encoded = serde_json::to_string(&secret).unwrap();
+        assert!(encoded.len() <= 2560);
+        let decoded: Secret = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.password, secret.password);
+        assert_eq!(decoded.pins, secret.pins);
+    }
 
     #[tokio::test]
     async fn saved_login_is_bound_to_this_database_profile_and_target() -> Result<()> {
@@ -265,7 +324,7 @@ mod tests {
         replacement.password = Some("replacement".into());
         replacement.dirty = true;
         login.save(&replacement).await?;
-        assert!(credentials::get(&key_id).await.is_err());
+        assert!(credentials::get_vpn(&key_id).await.is_err());
         assert!(store.retired_vpn_logins().await?.is_empty());
         login.load().await?;
         assert!(login.password.take().is_some_and(|p| p.0 == "replacement"));

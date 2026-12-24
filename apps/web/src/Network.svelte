@@ -35,6 +35,8 @@
     rows: Row[];
     vpnAvailable: boolean;
     vpnPasswordAvailable: boolean;
+    vpnOsLogin: boolean;
+    keyringLabel: string;
     keyringAvailable: boolean;
     tunnelsEnabled: boolean;
     vpnNote: string;
@@ -54,6 +56,8 @@
     rows: [],
     vpnAvailable: false,
     vpnPasswordAvailable: false,
+    vpnOsLogin: false,
+    keyringLabel: 'OS keyring',
     keyringAvailable: false,
     tunnelsEnabled: false,
     vpnNote: '',
@@ -311,12 +315,12 @@
     {#if listing.keyringAvailable}
       <label class="remember">
         <input type="checkbox" bind:checked={remember} />
-        Remember password in the OS keyring on this device
+        Remember password in {listing.keyringLabel} on the runtime computer
       </label>
     {:else}
       <p class="muted">
-        Password for this connection only. Install secret-tool to use the OS
-        keyring.
+        Password for this connection only. {listing.keyringLabel} is unavailable on
+        the runtime computer.
       </p>
     {/if}
   {/snippet}
@@ -580,7 +584,7 @@
             <div class="saved-login">
               <span>
                 {row.savedPassword
-                  ? 'Password in OS keyring'
+                  ? 'Password in ' + listing.keyringLabel
                   : 'Ask for password'}{row.savedPins
                   ? ' · Trusted servers ' + row.savedPins
                   : ''}
@@ -695,7 +699,7 @@
                     : row.profile.spec.kind === 'openconnect'
                       ? 'Disconnect'
                       : 'Stop connection'}
-                </button>{:else}<button
+                </button>{:else if row.profile.spec.kind !== 'openconnect' || listing.vpnOsLogin}<button
                   class={savedVpn ? 'secondary' : 'primary'}
                   disabled={busy ||
                     !row.canStart ||

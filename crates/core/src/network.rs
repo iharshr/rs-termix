@@ -124,6 +124,10 @@ pub fn valid_gateway(s: &str) -> bool {
                 && p.parse::<u16>().is_ok_and(|p| p > 0)
         })
 }
+pub fn valid_vpn_protocol(protocol: &str) -> bool {
+    ["anyconnect", "gp", "pulse", "nc", "fortinet", "f5", "array"].contains(&protocol)
+}
+
 impl NetworkSpec {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -142,11 +146,7 @@ impl NetworkSpec {
                 "VPN profile contains SSH fields"
             );
             ensure!(valid_gateway(&self.gateway), "Invalid VPN gateway");
-            ensure!(
-                ["anyconnect", "gp", "pulse", "nc", "fortinet", "f5", "array"]
-                    .contains(&self.protocol.as_str()),
-                "Invalid VPN protocol"
-            );
+            ensure!(valid_vpn_protocol(&self.protocol), "Invalid VPN protocol");
             ensure!(
                 self.username.len() <= 256
                     && !self.username.starts_with('-')

@@ -1,0 +1,63 @@
+name: Native VPN checks
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-vpn-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    name: VPN on ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Build embedded browser
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: vpn-${{ matrix.runner }}
+          cache-on-failure: true
+      - name: Test login, trust, private IPC and session lifecycle
+        run: 'cargo test --locked -p rs-termix --bin rs-termix network::vpn::'
+      - name: Exercise the actual OS credential store and a synthetic tunnel process
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Use a throwaway keychain only on this disposable hosted runner.
+            chain="$RUNNER_TEMP/rs-termix-vpn.keychain-db"
+            previous="$(security default-keychain -d user | cut -d '"' -f2)"
+            password="$(openssl rand -hex 24)"
+            security create-keychain -p "$password" "$chain"
+            trap 'security default-keychain -d user -s "$previous"; security delete-keychain "$chain"' EXIT
+            security unlock-keychain -p "$password" "$chain"
+            security default-keychain -d user -s "$chain"
+            security list-keychains -d user -s "$chain"
+            client="$RUNNER_TEMP/vpn-client"
+          else
+            client="$RUNNER_TEMP/vpn-client.exe"
+          fi
+          rustc --edition 2024 scripts/test-vpn-client.rs -o "$client"
+          export RS_TERMIX_TEST_VPN_CLIENT="$client"
+          cargo test --locked -p rs-termix --bin rs-termix native_vpn_ -- --ignored --test-threads=1
+      - name: Compile the normal desktop and browser runtime
+        run: cargo build --locked -p rs-termix
+      - name: Check the desktop-free gateway
+        run: cargo check --locked -p rs-termix --no-default-features

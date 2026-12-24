@@ -73,7 +73,7 @@ enum Command {
             help = "Allow SSH terminals and reviewed SSH tunnels on the runtime machine"
         )]
         enable_terminal: bool,
-        /// Allow reviewed OpenConnect activation through Linux NetworkManager.
+        /// Allow system VPN connections on this computer using OpenConnect.
         #[arg(long)]
         enable_vpn: bool,
         /// Allow Docker access on this machine and saved SSH targets. This can control the host.
@@ -211,6 +211,23 @@ async fn import_bytes(path: PathBuf) -> Result<Vec<u8>> {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
+    // The one-shot system helper has no catalog, web listener, shell or keyring.
+    // Dispatch before parsing normal CLI options or reading the user's configuration.
+    #[cfg(any(windows, target_os = "macos"))]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--vpn-tunnel-helper")
+    {
+        let mut args = std::env::args_os().skip(2);
+        if let (Some(id), None) = (args.next(), args.next())
+            && let Some(id) = id.to_str()
+        {
+            return network::tunnel_helper(id)
+                .await
+                .map_err(|_| anyhow::anyhow!("VPN helper stopped."));
+        }
+        bail!("Invalid VPN helper request.");
+    }
     let cli = Cli::parse();
     #[cfg(all(feature = "desktop", target_os = "linux"))]
     if matches!(cli.command, None | Some(Command::Desktop)) {

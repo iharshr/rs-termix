@@ -2,6 +2,8 @@
 //! terminal panes. SQLite stores the definitions only, never the active state.
 mod ssh;
 mod vpn;
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use vpn::tunnel_helper;
 
 use super::{App, Bytes, IntoResponse, Json, Response, State, StatusCode, error};
 use anyhow::{Result, anyhow, ensure};
@@ -67,6 +69,8 @@ pub struct Listing {
     pub rows: Vec<Row>,
     pub vpn_available: bool,
     pub vpn_password_available: bool,
+    pub vpn_os_login: bool,
+    pub keyring_label: &'static str,
     pub keyring_available: bool,
     pub tunnels_enabled: bool,
     pub vpn_note: String,
@@ -217,7 +221,12 @@ fn description(spec: &NetworkSpec) -> String {
 
 fn review(spec: &NetworkSpec) -> String {
     let warning = match spec.kind {
-        NetworkKind::Openconnect => "System routes and DNS may change. Sign in through your OS.",
+        NetworkKind::Openconnect if cfg!(target_os = "linux") => {
+            "System routes and DNS may change. Sign in through your OS."
+        }
+        NetworkKind::Openconnect => {
+            "This connection can change system routes and DNS on the runtime computer."
+        }
         NetworkKind::Remote => "Server GatewayPorts can expose this listener beyond loopback.",
         NetworkKind::Local | NetworkKind::Dynamic => {
             "Other users on this device may reach this listener."
@@ -285,8 +294,8 @@ impl Manager {
         let jobs = &mut registry.jobs;
         let (vpn_available, vpn_note) = vpn::capability(self.vpn_enabled);
         let vpn_password_available = vpn_available && vpn::executable().is_some();
-        let keyring_available =
-            vpn_password_available && Path::new("/usr/bin/secret-tool").is_file();
+        let vpn_os_login = vpn_available && cfg!(target_os = "linux");
+        let keyring_available = vpn_password_available && vpn::keyring_available();
         match action {
             Action::List => {}
             Action::Save {
@@ -341,6 +350,7 @@ impl Manager {
                 );
                 if spec.kind == NetworkKind::Openconnect {
                     ensure!(vpn_available, "{vpn_note}");
+                    ensure!(vpn_os_login, "Use Connect to sign in to this VPN.");
                 } else {
                     ensure!(
                         self.tunnels_enabled,
@@ -375,7 +385,7 @@ impl Manager {
                 ensure!(vpn_password_available, "{vpn_note}");
                 ensure!(
                     !remember || keyring_available,
-                    "Install secret-tool or turn off Remember password."
+                    "The OS credential store is unavailable. Turn off Remember password or check your installation."
                 );
                 ensure!(
                     id.is_some() == revision.is_some(),
@@ -554,6 +564,8 @@ impl Manager {
             rows,
             vpn_available,
             vpn_password_available,
+            vpn_os_login,
+            keyring_label: vpn::KEYRING_LABEL,
             keyring_available,
             tunnels_enabled: self.tunnels_enabled,
             vpn_note: vpn_note.into(),

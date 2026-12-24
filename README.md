@@ -25,7 +25,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | Folder shortcuts | Save SFTP directories per host in SQLite. Reopen them in Files or start a terminal there on desktop and web |
 | One-click scripts | Review a saved command, optionally fill in inputs and run once in a separate SSH tab. Start a new script from an SFTP folder |
 | SSH tunnels | Save, review, start and stop local, reverse and dynamic SOCKS forwarding in Network. The listening address requested is always 127.0.0.1 |
-| OpenConnect | Connect a Linux system VPN through NetworkManager. Optionally save the password and verified server fingerprints in the OS keyring for one-click reconnect |
+| OpenConnect | Connect a system VPN on Linux, Windows and macOS. Optionally save the password and verified server fingerprints in the OS keyring for one-click reconnect |
 | [Docker](docs/DOCKER.md) | Manage containers, deploy one Compose service with health checks and image rollback, and back up images or named volumes locally, on an SSH server or both |
 | [Projects](docs/PROJECTS.md) | Browse a folder or GitHub checkout, edit Terraform and Ansible in forms or source, review changes and execute installed tools on the runtime machine |
 | File manager | Browse folders, create directories, download files and stage uploads. Keep both copies of an SFTP file when names collide. Filter and page through large listings in the browser. Transfers allow up to 8 MiB per file |
@@ -36,7 +36,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 
 Download a standalone executable from [Releases](https://github.com/iharshr/rs-termix/releases). Run the Windows x64 `.exe` directly. On Linux x64 and Mac (Intel or Apple Silicon), give the downloaded file execute permission with `chmod +x` before launching it. The same release offers Fedora and Debian packages, portable archives and Mac `.app` bundles. See the [package guide](packaging/README.md) for launch instructions and the [manual release workflow](https://github.com/iharshr/rs-termix/actions/workflows/desktop.yml).
 
-A remotely accessible gateway, archive transfers, integrated provider sign-in, mobile apps and Windows and macOS VPN activation are tracked in the [milestones](docs/ROADMAP.md). This preview has no multi-user or internet-facing deployment mode.
+A remotely accessible gateway, archive transfers, integrated provider sign-in, mobile apps and signing the Windows and macOS VPN helpers are tracked in the [milestones](docs/ROADMAP.md). This preview has no multi-user or internet-facing deployment mode.
 
 ## Run the local preview
 
@@ -127,13 +127,13 @@ In **Compose**, choose a trusted service and select **Back up & update**. Review
 
 Choose **Network → New profile**. For SSH, select a saved host, choose the forwarding direction and fill in the ports. Local forwarding listens on this device. Remote forwarding listens on the SSH server. A dynamic tunnel provides a SOCKS proxy on this device. Review the listener, destination and server policy before starting. A trusted SSH host key and noninteractive key or agent are required.
 
-For a system VPN on Linux, open **Network → + VPN**, enter the server, VPN username and VPN password, then choose **Save & connect**. GlobalProtect (`gp`) is the default. Use **Disconnect** to stop the VPN.
+For a system VPN, open **Network → + VPN**, enter the server, VPN username and VPN password, then choose **Save & connect**. GlobalProtect (`gp`) is the default. Use **Disconnect** to stop the VPN.
 
 For one-click reconnect, check **Remember password** before connecting. If OpenConnect shows a certificate warning, verify the entire fingerprint with your administrator. Choose **Trust & remember** to save that decision or **Trust once** for this session. After a successful connection, use **Connect** next time. **Forget login** removes both choices and keeps the profile. The password and trusted fingerprints stay in the OS keyring on this machine and are excluded from SQLite and GitHub sync.
 
-Install OpenConnect, NetworkManager and its OpenConnect plugin. Remembering logins also needs `secret-tool` and a Secret Service keyring. You may need to unlock the keyring or approve an OS permission dialog. For SSO, MFA or a choice of gateways, save the profile and use **OS sign-in**. See the [VPN guide](docs/NETWORK.md#connect-a-system-vpn-on-linux).
+[Install OpenConnect for your operating system](docs/NETWORK.md#connect-a-system-vpn). Linux uses NetworkManager and Secret Service. The Windows and macOS adapters are in preview and need an administrator-installed CLI plus a routing script. Windows uses local Credential Manager storage and macOS uses Keychain. **Connect** reuses your VPN login. Your OS may still ask you to approve a network change or unlock the credential store.
 
-The browser needs `rs-termix serve --enable-vpn`. The VPN affects the Linux machine running rs-termix, including other apps on that machine. Add `--enable-terminal` separately for SSH tunnels.
+The browser needs `rs-termix serve --enable-vpn`. The VPN affects the computer running rs-termix, including other apps on that machine. Add `--enable-terminal` separately for SSH tunnels.
 
 Closing a browser tab leaves connections active. Stop them from **Network** or exit the runtime normally. Encrypted workspace sync includes tunnel and OpenConnect definitions. Connections and VPN credentials stay on the runtime machine. See the [setup guide and implementation plan](docs/NETWORK.md) for examples, server exposure risks and OS requirements.
 

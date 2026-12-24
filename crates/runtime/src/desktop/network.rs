@@ -322,6 +322,8 @@ impl Client {
                         ui.set_network_active(list.rows.iter().any(|row| row.running));
                         ui.set_network_password_available(list.vpn_password_available);
                         ui.set_network_keyring(list.keyring_available);
+                        ui.set_network_os_login(list.vpn_os_login);
+                        ui.set_network_keyring_label(list.keyring_label.into());
                         let pending = list
                             .rows
                             .iter()

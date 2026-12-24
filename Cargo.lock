@@ -4957,6 +4957,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "keyring",
+ "libc",
  "miniz_oxide 0.9.1",
  "portable-pty",
  "reqwest",
@@ -4975,6 +4976,7 @@ dependencies = [
  "tower",
  "uuid",
  "vt100",
+ "windows-sys 0.61.2",
  "zbus",
  "zeroize",
 ]

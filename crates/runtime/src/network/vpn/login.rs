@@ -1,27 +1,28 @@
 //! Two-phase OpenConnect login. The unprivileged CLI talks to the portal.
-//! NetworkManager gets only the authenticated session on a private bus connection.
+//! The OS adapter receives only the authenticated tunnel session.
 use super::{
     Command, Duration, NetworkSpec, Outcome, Password, Status, Stdio, executable, mpsc, oneshot,
-    sleep, timeout, watch,
+    timeout, watch,
 };
 use super::{Login, vault::Secret};
 use crate::network::Certificate;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{collections::HashMap, net::IpAddr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use zbus::{
-    Connection,
-    zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value},
-};
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(target_os = "linux")]
 const LOGIN: &str = "VPN login failed. Check the server, username and password or try OS sign-in.";
+#[cfg(target_os = "linux")]
 const OTHER: &str = "Additional sign-in needed. Use OS sign-in for MFA, SSO or gateway selection.";
-const CERT: &str = "Could not verify the VPN server. Check its certificate or use OS sign-in.";
-const ACTIVATE: &str = "VPN login succeeded but NetworkManager could not connect. Check permissions and the OpenConnect plugin.";
-const LOST: &str = "VPN disconnected. Check NetworkManager.";
-const NM: &str = "org.freedesktop.NetworkManager";
-const MANAGER: &str = "/org/freedesktop/NetworkManager";
+#[cfg(not(target_os = "linux"))]
+const LOGIN: &str =
+    "VPN login failed. Check the OpenConnect installation, server, username and password.";
+#[cfg(not(target_os = "linux"))]
+const OTHER: &str =
+    "Additional sign-in needed. Use your provider's client for MFA, SSO or gateway selection.";
+const CERT: &str =
+    "Could not verify the VPN server. Check its certificate with your administrator.";
 const LIMIT: usize = 64 * 1024;
 const UNLOCK: &str =
     "Can't read saved VPN login. Unlock your OS keyring, or forget the login and enter it again.";
@@ -98,9 +99,7 @@ async fn prompts(
                 return Err(CERT);
             }
             let mut cert = challenge(&String::from_utf8_lossy(bytes)).ok_or(CERT)?;
-            let endpoint = cert
-                .port
-                .map(|p| format!("{}:{p}", cert.server.to_ascii_lowercase()));
+            let endpoint = cert.port.map(|p| super::vault::peer(&cert.server, p));
             let expected = endpoint.as_ref().and_then(|key| saved.pins.get(key));
             if expected != Some(&cert.fingerprint) {
                 cert.changed = expected.is_some();
@@ -158,10 +157,12 @@ async fn authenticate(
     if pinned {
         command.arg("--no-system-trust");
     }
+    command.env_clear().env("LC_ALL", "C");
+    #[cfg(target_os = "linux")]
+    command.env("PATH", "/usr/bin:/usr/sbin:/bin");
+    #[cfg(any(windows, target_os = "macos"))]
+    super::platform::prepare(&mut command, false);
     let mut child = command
-        .env_clear()
-        .env("LC_ALL", "C")
-        .env("PATH", "/usr/bin:/usr/sbin:/bin")
         .args([
             "--authenticate",
             "--no-external-auth",
@@ -219,7 +220,7 @@ async fn authenticate(
             .to_ascii_lowercase();
         if !once.contains(&host) {
             saved.pins.insert(
-                format!("{host}:{}", gateway.port_or_known_default().ok_or(LOGIN)?),
+                super::vault::peer(&host, gateway.port_or_known_default().ok_or(LOGIN)?),
                 fields["gwcert"].to_owned(),
             );
         }
@@ -229,7 +230,7 @@ async fn authenticate(
 
 // Parse only quoted assignments from --authenticate. Never source shell output.
 // Use the final URL and DNS override, since a GP portal may redirect to another host.
-fn secrets(raw: &[u8]) -> Option<HashMap<&str, &str>> {
+pub(super) fn secrets(raw: &[u8]) -> Option<HashMap<&str, &str>> {
     let mut fields = HashMap::new();
     for line in std::str::from_utf8(raw).ok()?.lines() {
         let (key, value) = line.split_once("='")?;
@@ -266,112 +267,8 @@ fn secrets(raw: &[u8]) -> Option<HashMap<&str, &str>> {
     Some(out)
 }
 
-async fn activate(
-    spec: &NetworkSpec,
-    user: &str,
-    session: &[u8],
-) -> Result<(Connection, OwnedObjectPath), &'static str> {
-    let secrets = secrets(session).ok_or(LOGIN)?;
-    let id = uuid::Uuid::new_v4().to_string();
-    let data = HashMap::from([
-        ("gateway", spec.gateway.as_str()),
-        ("protocol", spec.protocol.as_str()),
-    ]);
-    let settings = HashMap::from([
-        (
-            "connection",
-            HashMap::from([
-                ("id", Value::from(format!("rs-termix-{id}"))),
-                ("uuid", Value::from(id)),
-                ("type", Value::from("vpn")),
-                ("autoconnect", Value::from(false)),
-                ("permissions", Value::from(vec![format!("user:{user}:")])),
-            ]),
-        ),
-        (
-            "vpn",
-            HashMap::from([
-                (
-                    "service-type",
-                    Value::from("org.freedesktop.NetworkManager.openconnect"),
-                ),
-                ("data", Value::from(data)),
-                ("secrets", Value::from(secrets)),
-            ]),
-        ),
-    ]);
-    // A dedicated bus connection binds this volatile VPN's lifetime to this
-    // job even if we exit during activation or before receiving its path.
-    let options = HashMap::from([
-        ("persist", Value::from("volatile")),
-        ("bind-activation", Value::from("dbus-client")),
-    ]);
-    let bus = Connection::system().await.map_err(|_| ACTIVATE)?;
-    let any = ObjectPath::from_static_str_unchecked("/");
-    let reply = bus
-        .call_method(
-            Some(NM),
-            MANAGER,
-            Some(NM),
-            "AddAndActivateConnection2",
-            &(settings, &any, &any, options),
-        )
-        .await
-        .map_err(|_| ACTIVATE)?;
-    let (_, active, _): (
-        OwnedObjectPath,
-        OwnedObjectPath,
-        HashMap<String, OwnedValue>,
-    ) = reply.body().deserialize().map_err(|_| ACTIVATE)?;
-    Ok((bus, active))
-}
-
-async fn monitor(
-    bus: &Connection,
-    path: &OwnedObjectPath,
-    status: &watch::Sender<Status>,
-    login: Login,
-    saved: Secret,
-) -> Outcome {
-    let mut pending = Some((login, saved));
-    let started = tokio::time::Instant::now();
-    loop {
-        let state = async {
-            let reply = bus
-                .call_method(
-                    Some(NM),
-                    path.as_str(),
-                    Some("org.freedesktop.DBus.Properties"),
-                    "Get",
-                    &("org.freedesktop.NetworkManager.Connection.Active", "State"),
-                )
-                .await
-                .ok()?;
-            u32::try_from(reply.body().deserialize::<OwnedValue>().ok()?).ok()
-        };
-        match timeout(Duration::from_secs(6), state).await.ok().flatten() {
-            Some(1) if pending.is_some() && started.elapsed() < Duration::from_secs(90) => {}
-            Some(2) => {
-                if let Some((login, saved)) = pending.take() {
-                    // Only an activated connection can commit a new password or pin.
-                    status.send_replace(if login.save(&saved).await.is_ok() {
-                        Status::Running
-                    } else {
-                        Status::RunningWarning(
-                            "Connected. Could not save the VPN login. Check your OS keyring.",
-                        )
-                    });
-                }
-            }
-            _ => return Err(if pending.is_none() { LOST } else { ACTIVATE }),
-        }
-        sleep(Duration::from_secs(if pending.is_none() { 4 } else { 1 })).await;
-    }
-}
-
 pub(super) async fn connect(
     mut login: Login,
-    user: &str,
     status: &watch::Sender<Status>,
     mut cancel: oneshot::Receiver<()>,
     approvals: mpsc::Receiver<(String, bool)>,
@@ -391,26 +288,33 @@ pub(super) async fn connect(
         )
         .await
         .map_err(|_| OTHER)??;
-        let (bus, active) = timeout(Duration::from_secs(60), activate(spec, user, &session))
-            .await
-            .map_err(|_| ACTIVATE)??;
-        Ok::<_, &'static str>((bus, active, saved))
+        Ok::<_, &'static str>((session, saved))
     };
-    let (bus, active, saved) = tokio::select! {
+    let (session, saved) = tokio::select! {
         biased;
         _ = &mut cancel => return Ok(()),
         result = start => result?,
     };
-    let result = tokio::select! {
-        _ = cancel => Ok(()),
-        outcome = monitor(&bus,&active,status,login,saved) => outcome,
-    };
-    let stop = bus.call_method(Some(NM), MANAGER, Some(NM), "DeactivateConnection", &active);
-    let stopped = matches!(timeout(Duration::from_secs(8), stop).await, Ok(Ok(_)));
-    if result.is_ok() && !stopped {
-        return Err(super::CLEANUP);
+    #[cfg(target_os = "linux")]
+    return super::network_manager::connect(login, saved, session, status, cancel).await;
+    #[cfg(any(windows, target_os = "macos"))]
+    return super::tunnel::connect(login, saved, session, status, cancel).await;
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        drop((session, saved));
+        Err("VPN activation is unavailable on this platform.")
     }
-    result
+}
+
+// Neither a portal login nor an accepted certificate proves the interface is up.
+pub(super) async fn activated(status: &watch::Sender<Status>, login: Login, saved: Secret) {
+    status.send_replace(if login.save(&saved).await.is_ok() {
+        Status::Running
+    } else {
+        Status::RunningWarning(
+            "Connected. Could not save the VPN login. Check your OS credential store.",
+        )
+    });
 }
 
 #[cfg(test)]
