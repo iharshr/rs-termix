@@ -1,5 +1,16 @@
 # Linux preview verification
 
+## Layout sync and startup restore
+
+M1.5g, M2.5e and M4.2g were exercised on Fedora 45 x86-64 with temporary databases, generated keys, Chrome and a private Xvfb display.
+
+- **Two devices.** The [account fixture](../crates/runtime/src/account/tests.rs) used two SQLite databases and a local GitHub API simulator. The first device published an encrypted four-pane layout with two tools, a saved terminal and Network. Preview on the second device left its database unchanged. Approval restored the layout without copying the startup option. Deleting the last named layout on the second device triggered an automatic push and pull. The first device kept its separate startup copy.
+- **Recovery.** [Merge tests](../crates/sync/src/layouts.rs) exercise independent names, competing additions and edit/delete conflicts. [Runtime tests](../crates/runtime/src/github_sync.rs) upgrade a v3 snapshot, verify that divergent edits leave the encrypted file and local state unchanged, and reject an older remote format once v4 is known. The [store tests](../crates/core/src/layouts.rs) cover stale reviews, create-only import and opt-out with multiple open handles.
+- **Desktop.** [The workspace test](../scripts/test-native-ssh.py) opened four SSH shells on loopback, reordered them, saved their layout and enabled startup restore. A change to assistant visibility made after opting in survived exit. The restored grid opened zero new shells. Clicking one Connect button opened exactly one more. Disabling restore cleared the copy and reopened Dashboard. Two hosts’ Files and Scripts tabs also reopened without drafts or SFTP requests. [Native layout picker](images/layouts.png) · [Restored tools](images/workspace-four.png)
+- **Browser.** [Workspace tests](../apps/web/tests/workspace.mjs) cover legacy migration, a name collision, deletion confirmation, a changed host and the startup switch. Three- and four-pane grids in both orientations preserved both divider ratios through restore and resave. A second reload kept a divider movement made after the first reload. [Embedded terminal tests](../apps/web/tests/terminal-smoke.mjs) used the authenticated layout API, reused open terminals and waited for explicit consent before opening a restored connection. [Browser layout picker](images/layouts-web.png)
+
+The v4 tests used a simulated GitHub service. They did not use personal credentials or a live sync vault. Native Windows and macOS behavior still needs platform verification.
+
 ## Four-pane workspace and Termix key repair
 
 [6d3e1f4](https://github.com/iharshr/rs-termix/commit/6d3e1f425717e3c91ba03096f2f1e1b19573902d) covers M2.5d, M1.5f and M1.3d. These checks used temporary SQLite catalogs, generated keys, disposable loopback servers and a private Xvfb display on Fedora 45 x86-64.

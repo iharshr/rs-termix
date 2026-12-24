@@ -10,17 +10,32 @@ const browser = await chromium.launch({
 });
 try {
   const page = await browser.newPage();
+  let savedLayouts = Object.create(null);
+  const layoutRoute = (route) => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON();
+      if (body.action === 'delete') delete savedLayouts[body.name];
+      else if (
+        body.action !== 'import' ||
+        !Object.hasOwn(savedLayouts, body.name)
+      )
+        savedLayouts[body.name] = body.layout;
+    }
+    return route.fulfill({ json: { layouts: savedLayouts } });
+  };
   await page.route('**/api/**', (route) =>
-    route.fulfill({
-      json: route.request().url().endsWith('/hosts')
-        ? []
-        : {
-            version: 'test',
-            terminalEnabled: false,
-            aiConfigured: false,
-            syncEnabled: false,
-          },
-    }),
+    route.request().url().endsWith('/layouts')
+      ? layoutRoute(route)
+      : route.fulfill({
+          json: route.request().url().endsWith('/hosts')
+            ? []
+            : {
+                version: 'test',
+                terminalEnabled: false,
+                aiConfigured: false,
+                syncEnabled: false,
+              },
+        }),
   );
   await page.goto(server.resolvedUrls.local[0]);
   const header = page.locator('.header-shortcut span');
@@ -102,13 +117,10 @@ try {
     .getByLabel('Layout name', { exact: true })
     .fill('Synthetic workspace');
   await page.getByRole('button', { name: 'Save layout', exact: true }).click();
-  assert.equal(
-    await page.evaluate(
-      () =>
-        JSON.parse(localStorage.getItem('termix-workspace-layouts'))[0].name,
-    ),
-    'Synthetic workspace',
-  );
+  await page
+    .getByRole('button', { name: 'Restore Synthetic workspace', exact: true })
+    .waitFor();
+  assert.ok(Object.hasOwn(savedLayouts, 'Synthetic workspace'));
   await page
     .getByRole('button', { name: 'Restore Synthetic workspace', exact: true })
     .click();
@@ -209,6 +221,7 @@ try {
   const connections = [];
   await page.route('**/api/**', (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path === '/api/layouts') return layoutRoute(route);
     if (path === '/api/hosts') return route.fulfill({ json: hosts });
     if (path === '/api/runtime')
       return route.fulfill({
@@ -255,9 +268,8 @@ try {
   await button('All tabs').click();
   await page.getByLabel('Layout name', { exact: true }).fill('Two hosts');
   await button('Save layout').click();
-  const saved = await page.evaluate(() =>
-    localStorage.getItem('termix-workspace-layouts'),
-  );
+  await button('Restore Two hosts').waitFor();
+  const saved = JSON.stringify(savedLayouts);
   assert.ok(!saved.includes('draft-') && !saved.includes('/preview-'));
   await button('Restore Two hosts').click();
   for (const { name } of hosts) {
@@ -288,6 +300,160 @@ try {
   await button('Restore Two hosts').click();
   assert.equal(await page.getByRole('tabpanel').count(), 2);
   assert.equal(await tab('Scripts · west').count(), 0);
+  await button('All tabs').click();
+  await page
+    .getByRole('checkbox', { name: 'Restore last workspace on startup' })
+    .check();
+  await page.reload();
+  await tab('Files · east').waitFor();
+  assert.equal(await tab('Scripts · west').count(), 0);
+  const last = await page.evaluate(() =>
+    JSON.parse(localStorage.getItem('termix-last-workspace')),
+  );
+  assert.ok(last.tabs.some((t) => typeof t === 'object' && t.files));
+  assert.ok(
+    !JSON.stringify(last).includes('draft-') &&
+      !JSON.stringify(last).includes('/preview-'),
+  );
+  await button('All tabs').click();
+  await page
+    .getByRole('checkbox', { name: 'Restore last workspace on startup' })
+    .uncheck();
+  await page.reload();
+  await button('Browse files on east').waitFor();
+  assert.equal(await tab('Files · east').count(), 0);
+  await page.evaluate(() =>
+    localStorage.setItem(
+      'termix-workspace-layouts',
+      JSON.stringify([
+        {
+          name: 'Old browser layout',
+          tabs: [
+            { id: 'dashboard', kind: 'dashboard', title: 'Dashboard' },
+            { id: 'import', kind: 'import', title: 'Import' },
+          ],
+          active: 'import',
+          panes: [],
+          stacked: false,
+          size: 45,
+          assistant: false,
+        },
+        {
+          name: 'Two hosts',
+          tabs: [{ id: 'dashboard', kind: 'dashboard', title: 'Dashboard' }],
+          active: 'dashboard',
+          panes: [],
+          stacked: false,
+          size: 50,
+          assistant: false,
+        },
+      ]),
+    ),
+  );
+  await page.reload();
+  await button('All tabs').click();
+  await button('Restore Two hosts').waitFor();
+  assert.ok(
+    await page.evaluate(
+      () => !!localStorage.getItem('termix-legacy-layout-backup'),
+    ),
+  );
+  assert.equal(savedLayouts['Two hosts'].tabs.length, 5);
+  await button('Restore Old browser layout').waitFor();
+  assert.deepEqual(savedLayouts['Old browser layout'].visible, [1]);
+  assert.equal(savedLayouts['Old browser layout'].split, 0.45);
+  await button('Delete layout Old browser layout').click();
+  assert.ok(Object.hasOwn(savedLayouts, 'Old browser layout'));
+  await button('Confirm delete Old browser layout').click();
+  await button('Restore Old browser layout').waitFor({ state: 'hidden' });
+  assert.ok(!Object.hasOwn(savedLayouts, 'Old browser layout'));
+  assert.deepEqual(connections, []);
+  // Desktop ratios use split on the primary axis and cross on the secondary axis.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  for (const count of [3, 4]) {
+    for (const stacked of [false, true]) {
+      savedLayouts['Desktop ratios'] = {
+        tabs: ['dashboard', 'import', 'network', 'docker'].slice(0, count),
+        visible: Array.from({ length: count }, (_, i) => i),
+        stacked,
+        split: 0.6,
+        cross: 0.35,
+        assistant: false,
+      };
+      if (
+        !(await button('All tabs')
+          .getAttribute('aria-expanded')
+          .then((v) => v === 'true'))
+      )
+        await button('All tabs').click();
+      // Opening the picker refreshes the runtime list.
+      await button('All tabs').click();
+      await button('All tabs').click();
+      await button('Restore Desktop ratios').click();
+      const workspace = page.locator('.workspace-content');
+      const bounds = await workspace.boundingBox();
+      const lead = await page.locator('#panel-dashboard').boundingBox();
+      const second = await page.locator('#panel-import').boundingBox();
+      assert.ok(
+        Math.abs(
+          (stacked ? lead.height / bounds.height : lead.width / bounds.width) -
+            0.6,
+        ) < 0.02,
+      );
+      assert.ok(
+        Math.abs(
+          (stacked
+            ? second.width / bounds.width
+            : second.height / bounds.height) - 0.35,
+        ) < 0.02,
+      );
+      const cross = page.getByRole('slider', {
+        name: 'Resize cross split panes',
+        exact: true,
+      });
+      await cross.focus();
+      await page.keyboard.press('ArrowRight');
+      assert.equal(await cross.getAttribute('aria-valuenow'), '40');
+      await button('All tabs').click();
+      await page
+        .getByLabel('Layout name', { exact: true })
+        .fill('Browser ratios');
+      await button('Save layout').click();
+      await button('Restore Browser ratios').waitFor();
+      assert.equal(savedLayouts['Browser ratios'].cross, 0.4);
+      assert.equal(savedLayouts['Browser ratios'].split, 0.6);
+    }
+  }
+  await page
+    .getByRole('checkbox', { name: 'Restore last workspace on startup' })
+    .check();
+  await page.reload();
+  await page
+    .getByRole('slider', { name: 'Resize cross split panes', exact: true })
+    .waitFor();
+  assert.equal(
+    await page
+      .getByRole('slider', { name: 'Resize cross split panes', exact: true })
+      .getAttribute('aria-valuenow'),
+    '40',
+  );
+  assert.ok(
+    Math.abs(
+      (await page.locator('#panel-dashboard').boundingBox()).height /
+        (await page.locator('.workspace-content').boundingBox()).height -
+        0.6,
+    ) < 0.02,
+  );
+  // After a restart, changes must still update the next startup copy.
+  const afterRestart = page.getByRole('slider', {
+    name: 'Resize cross split panes',
+    exact: true,
+  });
+  await afterRestart.press('ArrowRight');
+  assert.equal(await afterRestart.getAttribute('aria-valuenow'), '45');
+  await page.reload();
+  await afterRestart.waitFor();
+  assert.equal(await afterRestart.getAttribute('aria-valuenow'), '45');
   assert.deepEqual(connections, []);
   console.log(
     'Mixed workspace selection, splits, close, unsplit and touch selection passed',

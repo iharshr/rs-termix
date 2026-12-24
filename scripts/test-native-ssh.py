@@ -282,7 +282,7 @@ async def verify_repair(inputs, proc, db, client, counts, output, plan):
 
 
 async def verify_workspace(inputs, proc, db, output, streams, counts, plan, restart):
-    """Four real PTYs, pointer drag, safe restore and two independent tool pairs."""
+    """Four PTYs, safe manual/startup restore and independent tool pairs."""
     x = inputs.x
     header = [462, 600, 740, 875]
     async def click(xy):
@@ -300,14 +300,21 @@ async def verify_workspace(inputs, proc, db, output, streams, counts, plan, rest
 
     async def save(name):
         await click((1015, 18))
-        await inputs.focus((925, 159))
+        await inputs.focus((925, 150))
         await inputs.text(name)
-        await click((1231, 159))
+        await click((1210, 150))
         with sqlite3.connect(db) as connection:
             def layout():
                 return connection.execute("SELECT layout FROM local_layouts WHERE name=?", (name,)).fetchone()
             await until(layout, proc, 5)
             return json.loads(layout()[0])
+
+    def startup():
+        with sqlite3.connect(db) as connection:
+            enabled, raw = connection.execute(
+                "SELECT restore,last_workspace FROM layout_state WHERE id=1"
+            ).fetchone() or (0, None)
+        return bool(enabled), json.loads(raw) if raw else None
 
     for index in range(4):
         await click((375, 18))
@@ -339,6 +346,10 @@ async def verify_workspace(inputs, proc, db, output, streams, counts, plan, rest
     proc = await restart()
     await click((1015, 18))
     x.read().save(output / "restore-picker.png")
+    assert startup() == (False, None)
+    await click((815, 291))  # Enable while the workspace still contains only Dashboard.
+    await until(lambda: startup()[0], proc, 5)
+    assert startup()[1]["tabs"] == ["dashboard"]
     await click((1123, 230))
     await asyncio.sleep(.3)
     x.read().save(output / "restored-ssh.png")
@@ -347,8 +358,24 @@ async def verify_workspace(inputs, proc, db, output, streams, counts, plan, rest
     await click((1080, 18))
     await until(lambda: x.read().getpixel((805, 170)) == (52, 57, 44), proc, 4)
 
+    # Capture the workspace on quit, including changes made after opting in.
+    proc = await restart()
+    assert startup() == (True, {**layout, "assistant": False}), startup()
+    await until(lambda: all(x.read().getpixel(pt) == (52, 57, 44)
+                            for pt in [(805, 170), (805, 550), (510, 388), (1050, 388)]), proc, 5)
+    x.read().save(output / "startup-ssh.png")
+    assert counts["shells"] == 4 and counts["listings"] == 0
+    await click((1015, 18))
+    await click((815, 291))
+    await until(lambda: startup() == (False, None), proc, 5)
+    await click((1241, 71))
+    await click((565, 227))  # Connect just the upper-left restored terminal.
+    await until(lambda: counts["shells"] == 5, proc, 6)
+
     # Start clean, keeping the stored layout. The second host never connects.
     proc = await restart()
+    assert startup() == (False, None)
+    assert x.read().getpixel((805, 170)) != (52, 57, 44)
     for y, draft in [(186, "east"), (221, "west")]:
         await click((375, 18))
         await click((1220, y))
@@ -371,8 +398,17 @@ async def verify_workspace(inputs, proc, db, output, streams, counts, plan, rest
     _, a, b, c, d = layout["tabs"]
     assert a["scripts"] == b["files"] and c["scripts"] == d["files"] and a != c
     assert all(word not in json.dumps(layout) for word in ("east", "west"))
-    assert counts["shells"] == 4 and counts["listings"] == 0
-    print("Four independent SSH streams, native tab drag, offline layout restore and per-host tools passed.")
+    assert counts["shells"] == 5 and counts["listings"] == 0
+    await click((815, 329))  # The list now contains two saved layouts.
+    await until(lambda: startup()[0], proc, 5)
+    x.read().save(output / "layouts.png")
+    proc = await restart()
+    assert startup() == (True, layout)
+    x.read().save(output / "startup-tools.png")
+    await until(lambda: all(x.read().getpixel(pt) == (52, 57, 44)
+                            for pt in [(805, 170), (805, 550), (510, 407), (1050, 407)]), proc, 5)
+    assert counts["shells"] == 5 and counts["listings"] == 0
+    print("Four SSH streams, tab drag, offline manual restore, startup opt-in, explicit reconnect, opt-out and per-host tools passed.")
 
 
 async def verify(binary, output, x, paste_key, workspace, repair):
@@ -559,7 +595,7 @@ async def verify(binary, output, x, paste_key, workspace, repair):
                     await asyncio.sleep(.4)
                     x.read().save(output / "saved-folder.png")
                     # Create a script through the native editor using the saved directory.
-                    x.click((698,146))  # Open Scripts from the SFTP folder
+                    x.click((1230,146))  # Open Scripts from the SFTP folder
                     await asyncio.sleep(.35)
                     x.click((1205,68))  # New script
                     await asyncio.sleep(.25)
@@ -599,7 +635,7 @@ async def verify(binary, output, x, paste_key, workspace, repair):
                     x.click((1107, 191))  # Reopen bookmark in Files
                     await until(lambda: counts["listings"] >= 4, proc)
                     await asyncio.sleep(.4)
-                    x.click((602, 146))  # Terminal here, using the reopened path
+                    x.click((1130, 146))  # Terminal here, using the reopened path
                     await until(lambda: counts["shells"] == 4, proc)
                     LOOP.verify_directory_command(commands[-1], "./" + directory)
                     x.click((20, 135))

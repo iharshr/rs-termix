@@ -63,6 +63,9 @@ struct Client {
     network_state: Rc<RefCell<network::State>>,
     account: crate::account::Manager,
     account_pending: Rc<Cell<bool>>,
+    // Explicit layouts own pane orientation across account polling.
+    layout_orientation: Rc<Cell<bool>>,
+    startup_write: Rc<RefCell<Option<tokio::sync::watch::Receiver<bool>>>>,
     account_settings_dirty: Rc<Cell<bool>>,
     account_review_valid: Rc<Cell<bool>>,
     account_settings: Rc<RefCell<Option<rs_termix_sync::Settings>>>,
@@ -113,6 +116,7 @@ impl Client {
 
     fn action(&self, ui: &MainWindow, action: &str, arg: &str) {
         match action {
+            "startup-preference" => self.startup_preference(ui, arg == "on"),
             "layout-list" | "layout-load" | "layout-save" | "layout-delete" => {
                 self.layouts(ui, action, arg)
             }
@@ -342,6 +346,7 @@ fn ai_base() -> String {
 
 pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
     let hosts = store.list_hosts().await?;
+    let startup = store.desktop_startup().await;
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
@@ -371,6 +376,8 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         network_state: Default::default(),
         account: crate::account::Manager::new(store.clone(), &db, true),
         account_pending: Default::default(),
+        layout_orientation: Default::default(),
+        startup_write: Default::default(),
         account_settings_dirty: Default::default(),
         account_review_valid: Default::default(),
         account_settings: Default::default(),
@@ -417,6 +424,15 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         }
         .into(),
     );
+    match startup {
+        Ok((enabled, layout)) => {
+            ui.set_restore_startup(enabled);
+            if enabled && let Some(layout) = layout {
+                client.restore_layout(&ui, layout);
+            }
+        }
+        Err(_) => ui.set_startup_notice("Could not read startup preference.".into()),
+    }
     client.refresh_mcp(&ui);
     let controller = client.clone();
     // A tool command can open a tab synchronously. Slint callback handlers are
@@ -471,8 +487,21 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
     });
     let result = ui.run();
     shutdown.abort();
+    // Finish an explicit preference change even if the window closed immediately.
+    let pending = client.startup_write.borrow_mut().take();
+    if let Some(mut pending) = pending {
+        let _ = pending.wait_for(|finished| *finished).await;
+    }
+    let startup_saved = if ui.get_restore_startup() {
+        store
+            .record_desktop_exit(&client.layout_snapshot(&ui))
+            .await
+    } else {
+        Ok(())
+    };
     client.stop_ai(&ui);
     client.network.shutdown().await;
     client.sessions.borrow_mut().clear();
+    startup_saved?;
     result.map_err(|e| anyhow::anyhow!("Desktop event loop failed: {e}"))
 }

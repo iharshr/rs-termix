@@ -27,6 +27,8 @@ try {
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   await page.route('**/api/**', async (route) => {
+    if (new URL(route.request().url()).pathname === '/api/layouts')
+      return route.fulfill({ json: { layouts: {} } });
     const path = new URL(route.request().url()).pathname;
     const input = route.request().postDataJSON();
     let body;

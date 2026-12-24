@@ -348,6 +348,52 @@ impl Client {
         });
     }
 
+    pub(super) fn layout_snapshot(&self, ui: &MainWindow) -> Layout {
+        let (mut tabs, mut visible) = self.workspace.borrow().snapshot();
+        tabs.truncate(100);
+        visible.retain(|index| *index < tabs.len());
+        if visible.is_empty() {
+            visible.push(0);
+        }
+        Layout {
+            tabs,
+            visible,
+            stacked: ui.get_split_vertical(),
+            split: ui.get_split_ratio(),
+            cross: ui.get_cross_ratio(),
+            assistant: ui.get_ai_open(),
+        }
+    }
+
+    pub(super) fn startup_preference(&self, ui: &MainWindow, enabled: bool) {
+        if ui.get_startup_busy() {
+            return;
+        }
+        ui.set_startup_busy(true);
+        let previous = ui.get_restore_startup();
+        ui.set_restore_startup(enabled);
+        let store = self.store.clone();
+        let layout = enabled.then(|| self.layout_snapshot(ui));
+        let (finished, pending) = tokio::sync::watch::channel(false);
+        *self.startup_write.borrow_mut() = Some(pending);
+        self.task(
+            async move {
+                let result = store.save_desktop_startup(enabled, layout.as_ref()).await;
+                let _ = finished.send(true);
+                result
+            },
+            move |_, ui, result| {
+                ui.set_startup_busy(false);
+                if result.is_ok() {
+                    ui.set_startup_notice("".into());
+                } else {
+                    ui.set_restore_startup(previous);
+                    ui.set_startup_notice("Could not save startup preference. Try again.".into());
+                }
+            },
+        );
+    }
+
     pub(super) fn layouts(&self, ui: &MainWindow, action: &str, name: &str) {
         if ui.get_layout_busy() {
             return;
@@ -385,17 +431,7 @@ impl Client {
         }
         let saving = action == "layout-save";
         let deleting = action == "layout-delete";
-        let layout = saving.then(|| {
-            let (tabs, visible) = self.workspace.borrow().snapshot();
-            Layout {
-                tabs,
-                visible,
-                stacked: ui.get_split_vertical(),
-                split: ui.get_split_ratio(),
-                cross: ui.get_cross_ratio(),
-                assistant: ui.get_ai_open(),
-            }
-        });
+        let layout = saving.then(|| self.layout_snapshot(ui));
         self.task(
             async move {
                 if let Some(layout) = layout {
@@ -414,7 +450,7 @@ impl Client {
                             ui.set_layout_name("".into());
                             ui.set_layout_notice(
                                 if saving {
-                                    "Layout saved on this device."
+                                    "Layout saved."
                                 } else {
                                     "Layout deleted."
                                 }
@@ -432,7 +468,7 @@ impl Client {
 
     // Merge without closing live sessions or discarding drafts. A new terminal
     // is a parked tab until its user explicitly chooses Connect.
-    fn restore_layout(&self, ui: &MainWindow, layout: Layout) {
+    pub(super) fn restore_layout(&self, ui: &MainWindow, layout: Layout) {
         let mut remaining = self.workspace.borrow().tabs.clone();
         let mut tabs = vec![];
         let mut ids = vec![];
@@ -452,6 +488,7 @@ impl Client {
                     return Some(remaining.remove(index));
                 }
                 let tab = match entry {
+                    LayoutTab::Import => return None,
                     LayoutTab::Dashboard => Tab::simple("dashboard")?,
                     LayoutTab::Account => Tab::simple("account")?,
                     LayoutTab::Network => Tab::simple("network")?,
@@ -499,7 +536,13 @@ impl Client {
             selected.push("dashboard".into());
         }
         tabs.extend(remaining);
+        // Visible entries were mapped before desktop's fixed Dashboard order.
+        if let Some(index) = tabs.iter().position(|tab| tab.id == "dashboard") {
+            let dashboard = tabs.remove(index);
+            tabs.insert(0, dashboard);
+        }
         *self.workspace.borrow_mut() = Workspace { tabs, selected };
+        self.layout_orientation.set(true);
         ui.set_split_vertical(layout.stacked);
         ui.set_split_ratio(layout.split);
         ui.set_cross_ratio(layout.cross);
@@ -509,7 +552,7 @@ impl Client {
             format!("Layout restored. Skipped {skipped} missing, changed or unavailable tabs.")
                 .into()
         } else {
-            "Layout restored. Saved terminals wait for Connect.".into()
+            "Layout restored.".into()
         });
     }
 }

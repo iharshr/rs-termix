@@ -419,10 +419,12 @@
               </label>
               <p class="warning">
                 Sync includes settings, SSH profiles, saved scripts with literal
-                text, remote bookmarks, tunnels and VPN definitions. Review
-                embedded secrets. The local SQLite database remains decrypted.
-                Deletions propagate. Sync excludes temporary credentials and
-                never runs scripts, tunnels or VPNs.
+                text, remote bookmarks, tunnels, VPN definitions and named
+                workspace layouts. Review embedded secrets. The local SQLite
+                database remains decrypted. Deletions propagate. Sync excludes
+                temporary credentials and never runs scripts, tunnels or VPNs.
+                Startup restore preferences and the last workspace stay on this
+                browser.
               </p>
               <button
                 class="primary"

@@ -144,7 +144,8 @@
     editing = $state<string | null>(null),
     draftVersion = $state(0);
   let splitStacked = $state(false),
-    splitSize = $state(50);
+    splitSize = $state(50),
+    crossSize = $state(50);
   let split = $state(false),
     allTabs = $state(false),
     palette = $state(false),
@@ -168,6 +169,7 @@
   let assistantWide = $state(false);
   let draggedTab = '';
   let layoutName = $state('');
+  let deleteCandidate = $state('');
   type Layout = {
     name: string;
     tabs: Tab[];
@@ -175,49 +177,310 @@
     panes: string[];
     stacked: boolean;
     size: number;
+    cross?: number;
     assistant: boolean;
   };
-  let layouts = $state<Layout[]>([]);
+  type Endpoint = Pick<Host, 'id' | 'address' | 'port' | 'username'>;
+  type SavedTab =
+    | string
+    | { terminal: Endpoint }
+    | { files: Endpoint }
+    | { scripts: Endpoint };
+  type SavedLayout = {
+    tabs: SavedTab[];
+    visible: number[];
+    stacked: boolean;
+    split: number;
+    cross: number;
+    assistant: boolean;
+  };
+  let layouts = $state<{ name: string; data: SavedLayout }[]>([]);
+  let layoutsBusy = $state(false);
+  let layoutsError = $state('');
+  let restoreStartup = $state(false);
+  let startupApplied = $state(false);
+  let workspaceRestored = false;
+  let layoutGeneration = 0;
+  let layoutsRefreshing = false;
+  const lastWorkspaceKey = 'termix-last-workspace';
   try {
-    const stored = JSON.parse(
-      localStorage.getItem('termix-workspace-layouts') || '[]',
-    );
-    if (Array.isArray(stored))
-      layouts = stored
-        .filter(
-          (l) =>
-            l &&
-            typeof l.name === 'string' &&
-            typeof l.active === 'string' &&
-            Array.isArray(l.tabs) &&
-            l.tabs.length <= 100 &&
-            new Set(l.tabs.map((t: Tab) => t?.id)).size === l.tabs.length &&
-            l.tabs.every(
-              (t: Tab) =>
-                t &&
-                typeof t.id === 'string' &&
-                typeof t.title === 'string' &&
-                (t.kind === 'terminal'
-                  ? !!t.host && /^[0-9a-f-]{36}$/.test(t.id)
-                  : t.kind === 'scripts' || t.kind === 'files'
-                    ? !!t.host && t.id === t.kind + '-' + t.host.id
-                    : !t.host &&
-                      t.kind === t.id &&
-                      [
-                        'dashboard',
-                        'import',
-                        'network',
-                        'docker',
-                        'projects',
-                        'account',
-                      ].includes(t.kind)),
-            ) &&
-            Array.isArray(l.panes) &&
-            new Set(l.panes).size === l.panes.length &&
-            typeof l.stacked === 'boolean',
-        )
-        .slice(-20);
+    restoreStartup =
+      localStorage.getItem('termix-restore-workspace') === 'true';
   } catch {}
+  function encodeLayout(layout: Layout): SavedLayout {
+    const saved = layout.tabs.filter((t) => t.kind !== 'manage');
+    const indices = (layout.panes.length >= 2 ? layout.panes : [layout.active])
+      .map((id) => saved.findIndex((t) => t.id === id))
+      .filter((i) => i >= 0)
+      .slice(0, 4);
+    return {
+      tabs: saved.map((t) =>
+        t.host
+          ? ({
+              [t.kind]: {
+                id: t.host.id,
+                address: t.host.address,
+                port: t.host.port,
+                username: t.host.username,
+              },
+            } as SavedTab)
+          : t.kind,
+      ),
+      visible: indices.length ? indices : [0],
+      stacked: layout.stacked,
+      split: Math.max(0.2, Math.min(0.8, layout.size / 100)),
+      cross: (layout.cross ?? 50) / 100,
+      assistant: layout.assistant,
+    };
+  }
+  function decodeLayout(data: SavedLayout): Layout {
+    if (
+      !data ||
+      !Array.isArray(data.tabs) ||
+      !data.tabs.length ||
+      data.tabs.length > 100 ||
+      typeof data.stacked !== 'boolean' ||
+      typeof data.assistant !== 'boolean' ||
+      typeof data.split !== 'number' ||
+      typeof data.cross !== 'number' ||
+      !(data.split >= 0.2 && data.split <= 0.8) ||
+      !(data.cross >= 0.2 && data.cross <= 0.8) ||
+      !Array.isArray(data.visible) ||
+      !data.visible.length ||
+      data.visible.length > 4 ||
+      new Set(data.visible).size !== data.visible.length ||
+      !data.visible.every(
+        (i) => Number.isInteger(i) && i >= 0 && i < data.tabs.length,
+      ) ||
+      data.tabs.filter((t) => t === 'dashboard').length !== 1
+    )
+      throw new Error('Invalid saved workspace.');
+    const singleton = new Set<string>();
+    for (const t of data.tabs) {
+      let key = '';
+      if (typeof t === 'string') {
+        if (
+          ![
+            'dashboard',
+            'account',
+            'import',
+            'docker',
+            'projects',
+            'network',
+            'mcp',
+          ].includes(t)
+        )
+          throw new Error('Invalid saved tab.');
+        key = t;
+      } else {
+        if (!t || typeof t !== 'object' || Object.keys(t).length !== 1)
+          throw new Error('Invalid saved tab.');
+        const kind = Object.keys(t)[0];
+        if (!['terminal', 'files', 'scripts'].includes(kind))
+          throw new Error('Invalid saved tab.');
+        const ep = (t as Record<string, Endpoint>)[kind];
+        if (
+          !ep ||
+          typeof ep !== 'object' ||
+          Object.keys(ep).sort().join(',') !== 'address,id,port,username' ||
+          !['id', 'address', 'username'].every(
+            (k) =>
+              typeof (ep as unknown as Record<string, unknown>)[k] === 'string',
+          ) ||
+          !ep.id ||
+          !ep.address ||
+          !ep.username ||
+          !Number.isInteger(ep.port) ||
+          ep.port < 1 ||
+          ep.port > 65535
+        )
+          throw new Error('Invalid saved endpoint.');
+        if (kind !== 'terminal') key = kind + '-' + ep.id;
+      }
+      if (key && singleton.has(key)) throw new Error('Duplicate saved tab.');
+      if (key) singleton.add(key);
+    }
+    const used = new Set<string>();
+    const restored = data.tabs.map((t): Tab | null => {
+      if (typeof t === 'string') {
+        if (
+          ![
+            'dashboard',
+            'account',
+            'import',
+            'docker',
+            'projects',
+            'network',
+          ].includes(t)
+        )
+          return null;
+        return {
+          id: t,
+          kind: t as Tab['kind'],
+          title:
+            t === 'dashboard' ? 'Dashboard' : t[0].toUpperCase() + t.slice(1),
+        };
+      }
+      const kind = Object.keys(t)[0] as 'terminal' | 'files' | 'scripts';
+      if (!['terminal', 'files', 'scripts'].includes(kind)) return null;
+      const endpoint = (t as Record<string, Endpoint>)[kind];
+      const host = hosts.find((h) => sameEndpoint(h, endpoint));
+      if (!host) return null;
+      const live = tabs.find(
+        (tab) =>
+          tab.kind === kind &&
+          tab.host &&
+          sameEndpoint(tab.host, endpoint) &&
+          !used.has(tab.id) &&
+          !sessions.find((s) => s.id === tab.id)?.quick &&
+          !sessions.find((s) => s.id === tab.id)?.takeScript,
+      );
+      const id =
+        live?.id ??
+        (kind === 'terminal' ? crypto.randomUUID() : kind + '-' + host.id);
+      used.add(id);
+      return (
+        live ?? {
+          id,
+          kind,
+          host,
+          title:
+            kind === 'terminal'
+              ? host.name || host.address
+              : `${kind === 'files' ? 'Files' : 'Scripts'} · ${host.name || host.address}`,
+        }
+      );
+    });
+    const panes = data.visible
+      .map((i) => restored[i]?.id)
+      .filter((id): id is string => !!id);
+    return {
+      name: '',
+      tabs: restored.filter((t): t is Tab => !!t),
+      active: panes[0] ?? 'dashboard',
+      panes,
+      stacked: data.stacked,
+      size: data.split * 100,
+      cross: data.cross * 100,
+      assistant: data.assistant,
+    };
+  }
+  async function refreshLayouts() {
+    if (layoutsRefreshing) return;
+    layoutsRefreshing = true;
+    const generation = ++layoutGeneration;
+    layoutsBusy = true;
+    layoutsError = '';
+    try {
+      let response = await request<{ layouts: Record<string, SavedLayout> }>(
+        '/api/layouts',
+      );
+      if (generation !== layoutGeneration) return;
+      layouts = Object.entries(response.layouts).map(([name, data]) => ({
+        name,
+        data,
+      }));
+      const raw = localStorage.getItem('termix-workspace-layouts');
+      if (raw) {
+        // Preserve the complete source before any import, including concurrent name collisions.
+        localStorage.setItem('termix-legacy-layout-backup', raw);
+        const legacy = JSON.parse(raw);
+        if (!Array.isArray(legacy))
+          throw new Error(
+            'Could not read older layouts. Their backup stays on this browser.',
+          );
+        let failed = false;
+        for (const entry of legacy) {
+          try {
+            if (
+              !entry ||
+              typeof entry.name !== 'string' ||
+              !Array.isArray(entry.tabs) ||
+              new Set(entry.tabs.map((t: Tab) => t?.id)).size !==
+                entry.tabs.length ||
+              !Array.isArray(entry.panes) ||
+              typeof entry.active !== 'string'
+            )
+              throw new Error();
+            const name = entry.name.trim();
+            if (!name || new TextEncoder().encode(name).length > 96)
+              throw new Error();
+            if (Object.hasOwn(response.layouts, name)) continue;
+            const data = encodeLayout(entry);
+            decodeLayout(data);
+            response = await request('/api/layouts', {
+              method: 'POST',
+              body: JSON.stringify({ action: 'import', name, layout: data }),
+            });
+          } catch {
+            failed = true;
+          }
+        }
+        if (!failed) localStorage.removeItem('termix-workspace-layouts');
+        else
+          layoutsError =
+            'Some older layouts could not be imported. Their backup stays on this browser.';
+      }
+      if (generation === layoutGeneration)
+        layouts = Object.entries(response.layouts).map(([name, data]) => ({
+          name,
+          data,
+        }));
+    } catch (e) {
+      if (generation === layoutGeneration) layoutsError = message(e);
+    } finally {
+      layoutsRefreshing = false;
+      if (generation === layoutGeneration) layoutsBusy = false;
+    }
+  }
+  function snapshotWorkspace(): Layout {
+    const saved = tabs.filter((tab) => {
+      const session = sessions.find((s) => s.id === tab.id);
+      return (
+        tab.kind !== 'manage' &&
+        !session?.quick &&
+        !session?.takeScript &&
+        (tab.kind !== 'terminal' || !!tab.host)
+      );
+    });
+    return {
+      name: '',
+      tabs: saved,
+      active,
+      panes: inSplit ? splitTabs : [],
+      stacked: splitStacked,
+      size: splitSize,
+      cross: crossSize,
+      assistant: assistantOpen,
+    };
+  }
+  function setStartupRestore(enabled: boolean) {
+    try {
+      localStorage.setItem('termix-restore-workspace', String(enabled));
+      if (enabled && snapshotWorkspace().tabs.length <= 100)
+        localStorage.setItem(
+          lastWorkspaceKey,
+          JSON.stringify(encodeLayout(snapshotWorkspace())),
+        );
+      else localStorage.removeItem(lastWorkspaceKey);
+      restoreStartup = enabled;
+    } catch {
+      layoutsError = 'Could not update workspace preferences on this device.';
+    }
+  }
+  $effect(() => {
+    if (restoreStartup && startupApplied && !loading) {
+      const data = encodeLayout(snapshotWorkspace());
+      if (data.tabs.length > 100) return;
+      try {
+        // An opt-out in another window also clears the shared startup copy.
+        if (localStorage.getItem('termix-restore-workspace') === 'true')
+          localStorage.setItem(lastWorkspaceKey, JSON.stringify(data));
+      } catch {
+        layoutsError = 'Could not remember this workspace on this device.';
+      }
+    }
+  });
   function moveTab(id: string, offset: number) {
     const index = tabs.findIndex((t) => t.id === id);
     const target = index + offset;
@@ -226,66 +489,48 @@
     next.splice(target, 0, ...next.splice(index, 1));
     tabs = next;
   }
-  function saveLayout() {
-    const name = layoutName.trim().slice(0, 80);
-    if (!name) return;
-    const saved = tabs.flatMap((tab) => {
-      const session = sessions.find((s) => s.id === tab.id);
-      const host = session?.host ?? tab.host;
-      if (session?.quick || session?.takeScript || tab.kind === 'manage')
-        return [];
-      return [
-        {
-          id: tab.id,
-          kind: tab.kind,
-          title:
-            tab.kind === 'terminal' && host
-              ? host.name || host.address
-              : tab.title,
-          ...(host
-            ? {
-                host: {
-                  id: host.id,
-                  name: host.name,
-                  address: host.address,
-                  port: host.port,
-                  username: host.username,
-                  folder: '',
-                  tags: [],
-                  pinned: false,
-                },
-              }
-            : {}),
-        },
-      ];
-    });
-    if (saved.length > 100) {
-      error = 'Close some tabs before saving a layout of up to 100 tabs.';
+  async function saveLayout() {
+    if (layoutsBusy) return;
+    deleteCandidate = '';
+    const name = layoutName.trim();
+    if (!name || new TextEncoder().encode(name).length > 96) {
+      layoutsError = 'Use a layout name of up to 96 bytes.';
       return;
     }
-    const layout = {
-      name,
-      tabs: saved,
-      active: saved.some((t) => t.id === active) ? active : 'dashboard',
-      panes: inSplit
-        ? splitTabs.filter((id) => saved.some((t) => t.id === id))
-        : [],
-      stacked: splitStacked,
-      size: splitSize,
-      assistant: assistantOpen,
-    };
-    if (layouts.length >= 20 && !layouts.some((l) => l.name === name)) {
-      error = 'Remove a saved layout before adding another one.';
-      return;
-    }
-    const next = [...layouts.filter((l) => l.name !== name), layout];
+    ++layoutGeneration;
+    layoutsBusy = true;
+    layoutsError = '';
     try {
-      localStorage.setItem('termix-workspace-layouts', JSON.stringify(next));
-      layouts = next;
+      const data = encodeLayout(snapshotWorkspace());
+      const response = await request<{ layouts: Record<string, SavedLayout> }>(
+        '/api/layouts',
+        {
+          method: 'POST',
+          body: JSON.stringify({ action: 'save', name, layout: data }),
+        },
+      );
+      layouts = Object.entries(response.layouts).map(([name, data]) => ({
+        name,
+        data,
+      }));
       layoutName = '';
-      notice = 'Layout saved on this device.';
+      notice = 'Layout saved. Included in encrypted GitHub sync when enabled.';
+    } catch (e) {
+      layoutsError = message(e);
+    } finally {
+      layoutsBusy = false;
+    }
+  }
+  function restoreSaved(data: SavedLayout) {
+    try {
+      const layout = decodeLayout(data);
+      restoreLayout(layout);
+      workspaceRestored = true;
+      if (layout.tabs.length < data.tabs.length)
+        notice = 'Skipped missing or changed hosts and unsupported tabs.';
     } catch {
-      error = 'Could not save layout on this device.';
+      layoutsError = 'Could not restore this workspace.';
+      notice = layoutsError;
     }
   }
   function restoreLayout(layout: Layout) {
@@ -319,6 +564,7 @@
     splitSize = Number.isFinite(layout.size)
       ? Math.max(20, Math.min(80, layout.size))
       : 50;
+    crossSize = Math.max(20, Math.min(80, layout.cross ?? 50));
     assistantOpen = layout.assistant === true;
     activateTab(
       split
@@ -333,7 +579,7 @@
       notice = 'Skipped missing or changed hosts.';
     allTabs = false;
   }
-  function sameEndpoint(a: Host, b: Host) {
+  function sameEndpoint(a: Endpoint, b: Endpoint) {
     return (
       a.id === b.id &&
       a.address === b.address &&
@@ -341,13 +587,29 @@
       a.username === b.username
     );
   }
-  function deleteLayout(name: string) {
-    const next = layouts.filter((l) => l.name !== name);
+  async function deleteLayout(name: string) {
+    if (layoutsBusy) return;
+    if (deleteCandidate !== name) {
+      deleteCandidate = name;
+      return;
+    }
+    deleteCandidate = '';
+    ++layoutGeneration;
+    layoutsBusy = true;
+    layoutsError = '';
     try {
-      localStorage.setItem('termix-workspace-layouts', JSON.stringify(next));
-      layouts = next;
-    } catch {
-      error = 'Could not remove layout.';
+      const response = await request<{ layouts: Record<string, SavedLayout> }>(
+        '/api/layouts',
+        { method: 'POST', body: JSON.stringify({ action: 'delete', name }) },
+      );
+      layouts = Object.entries(response.layouts).map(([name, data]) => ({
+        name,
+        data,
+      }));
+    } catch (e) {
+      layoutsError = message(e);
+    } finally {
+      layoutsBusy = false;
     }
   }
   const activeTab = $derived(tabs.find((t) => t.id === active));
@@ -475,12 +737,13 @@
       if (!queuedSettings && settingsKey !== appliedSettings) {
         railPinned = next.settings.railPinned;
         sidebarOpen = !narrow.matches && next.settings.sidebarOpen;
-        splitStacked = next.settings.splitStacked;
+        if (!workspaceRestored) splitStacked = next.settings.splitStacked;
         sidebarWidth = next.settings.sidebarWidth;
         appliedSettings = settingsKey;
       }
       if ((accountGeneration ?? 0) !== next.generation) {
         hosts = await request<Host[]>('/api/hosts');
+        await refreshLayouts();
         notice =
           'Workspace updated. Review synced scripts before running them.';
       } else if (
@@ -549,6 +812,18 @@
         request<Host[]>('/api/hosts'),
         request<RuntimeInfo>('/api/runtime'),
       ]);
+      if (!startupApplied) {
+        if (restoreStartup) {
+          try {
+            const raw = localStorage.getItem(lastWorkspaceKey);
+            if (raw) restoreSaved(JSON.parse(raw));
+          } catch {
+            layoutsError = 'Could not load the last workspace on this device.';
+          }
+        }
+        startupApplied = true;
+      }
+      void refreshLayouts();
       if (runtime?.syncEnabled) void accountRequest({ action: 'status' });
     } catch (e) {
       error = message(e);
@@ -854,23 +1129,27 @@
       document.getElementById('host-search')?.focus(),
     );
   }
-  function resizeSplit(e: PointerEvent) {
+  function resizeSplit(e: PointerEvent, cross = false) {
     const parent = (e.currentTarget as HTMLElement).closest(
       '.workspace-content',
     )!;
     const bounds = parent.getBoundingClientRect();
     const move = (event: PointerEvent) => {
-      splitSize = Math.max(
+      const size = Math.max(
         20,
         Math.min(
           80,
           (100 *
-            (splitStacked
+            ((cross ? !splitStacked : splitStacked)
               ? event.clientY - bounds.top
               : event.clientX - bounds.left)) /
-            (splitStacked ? bounds.height : bounds.width),
+            ((cross ? !splitStacked : splitStacked)
+              ? bounds.height
+              : bounds.width),
         ),
       );
+      if (cross) crossSize = size;
+      else splitSize = size;
     };
     const stop = () => {
       window.removeEventListener('pointermove', move);
@@ -1438,6 +1717,7 @@
                 ? 'Stack terminals'
                 : 'Stack panes'}
             onclick={() => {
+              workspaceRestored = false;
               splitStacked = !splitStacked;
               persistSettings();
               splitSize = 50;
@@ -1449,32 +1729,73 @@
           title="All tabs and saved layouts"
           aria-label="All tabs"
           aria-expanded={allTabs}
-          onclick={() => (allTabs = !allTabs)}
+          onclick={() => {
+            allTabs = !allTabs;
+            deleteCandidate = '';
+            if (allTabs) void refreshLayouts();
+          }}
         >
           <span>Layouts</span><ChevronDown />
         </button>
       </div>
       {#if allTabs}<div class="all-tabs" role="group" aria-label="Open tabs">
-          <label>
-            Layout name<input
+          <div class="layout-heading"><LayoutGrid /> Workspace layouts</div>
+          <form
+            class="layout-save"
+            onsubmit={(event) => {
+              event.preventDefault();
+              if (layoutName.trim()) void saveLayout();
+            }}
+          >
+            <input
               aria-label="Layout name"
+              placeholder="Name this layout"
               bind:value={layoutName}
-              maxlength="80"
+              maxlength="96"
             />
-          </label>
-          <button onclick={saveLayout} disabled={!layoutName.trim()}>
-            Save layout
-          </button>
+            <button
+              type="submit"
+              class="primary"
+              disabled={!layoutName.trim() || layoutsBusy}
+            >
+              Save layout
+            </button>
+          </form>
+          <small class="layout-hint">
+            Reuse a name to update its layout. GitHub sync includes named
+            layouts when enabled.
+          </small>
+          {#if layoutsError}<p role="alert">{layoutsError}</p>{/if}
+          {#if layoutsBusy}<p role="status">Loading layouts…</p>{/if}
           {#each layouts as layout}<div class="layout-row">
-              <button onclick={() => restoreLayout(layout)}>
-                Restore {layout.name}
+              <button
+                aria-label={`Restore ${layout.name}`}
+                onclick={() => restoreSaved(layout.data)}
+              >
+                <span>{layout.name}</span><small>Restore</small>
               </button><button
-                aria-label={`Delete layout ${layout.name}`}
+                aria-label={deleteCandidate === layout.name
+                  ? `Confirm delete ${layout.name}`
+                  : `Delete layout ${layout.name}`}
+                disabled={layoutsBusy}
+                class={{ danger: deleteCandidate === layout.name }}
                 onclick={() => deleteLayout(layout.name)}
               >
-                <X />
+                {#if deleteCandidate === layout.name}Confirm{:else}Delete{/if}
               </button>
             </div>{/each}
+          <label class="startup-restore">
+            <input
+              type="checkbox"
+              checked={restoreStartup}
+              onchange={(event) =>
+                setStartupRestore(event.currentTarget.checked)}
+            />Restore last workspace on startup
+          </label>
+          <small class="layout-hint">
+            Startup restore stays on this browser. Connections wait for you.
+          </small>
+          <div class="layout-heading">Open tabs</div>
           {#each tabs as tab}<div class="layout-row">
               <button
                 aria-current={active === tab.id ? 'page' : undefined}
@@ -1521,7 +1842,7 @@
           'four-panes': visibleTabs.length === 4,
         },
       ]}
-      style={`--pane-count:${visibleTabs.length};--split-size:${splitSize}%`}
+      style={`--pane-count:${visibleTabs.length};--split-size:${splitSize}%;--cross-size:${crossSize}%`}
     >
       {#each tabs.filter((t) => t.kind === 'account') as tab (tab.id)}
         <div
@@ -1840,7 +2161,7 @@
           </button>
         </div>
       {/each}
-      {#if inSplit && visibleTabs.length === 2}<div
+      {#if inSplit && visibleTabs.length >= 2}<div
           class="split-divider"
           role="slider"
           aria-label={selectedSessions.length === 2
@@ -1851,7 +2172,7 @@
           aria-valuenow={splitSize}
           aria-orientation={splitStacked ? 'vertical' : 'horizontal'}
           tabindex="0"
-          onpointerdown={resizeSplit}
+          onpointerdown={(e) => resizeSplit(e)}
           onkeydown={(e) => {
             if (['ArrowLeft', 'ArrowUp'].includes(e.key)) {
               e.preventDefault();
@@ -1863,8 +2184,36 @@
             }
           }}
         ></div>{/if}
+      {#if inSplit && visibleTabs.length > 2}<div
+          class="split-divider cross-divider"
+          role="slider"
+          aria-label="Resize cross split panes"
+          aria-valuemin="20"
+          aria-valuemax="80"
+          aria-valuenow={crossSize}
+          aria-orientation={splitStacked ? 'horizontal' : 'vertical'}
+          tabindex="0"
+          onpointerdown={(e) => resizeSplit(e, true)}
+          onkeydown={(e) => {
+            if (
+              ['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown'].includes(
+                e.key,
+              )
+            ) {
+              e.preventDefault();
+              crossSize = Math.max(
+                20,
+                Math.min(
+                  80,
+                  crossSize +
+                    (['ArrowLeft', 'ArrowUp'].includes(e.key) ? -5 : 5),
+                ),
+              );
+            }
+          }}
+        ></div>{/if}
       <div
-        style={`--split-size:${splitSize}%`}
+        style={`--split-size:${splitSize}%;--cross-size:${crossSize}%`}
         class={[
           'terminal-workspace',
           {

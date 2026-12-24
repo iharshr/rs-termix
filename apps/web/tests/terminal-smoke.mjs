@@ -109,6 +109,24 @@ try {
   await page.getByRole('button', { name: 'Save layout', exact: true }).click();
   await page
     .getByRole('button', { name: 'Restore SSH pair', exact: true })
+    .waitFor();
+  await screenshot('terminal-layouts');
+  const storedLayouts = await page.evaluate(async () => {
+    const token = sessionStorage.getItem('termix-token');
+    return (
+      await fetch('/api/layouts', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+    ).json();
+  });
+  assert.equal(
+    storedLayouts.layouts['SSH pair'].tabs.filter(
+      (t) => typeof t === 'object' && t.terminal,
+    ).length,
+    2,
+  );
+  await page
+    .getByRole('button', { name: 'Restore SSH pair', exact: true })
     .click();
   assert.equal(sockets.size, 2);
   assert.equal(identifications, 2);
@@ -326,6 +344,14 @@ try {
     0,
   );
   assert.equal(sockets.size, 0);
+  await layouts.click();
+  await page
+    .getByRole('checkbox', { name: 'Restore last workspace on startup' })
+    .check();
+  await page.reload();
+  await parked.getByText('Disconnected · Restored layout').waitFor();
+  assert.equal(sockets.size, 0);
+  assert.equal(identifications, 3);
   await parked.getByRole('button', { name: 'Connect', exact: true }).click();
   assert.equal(identifications, 3);
   await consent.getByRole('button', { name: 'Connect', exact: true }).click();

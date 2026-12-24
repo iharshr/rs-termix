@@ -158,9 +158,9 @@ impl Store {
         .map_err(db_error)?;
         scripts::init(&pool).await?;
         network::init(&pool).await?;
+        layouts::init(&pool).await?;
         workspace::init(&pool).await?;
         local_keys::init(&pool).await?;
-        layouts::init(&pool).await?;
         Ok(Self { pool })
     }
     pub async fn list_hosts(&self) -> Result<Vec<Host>> {

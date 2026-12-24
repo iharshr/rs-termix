@@ -14,14 +14,7 @@ pub enum NetworkKind {
     Openconnect,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Endpoint {
-    pub id: String,
-    pub address: String,
-    pub port: u16,
-    pub username: String,
-}
+pub use rs_termix_sync::Endpoint;
 impl From<&Host> for Endpoint {
     fn from(h: &Host) -> Self {
         Self {

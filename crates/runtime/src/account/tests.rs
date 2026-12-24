@@ -648,13 +648,35 @@ async fn seed_workspace(store: &Store) -> rs_termix_core::Host {
 
 #[tokio::test]
 async fn encrypted_workspace_on_two_devices_auto_push_pull_restore_and_logout() {
+    use rs_termix_core::{Layout, LayoutTab};
+    const NAME: &str = "Private arrangements";
     let (mock, p) = server().await;
     let (db_a, db_b) = (Db::new(), Db::new());
     let a = open(&db_a, &p).await;
     let store = &a.inner.store;
     let host = seed_workspace(store).await;
+    let layout = Layout {
+        tabs: vec![
+            LayoutTab::Dashboard,
+            LayoutTab::Terminal((&host).into()),
+            LayoutTab::Files((&host).into()),
+            LayoutTab::Scripts((&host).into()),
+            LayoutTab::Network,
+        ],
+        visible: vec![1, 2, 3, 4],
+        split: 0.45,
+        cross: 0.6,
+        stacked: true,
+        assistant: true,
+    };
+    store.save_layout(NAME, &layout).await.unwrap();
+    store
+        .save_desktop_startup(true, Some(&layout))
+        .await
+        .unwrap();
     sign_in(&a).await;
     let first = a.request(preview()).await.unwrap();
+    assert!(first.detail.contains("1 saved layout") && !first.detail.contains(NAME));
     assert!(first.detail.contains("1 scripts, 1 tunnels, 1 VPN") && !first.ticket.is_empty());
     assert!(!serde_json::to_string(&first).unwrap().contains(PHRASE));
     let changes = Settings {
@@ -690,6 +712,14 @@ async fn encrypted_workspace_on_two_devices_auto_push_pull_restore_and_logout() 
         );
     }
     assert_eq!(mock.lock().unwrap().revision, 1);
+    assert!(
+        !mock
+            .lock()
+            .unwrap()
+            .encrypted
+            .windows(NAME.len())
+            .any(|v| v == NAME.as_bytes())
+    );
     let b = open(&db_b, &p).await;
     sign_in(&b).await;
     assert!(
@@ -702,6 +732,7 @@ async fn encrypted_workspace_on_two_devices_auto_push_pull_restore_and_logout() 
     );
     let reviewed = b.request(preview()).await.unwrap();
     assert!(b.inner.store.list_hosts().await.unwrap().is_empty());
+    assert!(b.inner.store.list_layouts().await.unwrap().is_empty());
     // A reviewed pull must reject a moved SHA even if the ciphertext stayed identical.
     mock.lock().unwrap().revision += 1;
     assert!(b.request(enable(reviewed.ticket, false)).await.is_err());
@@ -710,6 +741,11 @@ async fn encrypted_workspace_on_two_devices_auto_push_pull_restore_and_logout() 
     let received = b.request(enable(reviewed.ticket, false)).await.unwrap();
     assert_eq!(received.settings, changes);
     assert_eq!(received.generation, 1);
+    assert_eq!(b.inner.store.load_layout(NAME).await.unwrap(), layout);
+    assert_eq!(
+        b.inner.store.desktop_startup().await.unwrap(),
+        (false, None)
+    );
     assert_eq!(
         b.inner.store.sync_state(REPO).await.unwrap(),
         store.sync_state(REPO).await.unwrap()
@@ -735,6 +771,13 @@ async fn encrypted_workspace_on_two_devices_auto_push_pull_restore_and_logout() 
             .contains(&"/other".to_owned())
     );
     assert_eq!(mock.lock().unwrap().revision, 3);
+    // A change to just the last named layout must trigger another automatic sync.
+    b.inner.store.delete_layout(NAME).await.unwrap();
+    wait_for(&b, |_| mock.lock().unwrap().revision >= 4).await;
+    a.inner.session.lock().await.last_attempt = None;
+    wait_for(&a, |x| x.generation == 2).await;
+    assert!(store.list_layouts().await.unwrap().is_empty());
+    assert_eq!(store.desktop_startup().await.unwrap(), (true, Some(layout)));
     let paused = b.request(action("pause")).await.unwrap();
     assert!(!paused.automatic && !paused.login.is_empty());
     assert!(b.request(action("sync")).await.is_err());
@@ -754,5 +797,5 @@ async fn encrypted_workspace_on_two_devices_auto_push_pull_restore_and_logout() 
             .is_none()
     );
     assert!(credentials::get(&key).await.is_err());
-    assert_eq!(mock.lock().unwrap().revision, 3);
+    assert_eq!(mock.lock().unwrap().revision, 4);
 }

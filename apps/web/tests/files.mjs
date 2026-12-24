@@ -60,6 +60,8 @@ try {
       );
   }
   await page.route('**/api/**', async (route) => {
+    if (new URL(route.request().url()).pathname === '/api/layouts')
+      return route.fulfill({ json: { layouts: {} } });
     const url = new URL(route.request().url());
     let body;
     if (url.pathname === '/api/hosts') body = [host];

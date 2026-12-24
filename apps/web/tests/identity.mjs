@@ -18,6 +18,8 @@ try {
     writes = [];
   let failFirstSave = true;
   await page.route('**/api/**', async (route) => {
+    if (new URL(route.request().url()).pathname === '/api/layouts')
+      return route.fulfill({ json: { layouts: {} } });
     const req = route.request(),
       path = new URL(req.url()).pathname;
     let json = [];

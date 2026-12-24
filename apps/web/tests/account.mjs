@@ -68,6 +68,8 @@ try {
       return route.abort();
     }
     if (!url.pathname.startsWith('/api/')) return route.continue();
+    if (url.pathname === '/api/layouts')
+      return route.fulfill({ json: { layouts: {} } });
     let body = [];
     if (url.pathname === '/api/runtime')
       body = {

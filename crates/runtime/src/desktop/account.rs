@@ -136,12 +136,15 @@ impl Client {
         {
             ui.set_rail_pinned(settings.rail_pinned);
             ui.set_sidebar_open(settings.sidebar_open);
-            ui.set_split_vertical(settings.split_stacked);
+            if !self.layout_orientation.get() {
+                ui.set_split_vertical(settings.split_stacked);
+            }
             ui.set_sidebar_width(i32::from(settings.sidebar_width));
             *self.account_settings.borrow_mut() = Some(settings.clone());
         }
         let previous = self.account_generation.replace(Some(status.generation));
         if previous.unwrap_or(0) != status.generation {
+            self.layouts(ui, "layout-list", "");
             self.task(
                 {
                     let store = self.store.clone();

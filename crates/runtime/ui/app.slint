@@ -51,15 +51,16 @@ component Btn inherits Rectangle {
     min-width:28px;
     height:30px;
     horizontal-stretch:0;
-    border-radius:3px;
+    border-radius:5px;
     border-width:root.flat && !button-focus.has-focus ? 0px : 1px;
     border-color:button-focus.has-focus ? #ffb478 : root.primary ? #f59145 : accent ? #784b29 : #383a35;
     background:root.primary ? (touch.pressed ? #da7932 : touch.has-hover ? #ffac6d : #f59145) :
         touch.pressed ? #3a342d : touch.has-hover ? #2c2e29 : accent ? #302217 : root.flat ? transparent : #20211e;
     HorizontalLayout {
-        padding-left:root.flat ? 4px : 9px;
+        padding-left:root.text!="" && root.icon.width>0 ? 28px : root.flat ? 4px : 9px;
         padding-right:root.flat ? 4px : 9px;
-        Label { text:root.text; color:root.primary ? #19130e : root.accent ? #ffab66 : #d8dad2;
+        Label { text:root.text; font-size:root.text=="×" ? 17px : 12px;
+            color:root.primary ? #19130e : root.accent ? #ffab66 : #d8dad2;
             overflow:elide; horizontal-alignment:root.text-alignment; }
     }
     Image { source:root.icon; width:16px; height:16px; x:root.icon-left; y:(parent.height - self.height)/2; }
@@ -151,11 +152,11 @@ component TabChip inherits Rectangle {
     }
     Label {
         x:root.tool=="" ? 10px : 27px;
-        width:max(0px,parent.width - self.x - 26px); text:root.title; overflow:elide;
+        width:max(0px,parent.width - self.x - 30px); text:root.title; overflow:elide;
         color:root.active ? #ffae6b : #dadbd3;
     }
     hover := TouchArea {
-        width:parent.width - 27px; mouse-cursor:root.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
+        width:parent.width - 29px; mouse-cursor:root.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
         pointer-event(e)=>{
             if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {
                 key-focus.focus();root.shift=e.modifiers.shift;root.dragging=false;root.destination=root.index;
@@ -178,7 +179,7 @@ component TabChip inherits Rectangle {
         }
     }
     Btn {
-        x:parent.width - 26px; y:4px; height:22px; width:22px;
+        x:parent.width - 28px; y:2px; height:26px; width:26px;
         flat:true; text:"×"; label:"Close "+root.full-title; clicked=>{root.close();}
     }
 }
@@ -187,6 +188,7 @@ component TerminalPane inherits Rectangle {
     in property <image> frame;
     in property <string> title;
     in property <string> status;
+    private property <bool> offline:root.status=="Ready to connect";
     callback key(KeyEvent)->EventResult;
     in property <int> focus-ticket;
     in property <bool> key-error;
@@ -217,22 +219,23 @@ component TerminalPane inherits Rectangle {
                     horizontal-stretch:1;
                 }
                 Muted{
-                    text:root.status;
+                    text:root.offline ? "Offline" : root.status;
                     horizontal-alignment:right;
                 }
             }
         }
-        if root.key-error || root.status=="Ready to connect": Rectangle {
+        if root.key-error: Rectangle {
             height:38px; background:#261f18;
             HorizontalLayout {
                 padding:4px; spacing:4px;
-                Muted { text:root.key-error ? "Key rejected · attach the matching private key" : "Saved terminal · offline"; overflow:elide; horizontal-stretch:1; }
-                if root.key-error && root.saved: Btn {text:"Edit SSH key"; accent:true; clicked=>{root.edit-key();}}
-                Btn {text:root.key-error ? "Retry" : "Connect"; primary:true; clicked=>{root.reconnect();}}
+                Muted { text:"Key rejected · attach the matching private key"; overflow:elide; horizontal-stretch:1; }
+                if root.saved: Btn {text:"Edit SSH key"; accent:true; clicked=>{root.edit-key();}}
+                Btn {text:"Retry"; primary:true; clicked=>{root.reconnect();}}
             }
         }
         display := Rectangle {
-            Image {
+            background:#0f121a;
+            if !root.offline: Image {
                 source:root.frame;
                 image-fit:fill;
             }
@@ -249,6 +252,13 @@ component TerminalPane inherits Rectangle {
                     root.scroll(event.delta-y / 1px);
                     return accept;
                 }
+            }
+            if root.offline: Btn {
+                x:(parent.width - self.width)/2;
+                y:(parent.height - self.height)/2;
+                width:102px; icon:@image-url("scripts.svg"); icon-left:11px;
+                accent:true; text:"Connect"; label:"Connect to "+root.title;
+                clicked=>{root.activated(); root.reconnect();}
             }
         }
     }
@@ -360,6 +370,9 @@ export component MainWindow inherits Window {
     in-out property <[WorkspaceTab]> workspace-tabs;
     callback navigate(string);
     callback tab-move(int,int);
+    in-out property <bool> restore-startup;
+    in-out property <bool> startup-busy;
+    in-out property <string> startup-notice;
     in-out property <bool> layout-open;
     in-out property <bool> layout-busy;
     in-out property <[string]> layout-names;
@@ -731,7 +744,7 @@ export component MainWindow inherits Window {
                                     spacing:0px;
                                     if h.group!="": Rectangle { height:27px; background:#121310; HorizontalLayout {padding-left:12px;padding-right:12px;Label {text:"▱  "+h.group; overflow:elide; font-weight:700;} } }
                                 Rectangle {
-                                    height:(h.tags=="" ? 46px : 62px) + (root.selected-host==h.id ? 34px : 0px);
+                                    height:(h.tags=="" ? 46px : 62px) + (root.selected-host==h.id ? 40px : 0px);
                                     background:root.selected-host==h.id ? #26251e : host-touch.has-hover ? #21231f : #191a17;
                                     Rectangle { y:0px; height:1px; background:#292a26; }
                                     host-touch := TouchArea {
@@ -775,24 +788,25 @@ export component MainWindow inherits Window {
                                                 overflow:elide;
                                             }
                                             if root.selected-host==h.id: HorizontalLayout{
-                                                spacing:3px;
+                                                padding-top:5px; spacing:4px;
                                                 Btn{
-                                                    text:">_";
+                                                    icon:@image-url("scripts.svg"); width:32px;
                                                     label:"Connect to "+h.name;
                                                     accent:true;
                                                     clicked=>{
                                                         root.action("connect",h.id);
                                                     }
                                                 }
-                                                Btn { text:"Scripts"; clicked=>{root.action("scripts",h.id);} }
+                                                Btn { icon:@image-url("files.svg"); width:30px; label:"Files for "+h.name; clicked=>{root.action("files",h.id);} }
+                                                Btn { text:"Scripts"; horizontal-stretch:1; clicked=>{root.action("scripts",h.id);} }
                                                 Btn{
-                                                    text:"Edit";
+                                                    icon:@image-url("edit.svg"); width:30px; label:"Edit "+h.name;
                                                     clicked=>{
                                                         root.action("edit",h.id);
                                                     }
                                                 }
                                                 Btn{
-                                                    text:h.pinned ? "Unpin" : "Pin";
+                                                    icon:@image-url("pin.svg"); width:30px; accent:h.pinned; label:(h.pinned ? "Unpin " : "Pin ")+h.name;
                                                     clicked=>{
                                                         root.action("pin",h.id);
                                                     }
@@ -880,7 +894,7 @@ export component MainWindow inherits Window {
                 background:#141512;
                 Rectangle { y:parent.height - 1px; height:1px; background:#30312c; }
                 HorizontalLayout {
-                    padding:4px;
+                    padding:4px; padding-left:8px; padding-right:8px;
                     spacing:4px;
                     if !root.sidebar-open: Btn {
                         label:"Open sidebar";
@@ -890,6 +904,7 @@ export component MainWindow inherits Window {
                     }
                     Btn {
                         text:"▦ Dashboard";
+                        width:102px;
                         accent:root.page-shown("dashboard");
                         selected(shift)=>{root.action(shift ? "workspace-split" : "workspace-select","dashboard");}
                         flat:!self.accent;
@@ -931,26 +946,29 @@ export component MainWindow inherits Window {
                         }
                     }
                     Btn {
-                        label:"Saved layouts"; text:root.workspace-width>=840px ? "Layouts" : "▦"; width:root.workspace-width>=840px ? 74px : 30px;
+                        label:"Saved layouts"; text:root.workspace-width>=840px ? "Layouts" : "";
+                        icon:@image-url("layouts.svg"); icon-left:7px; width:root.workspace-width>=840px ? 90px : 30px;
+                        flat:!self.accent;
                         accent:root.layout-open;
                         clicked=>{root.layout-open=true;root.delete-layout="";root.action("layout-list","");}
                     }
                     Btn {
                         icon:@image-url("ai.svg"); icon-left:7px;
                         width:root.workspace-width>=740px ? 54px : 30px;
-                        text:root.workspace-width>=740px ? "   AI" : "";
+                        text:root.workspace-width>=740px ? "AI" : "";
                         label:"AI assistant"; accent:root.ai-open;
                         clicked=>{root.ai-open=!root.ai-open;}
                     }
                     Btn {
                         icon:@image-url("account.svg"); icon-left:7px;
                         width:root.workspace-width>=740px ? (root.account-login=="" ? 90px : 112px) : 30px;
-                        text:root.workspace-width>=740px ? "   "+(root.account-login=="" ? "Sign in" : root.account-login) : "";
+                        text:root.workspace-width>=740px ? (root.account-login=="" ? "Sign in" : root.account-login) : "";
                         label:root.account-login=="" ? "Account · Sign in" : "Account · "+root.account-login;
                         accent:root.page-shown("account"); clicked=>{root.action("account-open","");}
                     }
+                    Rectangle { width:5px; Rectangle { x:2px; y:5px; width:1px; height:20px; background:#383a35; } }
                     Btn {
-                        text:"◫";
+                        icon:@image-url("split.svg"); flat:true;
                         label:root.split ? "Exit split" : "Split selected tabs · Shift-click a tab";
                         width:30px;
                         accent:root.split;
@@ -958,7 +976,7 @@ export component MainWindow inherits Window {
                         clicked=>{root.action("split","");}
                     }
                     Btn {
-                        text:"↕";
+                        icon:@image-url("direction.svg"); flat:true;
                         label:root.split && root.narrow-tools ? "Widen the window for side-by-side tools" : "Change split direction";
                         width:30px;
                         enabled:root.workspace-tabs.length>0 && !(root.split && root.narrow-tools);
@@ -1033,7 +1051,7 @@ export component MainWindow inherits Window {
                         LineEdit { text<=>root.account-passphrase; input-type:InputType.password; placeholder-text:"Encryption passphrase (at least 12 characters)"; enabled:!root.account-working; edited=>{root.action("account-edit","");} }
                         Btn { text:"Preview changes"; enabled:!root.account-working && root.account-passphrase!=""; clicked=>{root.action("account-preview","");} }
                     }
-                    Muted { text:"Sync includes settings, SSH profiles, saved scripts (including literal text), remote bookmarks, tunnels and VPN definitions. Review embedded secrets before enabling. Local SQLite stays decrypted. Sync can apply deletions. Ephemeral credentials are excluded; nothing runs automatically."; wrap:word-wrap; }
+                    Muted { text:"Sync includes settings, named layouts, SSH profiles, saved scripts (including literal text), remote bookmarks, tunnels and VPN definitions. Review embedded secrets before enabling. Local SQLite stays decrypted. Sync can apply deletions. The startup restore preference stays on this device. Ephemeral credentials are excluded; nothing runs automatically."; wrap:word-wrap; }
                     if root.account-ticket!="": VerticalLayout { spacing:8px; alignment:start; vertical-stretch:0;
                         Label { text:"3 · Approve the reviewed changes"; color:#ff9633; height:24px; }
                         TextEdit { text:root.account-detail; read-only:true; min-height:180px; }
@@ -1318,7 +1336,8 @@ export component MainWindow inherits Window {
                 x:root.page-x(panel.id); y:root.page-y(panel.id);
                 width:root.page-width(panel.id); height:root.page-height(panel.id);
                  VerticalLayout {
-                padding:16px; spacing:8px;
+                padding:root.page-height(panel.id)<430px ? 12px : 16px;
+                spacing:root.page-height(panel.id)<430px ? 6px : 8px;
                 if root.split && panel.feedback!="": Muted { text:panel.feedback; wrap:word-wrap; }
                 HorizontalLayout {
                     spacing:8px; height:42px;
@@ -1452,8 +1471,8 @@ export component MainWindow inherits Window {
                         text:root.search=="" ? "Hosts" : "Search results";
                         font-size:15px; font-weight:700; horizontal-stretch:1; overflow:elide;
                     }
-                    Btn { text:"Quick Connect"; clicked=>{root.show-sidebar("quick");} }
-                    Btn { text:"Import Termix"; clicked=>{root.action("import","");} }
+                    Btn { text:root.page-width("dashboard")>=490px ? "Quick Connect" : "Quick"; flat:true; clicked=>{root.show-sidebar("quick");} }
+                    Btn { text:root.page-width("dashboard")>=490px ? "Import Termix" : "Import"; clicked=>{root.action("import","");} }
                     Btn { text:"+ Add Host"; primary:true; clicked=>{root.action("new-host","");} }
                 }
                 if root.hosts.length>0: Rectangle {
@@ -1462,9 +1481,9 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing:8px; padding-left:14px; padding-right:12px;
                         Muted { text:"Name"; width:root.page-width("dashboard") * 0.26; }
-                        Muted { text:"SSH destination"; horizontal-stretch:1; }
+                        Muted { text:"SSH destination"; horizontal-stretch:1; overflow:elide; }
                         if root.page-width("dashboard")>=700px: Muted { text:"Folder"; width:root.page-width("dashboard") * 0.18; }
-                        Muted { text:"Actions"; width:root.page-width("dashboard")>=700px ? 174px : 132px; horizontal-alignment:center; }
+                        Muted { text:"Actions"; width:root.page-width("dashboard")>=480px ? 174px : 132px; horizontal-alignment:center; }
                     }
                 }
                 if root.hosts.length==0: Muted {
@@ -1496,7 +1515,7 @@ export component MainWindow inherits Window {
                                     width:root.page-width("dashboard") * 0.18; overflow:elide;
                                 }
                                 HorizontalLayout {
-                                    spacing:2px; width:root.page-width("dashboard")>=700px ? 174px : 132px;
+                                    spacing:2px; width:root.page-width("dashboard")>=480px ? 174px : 132px;
                                     Btn {
                                         text:"Connect"; label:"Connect to "+h.name;
                                         accent:true; flat:true; horizontal-stretch:1;
@@ -1506,7 +1525,7 @@ export component MainWindow inherits Window {
                                         icon:@image-url("files.svg"); label:"Files for "+h.name; flat:true;
                                         width:30px; clicked=>{root.action("files",h.id);}
                                     }
-                                    if root.page-width("dashboard")>=700px: Btn {
+                                    if root.page-width("dashboard")>=480px: Btn {
                                         icon:@image-url("scripts.svg"); label:"Scripts for "+h.name; flat:true;
                                         width:30px; clicked=>{root.action("scripts",h.id);}
                                     }
@@ -1583,7 +1602,7 @@ export component MainWindow inherits Window {
                 x:root.page-x(panel.id); y:root.page-y(panel.id);
                 width:root.page-width(panel.id); height:root.page-height(panel.id);
                 VerticalLayout{
-                padding:root.page-height(panel.id)<430px ? 10px : 16px;
+                padding:root.page-height(panel.id)<430px ? 12px : 16px;
                 if root.split && panel.feedback!="": Muted { text:panel.feedback; wrap:word-wrap; }
                 spacing:root.page-height(panel.id)<430px ? 6px : 8px;
                 HorizontalLayout{
@@ -1659,9 +1678,9 @@ export component MainWindow inherits Window {
                     spacing:8px;
                     Btn { text:"Save folder"; clicked=>{root.tool-action(panel.id,"save-directory", "");} }
                     Btn { text:"Saved (" + panel.bookmarks.length + ")"; accent:panel.bookmarks-open; clicked=>{panel.bookmarks-open=!panel.bookmarks-open;} }
-                    Btn { text:"Terminal here"; clicked=>{root.tool-action(panel.id,"terminal-directory", "");} }
-                    Btn { text:"Scripts"; clicked=>{root.tool-action(panel.id,"folder-scripts", "");} }
                     Rectangle { }
+                    Btn { text:"Terminal here"; flat:true; clicked=>{root.tool-action(panel.id,"terminal-directory", "");} }
+                    Btn { text:"Scripts"; flat:true; clicked=>{root.tool-action(panel.id,"folder-scripts", "");} }
                 }
                 if panel.file-protocol=="SFTP" && panel.bookmarks-open: Rectangle {
                     height:panel.bookmarks.length==0 ? 36px : panel.bookmarks.length==1 ? 44px : panel.bookmarks.length==2 ? 78px : 112px;
@@ -1921,10 +1940,10 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             spacing:9px; padding:12px;
                             HorizontalLayout {
-                                height:30px; spacing:4px;
-                                Image { source:@image-url("ai.svg"); width:18px; height:18px; }
+                                height:30px; spacing:6px;
+                                Rectangle { width:18px; Image { source:@image-url("ai.svg"); y:6px; width:18px; height:18px; } }
                                 Label { text:"Assistant"; font-size:16px; font-weight:700; horizontal-stretch:1; }
-                                Btn { text:root.ai-wide ? "Shrink" : "Expand"; flat:true; clicked=>{root.ai-wide=!root.ai-wide;} }
+                                Btn { text:root.ai-wide ? "Shrink" : "Expand"; width:66px; clicked=>{root.ai-wide=!root.ai-wide;} }
                                 Btn { text:"×"; width:28px; label:"Close assistant"; flat:true; clicked=>{root.ai-open=false;} }
                             }
                             HorizontalLayout {
@@ -1974,16 +1993,16 @@ export component MainWindow inherits Window {
                 }
             }
             if root.page-shown("terminal"): HorizontalLayout {
-                padding:4px; spacing:4px; height:38px;
-                Btn{ text:"Copy screen"; clicked=>{root.action("copy-terminal",root.terminal-index+"");} }
-                Btn{ text:"Paste"; clicked=>{root.action("paste-terminal",root.terminal-index+"");} }
+                padding:4px; padding-left:10px; padding-right:10px; spacing:6px; height:38px;
+                if root.current-terminal.status!="Ready to connect": Btn{ text:"Copy screen"; clicked=>{root.action("copy-terminal",root.terminal-index+"");} }
+                if root.current-terminal.status!="Ready to connect": Btn{ text:"Paste"; clicked=>{root.action("paste-terminal",root.terminal-index+"");} }
                 if root.workspace-width>=740px: Muted {
-                    text:root.current-terminal.title; overflow:elide; horizontal-alignment:center; horizontal-stretch:1;
+                    text:root.current-terminal.title; overflow:elide; horizontal-alignment:root.current-terminal.status=="Ready to connect" ? left : center; horizontal-stretch:1;
                 }
-                Rectangle {}
+                if root.workspace-width<740px: Rectangle {}
                 if root.current-terminal.host-id!="": Btn {text:"SSH key"; label:"Edit host and SSH key"; clicked=>{root.action("edit",root.current-terminal.host-id);} }
                 if root.current-terminal.host-id!="": Btn {text:"Files"; clicked=>{root.action("files",root.current-terminal.host-id);} }
-                Btn {
+                if root.current-terminal.status!="Ready to connect": Btn {
                     text:root.current-terminal.status=="SSH" || root.current-terminal.status=="Starting SSH…" ? "Disconnect" : "Connect";
                     clicked=>{root.action(self.text=="Connect" ? "reconnect" : "disconnect",root.current-terminal.id);}
                 }
@@ -2014,41 +2033,64 @@ export component MainWindow inherits Window {
         TouchArea {clicked=>{root.layout-open=false;}}
         Rectangle {
             x:parent.width - self.width - 10px; y:40px;
-            width:min(434px,parent.width - 24px);
-            height:min(parent.height - 58px,256px+min(6,root.layout-names.length)*38px);
+            width:min(480px,parent.width - 24px);
+            height:min(parent.height - 56px,278px+clamp(root.layout-names.length,1,6)*38px);
             background:#191a17; border-color:#45453e; border-width:1px; border-radius:7px;
             TouchArea {}
             VerticalLayout {
-                padding:14px; spacing:8px;
+                padding:16px; spacing:8px;
                 HorizontalLayout {
-                    height:30px;
+                    height:30px; spacing:8px;
+                    Rectangle { width:18px; Image { source:@image-url("layouts.svg"); width:18px; height:18px; y:6px; } }
                     Label { text:"Workspace layouts"; font-size:16px; font-weight:700; horizontal-stretch:1; }
                     Btn { text:"×"; label:"Close layouts"; flat:true; width:28px; clicked=>{root.layout-open=false;} }
                 }
-                Muted { text:"Save tab order, panes and assistant visibility on this device. Quick Connect, commands and drafts stay out of layouts."; wrap:word-wrap; }
+                Muted { height:32px; text:"Save tabs, pane sizes and the assistant. Named layouts sync when you enable GitHub sync."; wrap:word-wrap; }
                 HorizontalLayout {
-                    spacing:6px; height:30px;
-                    LineEdit { text<=>root.layout-name; placeholder-text:"Layout name"; enabled:!root.layout-busy; }
-                    Btn { text:"Save"; primary:true; enabled:root.layout-name!="" && !root.layout-busy; clicked=>{root.action("layout-save",root.layout-name);} }
+                    spacing:8px; height:32px;
+                    LineEdit {
+                        text<=>root.layout-name; placeholder-text:"Name this layout"; enabled:!root.layout-busy;
+                        accepted=>{if root.layout-name!="" && !root.layout-busy {root.action("layout-save",root.layout-name);}}
+                    }
+                    Btn { text:"Save"; width:80px; height:32px; primary:true; enabled:root.layout-name!="" && !root.layout-busy; clicked=>{root.action("layout-save",root.layout-name);} }
                 }
-                Muted { text:"Saving with the same name updates that layout. Restoring keeps open tabs and waits for you to connect."; wrap:word-wrap; }
+                Muted {
+                    text:root.layout-busy ? "Working…" : root.layout-notice!="" ? root.layout-notice : "Use an existing name to update its layout.";
+                    color:root.layout-notice!="" ? #edaa70 : #a5a79e; height:18px; overflow:elide;
+                }
+                Rectangle { height:1px; background:#383a35; }
                 ScrollView {
                     VerticalLayout {
-                        spacing:6px; padding-right:8px;
-                        if root.layout-names.length==0: Muted { text:"No saved layouts yet"; height:30px; }
+                        spacing:8px; padding-right:4px; padding-top:2px;
+                        if root.layout-names.length==0: Muted { text:"No saved layouts yet"; height:36px; horizontal-alignment:center; }
                         for name in root.layout-names: HorizontalLayout {
-                            height:30px; spacing:6px;
+                            height:30px; spacing:8px;
                             Label { text:name; overflow:elide; horizontal-stretch:1; }
-                            Btn { text:"Restore"; accent:true; enabled:!root.layout-busy; clicked=>{root.action("layout-load",name);} }
+                            Btn { text:"Restore"; width:80px; accent:true; enabled:!root.layout-busy; clicked=>{root.action("layout-load",name);} }
                             Btn {
-                                text:root.delete-layout==name ? "Confirm" : "Delete"; flat:true; enabled:!root.layout-busy;
+                                text:root.delete-layout==name ? "Confirm" : "Delete"; width:68px; accent:root.delete-layout==name; flat:!self.accent; enabled:!root.layout-busy;
                                 clicked=>{if root.delete-layout==name {root.delete-layout="";root.action("layout-delete",name);} else {root.delete-layout=name;}}
                             }
                         }
                         Rectangle {}
                     }
                 }
-                Muted {text:root.layout-busy ? "Working…" : root.layout-notice; height:26px; wrap:word-wrap; color:#edaa70;}
+                Rectangle { height:1px; background:#383a35; }
+                CheckBox {
+                    text:"Restore last workspace on startup";
+                    checked:root.restore-startup;
+                    enabled:!root.startup-busy;
+                    toggled=>{
+                        root.action("startup-preference",self.checked ? "on" : "off");
+                        self.checked=root.restore-startup;
+                    }
+                }
+                Muted {
+                    text:root.startup-busy ? "Saving preference…" : root.startup-notice!="" ? root.startup-notice :
+                        root.restore-startup ? "On this device only. Terminals reopen offline. Quick Connect, commands and drafts stay out of layouts." :
+                        "Start with Dashboard on this device. Restoring a layout keeps open tabs and waits for you to connect.";
+                    wrap:word-wrap; height:32px;
+                }
             }
         }
     }

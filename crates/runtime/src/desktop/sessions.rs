@@ -373,6 +373,7 @@ impl Client {
             "disconnect" => self.disconnect(ui, arg),
             "reconnect" => self.reconnect(ui, arg),
             "split-direction" => {
+                self.layout_orientation.set(false);
                 ui.set_split_vertical(!ui.get_split_vertical());
                 self.account_action(ui, "account-settings");
                 if !ui.get_split() {
@@ -484,14 +485,14 @@ impl Client {
             let Some(tab) = tabs.iter_mut().find(|t| t.id == pane.id.as_str()) else {
                 continue;
             };
+            // A parked tab shows a Connect button, so no rasterized screen is needed.
+            if pane.status == "Ready to connect" {
+                continue;
+            }
             let w = ui.invoke_page_width(pane.id.clone());
             let h = ui.invoke_page_height(pane.id.clone())
                 - 28.0
-                - if pane.key_error || pane.status == "Ready to connect" {
-                    38.0
-                } else {
-                    0.0
-                };
+                - if pane.key_error { 38.0 } else { 0.0 };
             if w < 18.0 || h < 18.0 {
                 continue;
             }

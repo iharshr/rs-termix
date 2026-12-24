@@ -120,7 +120,7 @@ enum Command {
             help = "Publish encrypted profiles and saved folders, then apply them locally in one transaction"
         )]
         apply: bool,
-        /// Include settings, literal saved scripts, SSH tunnels and VPN definitions (schema v3).
+        /// Include settings, scripts, tunnels, VPN definitions and named layouts.
         #[arg(long)]
         workspace: bool,
     },
@@ -346,6 +346,12 @@ fn router(app: App) -> Router {
         )
         .route("/api/import/termix", post(import))
         .route(
+            "/api/layouts",
+            get(layouts)
+                .post(change_layout)
+                .layer(DefaultBodyLimit::max(132 * 1024)),
+        )
+        .route(
             "/api/ai",
             post(ai::chat).layer(DefaultBodyLimit::max(100 * 1024)),
         )
@@ -519,6 +525,55 @@ async fn hosts(State(app): State<App>) -> Response {
 async fn add_host(State(app): State<App>, bytes: Bytes) -> Response {
     save_host(app, "", bytes).await
 }
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+enum LayoutAction {
+    Save {
+        name: String,
+        layout: rs_termix_core::Layout,
+    },
+    Import {
+        name: String,
+        layout: rs_termix_core::Layout,
+    },
+    Delete {
+        name: String,
+    },
+}
+
+// Serialize ratios directly as f32. An intermediate serde_json::Value widens
+// 0.8 to 0.8000000119..., outside the browser's allowed divider range.
+#[derive(serde::Serialize)]
+struct LayoutList {
+    layouts: std::collections::BTreeMap<String, rs_termix_core::Layout>,
+}
+
+async fn layouts(State(app): State<App>) -> Response {
+    match app.store.list_layouts().await {
+        Ok(layouts) => Json(LayoutList { layouts }).into_response(),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not read saved layouts.",
+        ),
+    }
+}
+
+async fn change_layout(State(app): State<App>, bytes: Bytes) -> Response {
+    let result = match serde_json::from_slice::<LayoutAction>(&bytes) {
+        Ok(LayoutAction::Save { name, layout }) => app.store.save_layout(&name, &layout).await,
+        Ok(LayoutAction::Import { name, layout }) => app.store.import_layout(&name, &layout).await,
+        Ok(LayoutAction::Delete { name }) => app.store.delete_layout(&name).await,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid layout request."),
+    };
+    match result {
+        Ok(()) => layouts(State(app)).await,
+        Err(_) => error(
+            StatusCode::BAD_REQUEST,
+            "Could not update layouts. Check the name, selected tabs and the limit of 32 layouts.",
+        ),
+    }
+}
 async fn save_host(app: App, id: &str, bytes: Bytes) -> Response {
     let input: HostInput = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
@@ -691,6 +746,63 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
+    }
+    #[tokio::test]
+    async fn named_layouts_use_the_authenticated_store_and_reject_extra_fields() {
+        let (app, token, path) = app().await;
+        let url = "/api/layouts";
+        let layout = json!({"tabs":["dashboard","network"],"visible":[1,0],"split":0.6,
+                            "cross":0.8,"stacked":true,"assistant":true});
+        let save = json!({"action":"save","name":"Daily","layout":layout});
+        for method in ["GET", "POST"] {
+            assert_eq!(
+                call(&app, "wrong", method, url, save.clone()).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let mut invalid = save.clone();
+        invalid["layout"]["command"] = json!("private");
+        let mut duplicate = save.clone();
+        duplicate["layout"]["visible"] = json!([0, 0]);
+        for request in [
+            invalid,
+            duplicate,
+            json!({"action":"delete","name":"Daily","draft":"private"}),
+        ] {
+            let (status, body) = call(&app, &token, "POST", url, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!body.to_string().contains("private"));
+        }
+        assert_eq!(
+            call(&app, &token, "GET", url, Value::Null).await.1,
+            json!({"layouts":{}})
+        );
+        assert_eq!(
+            call(&app, &token, "POST", url, save.clone()).await.1["layouts"]["Daily"],
+            layout
+        );
+        let mut import = save;
+        import["action"] = json!("import");
+        import["layout"]["assistant"] = json!(false);
+        assert_eq!(
+            call(&app, &token, "POST", url, import).await.1["layouts"]["Daily"],
+            layout
+        );
+        let store = Store::open(&path).await.unwrap();
+        assert!(store.load_layout("Daily").await.unwrap().assistant);
+        let deleted = call(
+            &app,
+            &token,
+            "POST",
+            url,
+            json!({"action":"delete","name":"Daily"}),
+        )
+        .await;
+        assert_eq!(deleted.1, json!({"layouts":{}}));
+        assert!(store.layout_names().await.unwrap().is_empty());
+        drop(store);
+        drop(app);
+        let _ = std::fs::remove_file(path);
     }
     #[tokio::test]
     async fn assistant_uses_only_authorized_explicit_requests() {

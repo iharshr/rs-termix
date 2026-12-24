@@ -311,7 +311,7 @@
   .assistant {
     container-type: inline-size;
     width: 100%;
-    padding: 16px;
+    padding: 20px;
     border: 1px solid var(--line);
     border-radius: 5px;
     box-sizing: border-box;
@@ -411,9 +411,15 @@
   .actions {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
+    gap: 10px;
     align-items: center;
-    margin: 10px 0;
+    margin: 14px 0 4px;
+  }
+  .actions button {
+    min-height: 36px;
+  }
+  .actions label {
+    flex-basis: 100%;
   }
   .actions button:not(.primary),
   .mcp button {

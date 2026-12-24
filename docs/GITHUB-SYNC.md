@@ -59,12 +59,23 @@ As an alternative, [create a fine-grained personal access token](https://github.
 | --- | --- |
 | SSH host IDs, names, addresses, ports, usernames, groups, tags and pins | Private keys, SSH agent, accepted host keys and credentials |
 | Saved remote folder bookmarks | Local file picker paths and transfer state |
+| Named layouts, ordered tab and pane definitions, host IDs and destinations, divider positions and assistant visibility | Restore-on-startup switch, last workspace, drafts, terminal buffers, active connections and Quick Connect targets |
 | Script definitions including literal command text, remote working directory and destination | Prompted parameter values, execution approvals and output |
 | Local, remote and SOCKS tunnel definitions with the exact SSH endpoint | Live listeners, processes and connections |
 | OpenConnect gateway, protocol and optional username hint | VPN passwords, certificates and active sessions |
 | Pinned navigation, sidebar visibility and width, stacked or side-by-side terminal layout | Window placement, open sessions, API keys, AI chats, project paths, files and plans |
 
 **Literal text in a saved script is included.** Avoid embedding credentials in scripts. Sync never executes a command, opens a port, connects to SSH, activates a VPN or transfers host trust. Review received commands and destinations before use. Retargeting or deleting a host clears its bound scripts and bookmarks. Tunnels retain their original endpoint and require a fresh edit after the destination changes.
+
+## Saved layouts
+
+Open **Layouts** in the header, enter a name and save. When automatic sync is enabled, use **Sync now** for an immediate update or wait for the next check. Open **Layouts** on the second device and choose **Restore**. You can share up to 32 names, each up to 96 UTF-8 bytes. A layout has up to 100 tabs and four visible panes. Desktop pins Dashboard first and skips the browser import screen. Web skips the native MCP setup tab. Both skip destinations whose ID, address, username or port changed. Restoring an existing tab preserves the live session. Other terminals wait for **Connect**.
+
+**Upgrade all clients before syncing layouts.** Desktop keeps existing named layouts in SQLite. Opening the updated web app on the old browser origin imports its local layouts into the runtime database. An existing name in SQLite wins. The browser keeps the previous list under `termix-legacy-layout-backup`. If sync is active, these saved layouts are eligible for the next automatic update.
+
+The first synced layout upgrades the encrypted workspace from v3 to v4. A vault stays on v4 after the last layout is deleted. Older builds cannot read v4. Different names merge independently. If two devices edit the same name differently, or one deletes it while another edits it, sync stops before writing. Preserve the arrangement you want under a new name, reconcile the original on both devices and use **Sync now**.
+
+**Restore last workspace on startup** is off by default. It uses a separate local copy. Desktop updates it on normal exit. Web stores it as you work in browser storage scoped to the origin, including the port. Use a stable local port for repeat visits. Switching it off clears the copy and keeps your named layouts.
 
 ## Automatic updates and another device
 
@@ -100,6 +111,6 @@ rs-termix sync OWNER/rs-termix-config --workspace
 rs-termix sync OWNER/rs-termix-config --workspace --apply
 ```
 
-The CLI recalculates the merge when applying. Without `--workspace`, existing scripts continue to preview and publish only profiles and folder bookmarks. This legacy mode refuses a v3 vault. The older profile-only v1 format upgrades to v2 in legacy mode.
+The CLI recalculates the merge when applying. Without `--workspace`, existing scripts continue to preview and publish only profiles and folder bookmarks. This legacy mode refuses v3 and v4 vaults. The older profile-only v1 format upgrades to v2 in legacy mode.
 
 See [verification](VERIFICATION.md#live-encrypted-sync-without-github-cli) for the live GitHub round trip, its scope and credential-store checks.

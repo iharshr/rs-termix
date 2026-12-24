@@ -15,7 +15,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | Capability | Current scope |
 | --- | --- |
 | Dashboard | Connect, browse files, open saved scripts or edit a profile from its row. On narrow desktop windows, select a host in the sidebar to reach Scripts. Opening Scripts leaves commands waiting for review |
-| [Workspace tabs](#switch-and-split-tabs) | Arrange up to four panes, drag tabs and save layouts. Keep the AI panel open while switching tools |
+| [Workspace tabs](#switch-and-split-tabs) | Arrange up to four panes, drag tabs, sync named layouts and optionally reopen your last workspace. Keep AI open while switching tools |
 | [SSH private keys](#attach-an-ssh-key-to-a-host) | Paste a private key or select a PEM or OpenSSH file when adding or editing a host. Attachments are encrypted on the runtime machine and excluded from GitHub sync |
 | Browser workspace | Switch between Dashboard and Homepage. Keep the host tree, Quick Connect or Connections beside the current tab. Search hosts and actions from the command palette |
 | Sidebar | Hover over the left icons to reveal labels. Collapse the host list for more terminal space and preview it by hovering. Pin the navigation labels on wide windows |
@@ -80,12 +80,16 @@ Renaming, pinning and moving a host preserve the attachment. Editing the usernam
 Open **AI** in the header to dock the assistant on the right. Expand it for more working space or close it and reopen it to resume a draft. The panel stays available across tools without using a tab or split pane. **Sign in** opens Account & sync. Start the browser runtime with `serve --enable-terminal --enable-sync` for SSH and GitHub login.
 
 - **Desktop** — Select a tab, then Shift-click up to three other tabs. Each selection immediately adds a pane. Shift-click a selected tab to remove it from the split. Click any tab normally to show it alone. Drag the dividers to resize.
-- **Browser** — Select a tab, Shift-click one to three others and choose **Split selected tabs**. On a touchscreen choose **Select multiple tabs** first. Drag the divider in a pair or choose **Exit split view** to return to one pane.
+- **Browser** — Select a tab, Shift-click one to three others and choose **Split selected tabs**. On a touchscreen choose **Select multiple tabs** first. Drag either divider or focus it and press the arrow keys. Choose **Exit split view** to return to one pane.
 - **Files and Scripts** — Open these tools from each host’s dashboard row. Each host has separate tabs, with independent paths, upload selections and script drafts. Click inside a terminal to send input to that session.
 - **Reorder and close** — Drag a tab by its title or focus it and use Alt+Left or Alt+Right. Reordering leaves active panes in place. Desktop keeps Dashboard pinned. Closing a terminal with its × ends that connection.
 - **Layouts** — Open **Layouts** in the header, enter a name and save. On a narrow browser window, use the **All tabs** chevron. Reuse the name to update the arrangement. Restoring a layout preserves other open tabs and brings back tab order, visible panes, split settings and assistant visibility. Missing or changed hosts are skipped. Restored terminals wait for **Connect** unless the session is already open.
 
-Layouts are local to the desktop database or the browser origin. They include saved host identifiers and connection metadata. They exclude private keys, terminal contents, script text, drafts, queued files and Quick Connect destinations. Use the same local URL and port to find saved browser layouts after restarting.
+- **Reopen on startup** — In **Layouts**, enable **Restore last workspace on startup**. Desktop remembers your arrangement when you close the window. Web remembers it in this browser at the same URL and port. Turn the switch off to clear that copy and start with Dashboard. This setting and the unnamed workspace stay on this device.
+
+Desktop and web share named layouts through SQLite. With [encrypted GitHub sync](docs/GITHUB-SYNC.md#saved-layouts) enabled, a save, update or deletion also travels to your other devices. **Update all clients before syncing your first named layout.** Older builds cannot open a vault containing layouts. You can keep 32 names with up to 100 tab definitions each.
+
+Layouts include saved host identifiers and connection metadata. They exclude private keys, terminal contents, script text, drafts, queued files and Quick Connect destinations. Saved scripts sync separately. [See the layout picker](docs/images/layouts.png).
 
 ![Native four-pane workspace with independent Files and Scripts for two synthetic hosts](docs/images/workspace-four.png)
 
@@ -234,7 +238,7 @@ Choose how to sign in on desktop or web. **Neither option requires GitHub CLI.**
 
 The app copies a one-time code and opens GitHub. Paste that code and approve the selected app. You can switch methods by signing out and back in. Both use the same encrypted file in the default repository.
 
-Enter your sync passphrase, preview and approve. Automatic sync includes navigation and split settings, SSH profiles, bookmarks, saved script text, tunnels and VPN definitions. It never starts a connection or runs a command. **Remember on this device** uses the runtime machine's credential store.
+Enter your sync passphrase, preview and approve. Automatic sync includes navigation and split settings, named layouts, SSH profiles, bookmarks, saved script text, tunnels and VPN definitions. It never starts a connection or runs a command. **Remember on this device** uses the runtime machine's credential store.
 
 Back up your local data and update all devices before migrating. The manual CLI remains available. Use `sync OWNER/rs-termix-config --workspace` for a full preview. Add `--apply` to commit it. The [sync guide](docs/GITHUB-SYNC.md) covers GitHub setup, second devices, legacy CLI behavior, encryption and recovery.
 

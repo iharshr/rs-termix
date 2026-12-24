@@ -21,6 +21,7 @@ pub(super) async fn init(pool: &sqlx::SqlitePool) -> Result<()> {
         "directory_bookmarks",
         "host_scripts",
         "network_profiles",
+        "local_layouts",
         "workspace_settings",
     ] {
         for event in ["INSERT", "UPDATE", "DELETE"] {
@@ -94,13 +95,14 @@ pub(super) async fn snapshot(
         .fetch_one(&mut **tx)
         .await
         .map_err(db_error)?;
-    Ok(Snapshot::with_workspace(
+    let snapshot = Snapshot::with_workspace(
         profiles,
         bookmarks,
         scripts,
         networks,
         serde_json::from_str(&json)?,
-    )?)
+    )?;
+    layouts::snapshot(tx, snapshot).await
 }
 pub(super) fn validate(snapshot: &Snapshot) -> Result<()> {
     if let Some(settings) = snapshot.settings() {
@@ -152,6 +154,7 @@ pub(super) async fn apply(
     if !snapshot.has_workspace_data() {
         return Ok(());
     }
+    layouts::apply(tx, snapshot, local).await?;
     if snapshot.scripts() != local.scripts() {
         // Preserve local execution tokens only when source AND destination are unchanged.
         let rows = sqlx::query("SELECT id,revision FROM host_scripts")

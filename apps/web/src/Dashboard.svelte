@@ -527,8 +527,9 @@
     flex-shrink: 0;
     align-items: center;
     gap: 12px;
-    height: 38px;
-    padding: 0 15px;
+    min-height: 44px;
+    padding: 6px 16px;
+    flex-wrap: wrap;
     border-bottom: 1px solid var(--line, #2b2c29);
     background: var(--sidebar, #151614);
   }
@@ -585,7 +586,7 @@
     align-items: baseline;
     gap: 4px 10px;
     min-width: 0;
-    min-height: 58px;
+    min-height: 66px;
     padding: 8px 16px;
     border-right: 1px solid var(--line, #2b2c29);
   }

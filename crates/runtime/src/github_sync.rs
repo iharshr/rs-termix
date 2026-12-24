@@ -336,7 +336,8 @@ pub(super) async fn prepare(
     let remote_legacy = remote_snapshot.is_legacy();
     if base_bytes.is_some()
         && ((remote_legacy && !base.is_legacy())
-            || (base.has_workspace_data() && !remote_snapshot.has_workspace_data()))
+            || (base.has_workspace_data() && !remote_snapshot.has_workspace_data())
+            || (base.has_layout_data() && !remote_snapshot.has_layout_data()))
     {
         bail!(
             "Remote snapshot predates the saved sync format. Restore the latest snapshot before syncing."
@@ -356,6 +357,12 @@ pub(super) async fn prepare(
     })
     .await
     .context("Merge worker failed")??;
+    if !merged.layout_conflicts().is_empty() {
+        bail!(
+            "Sync has {} conflicting saved layout(s). Save a copy under a different name and reconcile the original on both devices. Nothing was published or applied.",
+            merged.layout_conflicts().len()
+        )
+    }
     if !merged.conflicts().is_empty() {
         bail!(
             "Sync has {} unresolved conflicts. Nothing was published or applied. Reconcile the edits on the devices and retry.",
@@ -404,10 +411,11 @@ pub(super) async fn prepare(
             .filter(|n| n.spec.kind == rs_termix_sync::NetworkKind::Openconnect)
             .count();
         summary.push_str(&format!(
-            " {} scripts, {} tunnels, {} VPN profiles.",
+            " {} scripts, {} tunnels, {} VPN profiles, {} saved layouts.",
             merged.scripts().len(),
             merged.networks().len() - vpn,
-            vpn
+            vpn,
+            merged.layouts().len()
         ));
         for (side, before) in [("Local", &local), ("Remote", &remote_snapshot)] {
             let script_delta = delta(before.scripts(), merged.scripts(), |s| &s.id);
@@ -420,6 +428,19 @@ pub(super) async fn prepare(
             summary.push_str(&format!(
                 " {side} settings {preferences}. Scripts {script_delta}. Network {network_delta}."
             ));
+            if merged.has_layout_data() {
+                let layouts = merged.layouts();
+                let old = before.layouts();
+                let added = layouts.keys().filter(|k| !old.contains_key(*k)).count();
+                let edited = layouts
+                    .iter()
+                    .filter(|(k, v)| old.get(*k).is_some_and(|prior| prior != *v))
+                    .count();
+                let deleted = old.len() + added - layouts.len();
+                summary.push_str(&format!(
+                    " Layouts +{added} / {edited} edited / {deleted} deleted."
+                ));
+            }
         }
     } else {
         let affected = store.script_removals(&merged).await?;
@@ -429,7 +450,7 @@ pub(super) async fn prepare(
             ))
         }
     }
-    if remote.is_some() && (remote_legacy || (workspace && !remote_snapshot.has_workspace_data())) {
+    if remote.is_some() && (remote_legacy || merged.version() > remote_snapshot.version()) {
         summary.push_str(&format!(
             " Applying upgrades the snapshot to version {}. Update all devices first.",
             merged.version()
@@ -661,6 +682,61 @@ mod tests {
         assert_eq!(req.url().host_str(), Some("api.github.com"));
         assert!(!req.url().as_str().contains("secret-token-value"));
         assert!(req.headers().get("authorization").unwrap().is_sensitive());
+    }
+    #[tokio::test]
+    async fn saved_layout_upgrades_only_on_apply_and_conflicts_never_publish() {
+        use rs_termix_core::{Layout, LayoutTab};
+        let (a, path_a) = store().await;
+        let (b, path_b) = store().await;
+        let remote = Mock {
+            private: true,
+            ..Default::default()
+        };
+        let repo = "owner/config";
+        let name = "Private grid";
+        synchronize(&a, repo, true, pass(), &remote).await.unwrap();
+        let v3 = a.sync_state(repo).await.unwrap().1.unwrap();
+        let mut layout = Layout {
+            tabs: vec![LayoutTab::Dashboard, LayoutTab::Network],
+            visible: vec![0, 1],
+            split: 0.5,
+            cross: 0.6,
+            stacked: true,
+            assistant: true,
+        };
+        a.save_layout(name, &layout).await.unwrap();
+        let plan = prepare(&a, repo, pass(), &remote, true).await.unwrap();
+        assert_eq!(plan.merged.version(), 4);
+        assert!(!plan.summary.contains(name));
+        assert_eq!(*remote.puts.lock().unwrap(), 1);
+        assert_eq!(a.sync_state(repo).await.unwrap().1.as_ref(), Some(&v3));
+        commit(&a, repo, pass(), &remote, plan).await.unwrap();
+        synchronize(&b, repo, true, pass(), &remote).await.unwrap();
+        assert_eq!(b.load_layout(name).await.unwrap(), layout);
+        layout.split = 0.7;
+        a.save_layout(name, &layout).await.unwrap();
+        layout.split = 0.4;
+        b.save_layout(name, &layout).await.unwrap();
+        let state_b = b.sync_state(repo).await.unwrap();
+        synchronize(&a, repo, true, pass(), &remote).await.unwrap();
+        let count = *remote.puts.lock().unwrap();
+        let conflict = synchronize(&b, repo, true, pass(), &remote)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(conflict.contains("conflicting saved layout") && !conflict.contains(name));
+        assert_eq!(b.sync_state(repo).await.unwrap(), state_b);
+        remote.remote.lock().unwrap().as_mut().unwrap().bytes = v3;
+        let err = synchronize(&b, repo, true, pass(), &remote)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("predates"));
+        assert_eq!(*remote.puts.lock().unwrap(), count);
+        assert_eq!(b.sync_state(repo).await.unwrap(), state_b);
+        drop((a, b));
+        let _ = std::fs::remove_file(path_a);
+        let _ = std::fs::remove_file(path_b);
     }
     #[tokio::test]
     async fn two_device_cycle_preview_unchanged_and_conflict() {

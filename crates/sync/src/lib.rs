@@ -47,6 +47,10 @@ use age::secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+/// Portable saved workspace layouts.
+pub mod layouts;
+pub use layouts::{Layout, LayoutConflict, LayoutTab};
+
 /// Secret type accepted by age; redacted on debug and zeroized on drop.
 pub use age::secrecy::SecretString as Passphrase;
 
@@ -496,11 +500,15 @@ pub struct Snapshot {
     scripts: Vec<Script>,
     networks: Vec<Network>,
     settings: Option<Settings>,
+    layouts: BTreeMap<String, Layout>,
+    layout_data: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireSnapshot {
+    #[serde(default, deserialize_with = "layouts::read_layouts")]
+    layouts: Option<BTreeMap<String, Layout>>,
     #[serde(default)]
     scripts: Option<Vec<Script>>,
     #[serde(default)]
@@ -542,6 +550,8 @@ fn read_bookmarks<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Serialize)]
 struct WireSnapshotRef<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layouts: Option<&'a BTreeMap<String, Layout>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scripts: Option<&'a [Script]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -611,6 +621,8 @@ impl Snapshot {
             scripts: Vec::new(),
             networks: Vec::new(),
             settings: None,
+            layouts: BTreeMap::new(),
+            layout_data: false,
         };
         // Escaped data can exceed the limit even when each field fits.
         let _encoded = Zeroizing::new(result.to_json()?);
@@ -683,6 +695,25 @@ impl Snapshot {
         let _encoded = Zeroizing::new(result.to_json()?);
         Ok(result)
     }
+    /// Attach validated layouts and retain their schema even when the map is empty.
+    pub fn with_layouts(mut self, layouts: BTreeMap<String, Layout>) -> Result<Self, Error> {
+        layouts::validate(&layouts)?;
+        if self.settings.is_none() {
+            self.settings = Some(Settings::default());
+        }
+        self.layouts = layouts;
+        self.layout_data = true;
+        let _encoded = Zeroizing::new(self.to_json()?);
+        Ok(self)
+    }
+    /// Saved layouts keyed by exact, trimmed name.
+    pub fn layouts(&self) -> &BTreeMap<String, Layout> {
+        &self.layouts
+    }
+    /// Whether layouts are known (including an explicitly empty map).
+    pub fn has_layout_data(&self) -> bool {
+        self.layout_data
+    }
     /// Portable script definitions.
     pub fn scripts(&self) -> &[Script] {
         &self.scripts
@@ -709,7 +740,9 @@ impl Snapshot {
     }
     /// The schema version that will be written on the next publication.
     pub fn version(&self) -> u32 {
-        if self.has_workspace_data() {
+        if self.has_layout_data() {
+            4
+        } else if self.has_workspace_data() {
             3
         } else {
             SNAPSHOT_VERSION
@@ -727,7 +760,7 @@ impl Snapshot {
             return Err(Error::LimitExceeded);
         }
         let wire: WireSnapshot = serde_json::from_slice(json).map_err(|_| Error::InvalidJson)?;
-        if wire.version != 1 && wire.version != 2 && wire.version != 3 {
+        if wire.version != 1 && wire.version != 2 && wire.version != 3 && wire.version != 4 {
             return Err(Error::UnsupportedVersion);
         }
         if (wire.version == 1 && wire.bookmarks.is_some())
@@ -740,7 +773,10 @@ impl Snapshot {
         {
             return Err(Error::InvalidJson);
         }
-        let mut result = if wire.version == 3 {
+        if (wire.version == 4) != wire.layouts.is_some() {
+            return Err(Error::InvalidJson);
+        }
+        let mut result = if wire.version >= 3 {
             Self::with_workspace(
                 wire.profiles,
                 wire.bookmarks.ok_or(Error::InvalidJson)?,
@@ -751,6 +787,9 @@ impl Snapshot {
         } else {
             Self::with_bookmarks(wire.profiles, wire.bookmarks.unwrap_or_default())?
         };
+        if let Some(layouts) = wire.layouts {
+            result = result.with_layouts(layouts)?;
+        }
         result.legacy = wire.version == 1;
         Ok(result)
     }
@@ -758,6 +797,7 @@ impl Snapshot {
     /// Encode compact JSON in stable record/field order; the caller owns plaintext bytes.
     pub fn to_json(&self) -> Result<Vec<u8>, Error> {
         let wire = WireSnapshotRef {
+            layouts: self.layout_data.then_some(&self.layouts),
             version: self.version(),
             scripts: self.has_workspace_data().then_some(&self.scripts),
             networks: self.has_workspace_data().then_some(&self.networks),
@@ -857,6 +897,8 @@ pub enum ConflictKind {
     DeleteModify,
     /// Paths on one device belong to a destination the other device changed or deleted.
     BookmarkDestination,
+    /// A saved layout has competing versions; see layout_conflicts().
+    Layout,
 }
 
 /// All three versions of a conflicting record; `None` means absence/deletion.
@@ -891,6 +933,8 @@ pub struct MergeOutcome {
     conflicts: Vec<Conflict>,
     bookmarks: BTreeMap<String, Vec<String>>,
     workspace: Option<(Vec<Script>, Vec<Network>, Settings)>,
+    layouts: Option<BTreeMap<String, Layout>>,
+    layout_conflicts: Vec<LayoutConflict>,
 }
 
 impl fmt::Debug for MergeOutcome {
@@ -914,6 +958,11 @@ impl MergeOutcome {
         &self.conflicts
     }
 
+    /// Conflicting layouts, keyed separately from profile identities.
+    pub fn layout_conflicts(&self) -> &[LayoutConflict] {
+        &self.layout_conflicts
+    }
+
     /// Produce a validated snapshot only if there are no unresolved conflicts.
     ///
     /// Independently added records may exceed the combined snapshot bounds; those merges
@@ -923,10 +972,15 @@ impl MergeOutcome {
         if !self.conflicts.is_empty() {
             return Err(Error::UnresolvedConflicts);
         }
-        if let Some((scripts, networks, settings)) = self.workspace {
+        let snapshot = if let Some((scripts, networks, settings)) = self.workspace {
             Snapshot::with_workspace(self.accepted, self.bookmarks, scripts, networks, settings)
         } else {
             Snapshot::with_bookmarks(self.accepted, self.bookmarks)
+        }?;
+        if let Some(layouts) = self.layouts {
+            snapshot.with_layouts(layouts)
+        } else {
+            Ok(snapshot)
         }
     }
 }
@@ -1153,7 +1207,19 @@ pub fn merge(
             false
         });
     }
+    let (layouts, layout_conflicts) = layouts::merge(ancestor, local, remote);
+    for _ in &layout_conflicts {
+        conflicts.push(Conflict {
+            id: "layout".into(),
+            kind: ConflictKind::Layout,
+            ancestor: None,
+            local: None,
+            remote: None,
+        });
+    }
     Ok(MergeOutcome {
+        layouts,
+        layout_conflicts,
         workspace,
         accepted,
         conflicts,
