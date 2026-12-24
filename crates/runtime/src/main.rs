@@ -1,5 +1,6 @@
 mod account;
 mod ai;
+mod credentials;
 #[cfg(feature = "desktop")]
 mod desktop;
 mod docker;
@@ -247,7 +248,7 @@ async fn main() -> Result<()> {
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
             let port = listener.local_addr()?.port();
-            let network = network::Manager::new(enable_terminal, enable_vpn);
+            let network = network::Manager::new(&path, enable_terminal, enable_vpn);
             let app = App {
                 account: account::Manager::new(store.clone(), &path, enable_sync),
                 projects: projects::Manager::new(&path, store.clone(), enable_projects),
@@ -714,7 +715,7 @@ mod tests {
                 authority: "127.0.0.1:4317".into(),
                 started: std::time::Instant::now(),
                 ai: Arc::new(ai::Manager::disabled(&path)),
-                network: network::Manager::new(enabled, false),
+                network: network::Manager::new(&path, enabled, false),
                 docker: docker::Manager::new(&path, false),
                 terminal,
             }),
@@ -985,6 +986,22 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(listing["vpnAvailable"], false);
         assert_eq!(listing["vpnPasswordAvailable"], false);
+        assert_eq!(listing["keyringAvailable"], false);
+        for action in ["connectSavedVpn", "forgetVpn"] {
+            let profile = &listing["rows"][0]["profile"];
+            let (status, err) = call(
+                &app,
+                &token,
+                "POST",
+                url,
+                json!({
+                    "action": action, "id":profile["id"], "revision":profile["revision"]
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(err["error"].as_str().unwrap().contains("--enable-vpn"));
+        }
         let (status, denied)=call(&app,&token,"POST",url,json!({
             "action":"connectVpn","password":"do-not-reflect",
             "spec":{"name":"","kind":"openconnect","gateway":"vpn.example.invalid","username":"fixture","protocol":"gp"}

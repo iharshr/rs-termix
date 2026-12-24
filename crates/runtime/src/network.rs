@@ -7,7 +7,7 @@ use super::{App, Bytes, IntoResponse, Json, Response, State, StatusCode, error};
 use anyhow::{Result, anyhow, ensure};
 use rs_termix_core::{Endpoint, NetworkKind, NetworkProfile, NetworkSpec, Store};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 pub use vpn::Password;
 
@@ -35,11 +35,25 @@ pub enum Action {
         revision: Option<String>,
         spec: NetworkSpec,
         password: Password,
+        #[serde(default)]
+        remember: bool,
+    },
+    #[serde(rename = "connectSavedVpn")]
+    ConnectSavedVpn {
+        id: String,
+        revision: String,
+    },
+    #[serde(rename = "forgetVpn")]
+    ForgetVpn {
+        id: String,
+        revision: String,
     },
     Trust {
         id: String,
         revision: String,
         challenge: String,
+        #[serde(default)]
+        remember: bool,
     },
     Stop {
         id: String,
@@ -53,6 +67,7 @@ pub struct Listing {
     pub rows: Vec<Row>,
     pub vpn_available: bool,
     pub vpn_password_available: bool,
+    pub keyring_available: bool,
     pub tunnels_enabled: bool,
     pub vpn_note: String,
 }
@@ -66,6 +81,8 @@ pub struct Row {
     pub detail: String,
     pub can_start: bool,
     pub running: bool,
+    pub saved_password: bool,
+    pub saved_pins: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub certificate: Option<Certificate>,
 }
@@ -76,10 +93,13 @@ pub struct Certificate {
     pub server: String,
     pub fingerprint: String,
     pub reason: &'static str,
+    pub changed: bool,
+    pub port: Option<u16>,
 }
 
 #[derive(Clone)]
 pub struct Manager {
+    db: Arc<Path>,
     tunnels_enabled: bool,
     vpn_enabled: bool,
     registry: Arc<Mutex<Registry>>,
@@ -96,6 +116,7 @@ enum Status {
     Starting,
     Verify(Certificate),
     Running,
+    RunningWarning(&'static str),
     Stopped,
     Failed(&'static str),
 }
@@ -104,21 +125,21 @@ struct Job {
     profile: NetworkProfile,
     status: watch::Receiver<Status>,
     stop: Option<oneshot::Sender<()>>,
-    trust: mpsc::Sender<String>,
+    trust: mpsc::Sender<(String, bool)>,
     task: tokio::task::JoinHandle<()>,
 }
 
 type Outcome = Result<(), &'static str>;
 
 impl Job {
-    fn launch(profile: NetworkProfile, store: Store, password: Option<Password>) -> Self {
+    fn launch(profile: NetworkProfile, store: Store, login: Option<vpn::Login>) -> Self {
         let spec = profile.spec.clone();
         let (stop, cancel) = oneshot::channel();
         let (trust, approvals) = mpsc::channel(1);
         let (tx, status) = watch::channel(Status::Starting);
         let task = tokio::spawn(async move {
             let result = if spec.kind == NetworkKind::Openconnect {
-                vpn::run(&spec, &tx, cancel, password, approvals).await
+                vpn::run(&spec, &tx, cancel, login, approvals).await
             } else {
                 ssh::run(&spec, &tx, cancel, &store).await
             };
@@ -138,7 +159,9 @@ impl Job {
 
     fn status(&self) -> Status {
         match self.status.borrow().clone() {
-            Status::Starting | Status::Verify(_) | Status::Running if self.task.is_finished() => {
+            Status::Starting | Status::Verify(_) | Status::Running | Status::RunningWarning(_)
+                if self.task.is_finished() =>
+            {
                 Status::Failed("Worker exited. Check the OS network panel before reconnecting.")
             }
             state => state,
@@ -148,7 +171,7 @@ impl Job {
     fn active(&self) -> bool {
         matches!(
             self.status(),
-            Status::Starting | Status::Verify(_) | Status::Running
+            Status::Starting | Status::Verify(_) | Status::Running | Status::RunningWarning(_)
         )
     }
 
@@ -232,8 +255,9 @@ async fn current_host(store: &Store, spec: &NetworkSpec) -> Result<bool> {
 }
 
 impl Manager {
-    pub fn new(tunnels_enabled: bool, vpn_enabled: bool) -> Self {
+    pub fn new(db: &Path, tunnels_enabled: bool, vpn_enabled: bool) -> Self {
         Self {
+            db: db.into(),
             tunnels_enabled,
             vpn_enabled,
             registry: Arc::default(),
@@ -261,6 +285,8 @@ impl Manager {
         let jobs = &mut registry.jobs;
         let (vpn_available, vpn_note) = vpn::capability(self.vpn_enabled);
         let vpn_password_available = vpn_available && vpn::executable().is_some();
+        let keyring_available =
+            vpn_password_available && Path::new("/usr/bin/secret-tool").is_file();
         match action {
             Action::List => {}
             Action::Save {
@@ -275,6 +301,8 @@ impl Manager {
                 );
                 if let Some(id) = &id {
                     ensure_idle(jobs, id)?;
+                    spec.validate()?;
+                    vpn::check_edit(store, id, revision.as_deref(), &spec).await?;
                 }
                 let profile = store
                     .save_network_profile(id.as_deref().zip(revision.as_deref()), spec)
@@ -283,6 +311,13 @@ impl Manager {
             }
             Action::Remove { id, revision } => {
                 ensure_idle(jobs, &id)?;
+                if store.vpn_logins().await?.contains_key(&id) {
+                    ensure!(
+                        self.vpn_enabled,
+                        "Enable VPN and forget the saved login before removing this profile."
+                    );
+                    vpn::forget(store, &self.db, &id, &revision).await?;
+                }
                 store.remove_network_profile(&id, &revision).await?;
                 jobs.remove(&id);
             }
@@ -335,8 +370,13 @@ impl Manager {
                 revision,
                 mut spec,
                 password,
+                remember,
             } => {
                 ensure!(vpn_password_available, "{vpn_note}");
+                ensure!(
+                    !remember || keyring_available,
+                    "Install secret-tool or turn off Remember password."
+                );
                 ensure!(
                     id.is_some() == revision.is_some(),
                     "Missing profile revision"
@@ -350,6 +390,7 @@ impl Manager {
                 spec.validate()?;
                 if let Some(id) = &id {
                     ensure_idle(jobs, id)?;
+                    vpn::check_edit(store, id, revision.as_deref(), &spec).await?;
                 }
                 ensure!(
                     !jobs
@@ -362,28 +403,73 @@ impl Manager {
                 let profile = store
                     .save_network_profile(id.as_deref().zip(revision.as_deref()), spec)
                     .await?;
+                let login = vpn::Login {
+                    db: self.db.clone(),
+                    store: store.clone(),
+                    profile: profile.clone(),
+                    password: Some(password),
+                    remember,
+                };
                 jobs.insert(
                     profile.id.clone(),
-                    Job::launch(profile, store.clone(), Some(password)),
+                    Job::launch(profile, store.clone(), Some(login)),
                 );
+            }
+            Action::ConnectSavedVpn { id, revision } => {
+                ensure!(vpn_password_available, "{vpn_note}");
+                ensure_idle(jobs, &id)?;
+                let profile = vpn::current(store, &id, &revision).await?;
+                ensure!(
+                    !jobs
+                        .values()
+                        .any(|j| j.active() && conflicts(&j.profile.spec, &profile.spec)),
+                    "Disconnect the active VPN before connecting another."
+                );
+                ensure!(
+                    store
+                        .vpn_logins()
+                        .await?
+                        .get(&id)
+                        .is_some_and(|m| m.has_password),
+                    "Enter your VPN password first."
+                );
+                let login = vpn::Login {
+                    db: self.db.clone(),
+                    store: store.clone(),
+                    profile: profile.clone(),
+                    password: None,
+                    remember: false,
+                };
+                jobs.insert(id, Job::launch(profile, store.clone(), Some(login)));
+            }
+            Action::ForgetVpn { id, revision } => {
+                ensure!(self.vpn_enabled, "{vpn_note}");
+                ensure_idle(jobs, &id)?;
+                vpn::forget(store, &self.db, &id, &revision).await?;
+                jobs.remove(&id);
             }
             Action::Trust {
                 id,
                 revision,
                 challenge,
+                remember,
             } => {
+                ensure!(
+                    !remember || keyring_available,
+                    "The OS keyring is unavailable. Use Trust once."
+                );
                 let job = jobs
                     .get(&id)
                     .filter(|j| {
                         j.profile.revision == revision
                             && j.stop.is_some()
-                            && matches!(j.status(), Status::Verify(c) if c.token == challenge)
+                            && matches!(j.status(), Status::Verify(c) if c.token == challenge && (!remember || c.port.is_some()))
                     })
                     .ok_or_else(|| {
                         anyhow!("Certificate request expired. Check the connection again.")
                     })?;
                 job.trust
-                    .try_send(challenge)
+                    .try_send((challenge, remember))
                     .map_err(|_| anyhow!("Certificate request already answered."))?;
             }
             Action::Stop { id, revision } => {
@@ -411,6 +497,7 @@ impl Manager {
             }
         }
         let mut rows = Vec::with_capacity(profiles.len());
+        let logins = store.vpn_logins().await?;
         for profile in profiles {
             let spec = &profile.spec;
             spec.validate()?;
@@ -420,7 +507,7 @@ impl Manager {
             let state = job.map_or(Status::Stopped, Job::status);
             let running = matches!(
                 state,
-                Status::Running | Status::Starting | Status::Verify(_)
+                Status::Running | Status::RunningWarning(_) | Status::Starting | Status::Verify(_)
             );
             let mut certificate = None;
             let blocked = if spec.kind == NetworkKind::Openconnect {
@@ -448,9 +535,12 @@ impl Manager {
                     ("verify", description(spec))
                 }
                 Status::Running => ("running", description(spec)),
+                Status::RunningWarning(warning) => ("running", warning.to_owned()),
                 Status::Failed(reason) => ("failed", reason.to_owned()),
             };
             rows.push(Row {
+                saved_password: logins.get(&profile.id).is_some_and(|m| m.has_password),
+                saved_pins: logins.get(&profile.id).map_or(0, |m| m.pin_count),
                 review: review(spec),
                 profile,
                 state: state.into(),
@@ -464,6 +554,7 @@ impl Manager {
             rows,
             vpn_available,
             vpn_password_available,
+            keyring_available,
             tunnels_enabled: self.tunnels_enabled,
             vpn_note: vpn_note.into(),
         })

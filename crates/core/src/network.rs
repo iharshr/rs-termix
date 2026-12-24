@@ -52,6 +52,25 @@ pub struct NetworkProfile {
     pub revision: String,
     pub spec: NetworkSpec,
 }
+
+/// A device-only pointer. The keyring contains all login material, including pins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VpnLogin {
+    pub marker: String,
+    pub binding: String,
+    pub has_password: bool,
+    pub pin_count: u8,
+}
+
+impl NetworkSpec {
+    pub fn same_vpn(&self, other: &Self) -> bool {
+        self.kind == NetworkKind::Openconnect
+            && other.kind == self.kind
+            && self.gateway == other.gateway
+            && self.protocol == other.protocol
+            && self.username == other.username
+    }
+}
 pub fn valid_gateway(s: &str) -> bool {
     if s.is_empty()
         || s.len() > 2048
@@ -173,9 +192,123 @@ impl NetworkSpec {
 }
 pub(super) async fn init(pool: &SqlitePool) -> Result<()> {
     sqlx::query("CREATE TABLE IF NOT EXISTS network_profiles (id TEXT PRIMARY KEY, revision TEXT NOT NULL, name TEXT NOT NULL UNIQUE COLLATE NOCASE, spec TEXT NOT NULL)").execute(pool).await.map_err(db_error)?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS local_vpn_logins (
+        profile_id TEXT UNIQUE, revision TEXT NOT NULL, marker TEXT PRIMARY KEY, binding TEXT NOT NULL,
+        has_password INTEGER NOT NULL, pin_count INTEGER NOT NULL
+    )",
+    )
+    .execute(pool)
+    .await
+    .map_err(db_error)?;
     Ok(())
 }
 impl Store {
+    /// Match the local revision too. A profile replaced by sync cannot claim a prior login.
+    pub async fn vpn_logins(&self) -> Result<std::collections::HashMap<String, VpnLogin>> {
+        let rows = sqlx::query("SELECT l.profile_id,l.marker,l.binding,l.has_password,l.pin_count
+            FROM local_vpn_logins l JOIN network_profiles p ON l.profile_id=p.id AND l.revision=p.revision")
+            .fetch_all(&self.pool).await.map_err(db_error)?;
+        rows.into_iter()
+            .map(|r| {
+                Ok((
+                    r.try_get("profile_id")?,
+                    VpnLogin {
+                        marker: r.try_get("marker")?,
+                        binding: r.try_get("binding")?,
+                        has_password: r.try_get("has_password")?,
+                        pin_count: r.try_get("pin_count")?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Sync or a concurrent local edit can retire a device login. It can no longer
+    /// be used to connect, but we keep its opaque key until the OS confirms deletion.
+    pub async fn retired_vpn_logins(&self) -> Result<Vec<(String, String)>> {
+        sqlx::query_as(
+            "SELECT marker,binding FROM local_vpn_logins WHERE profile_id IS NULL LIMIT 8",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)
+    }
+
+    pub async fn clear_retired_vpn_login(&self, marker: &str) -> Result<()> {
+        sqlx::query("DELETE FROM local_vpn_logins WHERE profile_id IS NULL AND marker=?")
+            .bind(marker)
+            .execute(&self.pool)
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub async fn set_vpn_login(
+        &self,
+        profile: &NetworkProfile,
+        old: Option<&str>,
+        new: Option<&VpnLogin>,
+    ) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)?;
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT spec FROM network_profiles WHERE id=? AND revision=?")
+                .bind(&profile.id)
+                .bind(&profile.revision)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        ensure!(
+            profile.spec.kind == NetworkKind::Openconnect
+                && stored
+                    .as_deref()
+                    .map(serde_json::from_str::<NetworkSpec>)
+                    .transpose()?
+                    .as_ref()
+                    == Some(&profile.spec),
+            "VPN profile changed. Refresh before continuing."
+        );
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT marker FROM local_vpn_logins WHERE profile_id=?")
+                .bind(&profile.id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        ensure!(
+            current.as_deref() == old,
+            "Saved VPN login changed. Refresh before continuing."
+        );
+        if let Some(entry) = new {
+            ensure!(
+                Uuid::parse_str(&entry.marker).is_ok()
+                    && entry.binding.len() == 64
+                    && entry.binding.bytes().all(|b| b.is_ascii_hexdigit())
+                    && entry.pin_count <= 8
+                    && (entry.has_password || entry.pin_count > 0),
+                "Invalid VPN login marker"
+            );
+            sqlx::query("UPDATE local_vpn_logins SET profile_id=NULL WHERE profile_id=?")
+                .bind(&profile.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            sqlx::query("INSERT INTO local_vpn_logins(profile_id,revision,marker,binding,has_password,pin_count) VALUES(?,?,?,?,?,?)")
+               .bind(&profile.id).bind(&profile.revision).bind(&entry.marker).bind(&entry.binding).bind(entry.has_password).bind(entry.pin_count)
+               .execute(&mut *tx).await.map_err(db_error)?;
+        } else {
+            sqlx::query("DELETE FROM local_vpn_logins WHERE profile_id=?")
+                .bind(&profile.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        }
+        tx.commit().await.map_err(db_error)
+    }
+
     pub async fn list_network_profiles(&self) -> Result<Vec<NetworkProfile>> {
         let rows = sqlx::query(
             "SELECT id,revision,spec FROM network_profiles ORDER BY name COLLATE NOCASE,id",
@@ -233,13 +366,11 @@ impl Store {
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(db_error)?;
-            if existing
+            let existing = existing
                 .as_deref()
                 .map(serde_json::from_str::<NetworkSpec>)
-                .transpose()?
-                .as_ref()
-                == Some(&spec)
-            {
+                .transpose()?;
+            if existing.as_ref() == Some(&spec) {
                 tx.commit().await.map_err(db_error)?;
                 return Ok(NetworkProfile {
                     id,
@@ -262,6 +393,23 @@ impl Store {
                 result.rows_affected() == 1,
                 "Network profile changed; reload before saving"
             );
+            if existing.as_ref().is_some_and(|prev| prev.same_vpn(&spec)) {
+                sqlx::query(
+                    "UPDATE local_vpn_logins SET revision=? WHERE profile_id=? AND revision=?",
+                )
+                .bind(&revision)
+                .bind(&id)
+                .bind(old)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            } else {
+                sqlx::query("UPDATE local_vpn_logins SET profile_id=NULL WHERE profile_id=?")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+            }
         } else {
             let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM network_profiles")
                 .fetch_one(&mut *tx)
@@ -281,17 +429,23 @@ impl Store {
         Ok(NetworkProfile { id, revision, spec })
     }
     pub async fn remove_network_profile(&self, id: &str, revision: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
         let result = sqlx::query("DELETE FROM network_profiles WHERE id=? AND revision=?")
             .bind(id)
             .bind(revision)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_error)?;
         ensure!(
             result.rows_affected() == 1,
             "Network profile changed; reload before deleting"
         );
-        Ok(())
+        sqlx::query("UPDATE local_vpn_logins SET profile_id=NULL WHERE profile_id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)
     }
 }
 

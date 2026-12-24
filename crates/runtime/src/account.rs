@@ -2,7 +2,7 @@
 //! Only explicit approval or a previously remembered opt-in starts the worker.
 mod auth;
 mod cli;
-mod credentials;
+use crate::credentials;
 mod setup;
 #[cfg(test)]
 mod tests;

@@ -1,4 +1,4 @@
-# Network profiles · M3.6a, M7.3a and M7.3d
+# Network profiles · M3.6a, M7.3a, M7.3d and M7.3e
 
 ## Implementation plan
 
@@ -33,14 +33,27 @@ Review every remote forward with the server administrator. The server's [Gateway
 Use a Linux desktop with NetworkManager, nmcli, OpenConnect and the NetworkManager OpenConnect plugin. For the web app, start `rs-termix serve --enable-vpn`. A browser session controls the VPN on the computer running that command. Windows and macOS can manage profiles only.
 
 1. Choose **Network → + VPN**. Enter the server address your administrator supplied. For [GlobalProtect](https://www.infradead.org/openconnect/globalprotect.html), use the portal hostname when available. An IP address can trigger a certificate name mismatch. Leave **GlobalProtect (gp)** selected unless your provider uses a different protocol.
-2. Enter your **VPN** username and password. Choose **Save & connect**. A profile name is optional and defaults to the server address. **Save profile** alone discards the password and leaves the VPN stopped.
-3. OpenConnect handles the portal and a single advertised gateway. If either server's certificate cannot be verified, check its hostname and the entire displayed fingerprint through a trusted channel with your administrator. **Trust once** applies to this login. Cancel if you cannot confirm the fingerprint. Fixing the certificate or using a matching hostname avoids repeated warnings.
+2. Enter your **VPN** username and password. To reconnect with one click later, select **Remember password** and choose **Save & connect**. A profile name is optional and defaults to the server address. **Save profile** alone discards the password and leaves the VPN stopped.
+3. OpenConnect handles the portal and a single advertised gateway. If you see a certificate warning, check the server, port and entire fingerprint with your administrator through a trusted channel. Choose **Trust & remember** to save that decision on this device or **Trust once** for this login. The gateway may have a separate certificate. Cancel if you cannot confirm a fingerprint.
 4. Approve the system permission dialog if one appears. Never enter your sudo password in a VPN field. Once the status is **running**, NetworkManager applies the VPN's routing and DNS policy for applications on the machine. A split tunnel may route only specified destinations.
-5. Choose **Disconnect** to end the session. To reconnect, select the saved VPN and enter the password again.
+5. Choose **Disconnect** to end the session. Next time, choose **Connect** on the saved profile. You may need to unlock your desktop keyring. If you left **Remember password** unchecked, enter your password for each connection.
+
+### Change or forget a login
+
+- **Changed certificate.** Stop and verify the new fingerprint with your administrator. **Replace trust** updates the saved fingerprint after a successful connection. **Trust once** preserves the previous fingerprint. An unchanged public key can survive a routine certificate renewal when OpenConnect supplies a public-key fingerprint.
+- **Changed password.** Open the profile editor, enter the new password, select **Remember password** and connect again. A failed sign-in leaves the previous login intact. Leaving the option off uses the new password once.
+- **Forget login.** Disconnect, choose **Forget login** and confirm. This clears the password and trusted fingerprints on this device, keeping the VPN profile. Do this before changing the gateway, protocol or username. Removing the profile here also clears its login.
+- **Missing or locked keyring.** Install [secret-tool](https://manpages.debian.org/testing/libsecret-tools/secret-tool.1.en.html) and enable a [Secret Service](https://specifications.freedesktop.org/secret-service-spec/latest/) provider in your Linux desktop session. If the keyring is locked, unlock it and retry. If you deleted the OS entry separately, choose **Forget login** to clear the stale reference. A connection can succeed even if saving fails. Look for the keyring indicator after disconnecting.
 
 **OS sign-in** uses your desktop's VPN agent. Try this option for single sign-on, MFA or multiple gateways. Support depends on the installed plugin and agent. If cleanup fails, check the OS network panel for the temporary rs-termix connection.
 
 ### What stays on the device
+
+Password and certificate storage are separate opt-ins. A new keyring entry is written only after NetworkManager reports activation. Both clients use the runtime machine's keyring. Reconnect sends a profile ID and revision to that runtime. It never sends the saved password back to the browser.
+
+The OS entry is scoped to the database path, a random device marker, the profile and the exact server address, protocol and username. SQLite stores a local reference, a password-present flag and a count of trusted servers. Neither the login nor that reference is included in GitHub sync. If sync replaces or removes a profile, its saved login is detached immediately. The runtime retries cleanup of detached keyring entries on subsequent explicit VPN keyring use. To clear credentials immediately, forget the login on that device before removing the profile elsewhere or moving the database.
+
+Connections without saved trust use OpenConnect's normal certificate checks. For remembered exceptions, rs-termix checks the full SHA-256 fingerprint by server and port for each challenged peer, including redirects. The [OpenConnect client](https://manpages.debian.org/testing/openconnect/openconnect.8.en.html) supplies the fingerprint. A new peer or changed key needs review. The app never installs a system-wide trust exception. If the client does not report a usable port, only **Trust once** is available.
 
 The password travels over a private pipe to [OpenConnect's authentication phase](https://manpages.debian.org/testing/openconnect/openconnect.8.en.html). The runtime reads the final gateway, certificate fingerprint, optional DNS override and session cookie without evaluating a shell script. It passes these to the [OpenConnect plugin](https://github.com/GNOME/NetworkManager-openconnect/blob/1.2.10/src/nm-openconnect-service.c) through a dedicated system bus connection. The app never puts the password or session cookie in command arguments, environment variables, logs, profile records or sync payloads.
 

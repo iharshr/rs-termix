@@ -35,6 +35,7 @@ try {
     rows,
     vpnAvailable,
     vpnPasswordAvailable,
+    keyringAvailable: vpnPasswordAvailable,
     tunnelsEnabled: true,
     vpnNote: 'Linux NetworkManager required.',
   });
@@ -92,10 +93,13 @@ try {
           assert.equal(input.password, 'fixture-password');
           Object.assign(rows.at(-1), {
             running: true,
+            rememberPassword: input.remember,
             state: 'verify',
             certificate: {
               token: 'one-use',
               server: 'gateway.invalid',
+              port: 443,
+              changed: false,
               reason: 'The certificate does not match the server name.',
               fingerprint: 'pin-sha256:' + 'A'.repeat(43) + '=',
             },
@@ -107,7 +111,25 @@ try {
         assert.equal(input.challenge, row.certificate.token);
         assert.equal(input.revision, row.profile.revision);
         delete row.certificate;
+        row.savedPassword = row.rememberPassword;
+        row.savedPins = input.remember ? 1 : 0;
         row.state = 'running';
+      }
+      if (['connectSavedVpn', 'forgetVpn'].includes(input.action)) {
+        const row = rows.find((r) => r.profile.id === input.id);
+        assert.deepEqual(input, {
+          action: input.action,
+          id: row.profile.id,
+          revision: row.profile.revision,
+        });
+        assert.ok(row.savedPassword && row.savedPins === 1 && !row.running);
+        if (input.action === 'connectSavedVpn') {
+          row.running = true;
+          row.state = 'running';
+        } else {
+          row.savedPassword = false;
+          row.savedPins = 0;
+        }
       }
       if (input.action === 'start') {
         const row = rows.find((r) => r.profile.id === input.id);
@@ -386,6 +408,23 @@ try {
   assert.equal(await password.inputValue(), '');
   await button('OS sign-in').click();
   await button('Cancel review').click();
+  const remember = view.getByRole('checkbox', { name: /Remember password/ });
+  assert.equal(await remember.isChecked(), false);
+  await remember.check();
+  await password.fill('fixture-password');
+  await button('Connect VPN').click();
+  await button('Trust & remember').click();
+  await button('Disconnect').click();
+  await button('Connect').waitFor();
+  assert.equal(await password.count(), 0);
+  await button('Connect').click();
+  await button('Disconnect').click();
+  await button('Forget login').click();
+  await button('Confirm forget login').click();
+  await button('Connect VPN').waitFor();
+  assert.equal(await password.inputValue(), '');
+  assert.equal(await remember.isChecked(), false);
+  assert.equal(calls.filter((c) => c.action === 'connectSavedVpn').length, 1);
   assert.deepEqual(errors, []);
   console.log(
     'Network UI passed for forwarding, OS sign-in, GlobalProtect, certificate decisions, disconnect and mobile.',

@@ -20,7 +20,11 @@
     detail: string;
     canStart: boolean;
     running: boolean;
+    savedPassword: boolean;
+    savedPins: number;
     certificate?: {
+      port: number | null;
+      changed: boolean;
       token: string;
       server: string;
       fingerprint: string;
@@ -31,6 +35,7 @@
     rows: Row[];
     vpnAvailable: boolean;
     vpnPasswordAvailable: boolean;
+    keyringAvailable: boolean;
     tunnelsEnabled: boolean;
     vpnNote: string;
   };
@@ -49,12 +54,15 @@
     rows: [],
     vpnAvailable: false,
     vpnPasswordAvailable: false,
+    keyringAvailable: false,
     tunnelsEnabled: false,
     vpnNote: '',
   });
   let selected = $state(''),
     editing = $state(false),
     quickVpn = $state(false),
+    remember = $state(false),
+    forgetting = $state(false),
     busy = $state(false),
     error = $state(''),
     review = $state<Row | null>(null),
@@ -97,8 +105,11 @@
       if (generation !== requestGeneration) return;
       error = '';
       const latest = result.rows.find((r) => r.profile.id === selected);
-      if (!editing && row?.profile.revision !== latest?.profile.revision)
+      if (!editing && row?.profile.revision !== latest?.profile.revision) {
         password = '';
+        remember = false;
+        forgetting = false;
+      }
       listing = result;
       if (
         (review && review.profile.revision !== latest?.profile.revision) ||
@@ -116,8 +127,14 @@
         e instanceof Error ? e.message : 'Could not load network profiles.';
     }
   }
+  function clearLogin() {
+    password = '';
+    remember = false;
+  }
   function choose(r?: Row, edit = false, vpn = false) {
     password = '';
+    remember = false;
+    forgetting = false;
     quickVpn = vpn;
     reviewGeneration++;
     editRevision = r?.profile.revision ?? '';
@@ -145,7 +162,11 @@
     protocol = s?.protocol || (s ? 'anyconnect' : 'gp');
     username = s?.username ?? '';
   }
-  async function mutate(action: string, challenge?: string) {
+  async function mutate(
+    action: string,
+    challenge?: string,
+    rememberPin = false,
+  ) {
     if (busy) return;
     const current = row;
     const saving = action === 'save' || action === 'connectVpn';
@@ -195,11 +216,14 @@
       if (action === 'connectVpn') {
         if (!editing) extra.spec = current?.profile.spec;
         extra.password = password;
+        extra.remember = remember;
       }
       password = '';
+      remember = false;
       if (action === 'trust') {
         if (!challenge || challenge !== current?.certificate?.token) return;
         extra.challenge = challenge;
+        extra.remember = rememberPin;
       }
       if (action === 'start') {
         if (
@@ -211,6 +235,11 @@
         extra.review = review.review;
       }
       if (action === 'remove') extra.revision = removeRevision;
+      if (
+        action === 'forgetVpn' &&
+        (!forgetting || current?.profile.revision !== removeRevision)
+      )
+        return;
       listing = await api(action, extra);
       if (saving && !current)
         selected =
@@ -222,6 +251,7 @@
                 : r.profile.spec.gateway === gateway.trim()),
           )?.profile.id ?? '';
       editing = false;
+      forgetting = false;
       review = null;
       removing = false;
       if (action === 'remove') selected = '';
@@ -235,6 +265,8 @@
   async function prepare() {
     if (busy) return;
     password = '';
+    remember = false;
+    forgetting = false;
     const generation = ++reviewGeneration;
     const id = selected;
     review = null;
@@ -254,6 +286,8 @@
     refresh;
     if (!visible || !pageVisible) {
       password = '';
+      remember = false;
+      forgetting = false;
       reviewGeneration++;
       review = null;
       removing = false;
@@ -273,6 +307,19 @@
   }}
 />
 <section class="network-view">
+  {#snippet rememberChoice()}
+    {#if listing.keyringAvailable}
+      <label class="remember">
+        <input type="checkbox" bind:checked={remember} />
+        Remember password in the OS keyring on this device
+      </label>
+    {:else}
+      <p class="muted">
+        Password for this connection only. Install secret-tool to use the OS
+        keyring.
+      </p>
+    {/if}
+  {/snippet}
   <header>
     <Network size={24} />
     <div>
@@ -352,7 +399,7 @@
             <label for={`${uid}-kind`}>Connection type</label><select
               id={`${uid}-kind`}
               bind:value={kind}
-              onchange={() => (password = '')}
+              onchange={clearLogin}
             >
               <option value="local">Local forwarding</option><option
                 value="remote"
@@ -369,11 +416,12 @@
               id={`${uid}-gateway`}
               required
               placeholder="Server IP, hostname or https://vpn.example.com/group"
-              oninput={() => (password = '')}
+              oninput={clearLogin}
               bind:value={gateway}
             /><label for={`${uid}-username`}> Username </label><input
               id={`${uid}-username`}
               autocomplete="off"
+              oninput={clearLogin}
               bind:value={username}
             />
             {#if passwordLogin}
@@ -382,7 +430,9 @@
                 id={`${uid}-password`}
                 type="password"
                 autocomplete="off"
-                placeholder="This connection only"
+                placeholder={remember
+                  ? 'Saved after connecting'
+                  : 'This connection only'}
                 bind:value={password}
                 onkeydown={(e) => {
                   if (e.key === 'Enter') {
@@ -395,7 +445,7 @@
             <label for={`${uid}-protocol`}>VPN protocol</label><select
               id={`${uid}-protocol`}
               bind:value={protocol}
-              onchange={() => (password = '')}
+              onchange={clearLogin}
             >
               {#each ['gp', 'anyconnect', 'nc', 'pulse', 'fortinet', 'f5', 'array'] as p}<option
                   value={p}
@@ -404,10 +454,7 @@
                 </option>{/each}
             </select>
             {#if passwordLogin}
-              <p class="muted">
-                rs-termix saves your profile and username. It never saves or
-                syncs your password.
-              </p>
+              {@render rememberChoice()}
             {/if}
             <p class="warning">{listing.vpnNote}</p>
           {:else}<label for={`${uid}-host`}>Saved SSH host</label><select
@@ -490,7 +537,12 @@
           </p>{/if}
         {#if cert}
           <section class="certificate" aria-label="Verify VPN certificate">
-            <h3>Unverified certificate for {cert.server}</h3>
+            <h3>
+              {cert.changed
+                ? 'Certificate changed for'
+                : 'Unverified certificate for'}
+              {cert.server}{cert.port ? ':' + cert.port : ''}
+            </h3>
             <p>{cert.reason}</p>
             <code>{cert.fingerprint}</code>
             <p>
@@ -506,17 +558,83 @@
                 Cancel connection
               </button>
               <button
-                class="primary"
+                class="secondary"
                 disabled={busy}
                 onclick={() => mutate('trust', cert?.token)}
               >
                 Trust once
               </button>
+              {#if listing.keyringAvailable && cert.port}
+                <button
+                  class="primary"
+                  disabled={busy}
+                  onclick={() => mutate('trust', cert?.token, true)}
+                >
+                  {cert.changed ? 'Replace trust' : 'Trust & remember'}
+                </button>
+              {/if}
             </div>
           </section>
         {:else}
-          {#if savedVpn && !row.running && row.canStart && !review && !removing}
-            {#if row.profile.spec.username}
+          {#if savedVpn && (row.savedPassword || row.savedPins)}
+            <div class="saved-login">
+              <span>
+                {row.savedPassword
+                  ? 'Password in OS keyring'
+                  : 'Ask for password'}{row.savedPins
+                  ? ' · Trusted servers ' + row.savedPins
+                  : ''}
+              </span>
+              {#if !row.running && !review && !removing && !forgetting}
+                <button
+                  class="secondary"
+                  disabled={busy}
+                  onclick={() => {
+                    removeRevision = row?.profile.revision ?? '';
+                    password = '';
+                    remember = false;
+                    forgetting = true;
+                  }}
+                >
+                  Forget login
+                </button>
+              {/if}
+            </div>
+          {/if}
+          {#if forgetting}
+            <section class="warning" aria-label="Forget saved login">
+              <p>
+                Remove the saved password and trusted certificates from this
+                device? Your VPN profile stays saved.
+              </p>
+              <div class="dialog-actions">
+                <button
+                  class="secondary"
+                  disabled={busy}
+                  onclick={() => (forgetting = false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  class="danger"
+                  disabled={busy}
+                  onclick={() => mutate('forgetVpn')}
+                >
+                  Confirm forget login
+                </button>
+              </div>
+            </section>
+          {/if}
+          {#if savedVpn && !row.running && row.canStart && !review && !removing && !forgetting}
+            {#if row.savedPassword}
+              <button
+                class="primary"
+                disabled={busy}
+                onclick={() => mutate('connectSavedVpn')}
+              >
+                Connect
+              </button>
+            {:else if row.profile.spec.username}
               <form
                 class="vpn-login"
                 onsubmit={(e) => {
@@ -530,10 +648,13 @@
                   type="password"
                   autocomplete="off"
                   required
-                  placeholder="This connection only"
+                  placeholder={remember
+                    ? 'Saved after connecting'
+                    : 'This connection only'}
                   bind:value={password}
                 />
                 <button class="primary" disabled={busy}>Connect VPN</button>
+                {@render rememberChoice()}
               </form>
             {:else}
               <button
@@ -545,53 +666,59 @@
               </button>
             {/if}
           {/if}
-          <div class="dialog-actions">
-            <button
-              class="secondary"
-              disabled={busy || row.running}
-              onclick={() => choose(row, true)}
-            >
-              Edit profile
-            </button><button
-              class="secondary"
-              disabled={busy || row.running}
-              onclick={() => {
-                password = '';
-                removeRevision = row?.profile.revision ?? '';
-                removing = true;
-                review = null;
-              }}
-            >
-              Remove profile
-            </button>{#if row.running}<button
-                class="danger"
-                disabled={busy || row.state === 'stopping'}
-                onclick={() => mutate('stop')}
+          {#if !forgetting}<div class="dialog-actions">
+              <button
+                class="secondary"
+                disabled={busy || row.running}
+                onclick={() => choose(row, true)}
               >
-                {row.state === 'starting'
-                  ? 'Cancel connection'
-                  : row.profile.spec.kind === 'openconnect'
-                    ? 'Disconnect'
-                    : 'Stop connection'}
-              </button>{:else}<button
-                class={savedVpn ? 'secondary' : 'primary'}
-                disabled={busy ||
-                  !row.canStart ||
-                  (row.profile.spec.kind === 'openconnect'
-                    ? !listing.vpnAvailable
-                    : !listing.tunnelsEnabled)}
-                onclick={prepare}
+                Edit profile
+              </button><button
+                class="secondary"
+                disabled={busy || row.running}
+                onclick={() => {
+                  password = '';
+                  remember = false;
+                  removeRevision = row?.profile.revision ?? '';
+                  removing = true;
+                  review = null;
+                }}
               >
-                {savedVpn ? 'OS sign-in' : 'Review connection'}
-              </button>{/if}
-          </div>
+                Remove profile
+              </button>{#if row.running}<button
+                  class="danger"
+                  disabled={busy || row.state === 'stopping'}
+                  onclick={() => mutate('stop')}
+                >
+                  {row.state === 'starting'
+                    ? 'Cancel connection'
+                    : row.profile.spec.kind === 'openconnect'
+                      ? 'Disconnect'
+                      : 'Stop connection'}
+                </button>{:else}<button
+                  class={savedVpn ? 'secondary' : 'primary'}
+                  disabled={busy ||
+                    !row.canStart ||
+                    (row.profile.spec.kind === 'openconnect'
+                      ? !listing.vpnAvailable
+                      : !listing.tunnelsEnabled)}
+                  onclick={prepare}
+                >
+                  {savedVpn ? 'OS sign-in' : 'Review connection'}
+                </button>{/if}
+            </div>{/if}
         {/if}
         {#if removing}<div
             class="warning"
             role="group"
             aria-label="Confirm profile removal"
           >
-            <p>Remove “{row.profile.spec.name}”?</p>
+            <p>
+              Remove “{row.profile.spec.name}”{row.savedPassword ||
+              row.savedPins
+                ? ' and forget its login on this device'
+                : ''}?
+            </p>
             <button
               class="secondary"
               disabled={busy}
@@ -788,6 +915,30 @@
   .vpn-login {
     grid-template-columns: auto minmax(0, 1fr) auto;
     margin: 14px 0;
+  }
+  .remember,
+  .saved-login {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    grid-column: 1/-1;
+    line-height: 1.45;
+    color: var(--muted);
+  }
+  .remember {
+    cursor: pointer;
+  }
+  .remember input {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+    margin: 0;
+    accent-color: var(--accent);
+  }
+  .saved-login {
+    flex-wrap: wrap;
+    justify-content: space-between;
+    margin: 12px 0;
   }
   .certificate {
     background: #251d14;

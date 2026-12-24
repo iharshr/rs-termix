@@ -212,6 +212,11 @@ pub(super) async fn apply(
                 .await
                 .map_err(db_error)?;
         }
+        // Never give a replacement destination an existing login. Sync must
+        // not access the keyring, even when removing a profile.
+        sqlx::query("UPDATE local_vpn_logins SET profile_id=NULL WHERE profile_id IS NOT NULL AND NOT EXISTS
+            (SELECT 1 FROM network_profiles WHERE id=local_vpn_logins.profile_id AND revision=local_vpn_logins.revision)")
+            .execute(&mut **tx).await.map_err(db_error)?;
     }
     if let Some(settings) = snapshot.settings()
         && Some(settings) != local.settings()
@@ -361,6 +366,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(saved.revision, stable.revision);
+        let login = network::VpnLogin {
+            marker: uuid::Uuid::new_v4().to_string(),
+            binding: "a".repeat(64),
+            has_password: true,
+            pin_count: 2,
+        };
+        store
+            .set_vpn_login(&saved, None, Some(&login))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .set_vpn_login(&saved, None, Some(&login))
+                .await
+                .is_err()
+        );
         let mut preferences = store.settings().await.unwrap();
         preferences.sidebar_width = 400;
         store.save_settings(&preferences).await.unwrap();
@@ -401,5 +422,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(second.sync_state("synthetic").await.unwrap().0, current);
+        assert!(second.vpn_logins().await.unwrap().is_empty());
+        assert_eq!(store.vpn_logins().await.unwrap()[&saved.id], login);
+        let mut changed = current.networks().to_vec();
+        changed[0].spec.gateway = "other.invalid".into();
+        let replacement = Snapshot::with_workspace(
+            vec![],
+            Default::default(),
+            vec![],
+            changed,
+            Settings::default(),
+        )
+        .unwrap();
+        store
+            .apply_sync("synthetic", &current, Some(b"legacy"), &replacement, b"new")
+            .await
+            .unwrap();
+        assert!(store.vpn_logins().await.unwrap().is_empty());
+        assert!(
+            store
+                .set_vpn_login(&saved, None, Some(&login))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store.retired_vpn_logins().await.unwrap(),
+            vec![(login.marker, login.binding)]
+        );
     }
 }

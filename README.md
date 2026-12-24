@@ -25,7 +25,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | Folder shortcuts | Save SFTP directories per host in SQLite. Reopen them in Files or start a terminal there on desktop and web |
 | One-click scripts | Review a saved command, optionally fill in inputs and run once in a separate SSH tab. Start a new script from an SFTP folder |
 | SSH tunnels | Save, review, start and stop local, reverse and dynamic SOCKS forwarding in Network. The listening address requested is always 127.0.0.1 |
-| OpenConnect | Enter a server, username and VPN password on Linux. NetworkManager connects the system VPN. OS sign-in is available for other login methods |
+| OpenConnect | Connect a Linux system VPN through NetworkManager. Optionally save the password and verified server fingerprints in the OS keyring for one-click reconnect |
 | [Docker](docs/DOCKER.md) | Manage containers, deploy one Compose service with health checks and image rollback, and back up images or named volumes locally, on an SSH server or both |
 | [Projects](docs/PROJECTS.md) | Browse a folder or GitHub checkout, edit Terraform and Ansible in forms or source, review changes and execute installed tools on the runtime machine |
 | File manager | Browse folders, create directories, download files and stage uploads. Keep both copies of an SFTP file when names collide. Filter and page through large listings in the browser. Transfers allow up to 8 MiB per file |
@@ -127,9 +127,11 @@ In **Compose**, choose a trusted service and select **Back up & update**. Review
 
 Choose **Network → New profile**. For SSH, select a saved host, choose the forwarding direction and fill in the ports. Local forwarding listens on this device. Remote forwarding listens on the SSH server. A dynamic tunnel provides a SOCKS proxy on this device. Review the listener, destination and server policy before starting. A trusted SSH host key and noninteractive key or agent are required.
 
-For a system VPN on Linux, open **Network → + VPN**, enter the server, VPN username and VPN password, then choose **Save & connect**. GlobalProtect (`gp`) is the default. Use **Disconnect** to stop the VPN. The profile remembers the server and username. Passwords are used for one connection and excluded from SQLite and GitHub sync.
+For a system VPN on Linux, open **Network → + VPN**, enter the server, VPN username and VPN password, then choose **Save & connect**. GlobalProtect (`gp`) is the default. Use **Disconnect** to stop the VPN.
 
-Install OpenConnect, NetworkManager and its OpenConnect plugin. The OS may require permission to change networking. If a certificate fails verification, check the fingerprint with your administrator before choosing **Trust once**. For SSO, MFA or a choice of gateways, save the profile and use **OS sign-in**. See the [VPN guide](docs/NETWORK.md#connect-a-system-vpn-on-linux).
+For one-click reconnect, check **Remember password** before connecting. If OpenConnect shows a certificate warning, verify the entire fingerprint with your administrator. Choose **Trust & remember** to save that decision or **Trust once** for this session. After a successful connection, use **Connect** next time. **Forget login** removes both choices and keeps the profile. The password and trusted fingerprints stay in the OS keyring on this machine and are excluded from SQLite and GitHub sync.
+
+Install OpenConnect, NetworkManager and its OpenConnect plugin. Remembering logins also needs `secret-tool` and a Secret Service keyring. You may need to unlock the keyring or approve an OS permission dialog. For SSO, MFA or a choice of gateways, save the profile and use **OS sign-in**. See the [VPN guide](docs/NETWORK.md#connect-a-system-vpn-on-linux).
 
 The browser needs `rs-termix serve --enable-vpn`. The VPN affects the Linux machine running rs-termix, including other apps on that machine. Add `--enable-terminal` separately for SSH tunnels.
 

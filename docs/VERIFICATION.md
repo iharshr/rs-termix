@@ -1,5 +1,13 @@
 # Linux preview verification
 
+## Remembered VPN login
+
+M7.3e uses the [GlobalProtect fixture](../scripts/test-vpn.py) with an extra private session bus, a temporary home directory and a throwaway GNOME Keyring. On a Linux machine with the prerequisites below plus `secret-tool` and `gnome-keyring-daemon`, run `python3 -B scripts/test-vpn.py target/debug/rs-termix --keyring`. No personal keyring or production VPN is needed.
+
+- The Fedora fixture saved a password and two peer fingerprints, restarted the runtime and reconnected without a new prompt. It also tested password-only and fingerprint-only storage. A missing keyring failed before reaching the portal. An invalid password and a rejected NetworkManager activation each left the keyring empty. The test checks that no password, session cookie or saved fingerprint reaches the SQLite files.
+- A different TLS key at the same endpoint stopped the connection before any HTTP request. Cancelling preserved the old login. One-time approval still prompted on the next attempt. Explicit replacement enabled another one-click login. Forgetting removed the item and a manually deleted item could also be forgotten.
+- The Slint app on Xvfb and the embedded app in Chrome both saved credentials, approved the portal and gateway separately, disconnected, reconnected and removed the item on an isolated Secret Service. NetworkManager was simulated. The Rust tests cover credential scoping, replacement, stale references and workspace sync. The browser test checks the reconnect request contains only the action and profile reference.
+
 ## GlobalProtect password login
 
 M7.3d was tested on Fedora 45 x86-64 with OpenConnect 9.21, libnm 1.58, a local HTTPS portal and a private D-Bus daemon. The [VPN fixture](../scripts/test-vpn.py) runs the installed OpenConnect client in authentication-only mode. A simulated NetworkManager receives requests and passes the VPN settings to the installed libnm for offline profile and secret validation.
@@ -214,7 +222,7 @@ The [Account & sync guide](GITHUB-SYNC.md) covers setup and recovery for M4.2a a
 - The [Rust test service](../crates/runtime/src/account/tests.rs) simulated GitHub on loopback. The runtime handled device authorization, polling delays, cancellation and token refresh. Two independent SQLite databases exchanged age-encrypted settings, SSH profiles, bookmarks, scripts, SSH tunnels and OpenConnect definitions. Editing a bookmark triggered automatic publication and a scheduled pull. The test also exercised pause, remembered startup and sign-out.
 - Tests covered a public repository, a wrong passphrase, a changed local database, a changed remote revision, concurrent edits and a missing or downgraded snapshot. The published fixture contained age ciphertext. The SQLite files contained no test access token or sync passphrase. Local profile and script records remain readable.
 - The [browser test](../apps/web/tests/account.mjs) checked simulated sign-in, preview, approval, conflicts, pause, sign-out and narrow screens. The [embedded browser test](../apps/web/tests/account-live.mjs) exercised the real permission switch, settings validation and reload. A separate native walkthrough on a private X display opened **Account & sync**, increased the sidebar from 290 to 300 pixels and verified both SQLite and the rendered width after a restart.
-- The two-device test used an in-memory credential store. A separate Linux probe compiled the production [credential adapter](../crates/runtime/src/account/credentials.rs) and exercised storage, lookup, replacement and deletion of synthetic values through `secret-tool` in a disposable GNOME Keyring with a private D-Bus session and temporary home. See M4.2c above for subsequent live GitHub checks.
+- The two-device test used an in-memory credential store. A separate Linux probe compiled the production [credential adapter](../crates/runtime/src/credentials.rs) and exercised storage, lookup, replacement and deletion of synthetic values through `secret-tool` in a disposable GNOME Keyring with a private D-Bus session and temporary home. See M4.2c above for subsequent live GitHub checks.
 
 ### Startup and idle measurements
 

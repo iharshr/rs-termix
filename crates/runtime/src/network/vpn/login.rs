@@ -4,6 +4,7 @@ use super::{
     Command, Duration, NetworkSpec, Outcome, Password, Status, Stdio, executable, mpsc, oneshot,
     sleep, timeout, watch,
 };
+use super::{Login, vault::Secret};
 use crate::network::Certificate;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{collections::HashMap, net::IpAddr};
@@ -22,6 +23,8 @@ const LOST: &str = "VPN disconnected. Check NetworkManager.";
 const NM: &str = "org.freedesktop.NetworkManager";
 const MANAGER: &str = "/org/freedesktop/NetworkManager";
 const LIMIT: usize = 64 * 1024;
+const UNLOCK: &str =
+    "Can't read saved VPN login. Unlock your OS keyring, or forget the login and enter it again.";
 
 fn valid_pin(pin: &str) -> bool {
     pin.strip_prefix("pin-sha256:")
@@ -48,7 +51,17 @@ fn challenge(text: &str) -> Option<Certificate> {
         .next()?
         .strip_prefix("Certificate from VPN server \"")?
         .strip_suffix("\" failed verification.")?;
+    // Scope approvals to the actual TLS peer, even on a redirected portal.
+    // If the CLI did not identify its port, only a one-time decision is allowed.
+    let port = lines
+        .find_map(|s| s.strip_prefix("Connected to "))
+        .and_then(|address| address.rsplit_once(':'))
+        .filter(|(ip, _)| ip.trim_matches(['[', ']']).parse::<IpAddr>().is_ok())
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .filter(|p| *p > 0);
     rs_termix_core::valid_address(server).then(|| Certificate {
+        port,
+        changed: false,
         server: server.into(),
         fingerprint: fingerprint.into(),
         reason,
@@ -62,7 +75,9 @@ async fn prompts(
     mut err: impl AsyncRead + Unpin,
     mut input: impl AsyncWrite + Unpin,
     status: &watch::Sender<Status>,
-    mut approvals: mpsc::Receiver<String>,
+    mut approvals: mpsc::Receiver<(String, bool)>,
+    saved: &mut Secret,
+    once: &mut Vec<String>,
 ) -> Outcome {
     let mut buf = Zeroizing::new(vec![0u8; LIMIT]);
     let mut len = 0;
@@ -82,16 +97,37 @@ async fn prompts(
             if questions > 3 {
                 return Err(CERT);
             }
-            let cert = challenge(&String::from_utf8_lossy(bytes)).ok_or(CERT)?;
-            let token = cert.token.clone();
-            status.send_replace(Status::Verify(cert));
-            loop {
-                let approval = approvals.recv().await.ok_or(CERT)?;
-                if approval == token {
-                    break;
+            let mut cert = challenge(&String::from_utf8_lossy(bytes)).ok_or(CERT)?;
+            let endpoint = cert
+                .port
+                .map(|p| format!("{}:{p}", cert.server.to_ascii_lowercase()));
+            let expected = endpoint.as_ref().and_then(|key| saved.pins.get(key));
+            if expected != Some(&cert.fingerprint) {
+                cert.changed = expected.is_some();
+                if cert.changed {
+                    cert.reason =
+                        "VPN certificate changed. Verify the new fingerprint before continuing.";
                 }
+                let token = cert.token.clone();
+                let fingerprint = cert.fingerprint.clone();
+                once.push(cert.server.to_ascii_lowercase());
+                status.send_replace(Status::Verify(cert));
+                loop {
+                    let (approval, remember) = approvals.recv().await.ok_or(CERT)?;
+                    if approval == token {
+                        if remember {
+                            let endpoint = endpoint.ok_or(CERT)?;
+                            if saved.pins.len() >= 8 && !saved.pins.contains_key(&endpoint) {
+                                return Err(CERT);
+                            }
+                            saved.pins.insert(endpoint, fingerprint);
+                            saved.dirty = true;
+                        }
+                        break;
+                    }
+                }
+                status.send_replace(Status::Starting);
             }
-            status.send_replace(Status::Starting);
             input.write_all(b"yes\n").await.map_err(|_| CERT)?;
             buf[..len].zeroize();
             len = 0;
@@ -112,9 +148,17 @@ async fn authenticate(
     spec: &NetworkSpec,
     password: Password,
     status: &watch::Sender<Status>,
-    approvals: mpsc::Receiver<String>,
+    approvals: mpsc::Receiver<(String, bool)>,
+    saved: &mut Secret,
 ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
-    let mut child = Command::new(executable().ok_or(LOGIN)?)
+    let mut command = Command::new(executable().ok_or(LOGIN)?);
+    let pinned = !saved.pins.is_empty();
+    // OpenConnect --servercert pins apply to every redirect. Force a
+    // peer-specific check instead, including on newly CA-valid keys.
+    if pinned {
+        command.arg("--no-system-trust");
+    }
+    let mut child = command
         .env_clear()
         .env("LC_ALL", "C")
         .env("PATH", "/usr/bin:/usr/sbin:/bin")
@@ -145,8 +189,9 @@ async fn authenticate(
     drop(password);
     input.write_all(b"\n").await.map_err(|_| LOGIN)?;
     let mut session = Zeroizing::new(Vec::with_capacity(LIMIT));
+    let mut once = Vec::new();
     tokio::try_join!(
-        prompts(stderr, input, status, approvals),
+        prompts(stderr, input, status, approvals, saved, &mut once),
         async {
             let n = stdout.read_to_end(&mut session).await.map_err(|_| LOGIN)?;
             if n == LIMIT {
@@ -161,6 +206,24 @@ async fn authenticate(
             Ok(())
         }
     )?;
+    // A portal with a certificate exception can redirect to an ordinary
+    // CA-verified gateway. Retain that verified peer for the next pinned run.
+    // Never convert a Trust once response into persistent trust.
+    if !pinned && !saved.pins.is_empty() {
+        let fields = secrets(&session).ok_or(LOGIN)?;
+        let gateway = reqwest::Url::parse(fields["gateway"]).map_err(|_| LOGIN)?;
+        let host = gateway
+            .host_str()
+            .ok_or(LOGIN)?
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+        if !once.contains(&host) {
+            saved.pins.insert(
+                format!("{host}:{}", gateway.port_or_known_default().ok_or(LOGIN)?),
+                fields["gwcert"].to_owned(),
+            );
+        }
+    }
     Ok(session)
 }
 
@@ -267,8 +330,10 @@ async fn monitor(
     bus: &Connection,
     path: &OwnedObjectPath,
     status: &watch::Sender<Status>,
+    login: Login,
+    saved: Secret,
 ) -> Outcome {
-    let mut connected = false;
+    let mut pending = Some((login, saved));
     let started = tokio::time::Instant::now();
     loop {
         let state = async {
@@ -285,46 +350,60 @@ async fn monitor(
             u32::try_from(reply.body().deserialize::<OwnedValue>().ok()?).ok()
         };
         match timeout(Duration::from_secs(6), state).await.ok().flatten() {
-            Some(1) if !connected && started.elapsed() < Duration::from_secs(90) => {}
+            Some(1) if pending.is_some() && started.elapsed() < Duration::from_secs(90) => {}
             Some(2) => {
-                if !connected {
-                    status.send_replace(Status::Running);
+                if let Some((login, saved)) = pending.take() {
+                    // Only an activated connection can commit a new password or pin.
+                    status.send_replace(if login.save(&saved).await.is_ok() {
+                        Status::Running
+                    } else {
+                        Status::RunningWarning(
+                            "Connected. Could not save the VPN login. Check your OS keyring.",
+                        )
+                    });
                 }
-                connected = true;
             }
-            _ => return Err(if connected { LOST } else { ACTIVATE }),
+            _ => return Err(if pending.is_none() { LOST } else { ACTIVATE }),
         }
-        sleep(Duration::from_secs(if connected { 4 } else { 1 })).await;
+        sleep(Duration::from_secs(if pending.is_none() { 4 } else { 1 })).await;
     }
 }
 
 pub(super) async fn connect(
-    spec: &NetworkSpec,
-    password: Password,
+    mut login: Login,
     user: &str,
     status: &watch::Sender<Status>,
     mut cancel: oneshot::Receiver<()>,
-    approvals: mpsc::Receiver<String>,
+    approvals: mpsc::Receiver<(String, bool)>,
 ) -> Outcome {
     let start = async {
+        let mut saved = login.load().await.map_err(|_| UNLOCK)?;
+        let password = login.password.take().ok_or(UNLOCK)?;
+        if login.remember {
+            saved.password.zeroize();
+            saved.password = Some(password.0.clone());
+            saved.dirty = true;
+        }
+        let spec = &login.profile.spec;
         let session = timeout(
             Duration::from_secs(120),
-            authenticate(spec, password, status, approvals),
+            authenticate(spec, password, status, approvals, &mut saved),
         )
         .await
         .map_err(|_| OTHER)??;
-        timeout(Duration::from_secs(60), activate(spec, user, &session))
+        let (bus, active) = timeout(Duration::from_secs(60), activate(spec, user, &session))
             .await
-            .map_err(|_| ACTIVATE)?
+            .map_err(|_| ACTIVATE)??;
+        Ok::<_, &'static str>((bus, active, saved))
     };
-    let (bus, active) = tokio::select! {
+    let (bus, active, saved) = tokio::select! {
         biased;
         _ = &mut cancel => return Ok(()),
         result = start => result?,
     };
     let result = tokio::select! {
         _ = cancel => Ok(()),
-        outcome = monitor(&bus,&active,status) => outcome,
+        outcome = monitor(&bus,&active,status,login,saved) => outcome,
     };
     let stop = bus.call_method(Some(NM), MANAGER, Some(NM), "DeactivateConnection", &active);
     let stopped = matches!(timeout(Duration::from_secs(8), stop).await, Ok(Ok(_)));
@@ -373,7 +452,17 @@ mod tests {
         let (input, mut reader) = tokio::io::duplex(32);
         let (status, mut changes) = watch::channel(Status::Starting);
         let (approve, approvals) = mpsc::channel(1);
-        let task = tokio::spawn(async move { prompts(pipe, input, &status, approvals).await });
+        let task = tokio::spawn(async move {
+            prompts(
+                pipe,
+                input,
+                &status,
+                approvals,
+                &mut Secret::default(),
+                &mut Vec::new(),
+            )
+            .await
+        });
         child.write_all(prompt().as_bytes()).await.unwrap();
         child.shutdown().await.unwrap();
         changes.changed().await.unwrap();
@@ -386,12 +475,35 @@ mod tests {
             "The certificate does not match the server name."
         );
         assert_eq!(cert.fingerprint, PIN);
-        approve.send("stale".into()).await.unwrap();
-        approve.send(cert.token).await.unwrap();
+        approve.send(("stale".into(), false)).await.unwrap();
+        approve.send((cert.token, false)).await.unwrap();
         let mut response = String::new();
         reader.read_to_string(&mut response).await.unwrap();
         assert_eq!(response, "yes\n");
         task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn remembered_trust_needs_the_actual_peer_port() {
+        let raw = |addr: &str| {
+            format!(
+                "Connected to {addr}\nSSL negotiation with portal.invalid\n{}",
+                prompt()
+            )
+        };
+        assert_eq!(challenge(&raw("192.0.2.12:4443")).unwrap().port, Some(4443));
+        assert_eq!(
+            challenge(&raw("[2001:db8::12]:443")).unwrap().port,
+            Some(443)
+        );
+        for address in [
+            "portal.invalid:443",
+            "192.0.2.1:0",
+            "192.0.2.1:99999",
+            "192.0.2.1",
+        ] {
+            assert!(challenge(&raw(address)).unwrap().port.is_none());
+        }
     }
 
     #[test]

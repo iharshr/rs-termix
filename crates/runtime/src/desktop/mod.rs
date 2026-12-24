@@ -372,7 +372,7 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         docker_state: Default::default(),
         projects: crate::projects::Manager::new(&db, store.clone(), true),
         project_state: Default::default(),
-        network: crate::network::Manager::new(true, true),
+        network: crate::network::Manager::new(&db, true, true),
         network_state: Default::default(),
         account: crate::account::Manager::new(store.clone(), &db, true),
         account_pending: Default::default(),

@@ -9,12 +9,19 @@ fn validate(key: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn set(key: &str, secret: &str) -> Result<()> {
+async fn store(key: &str, secret: &str, label: &str) -> Result<()> {
     validate(key)?;
     if secret.is_empty() || secret.len() > 32768 || secret.contains(['\n', '\r', '\0']) {
         bail!("Invalid device credential");
     }
-    platform::set(key, secret).await
+    platform::set(key, secret, label).await
+}
+pub(super) async fn set(key: &str, secret: &str) -> Result<()> {
+    store(key, secret, "rs-termix encrypted sync").await
+}
+#[cfg(target_os = "linux")]
+pub(super) async fn set_vpn(key: &str, secret: &str) -> Result<()> {
+    store(key, secret, "rs-termix VPN login").await
 }
 pub(super) async fn get(key: &str) -> Result<Zeroizing<String>> {
     validate(key)?;
@@ -31,11 +38,16 @@ mod platform {
     use std::process::Stdio;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn run(action: &str, key: &str, secret: Option<&str>) -> Result<Zeroizing<String>> {
+    async fn run(
+        action: &str,
+        key: &str,
+        secret: Option<&str>,
+        label: &str,
+    ) -> Result<Zeroizing<String>> {
         let mut command = tokio::process::Command::new("/usr/bin/secret-tool");
         command.arg(action);
         if action == "store" {
-            command.args(["--label", "rs-termix encrypted sync"]);
+            command.args(["--label", label]);
         }
         command
             .args(["application", "rs-termix", "key", key])
@@ -87,14 +99,43 @@ mod platform {
             }
         }
     }
-    pub(super) async fn set(key: &str, secret: &str) -> Result<()> {
-        run("store", key, Some(secret)).await.map(|_| ())
+    pub(super) async fn set(key: &str, secret: &str, label: &str) -> Result<()> {
+        run("store", key, Some(secret), label).await.map(|_| ())
     }
     pub(super) async fn get(key: &str) -> Result<Zeroizing<String>> {
-        run("lookup", key, None).await
+        run("lookup", key, None, "").await
     }
     pub(super) async fn delete(key: &str) -> Result<()> {
-        run("clear", key, None).await.map(|_| ())
+        if let Err(err) = run("clear", key, None, "").await {
+            // secret-tool also fails when the item was deleted in the OS.
+            // Confirm absence without reading secrets or unlocking anything.
+            let absent = async {
+                use zbus::zvariant::OwnedObjectPath;
+                let bus = zbus::Connection::session().await.ok()?;
+                let attrs =
+                    std::collections::HashMap::from([("application", "rs-termix"), ("key", key)]);
+                let response = bus
+                    .call_method(
+                        Some("org.freedesktop.secrets"),
+                        "/org/freedesktop/secrets",
+                        Some("org.freedesktop.Secret.Service"),
+                        "SearchItems",
+                        &(attrs,),
+                    )
+                    .await
+                    .ok()?;
+                let (open, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
+                    response.body().deserialize().ok()?;
+                Some(open.is_empty() && locked.is_empty())
+            };
+            if !matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(3), absent).await,
+                Ok(Some(true))
+            ) {
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -114,7 +155,7 @@ mod platform {
         .await
         .map_err(|_| anyhow::anyhow!("System credential operation interrupted"))?
     }
-    pub(super) async fn set(key: &str, secret: &str) -> Result<()> {
+    pub(super) async fn set(key: &str, secret: &str, _: &str) -> Result<()> {
         let secret = Zeroizing::new(secret.to_owned());
         operation(key, move |entry| {
             entry
@@ -144,7 +185,7 @@ mod platform {
 #[cfg(not(any(test, target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod platform {
     use super::*;
-    pub(super) async fn set(_: &str, _: &str) -> Result<()> {
+    pub(super) async fn set(_: &str, _: &str, _: &str) -> Result<()> {
         bail!("System credential store unsupported")
     }
     pub(super) async fn get(_: &str) -> Result<Zeroizing<String>> {
@@ -164,7 +205,7 @@ mod platform {
     };
     static ENTRIES: LazyLock<Mutex<BTreeMap<String, Zeroizing<String>>>> =
         LazyLock::new(Default::default);
-    pub(super) async fn set(key: &str, value: &str) -> Result<()> {
+    pub(super) async fn set(key: &str, value: &str, _: &str) -> Result<()> {
         ENTRIES
             .lock()
             .unwrap()

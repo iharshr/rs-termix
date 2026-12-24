@@ -2,12 +2,14 @@
 //! Never import a system VPN, change an existing profile, or run as root.
 #[cfg(target_os = "linux")]
 mod login;
+mod vault;
 use super::{NetworkKind, NetworkSpec, Outcome, Status, mpsc, oneshot, watch};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
     process::Command,
     time::{sleep, timeout},
 };
+pub(super) use vault::{Login, check_edit, current, forget};
 
 const NMCLI: &str = "/usr/bin/nmcli";
 pub(super) fn executable() -> Option<&'static str> {
@@ -150,8 +152,8 @@ pub(super) async fn run(
     spec: &NetworkSpec,
     status: &watch::Sender<Status>,
     cancel: oneshot::Receiver<()>,
-    password: Option<Password>,
-    approvals: mpsc::Receiver<String>,
+    login: Option<Login>,
+    approvals: mpsc::Receiver<(String, bool)>,
 ) -> Outcome {
     if !capability(true).0 {
         return Err(UNAVAILABLE);
@@ -168,12 +170,12 @@ pub(super) async fn run(
                     .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
         })
         .ok_or("Unable to determine the local desktop account.")?;
-    if let Some(password) = password {
+    if let Some(login) = login {
         #[cfg(target_os = "linux")]
-        return login::connect(spec, password, &user, status, cancel, approvals).await;
+        return login::connect(login, &user, status, cancel, approvals).await;
         #[cfg(not(target_os = "linux"))]
         {
-            drop((password, approvals));
+            drop((login, approvals));
             return Err(UNAVAILABLE);
         }
     }

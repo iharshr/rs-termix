@@ -43,6 +43,7 @@ impl Client {
             "network-refresh" => Action::List,
             "network-new" | "network-vpn" | "network-edit" => {
                 ui.set_network_password("".into());
+                ui.set_network_remember(false);
                 ui.set_network_confirm("".into());
                 self.network_state.borrow_mut().edit = selected
                     .as_ref()
@@ -181,12 +182,25 @@ impl Client {
                         revision,
                         spec,
                         password,
+                        remember: ui.get_network_remember(),
                     }
                 } else {
                     Action::Save { id, revision, spec }
                 }
             }
-            "network-trust" => {
+            "network-reconnect" => {
+                let Some(row) = selected else {
+                    return;
+                };
+                ui.set_network_password("".into());
+                ui.set_network_editing(false);
+                ui.set_network_confirm("".into());
+                Action::ConnectSavedVpn {
+                    id: row.profile.id,
+                    revision: row.profile.revision,
+                }
+            }
+            "network-trust" | "network-remember-pin" => {
                 let state = self.network_state.borrow();
                 let Some(row) = state
                     .items
@@ -199,16 +213,27 @@ impl Client {
                     id: row.profile.id.clone(),
                     revision: row.profile.revision.clone(),
                     challenge: id.to_owned(),
+                    remember: action == "network-remember-pin",
                 }
             }
-            "network-start" | "network-remove" => {
+            "network-start" | "network-remove" | "network-forget" => {
                 let Some(row) = selected else {
                     return;
                 };
                 ui.set_network_password("".into());
                 ui.set_network_editing(false);
                 ui.set_network_review(
-                    if action == "network-remove" {
+                    if action == "network-forget" {
+                        format!(
+                            "Forget the password and trusted certificates for “{}” on this device? Your VPN profile will stay saved.",
+                            row.profile.spec.name
+                        )
+                    } else if action == "network-remove" && (row.saved_password || row.saved_pins > 0) {
+                        format!(
+                            "Remove “{}” and forget its saved login on this device?",
+                            row.profile.spec.name
+                        )
+                    } else if action == "network-remove" {
                         format!(
                             "Remove profile “{}”? This cannot be undone.",
                             row.profile.spec.name
@@ -219,7 +244,9 @@ impl Client {
                     .into(),
                 );
                 ui.set_network_confirm(
-                    if action == "network-remove" {
+                    if action == "network-forget" {
+                        "forget"
+                    } else if action == "network-remove" {
                         "remove"
                     } else {
                         "start"
@@ -233,22 +260,26 @@ impl Client {
                 let Some(row) = self.network_state.borrow_mut().pending.take() else {
                     return;
                 };
-                let remove = ui.get_network_confirm() == "remove";
-                if !remove && ui.get_network_confirm() != "start" {
-                    return;
-                }
+                let confirmation = ui.get_network_confirm();
                 ui.set_network_confirm("".into());
-                if remove {
+                if confirmation == "forget" {
+                    Action::ForgetVpn {
+                        id: row.profile.id,
+                        revision: row.profile.revision,
+                    }
+                } else if confirmation == "remove" {
                     Action::Remove {
                         id: row.profile.id,
                         revision: row.profile.revision,
                     }
-                } else {
+                } else if confirmation == "start" {
                     Action::Start {
                         id: row.profile.id,
                         revision: row.profile.revision,
                         review: row.review,
                     }
+                } else {
+                    return;
                 }
             }
             "network-stop" => {
@@ -283,11 +314,14 @@ impl Client {
                                     active: r.running,
                                     can_start: r.can_start,
                                     vpn: r.profile.spec.kind == NetworkKind::Openconnect,
+                                    saved_password: r.saved_password,
+                                    saved_pins: r.saved_pins.into(),
                                 })
                                 .collect(),
                         ));
                         ui.set_network_active(list.rows.iter().any(|row| row.running));
                         ui.set_network_password_available(list.vpn_password_available);
+                        ui.set_network_keyring(list.keyring_available);
                         let pending = list
                             .rows
                             .iter()
@@ -297,11 +331,30 @@ impl Client {
                         );
                         if let Some((id, certificate)) = pending {
                             ui.set_network_challenge_id(id.as_str().into());
-                            ui.set_network_server(certificate.server.as_str().into());
+                            ui.set_network_server(
+                                certificate
+                                    .port
+                                    .map_or_else(
+                                        || certificate.server.clone(),
+                                        |port| format!("{}:{port}", certificate.server),
+                                    )
+                                    .into(),
+                            );
+                            ui.set_network_can_pin(
+                                list.keyring_available && certificate.port.is_some(),
+                            );
+                            ui.set_network_changed_pin(certificate.changed);
                             ui.set_network_cert_reason(certificate.reason.into());
                             ui.set_network_pin(certificate.fingerprint.as_str().into());
                         }
-                        ui.set_network_notice(list.vpn_note.into());
+                        let notice = list.rows.iter().find(|row| {
+                            row.profile.spec.kind == NetworkKind::Openconnect
+                                && (row.state == "failed"
+                                    || row.detail.starts_with("Connected. Could not save"))
+                        });
+                        ui.set_network_notice(
+                            notice.map_or(list.vpn_note.as_str(), |r| &r.detail).into(),
+                        );
                         this.network_state.borrow_mut().items = list.rows;
                         if saved {
                             ui.set_network_editing(false);

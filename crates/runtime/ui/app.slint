@@ -5,7 +5,7 @@ import {
 from "std-widgets.slint";
 export struct ProjectField { label:string, value:string, block:bool }
 export struct DockerRow { kind:string, id:string, name:string, image:string, status:string, file:string, recovery:bool, can-update:bool }
-export struct NetworkRow { id:string, name:string, state:string, detail:string, active:bool, can-start:bool, vpn:bool }
+export struct NetworkRow { id:string, name:string, state:string, detail:string, active:bool, can-start:bool, vpn:bool, saved-password:bool, saved-pins:int }
 export struct HostRow {
     id:string, name:string, address:string, username:string, port:string, folder:string, tags:string, pinned:bool, group:string
 }
@@ -28,6 +28,13 @@ component Muted inherits Label {
     color:#a5a79e;
     font-size:11px;
 }
+component NetworkSummary inherits VerticalLayout {
+    in property <NetworkRow> entry;
+    horizontal-stretch:1;
+    Label { text:entry.name+"  ·  "+entry.state+(entry.saved-password ? "  ·  Keyring" : "")+(entry.saved-pins>0 ? "  ·  Trusted servers "+entry.saved-pins : ""); font-weight:700; overflow:elide; color:entry.state=="failed" ? #ff977b : entry.state=="running" ? #94d9ab : entry.active ? #ffab66 : #e4e5df; }
+    Muted { text:entry.detail; overflow:elide; }
+}
+
 component Btn inherits Rectangle {
     in property <bool> enabled:true;
     opacity:root.enabled ? 1 : 0.45;
@@ -548,16 +555,21 @@ export component MainWindow inherits Window {
     in-out property <string> network-user;
     in-out property <string> network-password;
     in property <bool> network-password-available;
+    in property <bool> network-keyring;
+    in property <bool> network-can-pin;
+    in property <bool> network-changed-pin;
+    in-out property <bool> network-remember;
     in property <string> network-challenge;
     in property <string> network-challenge-id;
     in property <string> network-server;
     in property <string> network-cert-reason;
     in property <string> network-pin;
     private property <bool> network-shown:root.page-shown("network");
-    changed network-shown => { if !root.network-shown {root.network-password="";} }
-    changed network-kind => {root.network-password="";}
-    changed network-gateway => {root.network-password="";}
-    changed network-protocol => {root.network-password="";}
+    changed network-shown => { if !root.network-shown {root.network-password="";root.network-remember=false;} }
+    changed network-kind => {root.network-password="";root.network-remember=false;}
+    changed network-gateway => {root.network-password="";root.network-remember=false;}
+    changed network-user => {root.network-password="";root.network-remember=false;}
+    changed network-protocol => {root.network-password="";root.network-remember=false;}
     in-out property <string> network-notice;
     in-out property <string> network-review;
     in-out property <string> network-confirm;
@@ -1291,7 +1303,8 @@ export component MainWindow inherits Window {
                         HorizontalLayout { height:30px; spacing:8px;
                             Rectangle {}
                             Btn { text:"Cancel connection"; clicked=>{root.action("network-stop",root.network-challenge-id);} }
-                            Btn { text:"Trust once"; accent:true; clicked=>{root.action("network-trust",root.network-challenge);} }
+                            Btn { text:"Trust once"; accent:!root.network-can-pin; clicked=>{root.action("network-trust",root.network-challenge);} }
+                            if root.network-can-pin: Btn { text:root.network-changed-pin ? "Replace trust" : "Trust & remember"; accent:true; clicked=>{root.action("network-remember-pin",root.network-challenge);} }
                         }
                     }
                 }
@@ -1307,7 +1320,7 @@ export component MainWindow inherits Window {
                             spacing:8px;
                             Rectangle {}
                             Btn { text:"Cancel"; clicked=>{root.network-confirm="";} }
-                            Btn { text:root.network-confirm=="remove" ? "Remove profile" : "Approve and start"; accent:true; clicked=>{root.action("network-confirm","");} }
+                            Btn { text:root.network-confirm=="remove" ? "Remove profile" : root.network-confirm=="forget" ? "Forget login" : "Approve and start"; accent:true; clicked=>{root.action("network-confirm","");} }
                         }
                     }
                 }
@@ -1342,12 +1355,12 @@ export component MainWindow inherits Window {
                         }
                         HorizontalLayout { height:32px; spacing:8px;
                             LineEdit { text<=>root.network-name; placeholder-text:"Profile name (optional)"; accessible-label:"Profile name"; }
-                            if root.page-width("network")>620px: Muted { text:"Leave blank to use the server address."; wrap:word-wrap; }
+                            if root.network-keyring: CheckBox { text:"Remember password"; checked<=>root.network-remember; }
                         }
                     }
                     HorizontalLayout { height:root.network-kind==3 ? 44px : 32px; spacing:8px;
-                        Muted { horizontal-stretch:1; text:root.network-kind==3 ? (root.network-password-available ? (root.page-width("network")<620px ? "Password is not saved." : "Passwords are never saved or synced.") : "Save a profile to use OS sign-in on Linux.") : root.network-kind==1 ? "SSH server listens → this device reaches the target" : root.network-kind==2 ? "Connect your SOCKS client to 127.0.0.1 on this device." : "This device listens → the SSH host reaches the target"; wrap:word-wrap; }
-                        Btn { text:"Cancel"; clicked=>{root.network-editing=false;root.network-password="";} }
+                        Muted { horizontal-stretch:1; text:root.network-kind==3 ? (root.network-password-available ? (root.network-remember ? (root.page-width("network")<620px ? "OS keyring only" : "Saved in your OS keyring after connecting. Never synced.") : "Session only") : "Save a profile to use OS sign-in on Linux.") : root.network-kind==1 ? "SSH server listens → this device reaches the target" : root.network-kind==2 ? "Connect your SOCKS client to 127.0.0.1 on this device." : "This device listens → the SSH host reaches the target"; wrap:word-wrap; }
+                        Btn { text:"Cancel"; clicked=>{root.network-editing=false;root.network-password="";root.network-remember=false;} }
                         Btn { text:"Save profile"; accent:root.network-kind!=3 || !root.network-password-available; clicked=>{root.action("network-save","");} }
                         if root.network-kind==3 && root.network-password-available: Btn { text:"Save & connect"; primary:true; clicked=>{root.action("network-connect","");} }
                     }
@@ -1355,16 +1368,20 @@ export component MainWindow inherits Window {
                 ScrollView { VerticalLayout { spacing:7px;
                     if root.network-rows.length==0: Muted { text:"No network profiles. Add an SSH tunnel or VPN above."; height:48px; }
                     for n in root.network-rows: Rectangle {
-                        height:64px; background:#1b1c18; border-color:#34352e; border-width:1px;
-                        HorizontalLayout { padding-left:8px; padding-right:8px; padding-top:16px; padding-bottom:16px; spacing:8px;
-                            VerticalLayout { horizontal-stretch:1;
-                                Label { text:n.name+"  ·  "+n.state; font-weight:700; overflow:elide; color:n.state=="failed" ? #ff977b : n.state=="running" ? #94d9ab : n.active ? #ffab66 : #e4e5df; }
-                                Muted { text:n.detail; overflow:elide; }
+                        private property <bool> stacked:root.page-width("network")<770px && n.vpn && !n.active;
+                        height:stacked ? 92px : 64px; background:#1b1c18; border-color:#34352e; border-width:1px;
+                        VerticalLayout { padding-left:8px; padding-right:8px; padding-top:stacked ? 10px : 16px; padding-bottom:stacked ? 10px : 16px; spacing:8px;
+                            if stacked: NetworkSummary { entry:n; }
+                            HorizontalLayout { height:32px; spacing:stacked ? 4px : 8px;
+                                if !stacked: NetworkSummary { entry:n; }
+                                if stacked: Rectangle {}
+                                if n.active && n.state!="verify": Btn { text:n.vpn ? (n.state=="running" ? "Disconnect" : "Cancel") : "Stop / cancel"; clicked=>{root.action("network-stop",n.id);} }
+                                if !n.active && n.can-start: Btn { text:n.vpn ? "OS sign-in" : "Review start"; accent:!n.vpn || !root.network-password-available; clicked=>{root.action("network-start",n.id);} }
+                                if !n.active && n.saved-password && root.network-password-available: Btn { text:"Connect"; primary:true; clicked=>{root.action("network-reconnect",n.id);} }
+                                if !n.active: Btn { text:n.vpn && root.network-password-available && !n.saved-password ? "Connect…" : "Edit"; accent:n.vpn && root.network-password-available && !n.saved-password; clicked=>{root.action("network-edit",n.id);} }
+                                if !n.active && (n.saved-password || n.saved-pins>0): Btn { text:"Forget login"; clicked=>{root.action("network-forget",n.id);} }
+                                if !n.active: Btn { text:"Remove"; clicked=>{root.action("network-remove",n.id);} }
                             }
-                            if n.active && n.state!="verify": Btn { text:n.vpn ? (n.state=="running" ? "Disconnect" : "Cancel") : "Stop / cancel"; clicked=>{root.action("network-stop",n.id);} }
-                            if !n.active && n.can-start: Btn { text:n.vpn ? "OS sign-in" : "Review start"; accent:!n.vpn || !root.network-password-available; clicked=>{root.action("network-start",n.id);} }
-                            if !n.active: Btn { text:n.vpn && root.network-password-available ? "Connect…" : "Edit"; accent:n.vpn && root.network-password-available; clicked=>{root.action("network-edit",n.id);} }
-                            if !n.active: Btn { text:"Remove"; clicked=>{root.action("network-remove",n.id);} }
                         }
                     }
                 } }
