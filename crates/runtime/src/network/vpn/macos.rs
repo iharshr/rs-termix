@@ -1,5 +1,9 @@
-//! Per-connection elevation; never installs a daemon or stores authorization.
+//! Installed socket-activated broker, with portable per-connection elevation.
+#[path = "macos/broker.rs"]
+mod broker;
 use anyhow::{Context, ensure};
+pub(super) use broker::installed;
+pub(crate) use broker::service_main;
 use std::{
     os::{
         fd::AsRawFd,
@@ -32,10 +36,10 @@ end run"#;
 /// MacPorts uses a root-owned prefix on both Intel and Apple Silicon.
 /// Homebrew's normally user-owned prefix is unsuitable for privileged scripts.
 pub(super) fn executable() -> Option<PathBuf> {
-    [OPENCONNECT, SCRIPT]
+    [openconnect(), script()]
         .iter()
         .all(|p| trusted(Path::new(p)))
-        .then(|| PathBuf::from(OPENCONNECT))
+        .then(|| PathBuf::from(openconnect()))
 }
 
 fn trusted(path: &Path) -> bool {
@@ -51,17 +55,35 @@ fn trusted(path: &Path) -> bool {
     }) && std::fs::metadata(resolved).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
 }
 
+fn openconnect() -> &'static str {
+    if installed() {
+        broker::OPENCONNECT
+    } else {
+        OPENCONNECT
+    }
+}
+fn script() -> &'static str {
+    if installed() { broker::SCRIPT } else { SCRIPT }
+}
+
 pub(super) fn prepare(command: &mut Command, tunnel: bool) {
     command.current_dir("/").env(
         "PATH",
-        "/usr/bin:/bin:/usr/sbin:/sbin:/opt/local/bin:/opt/local/sbin",
+        if installed() {
+            "/usr/bin:/bin:/usr/sbin:/sbin"
+        } else {
+            "/usr/bin:/bin:/usr/sbin:/sbin:/opt/local/bin:/opt/local/sbin"
+        },
     );
     if tunnel {
-        command.arg("--script").arg(SCRIPT);
+        command.arg("--script").arg(script());
     }
 }
 
 pub(super) async fn channel() -> anyhow::Result<UnixStream> {
+    if installed() {
+        return broker::channel().await;
+    }
     let directory = tempfile::Builder::new()
         .prefix("rs-termix-vpn-")
         .rand_bytes(16)
@@ -148,7 +170,7 @@ pub(super) async fn accept(id: &str) -> anyhow::Result<UnixStream> {
     Ok(stream)
 }
 
-fn same_executable(stream: &UnixStream) -> anyhow::Result<()> {
+fn peer_pid(stream: &UnixStream) -> anyhow::Result<libc::pid_t> {
     let mut pid: libc::pid_t = 0;
     let mut length = std::mem::size_of_val(&pid) as libc::socklen_t;
     // Darwin LOCAL_PEERPID authenticates the process at connect/listen time.
@@ -167,6 +189,11 @@ fn same_executable(stream: &UnixStream) -> anyhow::Result<()> {
         result == 0 && length as usize == std::mem::size_of_val(&pid) && pid > 0,
         "Cannot identify VPN peer"
     );
+    Ok(pid)
+}
+
+fn same_executable(stream: &UnixStream) -> anyhow::Result<()> {
+    let pid = peer_pid(stream)?;
     let mut buffer = [0u8; 4096];
     // SAFETY: buffer is writable for its declared length.
     let size = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };

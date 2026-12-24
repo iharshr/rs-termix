@@ -1,5 +1,9 @@
-//! One-shot UAC helper; no service, shell commands or credentials in arguments.
+//! Authenticated one-session SCM broker, with a one-shot UAC portable fallback.
+#[path = "windows/service.rs"]
+mod service;
 use anyhow::{Context, ensure};
+pub(super) use service::installed;
+pub(crate) use service::{check_service, service_main};
 use std::{
     ffi::OsStr,
     os::windows::{ffi::OsStrExt, io::AsRawHandle},
@@ -67,10 +71,24 @@ fn program_files(id: u32) -> Option<PathBuf> {
         })
 }
 pub(super) fn executable() -> Option<PathBuf> {
+    if installed() {
+        let exe = std::env::current_exe()
+            .ok()?
+            .parent()?
+            .join("vpn/openconnect.exe");
+        return (exe.is_file() && exe.parent()?.join("vpnc-script-win.js").is_file())
+            .then_some(exe);
+    }
     [CSIDL_PROGRAM_FILES, CSIDL_PROGRAM_FILESX86]
         .into_iter()
         .filter_map(program_files)
-        .flat_map(|p| [p.join("OpenConnect"), p.join("OpenConnect-GUI")])
+        .flat_map(|p| {
+            [
+                p.join("rs-termix").join("vpn"),
+                p.join("OpenConnect"),
+                p.join("OpenConnect-GUI"),
+            ]
+        })
         .find_map(|dir| {
             let exe = dir.join("openconnect.exe");
             // Packaged OpenConnect expects its routing script alongside the CLI.
@@ -190,6 +208,10 @@ fn private_pipe(id: &str) -> anyhow::Result<NamedPipeServer> {
 pub(super) async fn channel() -> anyhow::Result<NamedPipeServer> {
     let id = uuid::Uuid::new_v4().to_string();
     let server = private_pipe(&id)?;
+    if installed() {
+        service::connect(&server, &id).await?;
+        return Ok(server);
+    }
     // ShellExecute may block during UAC. Never block the async runtime worker.
     let process = tokio::task::spawn_blocking(move || -> anyhow::Result<Handle> {
         let exe = wide(std::env::current_exe()?);

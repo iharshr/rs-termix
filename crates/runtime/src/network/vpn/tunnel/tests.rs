@@ -38,7 +38,10 @@ fn helper_accepts_only_a_pinned_destination_no_command_or_password() {
 #[tokio::test]
 async fn rejects_oversized_or_truncated_frames_and_fake_readiness() {
     for n in [0, 128, u32::MAX] {
-        assert!(receive(&mut n.to_be_bytes().as_slice()).await.is_err());
+        let (mut sender, mut receiver) = duplex(4);
+        sender.write_u32(n).await.unwrap();
+        drop(sender);
+        assert!(receive(&mut receiver).await.is_err());
     }
     for text in [
         "Connected to 192.0.2.1:443",
@@ -53,6 +56,15 @@ async fn rejects_oversized_or_truncated_frames_and_fake_readiness() {
         "2001:db8::1".parse().ok()
     );
     assert!(configured(&mut vec![b'a'; 4096].as_slice()).await.is_err());
+}
+
+#[tokio::test]
+async fn setup_probe_only_acknowledges_the_service() -> Result<()> {
+    let (mut sender, mut receiver) = duplex(8);
+    sender.write_u32(PROBE).await?;
+    assert!(receive(&mut receiver).await?.is_none());
+    assert_eq!(sender.read_u8().await?, READY);
+    Ok(())
 }
 
 async fn fixture() -> Result<(tempfile::TempDir, Login, Secret)> {
@@ -97,7 +109,7 @@ async fn login_commits_only_on_activation_and_disconnect_needs_ack() -> Result<(
             tokio::spawn(
                 async move { run_session(client, request, login, secret, &tx, cancel).await },
             );
-        let body = receive(&mut helper).await?;
+        let body = receive(&mut helper).await?.expect("tunnel request");
         assert_eq!(arguments(&body).unwrap().1, "test-cookie");
         assert!(store.vpn_logins().await?.is_empty());
         if mode == "refused" {

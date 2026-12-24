@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+if [ "$3" != / ]; then exit 1; fi
+/usr/sbin/chown -R root:wheel /Library/rs-termix/rs-termix.app
+/bin/chmod -R go-w /Library/rs-termix/rs-termix.app
+/usr/sbin/chown root:wheel /Library/LaunchDaemons/io.github.rs-termix.vpn.plist
+/bin/chmod 644 /Library/LaunchDaemons/io.github.rs-termix.vpn.plist
+/bin/launchctl bootstrap system /Library/LaunchDaemons/io.github.rs-termix.vpn.plist

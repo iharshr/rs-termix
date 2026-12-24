@@ -1,0 +1,28 @@
+{
+  "upstream_commit": "8b702bf2dbaf11302ed98629214b1df5d50a12aa",
+  "artifact_url": "https://gitlab.com/api/v4/projects/2335175/jobs/14877945032/artifacts",
+  "artifact_sha256": "9e132236aa720c9f40919051bd07c5cded233f2840fdabfbb4979e05e7dc8bdf",
+  "installer": "openconnect-installer-MinGW64-GnuTLS-v9.21.exe",
+  "installer_sha256": "6ee9e8eb9bc59ef70bb0717df7f99703f8a2ccd11d8e45d58a61f9a2e6ef7d00",
+  "files": {
+    "vpnc-script-win.js": "ad0664b41d3e44422f626e68dd5a7dee713823af069ffaf77a554b296aaa26d4",
+    "zlib1.dll": "699d6ac86e72f78070cf4323c13b152a59979512d1ad2acda8494c733e6b5963",
+    "libxml2-2.dll": "32f5d36ba7e44c51f6493a68d3638396568c47e26a308465e867bb41d0a6d848",
+    "libwinpthread-1.dll": "3e27a182fa8217353f4eec3d9170dfda46361a1c717a449274993934b87ae66c",
+    "libtasn1-6.dll": "1c00d590c8e43fcf7ea858ab404416072c46e3d4bf44fedc9154c84da4038556",
+    "libstoken-1.dll": "5396e30a262eaa7cc069bcd5cfd36e36d918a2518c65c8a332a9ccb3ac6ad9a3",
+    "libnettle-8.dll": "f3c613c0c6d464b6889a32ad9b8dbc1c52050a356b84ee6a8ae47f794c72aa68",
+    "liblz4.dll": "ebabc13985c97860fdc62844e1044e4f4ddc960b474903992c9c54332660b2b5",
+    "libintl-8.dll": "24b3bf5b2cad29ec390f17277d48e7aa900b84eb903ef9e7a8a204b769256ff6",
+    "libhogweed-6.dll": "4a169d2c8c77074a510e1d30d67e232128fa35ca023537db9d48643cd47198ac",
+    "libgnutls-30.dll": "3499422bda726d2d145c7b6bde2445f61291376f0a3b33b4a8936805f220b002",
+    "libgmp-10.dll": "024193fcb2c773cacbfc93cbfefbdc6b0754643c2af452e5d4c885c1659a148f",
+    "libgcc_s_seh-1.dll": "bf204c248ccea9a2ad76d55fc6277b9145fa67cfa0a85e480b8762a3ccf8462e",
+    "iconv.dll": "3ffa5bc870ddf20abb6fbf6e933f93f42ef30ebc075b1264cd3e01609c831b43",
+    "wintun.dll": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+    "openconnect.exe": "cab1d965e403e0b435e90506d358b6345894da0360adcd7e846e27a41f870d96",
+    "list-system-keys.exe": "f51e3c967fb759482384a802fa28424dea6c32aab3d59846d0df08b16ac54b0d",
+    "libopenconnect-5.dll": "370496877241a35f6883c316203ca8e1f0d02e31994d6315aef8138317e5d6c1"
+  },
+  "redistribution_approved": false
+}

@@ -6,6 +6,8 @@ mod network_manager;
 #[cfg(any(windows, target_os = "macos", test))]
 mod tunnel;
 #[cfg(any(windows, target_os = "macos"))]
+pub(crate) use platform::service_main;
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) use tunnel::tunnel_helper;
 #[cfg(windows)]
 mod windows;
@@ -102,7 +104,25 @@ pub(super) fn capability(enabled: bool) -> (bool, &'static str) {
     #[cfg(target_os = "linux")]
     return linux_capability();
     #[cfg(any(windows, target_os = "macos"))]
-    if executable().is_some() {
+    if platform::installed() {
+        #[cfg(windows)]
+        if !platform::check_service() {
+            return (
+                false,
+                "VPN service unavailable. Repair the rs-termix installation.",
+            );
+        }
+        if executable().is_none() {
+            return (
+                false,
+                "VPN files are missing or untrusted. Repair the rs-termix installation.",
+            );
+        }
+        (
+            true,
+            "VPN setup complete. Connecting changes routes and DNS on this computer.",
+        )
+    } else if executable().is_some() {
         (
             true,
             "Approve the system VPN prompt to change routes and DNS on this computer.",
@@ -110,16 +130,45 @@ pub(super) fn capability(enabled: bool) -> (bool, &'static str) {
     } else if cfg!(windows) {
         (
             false,
-            "Install the OpenConnect CLI, vpnc-script-win.js and VPN driver under Program Files.",
+            "Run the rs-termix VPN setup installer, or install OpenConnect and its driver for portable use.",
         )
     } else {
         (
             false,
-            "Install the MacPorts openconnect and vpnc-scripts ports under /opt/local.",
+            "Install the rs-termix VPN package, or use MacPorts OpenConnect for portable use.",
         )
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     (false, "System VPN is unavailable on this platform.")
+}
+
+// Explicit, catalog-free diagnostics. Never consult a keyring or connect to a gateway.
+pub(crate) async fn check_installation() -> anyhow::Result<&'static str> {
+    let (available, note) = capability(true);
+    anyhow::ensure!(available, "{note}");
+    let mut command =
+        Command::new(executable().ok_or_else(|| anyhow::anyhow!("Missing OpenConnect CLI."))?);
+    command.env_clear().env("LC_ALL", "C");
+    #[cfg(any(windows, target_os = "macos"))]
+    platform::prepare(&mut command, false);
+    let status = timeout(
+        Duration::from_secs(10),
+        command
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await??;
+    anyhow::ensure!(status.success(), "OpenConnect could not start.");
+    #[cfg(any(windows, target_os = "macos"))]
+    if platform::installed() {
+        timeout(Duration::from_secs(20), tunnel::probe()).await??;
+        return Ok("Bundled OpenConnect and VPN service ready.");
+    }
+    Ok(note)
 }
 
 #[cfg(target_os = "linux")]

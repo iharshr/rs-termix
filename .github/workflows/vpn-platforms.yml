@@ -5,8 +5,12 @@ on:
       platform:
         description: Desktop platforms to verify
         type: choice
-        options: [all, windows, macos]
+        options: [all, windows, macos, macos-arm64, macos-intel, linux]
         default: all
+      setup:
+        description: Exercise installers on disposable runners without publishing
+        type: boolean
+        default: true
 permissions:
   contents: read
 concurrency:
@@ -18,13 +22,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: ${{ fromJSON(inputs.platform == 'windows' && '["windows-latest"]' || inputs.platform == 'macos' && '["macos-15","macos-15-intel"]' || '["windows-latest","macos-15","macos-15-intel"]') }}
+        runner: >-
+          ${{ fromJSON(inputs.platform == 'windows' && '["windows-latest"]'
+            || inputs.platform == 'macos' && '["macos-15","macos-15-intel"]'
+            || inputs.platform == 'macos-arm64' && '["macos-15"]'
+            || inputs.platform == 'macos-intel' && '["macos-15-intel"]'
+            || inputs.platform == 'linux' && '["ubuntu-24.04"]'
+            || '["windows-latest","macos-15","macos-15-intel","ubuntu-24.04"]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Check packaging logic and fixtures
+        run: python -B -m unittest discover -s packaging -p 'test_*.py'
+      - name: Install Linux build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libxcb1-dev libwayland-dev
       - uses: actions/setup-node@v7
         with:
           node-version: lts/*
@@ -57,8 +77,10 @@ jobs:
             security default-keychain -d user -s "$chain"
             security list-keychains -d user -s "$chain"
             client="$RUNNER_TEMP/vpn-client"
-          else
+          elif [[ "$RUNNER_OS" == Windows ]]; then
             client="$RUNNER_TEMP/vpn-client.exe"
+          else
+            client="$RUNNER_TEMP/vpn-client"
           fi
           rustc --edition 2024 scripts/test-vpn-client.rs -o "$client"
           export RS_TERMIX_TEST_VPN_CLIENT="$client"
@@ -67,3 +89,32 @@ jobs:
         run: cargo build --locked -p rs-termix
       - name: Check the desktop-free gateway
         run: cargo check --locked -p rs-termix --no-default-features
+      - name: Build and test the Windows setup on this disposable VM
+        if: inputs.setup && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          $version = python -c "import tomllib;print(tomllib.load(open('crates/runtime/Cargo.toml','rb'))['package']['version'])"
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and -not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup --yes --no-progress
+          }
+          python packaging/vpn_windows.py --binary target/debug/rs-termix.exe --output "$env:RUNNER_TEMP\setup.exe" --version $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./packaging/windows/check-setup.ps1 -Installer "$env:RUNNER_TEMP\setup.exe"
+      - name: Relocate and test the macOS package on this disposable VM
+        if: inputs.setup && runner.os == 'macOS'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          version=$(python -c "import tomllib;print(tomllib.load(open('crates/runtime/Cargo.toml','rb'))['package']['version'])")
+          brew install openconnect
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          python packaging/vpn_macos.py --binary target/debug/rs-termix --output "$RUNNER_TEMP/setup.pkg" --version "$version"
+          bash packaging/macos/check-setup.sh "$RUNNER_TEMP/setup.pkg"
+      - name: Check Linux setup on Ubuntu, Debian and Fedora
+        if: inputs.setup && runner.os == 'Linux'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash packaging/check-vpn-linux.sh target/debug/rs-termix

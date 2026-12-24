@@ -17,6 +17,9 @@ const UP: u8 = 1;
 const STOP: u8 = 2;
 const DOWN: u8 = 3;
 const FAILED: u8 = 4;
+// Reserved length outside the valid request range. No credentials or tunnel.
+const PROBE: u32 = u32::MAX - 1;
+const READY: u8 = 5;
 const ACTIVATE: &str = "OpenConnect could not start the system VPN. Check the installation, driver and routing script.";
 const LOST: &str = "VPN disconnected. Check the system network settings.";
 
@@ -34,7 +37,11 @@ pub(super) async fn connect(
         biased;
         _ = &mut cancel => return Ok(()),
         result = timeout(Duration::from_secs(125), super::platform::channel()) =>
-            result.ok().and_then(Result::ok).ok_or("VPN authorization cancelled or unavailable. Check administrator permissions.")?,
+            result.ok().and_then(Result::ok).ok_or(if super::platform::installed() {
+                "VPN service unavailable. Use a local desktop session, disconnect any active VPN or repair the installation."
+            } else {
+                "VPN authorization cancelled or unavailable. Check administrator permissions."
+            })?,
     };
     run_session(channel, request, login, saved, status, cancel).await
 }
@@ -115,12 +122,20 @@ async fn run_session(
     }
 }
 
-async fn receive(channel: &mut (impl AsyncRead + Unpin)) -> Result<Zeroizing<Vec<u8>>> {
-    let n = channel.read_u32().await? as usize;
+async fn receive(
+    channel: &mut (impl AsyncRead + AsyncWrite + Unpin),
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let length = channel.read_u32().await?;
+    if length == PROBE {
+        channel.write_u8(READY).await?;
+        channel.flush().await?;
+        return Ok(None);
+    }
+    let n = length as usize;
     ensure!((1..=LIMIT).contains(&n), "Invalid VPN session length");
     let mut packet = Zeroizing::new(vec![0; n]);
     channel.read_exact(&mut packet).await?;
-    Ok(packet)
+    Ok(Some(packet))
 }
 
 // The helper distrusts even the local client. It accepts no shell fragment,
@@ -251,8 +266,32 @@ async fn monitor(
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) async fn tunnel_helper(id: &str) -> Result<()> {
     use super::platform;
-    let mut channel = platform::accept(id).await?;
-    let packet = timeout(Duration::from_secs(10), receive(&mut channel)).await??;
+    ensure!(!platform::installed(), "Use the installed VPN service.");
+    serve_channel(platform::accept(id).await?).await
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) async fn probe() -> Result<()> {
+    ensure!(
+        super::platform::installed(),
+        "Setup check requires the installed application."
+    );
+    let mut channel = super::platform::channel().await?;
+    channel.write_u32(PROBE).await?;
+    channel.flush().await?;
+    match channel.read_u8().await? {
+        READY => Ok(()),
+        6 => anyhow::bail!("VPN service rejected client"),
+        _ => anyhow::bail!("VPN service check failed."),
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) async fn serve_channel(mut channel: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
+    use super::platform;
+    let Some(packet) = timeout(Duration::from_secs(10), receive(&mut channel)).await?? else {
+        return Ok(());
+    };
     #[cfg(windows)]
     platform::initialize_helper()?;
     let mut command = Command::new(platform::executable().context("OpenConnect unavailable")?);

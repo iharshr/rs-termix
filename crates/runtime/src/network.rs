@@ -2,8 +2,9 @@
 //! terminal panes. SQLite stores the definitions only, never the active state.
 mod ssh;
 mod vpn;
+pub(crate) use vpn::check_installation;
 #[cfg(any(windows, target_os = "macos"))]
-pub(crate) use vpn::tunnel_helper;
+pub(crate) use vpn::{service_main, tunnel_helper};
 
 use super::{App, Bytes, IntoResponse, Json, Response, State, StatusCode, error};
 use anyhow::{Result, anyhow, ensure};

@@ -38,6 +38,9 @@ use std::{path::PathBuf, sync::Arc};
     after_help = "AI uses local Codex or Claude Code sign-in on demand, RS_TERMIX_DEEPSEEK_API_KEY for DeepSeek, or RS_TERMIX_AI_API_KEY for a compatible endpoint. Browser CLI use requires serve --enable-ai-runners.\nSync uses RS_TERMIX_GITHUB_TOKEN and RS_TERMIX_SYNC_PASSPHRASE (at least 12 characters). Sync previews unless --apply is given."
 )]
 struct Cli {
+    /// Check the local VPN installation without signing in or changing the network.
+    #[arg(long, exclusive = true)]
+    check_vpn: bool,
     #[arg(
         long,
         help = "SQLite database path (default: app-local rs-termix/hosts.sqlite3 under XDG_DATA_HOME, LOCALAPPDATA, or ~/.local/share)"
@@ -209,8 +212,35 @@ async fn import_bytes(path: PathBuf) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn main() -> Result<()> {
+    // SCM needs its dispatcher on the process entry thread, before Tokio.
+    #[cfg(windows)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--vpn-service")
+    {
+        anyhow::ensure!(
+            std::env::args_os().len() == 2,
+            "Invalid VPN service request."
+        );
+        return network::service_main();
+    }
+    run()
+}
+
 #[tokio::main(worker_threads = 2)]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--vpn-service")
+    {
+        anyhow::ensure!(
+            std::env::args_os().len() == 2,
+            "Invalid VPN service request."
+        );
+        return network::service_main().await;
+    }
     // The one-shot system helper has no catalog, web listener, shell or keyring.
     // Dispatch before parsing normal CLI options or reading the user's configuration.
     #[cfg(any(windows, target_os = "macos"))]
@@ -229,6 +259,10 @@ async fn main() -> Result<()> {
         bail!("Invalid VPN helper request.");
     }
     let cli = Cli::parse();
+    if cli.check_vpn {
+        println!("{}", network::check_installation().await?);
+        return Ok(());
+    }
     #[cfg(all(feature = "desktop", target_os = "linux"))]
     if matches!(cli.command, None | Some(Command::Desktop)) {
         desktop::prefetch();
