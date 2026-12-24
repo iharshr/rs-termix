@@ -1,5 +1,27 @@
 # Linux preview verification
 
+## Workspace tabs and SSH keys
+
+The [workspace and key changes](https://github.com/iharshr/rs-termix/commit/26a640135d45f029fa5f4ee361a2b74fa112d7c4) cover M1.5e, M2.5c and M1.3c. All SSH servers, keys, profiles, directories and command responses in these checks were disposable fixtures.
+
+- **Native workspace** — On a private Xvfb display, [the authenticated test](../scripts/test-native-ssh.py) used `--paste-key` to create a host with a generated Ed25519 private key, no display name and a non-default port. After restarting without a CLI identity, it opened Scripts, AI and Account, paired and stacked tools, then opened two authenticated PTYs. Moving [an existing PTY beside AI](images/workspace-tabs.png) preserved the earlier output and routed input to the intended session. SFTP, directory shortcuts, a reviewed script and local forwarding used the saved profile. This ran in both debug and optimized builds. A 760 × 520 manual check showed that Account and Scripts stack and scroll independently.
+- **Browser** — The [host editor test](../apps/web/tests/identity.mjs) checks paste, file selection, a pending read, oversize rejection, retry after failure and removal on a phone-sized viewport. It also uploads a generated RSA PEM through the embedded app in a temporary Linux home, reloads and removes it. [Workspace selection](../apps/web/tests/workspace.mjs) covers both header labels, a three-tool split, reorientation, closing, exiting the split and touch selection. [Terminal checks](../apps/web/tests/terminal-smoke.mjs) count the two loopback sockets while switching and pairing a terminal with Assistant.
+- **Credentials** — [The two-server test](../scripts/test-identity.py) runs SSH and SFTP against separate Ed25519 and RSA destinations. It checks malformed input, a wrong identity, rename, replacement, removal and a username change. It checks API, CLI and SQLite files for cleartext key material. Core tests cover a failed write, deletion and a catalog rebuild through sync. The manual two-device GitHub test remained disabled.
+- **Regression checks** — 144 Rust tests including doctests, 12 browser suites and 15 packaging tests passed. Formatting, Svelte checks, Clippy and the headless build check passed. Other isolated tests exercised SSH, SFTP, forwarding, simulated Docker, Compose and volume operations, and assistant routing. No real provider subscriptions, user servers or GitHub grants were needed.
+
+Runtime checks used Fedora 45 x86-64, Slint on X11 and Chrome. Windows and macOS credential storage and file permissions, the native system file chooser, physical phones and live passphrase prompts still need interactive verification.
+
+### Workspace measurements
+
+The optimized [26a6401 build](benchmarks/fedora-26a6401.csv) ran on a Ryzen 5 3600 with 1,000 synthetic hosts and the software renderer on a private 1280 × 800 X display. The probe starts at launch and finishes when the first host's actions appear after a click. Cold-copy trials used a new copy of the executable with a cache eviction hint. Executable residency was unverified, and fonts and libraries may have remained cached. These trials do not measure a fresh reboot. The p95 uses nearest rank.
+
+| Case | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold copy | 246 ms | 270 ms | 417 ms | 488 ms | 30/30 |
+| Warm | 110 ms | 136 ms | 157 ms | 157 ms | 10/10 |
+
+The stripped executable with the embedded browser workspace was **29,650,504 bytes**. The largest idle RSS sample across all 41 trials was **41,828,352 bytes**. In the separate 65-second idle trial the desktop used **41,611,264 bytes**, **0.0308%** of one CPU core and zero child processes. All four desktop targets were met in this sample. Active SSH sessions and a running browser are outside the idle measurements.
+
 ## Compact workspace
 
 M1.5d covered the [workspace changes](https://github.com/iharshr/rs-termix/commit/571789db7629944c37fa3129ad1d2ac9dc3e53a5) and the [desktop test update](https://github.com/iharshr/rs-termix/commit/5fca6f7454303c60ba76cf385a5dd59c6799aff9). With 22 synthetic profiles and no recent activity, the [desktop](images/desktop.png) and [browser](images/workspace.png) dashboards each showed 16 complete rows at 1280 × 800. The previous desktop layout showed nine.
