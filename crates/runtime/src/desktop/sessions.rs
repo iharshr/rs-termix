@@ -1,25 +1,26 @@
 use super::{Client, Host, MainWindow, SessionRow, rows, screen::Screen};
 use crate::terminal;
-use slint::{ComponentHandle, SharedString};
+use slint::{ComponentHandle, Model, SharedString};
 use uuid::Uuid;
 
 pub(super) struct Tab {
-    id: String,
-    host: Host,
+    pub(super) id: String,
+    pub(super) host: Host,
     session: Option<terminal::Session>,
     directory: Option<String>,
     script: bool,
     status: &'static str,
     screen: Screen,
     dirty: bool,
+    key_error: bool,
 }
 
 fn pane_id(ui: &MainWindow, pane: i32) -> SharedString {
-    if pane == 0 {
-        ui.get_active_session()
-    } else {
-        ui.get_secondary_session()
-    }
+    ui.get_panes()
+        .row_data(pane as usize)
+        .filter(|p| p.page == "terminal")
+        .map(|p| p.id)
+        .unwrap_or_default()
 }
 
 fn temp_host(ui: &MainWindow) -> Option<Host> {
@@ -75,38 +76,53 @@ impl Client {
                 .collect(),
         ));
         self.workspace_refresh(ui);
-        for pane in 0..2 {
-            let id = pane_id(ui, pane);
-            if let Some(tab) = tabs.iter().find(|t| t.id == id.as_str()) {
+        let panes = ui.get_panes();
+        for (index, mut pane) in panes.iter().enumerate() {
+            if let Some(tab) = tabs.iter().find(|t| t.id == pane.id.as_str()) {
                 let label = format!(
                     "{}@{}:{}",
                     tab.host.username, tab.host.address, tab.host.port
                 );
-                let label = tab
+                pane.title = tab
                     .directory
                     .as_ref()
                     .map(|path| format!("{label} · {path}"))
-                    .unwrap_or(label);
-                if pane == 0 {
-                    ui.set_terminal_title(label.into());
-                    ui.set_terminal_status(tab.status.into());
-                    ui.set_selected_host(tab.host.id.as_str().into());
-                } else {
-                    ui.set_secondary_title(label.into());
-                    ui.set_secondary_status(tab.status.into());
-                    if ui.get_view() != "terminal" {
-                        ui.set_selected_host(tab.host.id.as_str().into());
-                    }
-                }
+                    .unwrap_or(label)
+                    .into();
+                pane.host_id = tab.host.id.as_str().into();
+                pane.status = tab.status.into();
+                pane.key_error = tab.key_error;
+                panes.set_row_data(index, pane);
             }
         }
     }
+
+    pub(super) fn park_terminal(&self, host: &Host) -> Option<String> {
+        let mut tabs = self.sessions.borrow_mut();
+        if tabs.len() >= 12 {
+            return None;
+        }
+        let id = Uuid::new_v4().to_string();
+        tabs.push(Tab {
+            id: id.clone(),
+            host: host.clone(),
+            session: None,
+            directory: None,
+            script: false,
+            status: "Ready to connect",
+            screen: Screen::new(),
+            dirty: true,
+            key_error: false,
+        });
+        Some(id)
+    }
+
     pub(super) fn duplicate_active_terminal(&self, ui: &MainWindow) {
         let target = self
             .sessions
             .borrow()
             .iter()
-            .find(|t| t.id == ui.get_active_session().as_str())
+            .find(|t| t.id == pane_id(ui, ui.get_terminal_index()).as_str())
             .map(|t| (t.host.clone(), t.directory.clone()));
         if let Some((host, directory)) = target {
             self.connect(ui, host, true, directory);
@@ -119,11 +135,15 @@ impl Client {
             tab.dirty = true;
         }
         self.list_sessions(ui);
+        if let Some(pane) = ui.get_panes().row_data(ui.get_terminal_index() as usize)
+            && pane.page == "terminal"
+        {
+            ui.set_selected_host(pane.host_id);
+        }
     }
     fn show_session(&self, ui: &MainWindow, id: &str, second: bool) {
         self.list_sessions(ui);
         self.workspace_open_session(ui, id, second);
-        ui.invoke_focus_terminal(i32::from(second));
         ui.window().request_redraw();
     }
     pub(super) fn connect(
@@ -157,8 +177,50 @@ impl Client {
             status: "Starting SSH…",
             screen: Screen::new(),
             dirty: true,
+            key_error: false,
         });
         self.show_session(ui, &id, second);
+        self.launch_terminal(ui, id, host, directory, run);
+    }
+
+    fn reconnect(&self, ui: &MainWindow, old: &str) {
+        let mut tabs = self.sessions.borrow_mut();
+        let Some(tab) = tabs
+            .iter_mut()
+            .find(|t| t.id == old && t.session.is_none() && t.status != "Starting SSH…")
+        else {
+            return;
+        };
+        let host = tab.host.clone();
+        let directory = tab.directory.clone();
+        // A fresh ID keeps late callbacks from a closed child away from this session.
+        let id = Uuid::new_v4().to_string();
+        tab.id = id.clone();
+        tab.status = "Starting SSH…";
+        tab.screen = Screen::new();
+        tab.key_error = false;
+        tab.script = false;
+        tab.dirty = true;
+        drop(tabs);
+        self.replace_session_tab(ui, old, &id, &host);
+        if let Some(i) = ui
+            .get_panes()
+            .iter()
+            .position(|pane| pane.id == id.as_str())
+        {
+            ui.invoke_focus_terminal(i as i32);
+        }
+        self.launch_terminal(ui, id, host, directory, None);
+    }
+
+    fn launch_terminal(
+        &self,
+        ui: &MainWindow,
+        id: String,
+        host: Host,
+        directory: Option<String>,
+        run: Option<rs_termix_core::ScriptRun>,
+    ) {
         ui.set_status("SSH · Verify new host fingerprints before accepting.".into());
         ui.set_activity(format!("Opened terminal for {}", host.name).into());
         let store = self.store.clone();
@@ -238,8 +300,7 @@ impl Client {
                             }
                             tab.dirty = true;
                         }
-                        if window.get_view() == "terminal"
-                            || window.get_secondary_view() == "terminal"
+                        if window.invoke_tab_shown(id.as_str().into())
                         {
                             window.window().request_redraw();
                         }
@@ -260,6 +321,15 @@ impl Client {
             return;
         };
         tab.status = "Disconnected";
+        // OpenSSH can wrap this message in a narrow PTY. This is only a hint;
+        // it never starts a connection, launches a picker or reads a key.
+        tab.key_error = !tab.host.id.is_empty()
+            && tab
+                .screen
+                .text()
+                .split_whitespace()
+                .collect::<String>()
+                .contains("Permissiondenied(publickey");
         let closed = tab.session.take();
         drop(tabs);
         if let Some(child) = closed {
@@ -277,34 +347,11 @@ impl Client {
         if let Some(session) = closed.session {
             tokio::task::spawn_blocking(move || drop(session));
         }
-        if ui.get_active_session() == id || ui.get_secondary_session() == id {
-            let remaining = if ui.get_active_session() == id {
-                ui.get_secondary_session()
-            } else {
-                ui.get_active_session()
-            };
-            let current = tabs
-                .iter()
-                .find(|t| t.id == remaining.as_str())
-                .or(tabs.last());
-            ui.set_active_session(current.map_or("", |t| &t.id).into());
-            ui.set_secondary_session("".into());
-            ui.set_secondary_image(Default::default());
-            ui.set_split(false);
-        }
-        if tabs.is_empty() {
-            ui.set_terminal_image(Default::default());
-        }
-        for tab in tabs.iter_mut() {
-            tab.dirty = true;
-        }
         drop(tabs);
-        self.list_sessions(ui);
         self.workspace_forget(ui, id);
-        if ui.get_view() == "terminal" {
-            ui.invoke_focus_terminal(0);
+        if ui.invoke_page_shown("terminal".into()) {
+            ui.invoke_focus_terminal(ui.get_terminal_index());
         }
-        ui.window().request_redraw();
     }
 
     pub(super) fn session_action(&self, ui: &MainWindow, action: &str, arg: &str) {
@@ -324,6 +371,7 @@ impl Client {
             "select-session" => self.show_session(ui, arg, false),
             "close-session" => self.close(ui, arg),
             "disconnect" => self.disconnect(ui, arg),
+            "reconnect" => self.reconnect(ui, arg),
             "split-direction" => {
                 ui.set_split_vertical(!ui.get_split_vertical());
                 self.account_action(ui, "account-settings");
@@ -335,7 +383,7 @@ impl Client {
                 self.workspace_toggle_split(ui);
             }
             "copy-terminal" | "paste-terminal" => {
-                let id = pane_id(ui, i32::from(arg == "1"));
+                let id = pane_id(ui, arg.parse().unwrap_or(-1));
                 let mut tabs = self.sessions.borrow_mut();
                 let Some(t) = tabs.iter_mut().find(|t| t.id == id.as_str()) else {
                     return;
@@ -368,7 +416,8 @@ impl Client {
             let Some(window) = client.ui.upgrade() else {
                 return false;
             };
-            if (window.get_view() != "terminal" && window.get_secondary_view() != "terminal")
+            if !window.invoke_page_shown("terminal".into())
+                || window.get_layout_open()
                 || window.get_editor_open()
                 || window.get_overwrite_open()
             {
@@ -392,7 +441,7 @@ impl Client {
                     } else {
                         "paste-terminal"
                     },
-                    if pane == 0 { "0" } else { "1" },
+                    &pane.to_string(),
                 );
                 return true;
             }
@@ -426,20 +475,23 @@ impl Client {
     }
 
     pub(super) fn draw_terminals(&self, ui: &MainWindow) {
-        if ui.get_view() != "terminal" && ui.get_secondary_view() != "terminal" {
+        if !ui.invoke_page_shown("terminal".into()) {
             return;
         }
+        let panes = ui.get_panes();
         let mut tabs = self.sessions.borrow_mut();
-        for pane in 0..=i32::from(ui.get_split()) {
-            let id = pane_id(ui, pane);
-            let Some(tab) = tabs.iter_mut().find(|t| t.id == id.as_str()) else {
+        for (index, mut pane) in panes.iter().enumerate() {
+            let Some(tab) = tabs.iter_mut().find(|t| t.id == pane.id.as_str()) else {
                 continue;
             };
-            let (w, h) = if pane == 0 {
-                (ui.get_terminal_width(), ui.get_terminal_height())
-            } else {
-                (ui.get_secondary_width(), ui.get_secondary_height())
-            };
+            let w = ui.invoke_page_width(pane.id.clone());
+            let h = ui.invoke_page_height(pane.id.clone())
+                - 28.0
+                - if pane.key_error || pane.status == "Ready to connect" {
+                    38.0
+                } else {
+                    0.0
+                };
             if w < 18.0 || h < 18.0 {
                 continue;
             }
@@ -450,12 +502,8 @@ impl Client {
                 tab.dirty = true;
             }
             if tab.dirty {
-                let image = tab.screen.image();
-                if pane == 0 {
-                    ui.set_terminal_image(image);
-                } else {
-                    ui.set_secondary_image(image);
-                }
+                pane.frame = tab.screen.image();
+                panes.set_row_data(index, pane);
                 tab.dirty = false;
             }
         }

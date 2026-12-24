@@ -72,15 +72,34 @@ async def verify(binary, root):
 
             await request('POST', '/api/hosts', {**profile(0), 'privateKey': 'malformed synthetic key'}, expected=400)
             assert await request('GET', '/api/hosts') == [], 'Invalid key created profile'
-            hosts = []
-            for index in range(2):
-                host = await request('POST', '/api/hosts', {**profile(index), 'privateKey': secrets[index]}, expected=201)
-                assert host['hasPrivateKey'], 'Save omitted private key status'
-                hosts.append(host)
+            # Actual Termix import: profile-only first, then opt-in reimport repairs
+            # the same targets with a linked RSA PEM and an inline OpenSSH key.
+            export = {'userData': {'sshHosts': [
+                {**profile(0), 'key': secrets[0]},
+                {**profile(1), 'credentialId': 17}],
+                'sshCredentials': [{'id': 17, 'username': 'synthetic', 'privateKey': secrets[1]}]}}
+            async def migrate(apply=False, include_keys=False):
+                path = f'/api/import/termix?apply={str(apply).lower()}&include_keys={str(include_keys).lower()}'
+                async with session.post(base + path, data=json.dumps(export), headers={**auth, 'Content-Type': 'application/json'}) as response:
+                    raw = await response.read()
+                    assert response.status == 200
+                    assert all(secret.splitlines()[1].encode() not in raw for secret in secrets)
+                    return json.loads(raw)
+            preview = await migrate(include_keys=True)
+            assert preview['keys_new'] == 2
+            assert await request('GET', '/api/hosts') == []
+            await migrate(apply=True)
+            hosts = await request('GET', '/api/hosts')
+            assert len(hosts) == 2 and not any(h['hasPrivateKey'] for h in hosts)
+            preview = await migrate(include_keys=True)
+            assert preview['keys_matching'] == 2 and len(preview['hosts']) == 0
+            await migrate(apply=True, include_keys=True)
+            hosts = sorted(await request('GET', '/api/hosts'), key=lambda h: h['port'] != listeners[0].get_port())
+            for host in hosts:
+                assert host['hasPrivateKey']
                 await login(host)
-                host = await request('PUT', '/api/hosts/' + host['id'], {**profile(index), 'name': f'Renamed {index}'})
-                assert host['hasPrivateKey'], 'Rename detached private key'
-                await login(host)
+            repeat = await migrate(apply=True, include_keys=True)
+            assert repeat['keys_existing'] == 2 and repeat['keys_matching'] == 0
             listed = await request('GET', '/api/hosts')
             assert len(listed) == 2 and all(h['hasPrivateKey'] for h in listed)
             # Inspect a live database and CLI while the keys are still attached.

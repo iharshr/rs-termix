@@ -16,6 +16,8 @@
     Pin,
     PinOff,
     LayoutGrid,
+    Maximize2,
+    Minimize2,
     FolderOpen,
     FolderGit2,
     X,
@@ -57,7 +59,6 @@
       | 'dashboard'
       | 'manage'
       | 'import'
-      | 'ai'
       | 'terminal'
       | 'files'
       | 'scripts'
@@ -73,6 +74,10 @@
     skipped: number;
     warnings: string[];
     applied: boolean;
+    keys_new?: number;
+    keys_matching?: number;
+    keys_unavailable?: number;
+    keys_existing?: number;
   };
   const emptyHost = (): NewHost => ({
     name: '',
@@ -149,14 +154,202 @@
       host: Host;
       quick: boolean;
       directory?: string;
+      restoredId?: string;
     } | null>(null),
     deleting = $state<Host | null>(null);
+  let includeKeys = $state(false);
   let importBody = '',
     importGeneration = 0,
     importBusy = $state(false),
     preview = $state<Preview | null>(null),
     importError = $state('');
   let prompt = $state('');
+  let assistantOpen = $state(false);
+  let assistantWide = $state(false);
+  let draggedTab = '';
+  let layoutName = $state('');
+  type Layout = {
+    name: string;
+    tabs: Tab[];
+    active: string;
+    panes: string[];
+    stacked: boolean;
+    size: number;
+    assistant: boolean;
+  };
+  let layouts = $state<Layout[]>([]);
+  try {
+    const stored = JSON.parse(
+      localStorage.getItem('termix-workspace-layouts') || '[]',
+    );
+    if (Array.isArray(stored))
+      layouts = stored
+        .filter(
+          (l) =>
+            l &&
+            typeof l.name === 'string' &&
+            typeof l.active === 'string' &&
+            Array.isArray(l.tabs) &&
+            l.tabs.length <= 100 &&
+            new Set(l.tabs.map((t: Tab) => t?.id)).size === l.tabs.length &&
+            l.tabs.every(
+              (t: Tab) =>
+                t &&
+                typeof t.id === 'string' &&
+                typeof t.title === 'string' &&
+                (t.kind === 'terminal'
+                  ? !!t.host && /^[0-9a-f-]{36}$/.test(t.id)
+                  : t.kind === 'scripts' || t.kind === 'files'
+                    ? !!t.host && t.id === t.kind + '-' + t.host.id
+                    : !t.host &&
+                      t.kind === t.id &&
+                      [
+                        'dashboard',
+                        'import',
+                        'network',
+                        'docker',
+                        'projects',
+                        'account',
+                      ].includes(t.kind)),
+            ) &&
+            Array.isArray(l.panes) &&
+            new Set(l.panes).size === l.panes.length &&
+            typeof l.stacked === 'boolean',
+        )
+        .slice(-20);
+  } catch {}
+  function moveTab(id: string, offset: number) {
+    const index = tabs.findIndex((t) => t.id === id);
+    const target = index + offset;
+    if (index < 0 || target < 0 || target >= tabs.length) return;
+    const next = [...tabs];
+    next.splice(target, 0, ...next.splice(index, 1));
+    tabs = next;
+  }
+  function saveLayout() {
+    const name = layoutName.trim().slice(0, 80);
+    if (!name) return;
+    const saved = tabs.flatMap((tab) => {
+      const session = sessions.find((s) => s.id === tab.id);
+      const host = session?.host ?? tab.host;
+      if (session?.quick || session?.takeScript || tab.kind === 'manage')
+        return [];
+      return [
+        {
+          id: tab.id,
+          kind: tab.kind,
+          title:
+            tab.kind === 'terminal' && host
+              ? host.name || host.address
+              : tab.title,
+          ...(host
+            ? {
+                host: {
+                  id: host.id,
+                  name: host.name,
+                  address: host.address,
+                  port: host.port,
+                  username: host.username,
+                  folder: '',
+                  tags: [],
+                  pinned: false,
+                },
+              }
+            : {}),
+        },
+      ];
+    });
+    if (saved.length > 100) {
+      error = 'Close some tabs before saving a layout of up to 100 tabs.';
+      return;
+    }
+    const layout = {
+      name,
+      tabs: saved,
+      active: saved.some((t) => t.id === active) ? active : 'dashboard',
+      panes: inSplit
+        ? splitTabs.filter((id) => saved.some((t) => t.id === id))
+        : [],
+      stacked: splitStacked,
+      size: splitSize,
+      assistant: assistantOpen,
+    };
+    if (layouts.length >= 20 && !layouts.some((l) => l.name === name)) {
+      error = 'Remove a saved layout before adding another one.';
+      return;
+    }
+    const next = [...layouts.filter((l) => l.name !== name), layout];
+    try {
+      localStorage.setItem('termix-workspace-layouts', JSON.stringify(next));
+      layouts = next;
+      layoutName = '';
+      notice = 'Layout saved on this device.';
+    } catch {
+      error = 'Could not save layout on this device.';
+    }
+  }
+  function restoreLayout(layout: Layout) {
+    // Existing terminals remain available; restoration never opens a transport.
+    const restored = layout.tabs
+      .filter((t) => {
+        if (!t.host) return true;
+        const endpoint = t.host;
+        const live = tabs.find((tab) => tab.id === t.id);
+        return (
+          hosts.some((h) => sameEndpoint(h, endpoint)) &&
+          (!live || (!!live.host && sameEndpoint(live.host, endpoint)))
+        );
+      })
+      .map(
+        (t) =>
+          tabs.find((tab) => tab.id === t.id) ?? {
+            ...t,
+            host: t.host ? hosts.find((h) => h.id === t.host?.id) : undefined,
+          },
+      );
+    tabs = [
+      ...restored,
+      ...tabs.filter((t) => !restored.some((r) => r.id === t.id)),
+    ];
+    splitTabs = layout.panes
+      .filter((id) => restored.some((t) => t.id === id))
+      .slice(0, 4);
+    split = splitTabs.length >= 2;
+    splitStacked = layout.stacked;
+    splitSize = Number.isFinite(layout.size)
+      ? Math.max(20, Math.min(80, layout.size))
+      : 50;
+    assistantOpen = layout.assistant === true;
+    activateTab(
+      split
+        ? splitTabs.includes(layout.active)
+          ? layout.active
+          : splitTabs[0]
+        : restored.some((t) => t.id === layout.active)
+          ? layout.active
+          : (restored[0]?.id ?? active),
+    );
+    if (restored.length < layout.tabs.length)
+      notice = 'Skipped missing or changed hosts.';
+    allTabs = false;
+  }
+  function sameEndpoint(a: Host, b: Host) {
+    return (
+      a.id === b.id &&
+      a.address === b.address &&
+      a.port === b.port &&
+      a.username === b.username
+    );
+  }
+  function deleteLayout(name: string) {
+    const next = layouts.filter((l) => l.name !== name);
+    try {
+      localStorage.setItem('termix-workspace-layouts', JSON.stringify(next));
+      layouts = next;
+    } catch {
+      error = 'Could not remove layout.';
+    }
+  }
   const activeTab = $derived(tabs.find((t) => t.id === active));
   let tabStrip: HTMLDivElement;
   // A new terminal or file tab can land outside a narrow strip. Reveal its
@@ -552,22 +745,33 @@
   }
   function confirmConnect() {
     if (!confirmation) return;
-    const { host, quick, directory } = confirmation;
-    const id = crypto.randomUUID();
+    const { host, quick, directory, restoredId } = confirmation;
+    if (
+      restoredId &&
+      (!hosts.some((h) => sameEndpoint(h, host)) ||
+        !tabs.some((t) => t.id === restoredId))
+    ) {
+      confirmation = null;
+      error = 'Host changed. Reopen the terminal from the current profile.';
+      return;
+    }
+    const id = restoredId ?? crypto.randomUUID();
     sessions = [
       ...sessions,
       { id, host, quick, directory, status: 'Requesting session…' },
     ];
-    tabs = [
-      ...tabs,
-      {
-        id,
-        kind: 'terminal',
-        title: directory
-          ? `${host.name || host.address} · ${directory.split('/').filter(Boolean).at(-1) || '/'}`
-          : host.name || host.address,
-      },
-    ];
+    if (!restoredId)
+      tabs = [
+        ...tabs,
+        {
+          id,
+          kind: 'terminal',
+          host: quick ? undefined : { ...host },
+          title: directory
+            ? `${host.name || host.address} · ${directory.split('/').filter(Boolean).at(-1) || '/'}`
+            : host.name || host.address,
+        },
+      ];
     activateTab(id);
     closeDrawer();
     confirmation = null;
@@ -595,10 +799,13 @@
     importBusy = true;
     try {
       const body = await file.text();
-      const result = await request<Preview>('/api/import/termix?apply=false', {
-        method: 'POST',
-        body,
-      });
+      const result = await request<Preview>(
+        `/api/import/termix?apply=false&include_keys=${includeKeys}`,
+        {
+          method: 'POST',
+          body,
+        },
+      );
       if (generation === importGeneration) {
         importBody = body;
         preview = result;
@@ -614,17 +821,22 @@
     clearImport();
     importBusy = true;
     try {
-      const result = await request<Preview>('/api/import/termix?apply=true', {
-        method: 'POST',
-        body,
-      });
+      const result = await request<Preview>(
+        `/api/import/termix?apply=true&include_keys=${includeKeys}`,
+        {
+          method: 'POST',
+          body,
+        },
+      );
       if (!result.applied)
         throw new Error(
           'Import was not applied. Select your export to review it again.',
         );
       await load();
       record('Termix import', `${result.hosts.length} profiles imported`);
-      notice = 'Import complete';
+      notice = includeKeys
+        ? `Imported ${result.hosts.length} profiles · Attached ${(result.keys_new ?? 0) + (result.keys_matching ?? 0)} SSH keys · ${result.keys_unavailable ?? 0} unavailable`
+        : 'Import complete';
       close('import');
     } catch (e) {
       importError = message(e);
@@ -734,7 +946,7 @@
       name: 'Docker · Containers, images & backups',
       run: () => open('docker', 'Docker'),
     },
-    { icon: Bot, name: 'Ask assistant', run: () => open('ai', 'Assistant') },
+    { icon: Bot, name: 'Ask assistant', run: () => (assistantOpen = true) },
     {
       icon: NetworkIcon,
       name: 'Network · SSH tunnels & OpenConnect VPN',
@@ -893,7 +1105,14 @@
 </script>
 
 <div
-  class={['app-shell', { 'rail-pinned': railPinned }]}
+  class={[
+    'app-shell',
+    {
+      'rail-pinned': railPinned,
+      'assistant-open': assistantOpen,
+      'assistant-wide': assistantWide,
+    },
+  ]}
   style={`--sidebar-width:${sidebarOpen ? sidebarWidth : 0}px; --panel-width:${sidebarWidth}px`}
 >
   <nav
@@ -946,8 +1165,8 @@
       <Import /><span>Import from Termix</span>
     </button><button
       aria-label="Ask assistant"
-      class={{ active: active === 'ai' }}
-      onclick={() => open('ai', 'Assistant')}
+      class={{ active: assistantOpen }}
+      onclick={() => (assistantOpen = true)}
     >
       <Bot /><span>Assistant</span>
     </button>
@@ -1095,12 +1314,34 @@
               },
             ]}
             data-tab={tab.id}
+            role="presentation"
+            draggable="true"
+            ondragstart={() => (draggedTab = tab.id)}
+            ondragend={() => (draggedTab = '')}
+            ondragover={(event) => event.preventDefault()}
+            ondrop={(event) => {
+              event.preventDefault();
+              moveTab(
+                draggedTab,
+                tabs.findIndex((t) => t.id === tab.id) -
+                  tabs.findIndex((t) => t.id === draggedTab),
+              );
+              draggedTab = '';
+            }}
           >
             <button
               role="tab"
-              title={`${tab.title} · Shift+click to select for split`}
+              title={`${tab.title} · Shift+click to split · Alt+arrows to reorder`}
               aria-label={tab.title}
-              onkeydown={tabKeyboard}
+              onkeydown={(event) => {
+                if (
+                  event.altKey &&
+                  ['ArrowLeft', 'ArrowRight'].includes(event.key)
+                ) {
+                  event.preventDefault();
+                  moveTab(tab.id, event.key === 'ArrowLeft' ? -1 : 1);
+                } else tabKeyboard(event);
+              }}
               aria-selected={isVisible(tab.id) || selectedTabs.includes(tab.id)}
               aria-controls={`panel-${tab.id}`}
               onclick={(event) => selectTab(tab.id, event.shiftKey)}
@@ -1139,7 +1380,8 @@
             ? 'AI assistant ready'
             : 'Configure AI assistant'}
           aria-label="Open AI assistant"
-          onclick={() => open('ai', 'Assistant')}
+          aria-expanded={assistantOpen}
+          onclick={() => (assistantOpen = !assistantOpen)}
         >
           <Bot /><span>AI</span><i class={{ ready: runtime?.aiConfigured }}></i>
         </button>
@@ -1204,23 +1446,55 @@
             {#if splitStacked}<Columns2 />{:else}<Rows2 />{/if}
           </button>{/if}<button
           class="icon-button tab-picker"
-          title="All tabs"
+          title="All tabs and saved layouts"
           aria-label="All tabs"
           aria-expanded={allTabs}
           onclick={() => (allTabs = !allTabs)}
         >
-          <ChevronDown />
+          <span>Layouts</span><ChevronDown />
         </button>
       </div>
       {#if allTabs}<div class="all-tabs" role="group" aria-label="Open tabs">
-          {#each tabs as tab}<button
-              aria-current={active === tab.id ? 'page' : undefined}
-              onclick={(event) => selectTab(tab.id, event.shiftKey)}
-            >
-              <span>{tab.title}</span>{#if active === tab.id}<small>
-                  Active
-                </small>{/if}
-            </button>{/each}
+          <label>
+            Layout name<input
+              aria-label="Layout name"
+              bind:value={layoutName}
+              maxlength="80"
+            />
+          </label>
+          <button onclick={saveLayout} disabled={!layoutName.trim()}>
+            Save layout
+          </button>
+          {#each layouts as layout}<div class="layout-row">
+              <button onclick={() => restoreLayout(layout)}>
+                Restore {layout.name}
+              </button><button
+                aria-label={`Delete layout ${layout.name}`}
+                onclick={() => deleteLayout(layout.name)}
+              >
+                <X />
+              </button>
+            </div>{/each}
+          {#each tabs as tab}<div class="layout-row">
+              <button
+                aria-current={active === tab.id ? 'page' : undefined}
+                onclick={(event) => selectTab(tab.id, event.shiftKey)}
+              >
+                <span>{tab.title}</span>{#if active === tab.id}<small>
+                    Active
+                  </small>{/if}
+              </button><button
+                aria-label={`Move ${tab.title} left`}
+                onclick={() => moveTab(tab.id, -1)}
+              >
+                ←
+              </button><button
+                aria-label={`Move ${tab.title} right`}
+                onclick={() => moveTab(tab.id, 1)}
+              >
+                →
+              </button>
+            </div>{/each}
         </div>{/if}
     </div>
     {#if error}<div class="app-error" role="alert">
@@ -1243,6 +1517,8 @@
           'pane-split': inSplit,
           stacked: splitStacked,
           'two-panes': visibleTabs.length === 2,
+          'three-panes': visibleTabs.length === 3,
+          'four-panes': visibleTabs.length === 4,
         },
       ]}
       style={`--pane-count:${visibleTabs.length};--split-size:${splitSize}%`}
@@ -1251,6 +1527,7 @@
         <div
           id={`panel-${tab.id}`}
           style:order={visibleTabs.indexOf(tab.id)}
+          data-lead={visibleTabs[0] === tab.id}
           class={['workspace-panel', { hidden: !isVisible('account') }]}
           role="tabpanel"
           aria-label="Account & sync"
@@ -1273,6 +1550,7 @@
       <div
         id="panel-dashboard"
         style:order={visibleTabs.indexOf('dashboard')}
+        data-lead={visibleTabs[0] === 'dashboard'}
         class={['workspace-panel', { hidden: !isVisible('dashboard') }]}
         role="tabpanel"
         aria-label="Dashboard"
@@ -1297,6 +1575,7 @@
         <div
           id={`panel-${tab.id}`}
           style:order={visibleTabs.indexOf(tab.id)}
+          data-lead={visibleTabs[0] === tab.id}
           class={['workspace-panel', { hidden: !isVisible(tab.id) }]}
           role="tabpanel"
           aria-label="Projects"
@@ -1316,7 +1595,7 @@
                 onstate={(blocked) => (projectsBlocked = blocked)}
                 onprepare={(draft) => {
                   prompt = prompt ? prompt + '\n\n' + draft : draft;
-                  open('ai', 'Assistant');
+                  assistantOpen = true;
                 }}
               />{:catch}<p role="alert">
                 Could not load Projects.
@@ -1327,6 +1606,7 @@
         <div
           id={`panel-${tab.id}`}
           style:order={visibleTabs.indexOf(tab.id)}
+          data-lead={visibleTabs[0] === tab.id}
           class={['workspace-panel', { hidden: !isVisible(tab.id) }]}
           role="tabpanel"
           aria-label="Docker"
@@ -1350,8 +1630,8 @@
                 {request}
                 visible={isVisible(tab.id)}
                 onprepare={(draft: string) => {
-                  prompt = draft;
-                  open('ai', 'Assistant');
+                  prompt = prompt ? prompt + '\n\n' + draft : draft;
+                  assistantOpen = true;
                 }}
               />{:catch}<p role="alert">
                 Could not load Docker. Reopen the tab to retry.
@@ -1362,6 +1642,7 @@
       {#each tabs.filter((t) => t.kind === 'network') as tab (tab.id)}<div
           id={`panel-${tab.id}`}
           style:order={visibleTabs.indexOf(tab.id)}
+          data-lead={visibleTabs[0] === tab.id}
           class={['workspace-panel', { hidden: !isVisible(tab.id) }]}
           role="tabpanel"
           aria-label="Network"
@@ -1377,6 +1658,7 @@
         <div
           id={`panel-${tab.id}`}
           style:order={visibleTabs.indexOf(tab.id)}
+          data-lead={visibleTabs[0] === tab.id}
           class={['workspace-panel', { hidden: !isVisible(tab.id) }]}
           role="tabpanel"
           aria-label={tab.title}
@@ -1397,6 +1679,7 @@
         <div
           id={`panel-${tab.id}`}
           style:order={visibleTabs.indexOf(tab.id)}
+          data-lead={visibleTabs[0] === tab.id}
           class={['workspace-panel', { hidden: !isVisible(tab.id) }]}
           role="tabpanel"
           aria-label={tab.title}
@@ -1416,6 +1699,7 @@
       {#if tabs.some((t) => t.id === 'manage')}<div
           id="panel-manage"
           style:order={visibleTabs.indexOf('manage')}
+          data-lead={visibleTabs[0] === 'manage'}
           class={['workspace-panel', { hidden: !isVisible('manage') }]}
           role="tabpanel"
           aria-label="Manage host"
@@ -1431,6 +1715,7 @@
       {#if tabs.some((t) => t.id === 'import')}<div
           id="panel-import"
           style:order={visibleTabs.indexOf('import')}
+          data-lead={visibleTabs[0] === 'import'}
           class={[
             'workspace-panel',
             'flow-panel',
@@ -1450,7 +1735,21 @@
             <h2>Choose an export</h2>
             <p>
               Use host JSON or a plaintext Termix user export up to 16 MiB.
-              Credentials and unsupported fields are excluded.
+              Passwords and unsupported fields are excluded. If a key is
+              omitted, open Edit Host to attach it before connecting.
+            </p>
+            <label>
+              <input
+                type="checkbox"
+                bind:checked={includeKeys}
+                disabled={importBusy}
+                onchange={clearImport}
+              /> Include supported SSH private keys from this export (stored locally)
+            </label>
+            <p class="muted">
+              For already imported hosts, this can attach a missing key to an
+              identical endpoint. Existing keys stay unchanged. Select your
+              export again after changing this option.
             </p>
             <label
               class="drop-zone"
@@ -1479,6 +1778,11 @@
                   {preview.hosts.length === 1 ? 'profile' : 'profiles'} ready
                 </h2>
                 <span>{preview.skipped} skipped</span>
+                {#if includeKeys}<p>
+                    {preview.keys_new ?? 0} keys for new hosts · {preview.keys_matching ??
+                      0} missing keys for existing hosts · {preview.keys_unavailable ??
+                      0} unavailable · {preview.keys_existing ?? 0} already attached
+                  </p>{/if}
               </div>
               {#each preview.warnings as warning}<p class="warning">
                   {warning}
@@ -1493,37 +1797,49 @@
               <div class="import-actions">
                 <button
                   class="primary"
-                  disabled={importBusy || !preview.hosts.length}
+                  disabled={importBusy ||
+                    (!preview.hosts.length &&
+                      !(includeKeys && preview.keys_matching))}
                   onclick={applyImport}
                 >
-                  Import {preview.hosts.length}
-                  {preview.hosts.length === 1 ? 'profile' : 'profiles'}
+                  {#if !preview.hosts.length && preview.keys_matching}
+                    Attach missing SSH keys
+                  {:else}
+                    Import {preview.hosts.length}
+                    {preview.hosts.length === 1 ? 'profile' : 'profiles'}
+                  {/if}
                 </button><button class="secondary" onclick={clearImport}>
                   Cancel preview
                 </button>
               </div>{/if}
           </div>
         </div>{/if}
-      {#if tabs.some((t) => t.id === 'ai')}<div
-          id="panel-ai"
-          style:order={visibleTabs.indexOf('ai')}
-          class={[
-            'workspace-panel',
-            'flow-panel',
-            { hidden: !isVisible('ai') },
-          ]}
+      {#each tabs.filter((t) => t.kind === 'terminal' && !sessions.some((s) => s.id === t.id)) as tab (tab.id)}
+        <div
+          id={`panel-${tab.id}`}
+          class={['workspace-panel', { hidden: !isVisible(tab.id) }]}
+          style:order={visibleTabs.indexOf(tab.id)}
+          data-lead={visibleTabs[0] === tab.id}
           role="tabpanel"
-          aria-label="Assistant"
+          aria-label={tab.title}
         >
-          <div class="flow-heading">
-            <Bot />
-            <div>
-              <h1>Assistant</h1>
-              <p>SSH, Docker, Terraform and Ansible guidance.</p>
-            </div>
-          </div>
-          <Assistant {runtime} {request} bind:prompt />
-        </div>{/if}
+          <h2>{tab.title}</h2>
+          <p>Disconnected · Restored layout</p>
+          <button
+            class="primary"
+            onclick={() => {
+              if (tab.host)
+                confirmation = {
+                  host: tab.host,
+                  quick: false,
+                  restoredId: tab.id,
+                };
+            }}
+          >
+            Connect
+          </button>
+        </div>
+      {/each}
       {#if inSplit && visibleTabs.length === 2}<div
           class="split-divider"
           role="slider"
@@ -1561,6 +1877,7 @@
         {#each sessions as session (session.id)}<div
             id={`panel-${session.id}`}
             style:order={visibleTabs.indexOf(session.id)}
+            data-lead={visibleTabs[0] === session.id}
             data-session={session.id}
             class={[
               'terminal-pane',
@@ -1596,6 +1913,27 @@
       </div>
     </div>
   </main>
+  <aside
+    class={['assistant-drawer', { hidden: !assistantOpen }]}
+    aria-label="Assistant"
+  >
+    <header>
+      <strong><Bot /> Assistant</strong><button
+        class="icon-button assistant-size"
+        aria-label={assistantWide ? 'Shrink assistant' : 'Expand assistant'}
+        onclick={() => (assistantWide = !assistantWide)}
+      >
+        {#if assistantWide}<Minimize2 />{:else}<Maximize2 />{/if}
+      </button><button
+        class="icon-button"
+        aria-label="Close assistant"
+        onclick={() => (assistantOpen = false)}
+      >
+        <X />
+      </button>
+    </header>
+    <Assistant {runtime} {request} bind:prompt />
+  </aside>
 </div>
 {#if confirmation}<div class="overlay">
     <div
@@ -1763,9 +2101,6 @@
         to four tabs, then choose Split selected tabs. Use Select multiple tabs
         on touch screens. Close a tab to end its session.
       </p>
-      <p class="muted">
-        Imports contain profile metadata only. The assistant receives only what
-        you type.
-      </p>
+      <p class="muted">The assistant receives only what you type.</p>
     </div>
   </div>{/if}

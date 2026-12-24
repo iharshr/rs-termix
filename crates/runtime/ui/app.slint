@@ -9,6 +9,9 @@ export struct NetworkRow { id:string, name:string, state:string, detail:string, 
 export struct HostRow {
     id:string, name:string, address:string, username:string, port:string, folder:string, tags:string, pinned:bool, group:string
 }
+export struct PaneInfo {
+    id:string, page:string, host-id:string, frame:image, title:string, status:string, key-error:bool
+}
 export struct WorkspaceTab { id:string, title:string }
 export struct SessionRow {
     id:string, title:string, state:string
@@ -107,13 +110,93 @@ component Field inherits VerticalLayout {
         height:30px;
     }
 }
+// The tab owns both hit targets. Dragging never selects, closes or starts a session.
+component TabChip inherits Rectangle {
+    in property <string> title;
+    in property <string> tool;
+    private property <string> full-title:root.tool=="" ? root.title : root.tool+" · "+root.title;
+    in property <bool> active;
+    in property <bool> target;
+    in property <int> index;
+    in property <int> last-index;
+    in property <length> stride;
+    private property <bool> shift;
+    private property <bool> dragging;
+    private property <int> destination;
+    callback select(bool);
+    callback close();
+    callback hint(int);
+    callback reorder(int);
+    border-radius:5px;
+    border-width:1px;
+    border-color:root.target || key-focus.has-focus ? #fcad6a : root.active ? #81502c : hover.has-hover ? #4c4d45 : #30322e;
+    background:root.target ? #52331c : root.active ? #302217 : hover.has-hover ? #292a26 : #1d1e1b;
+    opacity:root.dragging ? 0.72 : 1;
+    accessible-role:button;
+    accessible-label:root.full-title+" · Shift-click to split, drag to reorder";
+    accessible-action-default=>{root.select(false);}
+    key-focus := FocusScope {
+        key-pressed(e)=>{
+            if e.text=="\n" || e.text==" " {root.select(e.modifiers.shift);return accept;}
+            if (e.modifiers.alt || e.modifiers.control) && (e.text==Key.LeftArrow || e.text==Key.RightArrow) {
+                root.reorder(clamp(root.index+(e.text==Key.LeftArrow ? -1 : 1),0,root.last-index));
+                return accept;
+            }
+            return reject;
+        }
+    }
+    if root.tool!="": Image {
+        x:8px; y:8px; width:14px; height:14px;
+        source:root.tool=="Files" ? @image-url("files.svg") : @image-url("scripts.svg");
+    }
+    Label {
+        x:root.tool=="" ? 10px : 27px;
+        width:max(0px,parent.width - self.x - 26px); text:root.title; overflow:elide;
+        color:root.active ? #ffae6b : #dadbd3;
+    }
+    hover := TouchArea {
+        width:parent.width - 27px; mouse-cursor:root.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
+        pointer-event(e)=>{
+            if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {
+                key-focus.focus();root.shift=e.modifiers.shift;root.dragging=false;root.destination=root.index;
+            }
+            if e.kind==PointerEventKind.up && e.button==PointerEventButton.left {
+                root.hint(-1);
+                if root.dragging {
+                    root.dragging=false;
+                    if root.destination!=root.index {root.reorder(root.destination);}
+                } else {root.select(root.shift);}
+            }
+            if e.kind==PointerEventKind.cancel {root.hint(-1);root.dragging=false;}
+        }
+        moved=>{
+            if self.pressed && (root.dragging || abs(self.mouse-x - self.pressed-x)>6px) {
+                root.dragging=true;
+                root.destination=clamp(root.index+round((self.mouse-x - self.pressed-x)/root.stride),0,root.last-index);
+                root.hint(root.destination);
+            }
+        }
+    }
+    Btn {
+        x:parent.width - 26px; y:4px; height:22px; width:22px;
+        flat:true; text:"×"; label:"Close "+root.full-title; clicked=>{root.close();}
+    }
+}
+
 component TerminalPane inherits Rectangle {
     in property <image> frame;
     in property <string> title;
     in property <string> status;
     callback key(KeyEvent)->EventResult;
-    callback focus-terminal();
-    focus-terminal => { focus.focus(); }
+    in property <int> focus-ticket;
+    in property <bool> key-error;
+    in property <bool> saved;
+    callback activated();
+    callback reconnect();
+    callback edit-key();
+    changed focus-ticket => { if self.focus-ticket>0 {focus.focus();} }
+    init => { if self.focus-ticket>0 {focus.focus();} }
+    clip:true;
     callback scroll(float);
     out property <length> content-width:display.width;
     out property <length> content-height:display.height;
@@ -139,6 +222,15 @@ component TerminalPane inherits Rectangle {
                 }
             }
         }
+        if root.key-error || root.status=="Ready to connect": Rectangle {
+            height:38px; background:#261f18;
+            HorizontalLayout {
+                padding:4px; spacing:4px;
+                Muted { text:root.key-error ? "Key rejected · attach the matching private key" : "Saved terminal · offline"; overflow:elide; horizontal-stretch:1; }
+                if root.key-error && root.saved: Btn {text:"Edit SSH key"; accent:true; clicked=>{root.edit-key();}}
+                Btn {text:root.key-error ? "Retry" : "Connect"; primary:true; clicked=>{root.reconnect();}}
+            }
+        }
         display := Rectangle {
             Image {
                 source:root.frame;
@@ -151,7 +243,7 @@ component TerminalPane inherits Rectangle {
             }
             TouchArea {
                 clicked=>{
-                    focus.focus();
+                    root.activated(); focus.focus();
                 }
                 scroll-event(event)=>{
                     root.scroll(event.delta-y / 1px);
@@ -169,6 +261,41 @@ component ToolPane inherits ScrollView {
     content-height:max(self.visible-height, root.usable-height);
 }
 
+export struct ToolPanel {
+    feedback:string,
+    id:string,
+    page:string,
+    script-names:[string],
+    script-folders:[string],
+    script-target:string,
+    script-name:string,
+    script-command:string,
+    script-directory:string,
+    script-parameters:[string],
+    script-parameter-count:int,
+    script-v0:string,
+    script-v1:string,
+    script-v2:string,
+    script-v3:string,
+    script-preview:string,
+    script-mode:string,
+    script-delete:bool,
+    file-target:string,
+    conflict-message:string,
+    files:[FileRow],
+    bookmarks:[string],
+    bookmarks-open:bool,
+    file-protocol:string,
+    remote-path:string,
+    ftp-password:string,
+    local-path:string,
+    new-folder:string,
+    overwrite-open:bool,
+    upload-paused:bool,
+    upload-locked:bool,
+    keep-both-allowed:bool,
+    file-busy:bool,
+}
 export component MainWindow inherits Window {
     in-out property <string> project-source;
     in-out property <string> project-branch;
@@ -198,6 +325,8 @@ export component MainWindow inherits Window {
     background:#0d0e0c;
     default-font-family:"JetBrains Mono";
     default-font-size:12px;
+    in-out property <[ToolPanel]> tool-panels;
+    callback tool-action(string,string,string);
     in-out property <[string]> script-names;
     in-out property <[string]> script-folders;
     in-out property <string> script-target;
@@ -226,17 +355,56 @@ export component MainWindow inherits Window {
     in-out property <[string]> bookmarks;
     in-out property <bool> bookmarks-open:false;
     in-out property <string> view:"dashboard";
-    in-out property <string> secondary-view;
-    in-out property <string> workspace-active:"dashboard";
-    in-out property <string> workspace-secondary;
+    in-out property <[PaneInfo]> panes;
+    out property <string> workspace-active:panes.length>0 ? panes[0].id : "dashboard";
     in-out property <[WorkspaceTab]> workspace-tabs;
     callback navigate(string);
-    function page-shown(page:string)->bool { return root.view==page || (root.split && root.secondary-view==page); }
-    function page-second(page:string)->bool { return root.view!=page && root.secondary-view==page; }
-    function page-x(page:string)->length { return root.split && !root.stacked && root.page-second(page) ? workspace-body.width * root.split-ratio + 3px : 0px; }
-    function page-y(page:string)->length { return root.split && root.stacked && root.page-second(page) ? workspace-body.height * root.split-ratio + 3px : 0px; }
-    function page-width(page:string)->length { return root.split && !root.stacked ? workspace-body.width * (root.page-second(page) ? 1-root.split-ratio : root.split-ratio) - 3px : workspace-body.width; }
-    function page-height(page:string)->length { return root.split && root.stacked ? workspace-body.height * (root.page-second(page) ? 1-root.split-ratio : root.split-ratio) - 3px : workspace-body.height; }
+    callback tab-move(int,int);
+    in-out property <bool> layout-open;
+    in-out property <bool> layout-busy;
+    in-out property <[string]> layout-names;
+    in-out property <string> layout-name;
+    in-out property <string> layout-notice;
+    private property <string> delete-layout;
+    in-out property <bool> ai-open;
+    private property <bool> ai-wide;
+    private property <length> ai-width:min(root.workspace-width,root.ai-wide ? max(480px,root.workspace-width * 0.59) : 380px);
+    private property <bool> ai-overlay:root.workspace-width - root.ai-width<380px;
+    private property <length> ai-reserved:root.ai-open && !root.ai-overlay ? root.ai-width : 0px;
+    pure public function tab-shown(id:string)->bool {
+        return (panes.length>0 && panes[0].id==id) || (panes.length>1 && panes[1].id==id)
+            || (panes.length>2 && panes[2].id==id) || (panes.length>3 && panes[3].id==id);
+    }
+    pure public function page-shown(page:string)->bool {
+        return root.tab-shown(page) || (panes.length>0 && panes[0].page==page) || (panes.length>1 && panes[1].page==page)
+            || (panes.length>2 && panes[2].page==page) || (panes.length>3 && panes[3].page==page);
+    }
+    pure function slot(id:string)->int {
+        return panes.length>1 && panes[1].id==id ? 1 : panes.length>2 && panes[2].id==id ? 2 : panes.length>3 && panes[3].id==id ? 3 : 0;
+    }
+    // With three panes, the primary takes the full edge and the other two share the opposite edge.
+    pure function has-columns(i:int)->bool {return panes.length==4 || (panes.length==3 && (!root.stacked || i>0)) || (panes.length==2 && !root.stacked);}
+    pure function has-rows(i:int)->bool {return panes.length==4 || (panes.length==3 && (root.stacked || i>0)) || (panes.length==2 && root.stacked);}
+    pure function right-side(i:int)->bool {return root.has-columns(i) && (panes.length==3 ? (root.stacked ? i==2 : i>0) : (i==1 || i==3));}
+    pure function below(i:int)->bool {return root.has-rows(i) && (panes.length==3 ? (root.stacked ? i>0 : i==2) : panes.length==2 ? i==1 : i>=2);}
+    pure function page-x(id:string)->length {return root.right-side(root.slot(id)) ? root.divider-x+3px : 0px;}
+    pure function page-y(id:string)->length {return root.below(root.slot(id)) ? root.divider-y+3px : 0px;}
+    pure public function inside-pane(id:string, x:length, y:length)->bool {
+        return root.contains-point(id, x - workspace-body.absolute-position.x - root.page-x(id),
+            y - workspace-body.absolute-position.y - root.page-y(id))
+            && (!root.ai-open || x<root.width - root.ai-width);
+    }
+    pure function contains-point(id:string, px:length, py:length)->bool {
+        return px>=0px && px<root.page-width(id) && py>=0px && py<root.page-height(id);
+    }
+    pure public function page-width(id:string)->length {
+        return !root.has-columns(root.slot(id)) ? workspace-body.width :
+            root.right-side(root.slot(id)) ? workspace-body.width - root.divider-x - 3px : root.divider-x - 3px;
+    }
+    pure public function page-height(id:string)->length {
+        return !root.has-rows(root.slot(id)) ? workspace-body.height :
+            root.below(root.slot(id)) ? workspace-body.height - root.divider-y - 3px : root.divider-y - 3px;
+    }
     in-out property <string> sidebar:"hosts";
     in-out property <bool> sidebar-open:true;
     private property <bool> rail-hover:false;
@@ -258,27 +426,20 @@ export component MainWindow inherits Window {
     in-out property <string> status:"Ready";
     in-out property <string> activity;
     in-out property <int> host-count;
-    in-out property <string> active-session;
-    in-out property <string> secondary-session;
-    in-out property <bool> split:false;
+    out property <bool> split:panes.length>1;
     in-out property <bool> split-vertical:false;
-    // The responsive layout must not overwrite the synchronized preference.
-    private property <bool> narrow-tools:root.workspace-width<900px && (root.view!="terminal" || root.secondary-view!="terminal");
+    private property <bool> narrow-tools:workspace-body.width<880px && panes.length==2 && (panes[0].page!="terminal" || panes[1].page!="terminal");
     private property <bool> stacked:root.split-vertical || root.narrow-tools;
     in-out property <float> split-ratio:0.5;
-    in-out property <image> terminal-image;
-    in-out property <image> secondary-image;
-    in-out property <string> terminal-title;
-    in-out property <string> secondary-title;
-    in-out property <string> terminal-status;
-    in-out property <string> secondary-status;
-    out property <length> terminal-width:pane.content-width;
-    out property <length> terminal-height:pane.content-height;
-    out property <length> secondary-width:pane2.content-width;
-    out property <length> secondary-height:pane2.content-height;
+    in-out property <float> cross-ratio:0.5;
+    private property <length> divider-x:round(workspace-body.width * (root.stacked ? root.cross-ratio : root.split-ratio) / 1px) * 1px;
+    private property <length> divider-y:round(workspace-body.height * (root.stacked ? root.split-ratio : root.cross-ratio) / 1px) * 1px;
+    in-out property <int> terminal-index;
+    private property <int> focus-ticket;
+    private property <PaneInfo> current-terminal:root.terminal-index<panes.length ? panes[root.terminal-index] : {id:"",page:"",host-id:"",frame:@image-url("quick.svg"),title:"",status:"",key-error:false};
     callback terminal-key(int,KeyEvent)->bool;
     callback focus-terminal(int);
-    focus-terminal(index) => { if index == 0 { pane.focus-terminal(); } else { pane2.focus-terminal(); } }
+    focus-terminal(index)=>{root.terminal-index=index;root.focus-ticket+=1;}
     callback terminal-scroll(int,float);
     callback action(string,string);
     in-out property <string> account-client-id;
@@ -453,10 +614,10 @@ export component MainWindow inherits Window {
                         RailButton{
                             icon:@image-url("ai.svg");
                             label:"AI assistant";
-                            accent:root.page-shown("ai");
+                            accent:root.ai-open;
                             clicked=>{
                                 root.rail-hover=false;
-                                root.navigate("ai");
+                                root.ai-open=!root.ai-open;
                             }
                         }
                         RailButton{
@@ -733,34 +894,53 @@ export component MainWindow inherits Window {
                         selected(shift)=>{root.action(shift ? "workspace-split" : "workspace-select","dashboard");}
                         flat:!self.accent;
                     }
-                    ScrollView {
-                        min-width:0px; horizontal-stretch:1;
-                        changed content-width => { self.content-x=min(0px,self.visible-width - self.content-width); }
-                        HorizontalLayout {
-                            spacing:2px;
-                            for tab in root.workspace-tabs: HorizontalLayout {
-                                spacing:0px;
-                                Btn {
-                                    text:tab.title; max-width:170px; min-width:58px;
-                                    label:tab.title+" · Shift-click to split";
-                                    accent:root.workspace-active==tab.id || root.workspace-secondary==tab.id;
-                                    selected(shift)=>{root.action(shift ? "workspace-split" : "workspace-select",tab.id);}
-                                    // Selection runs on pointer down so Shift state is available.
-                                }
-                                if tab.id!="dashboard": Btn {
-                                    text:"×"; width:24px; label:"Close "+tab.title;
-                                    clicked=>{root.action("workspace-close",tab.id);}
-                                }
-                            }
-                            Rectangle {}
+                    tab-strip := Rectangle {
+                        clip:true;
+                        horizontal-stretch:1;
+                        property <int> first:0;
+                        property <int> target:-1;
+                        property <bool> overflow:root.workspace-tabs.length * 104px>self.width;
+                        property <length> area:max(1px,self.width - (self.overflow ? 54px : 0px));
+                        property <int> count:max(1,floor(self.area/104px));
+                        property <length> stride:min(174px,self.area/max(1,min(self.count,root.workspace-tabs.length)));
+                        property <int> last:max(0,root.workspace-tabs.length - self.count);
+                        changed last => { self.first=self.last; }
+                        if self.overflow: Btn {
+                            width:24px; text:"‹"; flat:true; label:"Previous tabs"; enabled:tab-strip.first>0;
+                            clicked=>{tab-strip.first=max(0,tab-strip.first - 1);}
                         }
+                        for tab[index] in root.workspace-tabs: TabChip {
+                            visible:index>=tab-strip.first && index<tab-strip.first+tab-strip.count;
+                            x:(tab-strip.overflow ? 27px : 0px)+(index - tab-strip.first)*tab-strip.stride;
+                            width:max(1px,tab-strip.stride - 3px); height:30px;
+                            title:tab.title; active:root.tab-shown(tab.id);
+                            tool:tab.id.starts-with("files:") ? "Files" : tab.id.starts-with("scripts:") ? "Scripts" : "";
+                            index:index; last-index:root.workspace-tabs.length - 1;
+                            stride:tab-strip.stride; target:tab-strip.target==index;
+                            select(shift)=>{root.action(shift ? "workspace-split" : "workspace-select",tab.id);}
+                            close=>{root.action("workspace-close",tab.id);}
+                            hint(destination)=>{tab-strip.target=destination;}
+                            reorder(destination)=>{
+                                tab-strip.first=clamp(tab-strip.first,max(0,destination - tab-strip.count+1),min(destination,tab-strip.last));
+                                root.tab-move(index,destination);
+                            }
+                        }
+                        if self.overflow: Btn {
+                            x:parent.width - 25px; width:24px; text:"›"; flat:true; label:"Next tabs"; enabled:tab-strip.first<tab-strip.last;
+                            clicked=>{tab-strip.first=min(tab-strip.last,tab-strip.first+1);}
+                        }
+                    }
+                    Btn {
+                        label:"Saved layouts"; text:root.workspace-width>=840px ? "Layouts" : "▦"; width:root.workspace-width>=840px ? 74px : 30px;
+                        accent:root.layout-open;
+                        clicked=>{root.layout-open=true;root.delete-layout="";root.action("layout-list","");}
                     }
                     Btn {
                         icon:@image-url("ai.svg"); icon-left:7px;
                         width:root.workspace-width>=740px ? 54px : 30px;
                         text:root.workspace-width>=740px ? "   AI" : "";
-                        label:"AI assistant"; accent:root.page-shown("ai");
-                        clicked=>{root.navigate("ai");}
+                        label:"AI assistant"; accent:root.ai-open;
+                        clicked=>{root.ai-open=!root.ai-open;}
                     }
                     Btn {
                         icon:@image-url("account.svg"); icon-left:7px;
@@ -786,8 +966,10 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            workspace-body := Rectangle {
+            workspace-row := Rectangle {
                 min-height:0px; vertical-stretch:1; clip:true;
+            workspace-body := Rectangle {
+                x:0px; y:0px; height:parent.height; width:parent.width - root.ai-reserved; clip:true;
             if root.page-shown("account"): Rectangle {
                 clip:true;
                 x:root.page-x("account"); y:root.page-y("account");
@@ -1131,34 +1313,36 @@ export component MainWindow inherits Window {
                 } }
             }
             }
-            if root.page-shown("scripts"): ToolPane {
-                x:root.page-x("scripts"); y:root.page-y("scripts");
-                width:root.page-width("scripts"); height:root.page-height("scripts");
+            for panel in root.tool-panels: ToolPane {
+                visible:panel.page=="scripts" && root.tab-shown(panel.id);
+                x:root.page-x(panel.id); y:root.page-y(panel.id);
+                width:root.page-width(panel.id); height:root.page-height(panel.id);
                  VerticalLayout {
                 padding:16px; spacing:8px;
+                if root.split && panel.feedback!="": Muted { text:panel.feedback; wrap:word-wrap; }
                 HorizontalLayout {
                     spacing:8px; height:42px;
                     VerticalLayout {
                         horizontal-stretch:1;
                         Label { text:"Scripts"; font-size:18px; font-weight:700; }
-                        Muted { text:root.script-target=="" ? "Select a host and open Scripts." : root.script-target; overflow:elide; }
+                        Muted { text:panel.script-target=="" ? "Select a host and open Scripts." : panel.script-target; overflow:elide; }
                     }
-                    if root.script-target!="": Btn { text:"+ New script"; accent:true; clicked=>{root.action("script-new","");} }
+                    if panel.script-target!="": Btn { text:"+ New script"; accent:true; clicked=>{root.tool-action(panel.id,"script-new","");} }
                 }
                 HorizontalLayout {
                     spacing:8px;
                     Rectangle {
-                        width:root.page-width("scripts")>680px ? 208px : 128px;
+                        width:root.page-width(panel.id)>680px ? 208px : 128px;
                         background:#151614; border-color:#292b26; border-width:1px;
                         ScrollView { VerticalLayout {
                             padding:8px; spacing:6px;
                             Muted { text:"SAVED SCRIPTS"; height:24px; }
-                            if root.script-names.length==0: Muted { text:"No scripts yet"; }
-                            for name[index] in root.script-names: Btn {
+                            if panel.script-names.length==0: Muted { text:"No scripts yet"; }
+                            for name[index] in panel.script-names: Btn {
                                 text:name;
                                 text-alignment:left;
-                                accent:root.script-name==name && root.script-mode=="review";
-                                clicked=>{root.action("script-select",index);}
+                                accent:panel.script-name==name && panel.script-mode=="review";
+                                clicked=>{root.tool-action(panel.id,"script-select",index);}
                             }
                             Rectangle {}
                         } }
@@ -1167,77 +1351,77 @@ export component MainWindow inherits Window {
                         background:#191a18; border-color:#2c2d2b; border-width:1px;
                         ScrollView { VerticalLayout {
                             spacing:8px; padding:12px;
-                            if root.script-mode=="": VerticalLayout {
+                            if panel.script-mode=="": VerticalLayout {
                                 spacing:10px;
                                 Label { text:"Run a saved command"; font-size:16px; font-weight:700; }
                                 Muted { text:"Select a script to review its command and inputs, or save a new one for this host."; wrap:word-wrap; }
                                 Muted { text:"Encrypted workspace sync includes saved commands. Review scripts before running."; wrap:word-wrap; }
                             }
-                            if root.script-mode=="edit": VerticalLayout {
+                            if panel.script-mode=="edit": VerticalLayout {
                                 spacing:9px; alignment:start; vertical-stretch:0;
                                 Label { text:"Name"; }
-                                LineEdit { text <=> root.script-name; height:32px; placeholder-text:"Disk usage"; }
+                                LineEdit { text <=> panel.script-name; height:32px; placeholder-text:"Disk usage"; }
                                 Label { text:"Shell script  ·  /bin/sh"; }
-                                TextEdit { text <=> root.script-command; height:146px; }
+                                TextEdit { text <=> panel.script-command; height:146px; }
                                 Muted { text:"Use \"$RS_name\" for a required input. Up to four inputs and 8192 bytes per script. Avoid secrets."; wrap:word-wrap; }
                                 Label { text:"Working directory"; }
-                                LineEdit { text <=> root.script-directory; height:32px; placeholder-text:"Remote home directory"; }
-                                if root.script-folders.length>0: Muted { text:"Saved folders"; }
-                                if root.script-folders.length>0: ScrollView {
+                                LineEdit { text <=> panel.script-directory; height:32px; placeholder-text:"Remote home directory"; }
+                                if panel.script-folders.length>0: Muted { text:"Saved folders"; }
+                                if panel.script-folders.length>0: ScrollView {
                                     height:48px;
                                     HorizontalLayout {
                                         spacing:6px;
-                                        for folder in root.script-folders: Btn { text:folder; clicked=>{root.action("script-folder",folder);} }
+                                        for folder in panel.script-folders: Btn { text:folder; clicked=>{root.tool-action(panel.id,"script-folder",folder);} }
                                         Rectangle {}
                                     }
                                 }
                                 HorizontalLayout {
                                     spacing:8px; height:30px;
-                                    Btn { text:"Save script"; accent:true; clicked=>{root.action("script-save","");} }
-                                    Btn { text:"Cancel"; clicked=>{root.action("script-cancel","");} }
+                                    Btn { text:"Save script"; accent:true; clicked=>{root.tool-action(panel.id,"script-save","");} }
+                                    Btn { text:"Cancel"; clicked=>{root.tool-action(panel.id,"script-cancel","");} }
                                     Rectangle {}
                                 }
                             }
-                            if root.script-mode=="review": VerticalLayout {
+                            if panel.script-mode=="review": VerticalLayout {
                                 spacing:10px; alignment:start; vertical-stretch:0;
                                 HorizontalLayout {
                                     spacing:8px; height:30px;
-                                    Label { text:root.script-name; font-size:16px; font-weight:700; overflow:elide; horizontal-stretch:1; }
-                                    if !root.script-delete: Btn { text:"Edit"; clicked=>{root.action("script-edit","");} }
-                                    Btn { text:root.script-delete ? "Confirm delete" : "Delete"; clicked=>{root.action("script-remove","");} }
-                                    if root.script-delete: Btn { text:"Cancel"; clicked=>{root.script-delete=false;} }
+                                    Label { text:panel.script-name; font-size:16px; font-weight:700; overflow:elide; horizontal-stretch:1; }
+                                    if !panel.script-delete: Btn { text:"Edit"; clicked=>{root.tool-action(panel.id,"script-edit","");} }
+                                    Btn { text:panel.script-delete ? "Confirm delete" : "Delete"; clicked=>{root.tool-action(panel.id,"script-remove","");} }
+                                    if panel.script-delete: Btn { text:"Cancel"; clicked=>{panel.script-delete=false;} }
                                 }
-                                if root.script-delete: Label { text:"Delete this saved script? This also affects synced devices."; color:#ffa469; wrap:word-wrap; }
-                                if !root.script-delete: VerticalLayout {
+                                if panel.script-delete: Label { text:"Delete this saved script? This also affects synced devices."; color:#ffa469; wrap:word-wrap; }
+                                if !panel.script-delete: VerticalLayout {
                                     spacing:10px; alignment:start; vertical-stretch:0;
-                                    Muted { text:root.script-directory=="" ? "Remote home directory" : root.script-directory; wrap:word-wrap; }
-                                    if root.script-parameter-count>0: HorizontalLayout {
+                                    Muted { text:panel.script-directory=="" ? "Remote home directory" : panel.script-directory; wrap:word-wrap; }
+                                    if panel.script-parameter-count>0: HorizontalLayout {
                                         spacing:8px;
-                                        Label { text:root.script-parameters[0]; }
-                                        LineEdit { placeholder-text:"Required input"; text <=> root.script-v0; edited=>{root.action("script-input","");} }
+                                        Label { text:panel.script-parameters[0]; }
+                                        LineEdit { placeholder-text:"Required input"; text <=> panel.script-v0; edited=>{root.tool-action(panel.id,"script-input","");} }
                                     }
-                                    if root.script-parameter-count>1: HorizontalLayout {
+                                    if panel.script-parameter-count>1: HorizontalLayout {
                                         spacing:8px;
-                                        Label { text:root.script-parameters[1]; }
-                                        LineEdit { placeholder-text:"Required input"; text <=> root.script-v1; edited=>{root.action("script-input","");} }
+                                        Label { text:panel.script-parameters[1]; }
+                                        LineEdit { placeholder-text:"Required input"; text <=> panel.script-v1; edited=>{root.tool-action(panel.id,"script-input","");} }
                                     }
-                                    if root.script-parameter-count>2: HorizontalLayout {
+                                    if panel.script-parameter-count>2: HorizontalLayout {
                                         spacing:8px;
-                                        Label { text:root.script-parameters[2]; }
-                                        LineEdit { placeholder-text:"Required input"; text <=> root.script-v2; edited=>{root.action("script-input","");} }
+                                        Label { text:panel.script-parameters[2]; }
+                                        LineEdit { placeholder-text:"Required input"; text <=> panel.script-v2; edited=>{root.tool-action(panel.id,"script-input","");} }
                                     }
-                                    if root.script-parameter-count>3: HorizontalLayout {
+                                    if panel.script-parameter-count>3: HorizontalLayout {
                                         spacing:8px;
-                                        Label { text:root.script-parameters[3]; }
-                                        LineEdit { placeholder-text:"Required input"; text <=> root.script-v3; edited=>{root.action("script-input","");} }
+                                        Label { text:panel.script-parameters[3]; }
+                                        LineEdit { placeholder-text:"Required input"; text <=> panel.script-v3; edited=>{root.tool-action(panel.id,"script-input","");} }
                                     }
-                                    Label { text:root.script-preview=="" ? "Saved script  ·  Fill in every input to preview" : "Execution preview  ·  /bin/sh"; wrap:word-wrap; }
-                                    TextEdit { text:root.script-preview=="" ? root.script-command : root.script-preview; read-only:true; height:158px; }
+                                    Label { text:panel.script-preview=="" ? "Saved script  ·  Fill in every input to preview" : "Execution preview  ·  /bin/sh"; wrap:word-wrap; }
+                                    TextEdit { text:panel.script-preview=="" ? panel.script-command : panel.script-preview; read-only:true; height:158px; }
                                     Label { text:"Runs once with your SSH account’s permissions. Commands may change or delete remote data. Avoid secrets."; wrap:word-wrap; color:#ffad60; }
                                     HorizontalLayout {
                                         spacing:8px; height:30px;
-                                        if root.script-preview!="": Btn { text:"Run script"; accent:true; clicked=>{root.action("script-run","");} }
-                                        Btn { text:"Cancel"; clicked=>{root.action("script-cancel","");} }
+                                        if panel.script-preview!="": Btn { text:"Run script"; accent:true; clicked=>{root.tool-action(panel.id,"script-run","");} }
+                                        Btn { text:"Cancel"; clicked=>{root.tool-action(panel.id,"script-cancel","");} }
                                         Rectangle {}
                                     }
                                 }
@@ -1347,41 +1531,17 @@ export component MainWindow inherits Window {
                 }
             }
             }
-            terminal-space := Rectangle {
-                visible:root.page-shown("terminal");
-                width:parent.width; height:parent.height;
-                pane := TerminalPane {
-                    visible:root.view=="terminal";
-                    x:0px;
-                    y:0px;
-                    width:root.split && !root.stacked ? parent.width * root.split-ratio - 3px : parent.width;
-                    height:root.split && root.stacked ? parent.height * root.split-ratio - 3px : parent.height;
-                    frame:root.terminal-image;
-                    title:root.terminal-title;
-                    status:root.terminal-status;
-                    key(e)=>{
-                        return root.terminal-key(0,e) ? accept : reject;
-                    }
-                    scroll(d)=>{
-                        root.terminal-scroll(0,d);
-                    }
-                }
-                pane2 := TerminalPane {
-                    visible:root.split && root.secondary-view=="terminal";
-                    x:root.stacked ? 0px : parent.width * root.split-ratio + 3px;
-                    y:root.stacked ? parent.height * root.split-ratio + 3px : 0px;
-                    width:root.stacked ? parent.width : parent.width * (1-root.split-ratio) - 3px;
-                    height:root.stacked ? parent.height*(1-root.split-ratio)-3px : parent.height;
-                    frame:root.secondary-image;
-                    title:root.secondary-title;
-                    status:root.secondary-status;
-                    key(e)=>{
-                        return root.terminal-key(1,e) ? accept : reject;
-                    }
-                    scroll(d)=>{
-                        root.terminal-scroll(1,d);
-                    }
-                }
+            for pane[index] in root.panes: TerminalPane {
+                visible:pane.page=="terminal";
+                x:root.page-x(pane.id); y:root.page-y(pane.id);
+                width:root.page-width(pane.id); height:root.page-height(pane.id);
+                frame:pane.frame; title:pane.title; status:pane.status; saved:pane.host-id!=""; key-error:pane.key-error;
+                focus-ticket:root.terminal-index==index && pane.page=="terminal" ? root.focus-ticket : 0;
+                key(e)=>{return root.terminal-key(index,e) ? accept : reject;}
+                activated=>{root.terminal-index=index;root.selected-host=pane.host-id;}
+                reconnect=>{root.action("reconnect",pane.id);}
+                edit-key=>{root.action("edit",pane.host-id);}
+                scroll(d)=>{root.terminal-scroll(index,d);}
             }
             if root.page-shown("destinations"): ToolPane {
                 x:root.page-x("destinations"); y:root.page-y("destinations");
@@ -1417,47 +1577,49 @@ export component MainWindow inherits Window {
                 if root.local-path!="": Btn {text:"Clear selection"; clicked=>{root.action("clear-staged","");}}
             }
             }
-            if root.page-shown("files"): ToolPane {
-                usable-height:400px;
-                x:root.page-x("files"); y:root.page-y("files");
-                width:root.page-width("files"); height:root.page-height("files");
-                 VerticalLayout{
-                padding:16px;
-                spacing:8px;
+            for panel in root.tool-panels: ToolPane {
+                visible:panel.page=="files" && root.tab-shown(panel.id);
+                usable-height:panel.file-protocol=="FTP" || panel.bookmarks-open ? 475px : 350px;
+                x:root.page-x(panel.id); y:root.page-y(panel.id);
+                width:root.page-width(panel.id); height:root.page-height(panel.id);
+                VerticalLayout{
+                padding:root.page-height(panel.id)<430px ? 10px : 16px;
+                if root.split && panel.feedback!="": Muted { text:panel.feedback; wrap:word-wrap; }
+                spacing:root.page-height(panel.id)<430px ? 6px : 8px;
                 HorizontalLayout{
                     height:30px;
                     spacing:8px;
                     Btn{
                         text:"SFTP";
-                        accent:root.file-protocol=="SFTP";
+                        accent:panel.file-protocol=="SFTP";
                         clicked=>{
-                            root.action("protocol","SFTP");
+                            root.tool-action(panel.id,"protocol","SFTP");
                         }
                     }
                     Btn{
                         text:"FTP";
-                        accent:root.file-protocol=="FTP";
+                        accent:panel.file-protocol=="FTP";
                         clicked=>{
-                            root.action("protocol","FTP");
+                            root.tool-action(panel.id,"protocol","FTP");
                         }
                     }
                     Label{
-                        text:root.file-target;
+                        text:panel.file-target;
                         overflow:elide;
                         horizontal-stretch:1;
                     }
                     Btn {
                         text:"Change host";
-                        clicked=>{if !root.file-busy && !root.upload-locked {root.navigate("destinations");root.sidebar="hosts";}}
+                        clicked=>{if !panel.file-busy && !panel.upload-locked {root.navigate("destinations");root.sidebar="hosts";}}
                     }
                     Btn{
                         text:"Refresh";
                         clicked=>{
-                            root.action("refresh-files","");
+                            root.tool-action(panel.id,"refresh-files","");
                         }
                     }
                 }
-                if root.file-protocol=="FTP": VerticalLayout{
+                if panel.file-protocol=="FTP": VerticalLayout{
                     spacing:6px;
                     Label{
                         text:"FTP sends credentials and files without encryption.";
@@ -1465,7 +1627,7 @@ export component MainWindow inherits Window {
                     }
                     Field{
                         label:"FTP password · session only";
-                        value<=>root.ftp-password;
+                        value<=>panel.ftp-password;
                         secret:true;
                     }
                 }
@@ -1474,48 +1636,48 @@ export component MainWindow inherits Window {
                     Btn{
                         text:"↑ Parent";
                         clicked=>{
-                            root.action("parent-folder","");
+                            root.tool-action(panel.id,"parent-folder","");
                         }
                     }
                     LineEdit{
-                        text<=>root.remote-path;
-                        enabled:!root.file-busy && !root.upload-locked;
+                        text<=>panel.remote-path;
+                        enabled:!panel.file-busy && !panel.upload-locked;
                         placeholder-text:"Remote folder";
                         accepted=>{
-                            root.action("refresh-files","");
+                            root.tool-action(panel.id,"refresh-files","");
                         }
                     }
                     Btn{
                         text:"Go";
                         accent:true;
                         clicked=>{
-                            root.action("refresh-files","");
+                            root.tool-action(panel.id,"refresh-files","");
                         }
                     }
                 }
-                if root.file-protocol=="SFTP": HorizontalLayout {
+                if panel.file-protocol=="SFTP": HorizontalLayout {
                     spacing:8px;
-                    Btn { text:"Save folder"; clicked=>{root.action("save-directory", "");} }
-                    Btn { text:"Saved (" + root.bookmarks.length + ")"; accent:root.bookmarks-open; clicked=>{root.bookmarks-open=!root.bookmarks-open;} }
-                    Btn { text:"Terminal here"; clicked=>{root.action("terminal-directory", "");} }
-                    Btn { text:"Scripts"; clicked=>{root.action("folder-scripts", "");} }
+                    Btn { text:"Save folder"; clicked=>{root.tool-action(panel.id,"save-directory", "");} }
+                    Btn { text:"Saved (" + panel.bookmarks.length + ")"; accent:panel.bookmarks-open; clicked=>{panel.bookmarks-open=!panel.bookmarks-open;} }
+                    Btn { text:"Terminal here"; clicked=>{root.tool-action(panel.id,"terminal-directory", "");} }
+                    Btn { text:"Scripts"; clicked=>{root.tool-action(panel.id,"folder-scripts", "");} }
                     Rectangle { }
                 }
-                if root.file-protocol=="SFTP" && root.bookmarks-open: Rectangle {
-                    height:root.bookmarks.length==0 ? 36px : root.bookmarks.length==1 ? 44px : root.bookmarks.length==2 ? 78px : 112px;
+                if panel.file-protocol=="SFTP" && panel.bookmarks-open: Rectangle {
+                    height:panel.bookmarks.length==0 ? 36px : panel.bookmarks.length==1 ? 44px : panel.bookmarks.length==2 ? 78px : 112px;
                     border-width:1px; border-color:#30332c;
                     VerticalLayout {
                         padding:6px;
-                        if root.bookmarks.length==0: Muted { text:"Save a folder to revisit it here."; }
-                        if root.bookmarks.length>0: ScrollView {
+                        if panel.bookmarks.length==0: Muted { text:"Save a folder to revisit it here."; }
+                        if panel.bookmarks.length>0: ScrollView {
                             VerticalLayout {
                                 spacing:4px;
-                                for directory in root.bookmarks: HorizontalLayout {
+                                for directory in panel.bookmarks: HorizontalLayout {
                                     spacing:6px;
                                     Label { text:directory; overflow:elide; horizontal-stretch:1; }
-                                    Btn { text:"Files"; clicked=>{root.action("bookmark-files",directory);} }
-                                    Btn { text:"Terminal"; label:"Open terminal at " + directory; clicked=>{root.action("bookmark-terminal",directory);} }
-                                    Btn { text:"×"; label:"Remove saved folder " + directory; clicked=>{root.action("remove-directory",directory);} }
+                                    Btn { text:"Files"; clicked=>{root.tool-action(panel.id,"bookmark-files",directory);} }
+                                    Btn { text:"Terminal"; label:"Open terminal at " + directory; clicked=>{root.tool-action(panel.id,"bookmark-terminal",directory);} }
+                                    Btn { text:"×"; label:"Remove saved folder " + directory; clicked=>{root.tool-action(panel.id,"remove-directory",directory);} }
                                 }
                                 Rectangle { }
                             }
@@ -1525,8 +1687,8 @@ export component MainWindow inherits Window {
                 ScrollView{
                     VerticalLayout{
                         spacing:0px;
-                        if root.files.length==0: Muted { text:"No files listed. Refresh to browse this folder."; height:36px; }
-                        for f in root.files: Rectangle{
+                        if panel.files.length==0: Muted { text:"No files listed. Refresh to browse this folder."; height:36px; }
+                        for f in panel.files: Rectangle{
                             height:40px;
                             border-width:1px;
                             border-color:#2c3027;
@@ -1539,19 +1701,19 @@ export component MainWindow inherits Window {
                                     flat:true;
                                     horizontal-stretch:1;
                                     clicked=>{
-                                        root.action("open-file",f.name);
+                                        root.tool-action(panel.id,"open-file",f.name);
                                     }
                                 }
                                 Muted{
                                     text:f.detail;
                                     overflow:elide;
-                                    width:root.page-width("files")<670px ? 90px : 150px;
+                                    width:root.page-width(panel.id)<670px ? 90px : 150px;
                                 }
                                 if !f.directory: Btn{
                                     text:"Download";
                                     width:100px;
                                     clicked=>{
-                                        root.action("download",f.name);
+                                        root.tool-action(panel.id,"download",f.name);
                                     }
                                 }
                             }
@@ -1563,19 +1725,19 @@ export component MainWindow inherits Window {
                 HorizontalLayout{
                     spacing:8px;
                     LineEdit{
-                        text<=>root.new-folder;
+                        text<=>panel.new-folder;
                         placeholder-text:"New folder name";
                     }
                     Btn{
                         text:"Create folder";
                         clicked=>{
-                            root.action("mkdir","");
+                            root.tool-action(panel.id,"mkdir","");
                         }
                     }
                     Btn{
                         text:"Choose folder…";
                         clicked=>{
-                            root.action("pick-folder","");
+                            root.tool-action(panel.id,"pick-folder","");
                         }
                     }
                 }
@@ -1588,109 +1750,33 @@ export component MainWindow inherits Window {
                         padding:10px;
                         spacing:8px;
                         Label{
-                            text:root.local-path=="" ? "Drop files into this window to stage an upload" : root.local-path;
+                            text:panel.local-path=="" ? "Drop files here to stage an upload" : panel.local-path;
                             overflow:elide;
                         }
                         HorizontalLayout{
                             spacing:8px;
                             Muted{
-                                text:root.page-width("files")<620px ? "Check destination." : "Review the destination before uploading.";
+                                text:root.page-width(panel.id)<620px ? "Check destination." : "Review the destination before uploading.";
                                 overflow:elide;
                                 horizontal-stretch:1;
                             }
-                            if root.local-path!="": Btn { text:"Clear"; clicked=>{root.action("clear-staged","");} }
+                            if panel.local-path!="": Btn { text:"Clear"; clicked=>{root.tool-action(panel.id,"clear-staged","");} }
                             Btn{
                                 text:"Choose files…";
                                 clicked=>{
-                                    root.action("pick-upload","");
+                                    root.tool-action(panel.id,"pick-upload","");
                                 }
                             }
                             Btn{
-                                text:root.file-busy ? "Working…" : "Upload";
+                                text:panel.file-busy ? "Working…" : "Upload";
                                 accent:true;
                                 clicked=>{
-                                    if !root.file-busy {
-                                        root.action("upload","");
+                                    if !panel.file-busy {
+                                        root.tool-action(panel.id,"upload","");
                                     }
                                 }
                             }
                         }
-                    }
-                }
-            }
-            }
-            if root.page-shown("ai"): ToolPane {
-                usable-height:root.ai-provider=="api" || root.ai-provider=="deepseek" ? 532px : 366px;
-                x:root.page-x("ai"); y:root.page-y("ai");
-                width:root.page-width("ai"); height:root.page-height("ai");
-                 VerticalLayout{
-                padding:16px;
-                spacing:8px;
-                HorizontalLayout{
-                    height:30px;
-                    spacing:8px;
-                    for provider in ["codex", "claude", "deepseek", "api"]: Btn {
-                        text:provider=="codex" ? "Codex" : provider=="claude" ? "Claude Code" : provider=="deepseek" ? "DeepSeek" : "Compatible API";
-                        accent:root.ai-provider==provider;
-                        clicked=>{ root.action("ai-provider",provider); }
-                    }
-                    Rectangle{}
-                }
-                Label{
-                    text:root.ai-provider=="codex" ? "Codex CLI  ·  Sign in with ChatGPT using  codex login" : root.ai-provider=="claude" ? "Claude Code  ·  Sign in using  claude auth login" : root.ai-provider=="deepseek" ? "DeepSeek API  ·  https://api.deepseek.com" : "Compatible API  ·  Confirm the HTTPS endpoint below";
-                    wrap:word-wrap;
-                    height:28px;
-                }
-                Muted{
-                    text:(root.ai-provider=="codex" || root.ai-provider=="claude") ? "Uses this device’s signed-in CLI account. Usage limits and managed settings apply." : root.ai-provider=="deepseek" ? "Separate API billing. Enter a key below or set RS_TERMIX_DEEPSEEK_API_KEY." : "Separate API billing. Enter a key below or set RS_TERMIX_AI_API_KEY for the configured endpoint.";
-                    wrap:word-wrap;
-                    height:28px;
-                }
-                if root.ai-provider=="api": HorizontalLayout{
-                    spacing:12px;
-                    Field{ label:"HTTPS endpoint"; value<=>root.ai-endpoint; }
-                    Field{ label:"Model"; value<=>root.ai-model; }
-                }
-                if root.ai-provider=="deepseek": Field{
-                    label:"DeepSeek model";
-                    value<=>root.ai-deepseek-model;
-                }
-                if root.ai-provider=="api" || root.ai-provider=="deepseek": Field{
-                    label:"API key · session only";
-                    value<=>root.ai-key;
-                    secret:true;
-                }
-                Muted{
-                    text:"Conversation  ·  Only your next prompt is sent. Review any commands before using them.";
-                    wrap:word-wrap;
-                    height:28px;
-                }
-                if root.ai-transcript!="": TextEdit{ text:root.ai-transcript; read-only:true; }
-                if root.ai-transcript=="": Rectangle {
-                    vertical-stretch:1;
-                    background:#171815;
-                    border-color:#2b2c28;
-                    border-width:1px;
-                    VerticalLayout {
-                        alignment:center;
-                        spacing:8px;
-                        Label { text:"What would you like to troubleshoot?"; horizontal-alignment:center; font-size:16px; }
-                        Muted { text:"Type a question or prepare a draft from Docker or Projects."; horizontal-alignment:center; }
-                    }
-                }
-                Muted{ text:"Your prompt  ·  Remove secrets before sending"; height:18px; }
-                TextEdit{ text<=>root.ai-prompt; height:root.page-height("ai")<550px ? 64px : 80px; }
-                HorizontalLayout{
-                    height:30px;
-                    spacing:8px;
-                    Btn{ text:"Clear"; clicked=>{ root.action("clear-chat",""); } }
-                    Btn{ text:"Preview workspace counts"; clicked=>{ root.action("ai-preview",""); } }
-                    Rectangle{}
-                    if root.ai-busy: Btn{ text:"Stop"; clicked=>{ root.action("ai-stop",""); } }
-                    Btn{
-                        text:root.ai-busy ? "Waiting…" : "Send to " + root.ai-provider-label + " →";
-                        accent:true;
-                        clicked=>{ if !root.ai-busy { root.action("ai-send",""); } }
                     }
                 }
             }
@@ -1744,51 +1830,162 @@ export component MainWindow inherits Window {
                 Rectangle { vertical-stretch:1; }
             }
             }
-                Rectangle {
-                    visible:root.split;
-                    x:root.stacked ? 0px : parent.width * root.split-ratio - 3px;
-                    y:root.stacked ? parent.height * root.split-ratio - 3px : 0px;
-                    width:root.stacked ? parent.width : 6px;
-                    height:root.stacked ? 6px : parent.height;
-                    background:split-drag.has-hover ? #e4953c : #34392c;
-                    split-drag := TouchArea { moved=>{if self.pressed {root.split-ratio=clamp(root.stacked ? (self.mouse-y + parent.y)/workspace-body.height : (self.mouse-x+parent.x)/workspace-body.width,0.2,0.8);}} }
+                if root.split && (!root.stacked || panes.length>2): Rectangle {
+                    x:root.divider-x - 3px; width:6px;
+                    y:panes.length==3 && root.stacked ? root.divider-y+3px : 0px; height:parent.height - self.y;
+                    background:columns-drag.has-hover ? #e4953c : #34392c;
+                    columns-drag := TouchArea {
+                        mouse-cursor:col-resize;
+                        moved=>{if self.pressed {
+                            if root.stacked {root.cross-ratio=clamp((self.mouse-x+parent.x)/workspace-body.width,0.2,0.8);}
+                            else {root.split-ratio=clamp((self.mouse-x+parent.x)/workspace-body.width,0.2,0.8);}
+                        }}
+                    }
+                }
+                if root.split && (root.stacked || panes.length>2): Rectangle {
+                    y:root.divider-y - 3px; height:6px;
+                    x:panes.length==3 && !root.stacked ? root.divider-x+3px : 0px; width:parent.width - self.x;
+                    background:rows-drag.has-hover ? #e4953c : #34392c;
+                    rows-drag := TouchArea {
+                        mouse-cursor:row-resize;
+                        moved=>{if self.pressed {
+                            if root.stacked {root.split-ratio=clamp((self.mouse-y+parent.y)/workspace-body.height,0.2,0.8);}
+                            else {root.cross-ratio=clamp((self.mouse-y+parent.y)/workspace-body.height,0.2,0.8);}
+                        }}
+                    }
+                }
+                for panel in root.tool-panels: Rectangle{
+                        visible:panel.overwrite-open && root.tab-shown(panel.id);
+                        x:root.page-x(panel.id);
+                        y:root.page-y(panel.id);
+                        width:root.page-width(panel.id); height:root.page-height(panel.id);
+                        clip:true;
+                        background:#040503bb;
+                        TouchArea {}
+                        Rectangle{
+                            width:min(472px,parent.width);
+                            height:min(234px,parent.height);
+                            x:(parent.width - self.width)/2;
+                            y:(parent.height - self.height)/2;
+                            background:#191a17;
+                            border-radius:5px;
+                            border-width:1px;
+                            border-color:#946431;
+                            ScrollView { VerticalLayout{
+                                min-width:410px;
+                                padding:16px;
+                                spacing:12px;
+                                Label{
+                                    text:panel.upload-paused ? "Upload queue paused" : panel.keep-both-allowed ? "File already exists" : "Allow FTP upload?";
+                                    font-size:18px;
+                                }
+                                Muted{
+                                    text:panel.conflict-message;
+                                    wrap:word-wrap;
+                                }
+                                HorizontalLayout{
+                                    spacing:10px;
+                                    Rectangle{
+                                    }
+                                    Btn{
+                                        text:"Cancel";
+                                        clicked=>{root.tool-action(panel.id,"cancel-overwrite","");}
+                                    }
+                                    if !panel.upload-paused && panel.keep-both-allowed: Btn {
+                                        text:"Keep both";
+                                        clicked=>{root.tool-action(panel.id,"keep-both", "");}
+                                    }
+                                    if !panel.upload-paused: Btn {
+                                        text:"Skip file";
+                                        clicked=>{root.tool-action(panel.id,"skip-overwrite","");}
+                                    }
+                                    if !panel.upload-paused: Btn{
+                                        text:panel.keep-both-allowed ? "Replace" : "Allow write";
+                                        accent:true;
+                                        clicked=>{
+                                            root.tool-action(panel.id,"confirm-overwrite",root.edit-id);
+                                        }
+                                    }
+                                }
+                            }}
+                        }
+                    }
+}
+                if root.ai-open: Rectangle {
+                    x:parent.width - root.ai-width; width:root.ai-width; height:parent.height;
+                    clip:true; background:#151613; border-color:#363732; border-width:1px;
+                    TouchArea {}
+                    ToolPane {
+                        usable-width:346px;
+                        usable-height:root.ai-provider=="api" || root.ai-provider=="deepseek" ? 546px : 410px;
+                        VerticalLayout {
+                            spacing:9px; padding:12px;
+                            HorizontalLayout {
+                                height:30px; spacing:4px;
+                                Image { source:@image-url("ai.svg"); width:18px; height:18px; }
+                                Label { text:"Assistant"; font-size:16px; font-weight:700; horizontal-stretch:1; }
+                                Btn { text:root.ai-wide ? "Shrink" : "Expand"; flat:true; clicked=>{root.ai-wide=!root.ai-wide;} }
+                                Btn { text:"×"; width:28px; label:"Close assistant"; flat:true; clicked=>{root.ai-open=false;} }
+                            }
+                            HorizontalLayout {
+                                height:30px; spacing:4px;
+                                for provider in ["codex", "claude", "deepseek", "api"]: Btn {
+                                    text:provider=="codex" ? "Codex" : provider=="claude" ? "Claude" : provider=="deepseek" ? "DeepSeek" : "API";
+                                    label:provider=="claude" ? "Claude Code" : provider=="api" ? "Compatible API" : self.text;
+                                    horizontal-stretch:1; accent:root.ai-provider==provider;
+                                    clicked=>{root.action("ai-provider",provider);}
+                                }
+                            }
+                            Muted {
+                                text:root.ai-provider=="codex" ? "Codex CLI · Use codex login to sign in with ChatGPT." : root.ai-provider=="claude" ? "Claude Code · Sign in using claude auth login." : root.ai-provider=="deepseek" ? "DeepSeek API · Separate API billing applies." : "Compatible API · Confirm the HTTPS endpoint before sending.";
+                                wrap:word-wrap;
+                            }
+                            if root.ai-provider=="api": HorizontalLayout {
+                                spacing:8px;
+                                Field{ label:"HTTPS endpoint"; value<=>root.ai-endpoint; }
+                                Field{ label:"Model"; value<=>root.ai-model; }
+                            }
+                            if root.ai-provider=="deepseek": Field { label:"DeepSeek model"; value<=>root.ai-deepseek-model; }
+                            if root.ai-provider=="api" || root.ai-provider=="deepseek": Field {
+                                label:"API key · session only"; value<=>root.ai-key; secret:true;
+                            }
+                            if root.ai-transcript!="": TextEdit { text:root.ai-transcript; read-only:true; vertical-stretch:1; }
+                            if root.ai-transcript=="": Rectangle {
+                                vertical-stretch:1;
+                                background:#10110f; border-width:1px; border-color:#2b2c28; border-radius:5px;
+                                VerticalLayout {
+                                    alignment:center; spacing:8px; padding:12px;
+                                    Label {text:"How can I help?"; horizontal-alignment:center; font-size:16px;}
+                                    Muted { text:"Ask about SSH, or review a draft from Docker or Projects."; wrap:word-wrap; horizontal-alignment:center;}
+                                }
+                            }
+                            Muted { text:"Only your prompt is sent. Remove secrets and review suggested commands."; wrap:word-wrap; }
+                            TextEdit { text<=>root.ai-prompt; height:88px; }
+                            HorizontalLayout {
+                                height:30px; spacing:4px;
+                                Btn { text:"Clear"; flat:true; clicked=>{root.action("clear-chat","");} }
+                                Btn { text:"Preview counts"; label:"Preview workspace counts"; clicked=>{root.action("ai-preview","");} }
+                                Rectangle {}
+                                if root.ai-busy: Btn { text:"Stop"; clicked=>{root.action("ai-stop","");} }
+                                if !root.ai-busy: Btn { text:"Send →"; label:"Send to "+root.ai-provider-label; primary:true; clicked=>{root.action("ai-send","");} }
+                            }
+                        }
+                    }
                 }
             }
-            if root.page-shown("terminal"): HorizontalLayout{
-                padding:4px;
-                spacing:4px;
-                height:38px;
-                Btn{
-                    text:"Copy screen";
-                    clicked=>{
-                        root.action("copy-terminal",root.view=="terminal" ? "0" : "1");
-                    }
+            if root.page-shown("terminal"): HorizontalLayout {
+                padding:4px; spacing:4px; height:38px;
+                Btn{ text:"Copy screen"; clicked=>{root.action("copy-terminal",root.terminal-index+"");} }
+                Btn{ text:"Paste"; clicked=>{root.action("paste-terminal",root.terminal-index+"");} }
+                if root.workspace-width>=740px: Muted {
+                    text:root.current-terminal.title; overflow:elide; horizontal-alignment:center; horizontal-stretch:1;
                 }
-                Btn{
-                    text:"Paste";
-                    clicked=>{
-                        root.action("paste-terminal",root.view=="terminal" ? "0" : "1");
-                    }
-                }
-                if root.view=="terminal" && root.secondary-view=="terminal": Btn{
-                    text:"Paste second";
-                    clicked=>{
-                        root.action("paste-terminal","1");
-                    }
-                }
-                Rectangle{
-                }
-                Btn{
-                    text:"Files";
-                    clicked=>{
-                        root.action("files",root.selected-host);
-                    }
-                }
-                Btn{
-                    text:"Disconnect";
-                    clicked=>{
-                        root.action("disconnect",root.view=="terminal" ? root.active-session : root.secondary-session);
-                    }
+                Rectangle {}
+                if root.current-terminal.host-id!="": Btn {text:"SSH key"; label:"Edit host and SSH key"; clicked=>{root.action("edit",root.current-terminal.host-id);} }
+                if root.current-terminal.host-id!="": Btn {text:"Files"; clicked=>{root.action("files",root.current-terminal.host-id);} }
+                Btn {
+                    text:root.current-terminal.status=="SSH" || root.current-terminal.status=="Starting SSH…" ? "Disconnect" : "Connect";
+                    clicked=>{root.action(self.text=="Connect" ? "reconnect" : "disconnect",root.current-terminal.id);}
                 }
             }
             Rectangle{
@@ -1809,6 +2006,49 @@ export component MainWindow inherits Window {
                         width:100px;
                     }
                 }
+            }
+        }
+    }
+    if root.layout-open: Rectangle {
+        background:#05060477;
+        TouchArea {clicked=>{root.layout-open=false;}}
+        Rectangle {
+            x:parent.width - self.width - 10px; y:40px;
+            width:min(434px,parent.width - 24px);
+            height:min(parent.height - 58px,256px+min(6,root.layout-names.length)*38px);
+            background:#191a17; border-color:#45453e; border-width:1px; border-radius:7px;
+            TouchArea {}
+            VerticalLayout {
+                padding:14px; spacing:8px;
+                HorizontalLayout {
+                    height:30px;
+                    Label { text:"Workspace layouts"; font-size:16px; font-weight:700; horizontal-stretch:1; }
+                    Btn { text:"×"; label:"Close layouts"; flat:true; width:28px; clicked=>{root.layout-open=false;} }
+                }
+                Muted { text:"Save tab order, panes and assistant visibility on this device. Quick Connect, commands and drafts stay out of layouts."; wrap:word-wrap; }
+                HorizontalLayout {
+                    spacing:6px; height:30px;
+                    LineEdit { text<=>root.layout-name; placeholder-text:"Layout name"; enabled:!root.layout-busy; }
+                    Btn { text:"Save"; primary:true; enabled:root.layout-name!="" && !root.layout-busy; clicked=>{root.action("layout-save",root.layout-name);} }
+                }
+                Muted { text:"Saving with the same name updates that layout. Restoring keeps open tabs and waits for you to connect."; wrap:word-wrap; }
+                ScrollView {
+                    VerticalLayout {
+                        spacing:6px; padding-right:8px;
+                        if root.layout-names.length==0: Muted { text:"No saved layouts yet"; height:30px; }
+                        for name in root.layout-names: HorizontalLayout {
+                            height:30px; spacing:6px;
+                            Label { text:name; overflow:elide; horizontal-stretch:1; }
+                            Btn { text:"Restore"; accent:true; enabled:!root.layout-busy; clicked=>{root.action("layout-load",name);} }
+                            Btn {
+                                text:root.delete-layout==name ? "Confirm" : "Delete"; flat:true; enabled:!root.layout-busy;
+                                clicked=>{if root.delete-layout==name {root.delete-layout="";root.action("layout-delete",name);} else {root.delete-layout=name;}}
+                            }
+                        }
+                        Rectangle {}
+                    }
+                }
+                Muted {text:root.layout-busy ? "Working…" : root.layout-notice; height:26px; wrap:word-wrap; color:#edaa70;}
             }
         }
     }
@@ -1919,12 +2159,12 @@ export component MainWindow inherits Window {
             }
         }
     }
-    if root.delete-open || root.overwrite-open: Rectangle{
+    if root.delete-open: Rectangle{
         background:#040503bb;
         TouchArea {}
         Rectangle{
             width:472px;
-            height:root.delete-open ? 156px : 234px;
+            height:156px;
             x:(parent.width - self.width)/2;
             y:(parent.height - self.height)/2;
             background:#191a17;
@@ -1935,40 +2175,21 @@ export component MainWindow inherits Window {
                 padding:16px;
                 spacing:12px;
                 Label{
-                    text:root.delete-open ? "Delete this saved host?" : root.upload-paused ? "Upload queue paused" : root.keep-both-allowed ? "File already exists" : "Allow FTP upload?";
+                    text:"Delete this saved host?";
                     font-size:18px;
                 }
                 Muted{
-                    text:root.delete-open ? "This also removes the host’s saved folders and scripts." : root.conflict-message;
+                    text:"This also removes the host’s saved folders and scripts.";
                     wrap:word-wrap;
                 }
                 HorizontalLayout{
                     spacing:10px;
-                    Rectangle{
-                    }
+                    Rectangle{}
+                    Btn{ text:"Cancel"; clicked=>{root.delete-open=false;} }
                     Btn{
-                        text:"Cancel";
-                        clicked=>{
-                            root.delete-open=false;
-                            if root.overwrite-open {
-                                root.action("cancel-overwrite","");
-                            }
-                        }
-                    }
-                    if root.overwrite-open && !root.upload-paused && root.keep-both-allowed: Btn {
-                        text:"Keep both";
-                        clicked=>{root.action("keep-both", "");}
-                    }
-                    if root.overwrite-open && !root.upload-paused: Btn {
-                        text:"Skip file";
-                        clicked=>{root.action("skip-overwrite","");}
-                    }
-                    if root.delete-open || !root.upload-paused: Btn{
-                        text:root.delete-open ? "Delete Host" : root.keep-both-allowed ? "Replace" : "Allow write";
+                        text:"Delete Host";
                         accent:true;
-                        clicked=>{
-                            root.action(root.delete-open ? "confirm-delete" : "confirm-overwrite",root.edit-id);
-                        }
+                        clicked=>{root.action("confirm-delete",root.edit-id);}
                     }
                 }
             }

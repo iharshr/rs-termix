@@ -353,6 +353,32 @@ pub(crate) fn flags(identity: Option<&Identity>) -> Vec<std::ffi::OsString> {
     args
 }
 
+/// Import uses the same parser and device encryption as Edit Host. Preview never
+/// creates a device key or writes an identity.
+pub(crate) async fn import_termix(
+    store: &Store,
+    bytes: &[u8],
+    apply: bool,
+    include_keys: bool,
+) -> Result<rs_termix_core::ImportReport> {
+    store
+        .import_termix_keys(bytes, apply, include_keys, |host, text, write| {
+            let value = normalize(text)?;
+            Identity::validate(value.as_bytes())?;
+            if write {
+                let master = device_key(true).map_err(|_| anyhow!(KEY_STORE))?;
+                Ok(Some(seal(
+                    &master,
+                    &Endpoint::from(host),
+                    value.as_bytes(),
+                )?))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

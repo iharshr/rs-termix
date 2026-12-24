@@ -15,12 +15,12 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | Capability | Current scope |
 | --- | --- |
 | Dashboard | Connect, browse files, open saved scripts or edit a profile from its row. On narrow desktop windows, select a host in the sidebar to reach Scripts. Opening Scripts leaves commands waiting for review |
-| [Workspace tabs](#switch-and-split-tabs) | Open AI and Account from the header. Keep tools beside SSH sessions and Shift-click tabs to split the workspace |
+| [Workspace tabs](#switch-and-split-tabs) | Arrange up to four panes, drag tabs and save layouts. Keep the AI panel open while switching tools |
 | [SSH private keys](#attach-an-ssh-key-to-a-host) | Paste a private key or select a PEM or OpenSSH file when adding or editing a host. Attachments are encrypted on the runtime machine and excluded from GitHub sync |
 | Browser workspace | Switch between Dashboard and Homepage. Keep the host tree, Quick Connect or Connections beside the current tab. Search hosts and actions from the command palette |
 | Sidebar | Hover over the left icons to reveal labels. Collapse the host list for more terminal space and preview it by hovering. Pin the navigation labels on wide windows |
 | Profiles | Create, edit, delete, search, pin and organize SSH destinations in SQLite. Filter by tag, expand nested folders and copy a shell-quoted SSH command |
-| Termix migration | Preview a host JSON export or plaintext user export. Apply valid profiles in a transaction. Skip duplicates and unsupported routes. Leave credentials out |
+| Termix migration | Preview a host JSON export or plaintext user export. Optionally attach SSH keys to new hosts and repair matching profiles without duplicates. Skip passwords and unsupported routes |
 | Native workspace | Slint software rendering, profile editing and search, Quick Connect, OpenSSH tabs, adjustable horizontal and vertical splits, scrollback, clipboard, AI chat and MCP setup |
 | Folder shortcuts | Save SFTP directories per host in SQLite. Reopen them in Files or start a terminal there on desktop and web |
 | One-click scripts | Review a saved command, optionally fill in inputs and run once in a separate SSH tab. Start a new script from an SFTP folder |
@@ -29,7 +29,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | [Docker](docs/DOCKER.md) | Manage containers, deploy one Compose service with health checks and image rollback, and back up images or named volumes locally, on an SSH server or both |
 | [Projects](docs/PROJECTS.md) | Browse a folder or GitHub checkout, edit Terraform and Ansible in forms or source, review changes and execute installed tools on the runtime machine |
 | File manager | Browse folders, create directories, download files and stage uploads. Keep both copies of an SFTP file when names collide. Filter and page through large listings in the browser. Transfers allow up to 8 MiB per file |
-| Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Launch a saved host or a temporary Quick Connect destination, split two terminal tabs and disconnect individually |
+| Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Launch a saved host or a temporary Quick Connect destination, split up to four tabs and disconnect individually |
 | [MCP on main](docs/AI-MCP.md#connect-an-mcp-client) | Copy a local Codex or Claude Code configuration for workspace counts, with optional read-only host listing and search |
 | [AI on main](docs/AI-MCP.md) | Choose Codex, Claude Code, DeepSeek or a compatible API. Review an editable Docker or infrastructure draft, preview workspace counts or stop a request. |
 | [Account & sync](docs/GITHUB-SYNC.md) | Restricted GitHub App or automatic OAuth setup, encrypted workspace sync and optional OS credential storage on desktop and web |
@@ -77,14 +77,19 @@ Renaming, pinning and moving a host preserve the attachment. Editing the usernam
 
 ## Switch and split tabs
 
-Open **AI** or **Sign in** from the header. Signing in uses **Account & sync**. Start the browser runtime with `serve --enable-terminal --enable-sync` to enable both SSH and GitHub login. These controls use icons on smaller screens.
+Open **AI** in the header to dock the assistant on the right. Expand it for more working space or close it and reopen it to resume a draft. The panel stays available across tools without using a tab or split pane. **Sign in** opens Account & sync. Start the browser runtime with `serve --enable-terminal --enable-sync` for SSH and GitHub login.
 
-- **Desktop** — Click a tab, then hold Shift and click a second tab. The pair opens immediately. Drag the divider or use the orientation control. Click a tab normally to show it alone. Each tool has one tab, so reopening Files or Scripts for another host changes that tool's target.
-- **Browser** — Activate a tab, Shift-click one to three more and choose **Split selected tabs**. On a touchscreen use **Select multiple tabs** instead of Shift. Two panes have a draggable divider. Choose **Exit split view** to keep all the tabs open. Files and Scripts have separate tabs per host.
+- **Desktop** — Select a tab, then Shift-click up to three other tabs. Each selection immediately adds a pane. Shift-click a selected tab to remove it from the split. Click any tab normally to show it alone. Drag the dividers to resize.
+- **Browser** — Select a tab, Shift-click one to three others and choose **Split selected tabs**. On a touchscreen choose **Select multiple tabs** first. Drag the divider in a pair or choose **Exit split view** to return to one pane.
+- **Files and Scripts** — Open these tools from each host’s dashboard row. Each host has separate tabs, with independent paths, upload selections and script drafts. Click inside a terminal to send input to that session.
+- **Reorder and close** — Drag a tab by its title or focus it and use Alt+Left or Alt+Right. Reordering leaves active panes in place. Desktop keeps Dashboard pinned. Closing a terminal with its × ends that connection.
+- **Layouts** — Open **Layouts** in the header, enter a name and save. On a narrow browser window, use the **All tabs** chevron. Reuse the name to update the arrangement. Restoring a layout preserves other open tabs and brings back tab order, visible panes, split settings and assistant visibility. Missing or changed hosts are skipped. Restored terminals wait for **Connect** unless the session is already open.
 
-Try a terminal beside Files, Scripts beside AI, or two SSH sessions. Switching tabs leaves sessions connected. Closing a terminal tab ends its connection. Narrow windows stack tools automatically.
+Layouts are local to the desktop database or the browser origin. They include saved host identifiers and connection metadata. They exclude private keys, terminal contents, script text, drafts, queued files and Quick Connect destinations. Use the same local URL and port to find saved browser layouts after restarting.
 
-![Native assistant beside a connected synthetic SSH terminal](docs/images/workspace-tabs.png)
+![Native four-pane workspace with independent Files and Scripts for two synthetic hosts](docs/images/workspace-four.png)
+
+[See the expandable assistant beside two connected terminals](docs/images/workspace-tabs.png)
 
 ## Expand or collapse the sidebar
 
@@ -96,7 +101,7 @@ To keep the panel open, use the **›** chevron inside the preview or the sideba
 
 Click **+ Add Host**, **Import Termix** or **Quick Connect**. Search by host, user, address, folder or tag. Click the terminal icon on a dashboard row to start SSH. Click the host name in the sidebar for edit and pin actions. A temporary Quick Connect destination is saved only if you choose **Save as Host**.
 
-With a terminal active, the split button in the top right reuses another open terminal, or opens a second SSH connection when there is only one terminal. Use Shift-click to pair specific tabs without connecting again. Click a pane to focus it. Use `Ctrl+Shift+C` for the visible screen and `Ctrl+Shift+V` to paste. A disconnected session leaves a readable tab. The native preview supports twelve terminal tabs and two visible panes.
+With a terminal active, the split button in the top right reuses another open terminal, or opens a second SSH connection when there is only one terminal. Use Shift-click to pair specific tabs without connecting again. Click a pane to focus it. Use `Ctrl+Shift+C` for the visible screen and `Ctrl+Shift+V` to paste. A disconnected session leaves a readable tab. The native preview supports twelve terminal tabs and four visible panes.
 
 Use **AI assistant** for a typed message and **MCP integration** to copy the stdio client configuration for this executable and database.
 
@@ -182,13 +187,17 @@ Dashboard activity lasts for the current page. Saved profiles and open tabs desc
 
 ## Migrate from Termix
 
-Prefer a credential-free host export. On desktop, **Import Termix** opens a JSON picker and shows counts before applying. In the web app, click **Import**, drop the JSON file, review eligible and skipped rows and confirm. The CLI previews by default.
+For profile-only migration use a credential-free host export. On desktop, **Import Termix** opens a JSON picker and shows counts before applying. In the web app, click **Import**, drop the JSON file, review eligible and skipped rows and confirm. The CLI previews by default.
 
 ```sh
 ./target/release/rs-termix import /path/to/termix-hosts.json
 ./target/release/rs-termix import /path/to/termix-hosts.json --apply
 ./target/release/rs-termix hosts
 ```
+
+If an imported host reports `Permission denied (publickey)` and your working SSH command uses `-i`, attach that same private key in **Edit Host**. On the desktop, the disconnected pane offers **Edit SSH key** and **Retry**. Save first, then retry.
+
+To repair several profiles, reimport the original Termix JSON with key attachment enabled. On desktop, answer **Yes** to **Import private SSH keys?** In the browser, check **Include supported SSH private keys** before choosing the file. From the CLI, add `--include-keys` to both preview and apply. Check the counts before confirming. The importer can attach keys to existing hosts that match the address, port and username. It preserves existing keys and skips duplicate profiles. An export without private keys requires a separate key attachment. Store any credential-bearing export securely, outside your repositories.
 
 The [migration guide](docs/TERMIX-IMPORT.md) has a synthetic example, field mapping, skip rules and an isolated rehearsal. Do not import a live database or commit an export.
 

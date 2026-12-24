@@ -19,10 +19,36 @@ impl Client {
         host: Host,
         default_directory: Option<String>,
     ) {
+        let id = format!("scripts:{}", host.id);
+        self.tool_scope(ui, &id, || {
+            let previous = self.scripts.borrow().host.clone();
+            if let Some(previous) = previous {
+                let same = previous.address == host.address
+                    && previous.port == host.port && previous.username == host.username;
+                // Keep a live draft or review intact. Otherwise refresh the
+                // script list and bookmarks, including folders saved in Files.
+                if same && (!ui.get_script_mode().is_empty() || self.scripts.borrow().busy) {
+                    if default_directory.is_some() {
+                        self.scripts.borrow_mut().default_directory = default_directory;
+                    }
+                    self.workspace_open_tool(ui, "scripts", &previous);
+                    return;
+                }
+                if ui.get_script_mode() == "edit" {
+                    self.workspace_open_tool(ui, "scripts", &previous);
+                    ui.set_status("This host destination changed. Save or cancel the existing draft before reopening Scripts for the changed profile.".into());
+                    return;
+                }
+            }
+            self.load_scripts_inner(ui, host, default_directory)
+        });
+    }
+    fn load_scripts_inner(&self, ui: &MainWindow, host: Host, default_directory: Option<String>) {
         let epoch = {
             let mut state = self.scripts.borrow_mut();
             state.epoch = state.epoch.wrapping_add(1);
             state.host = Some(host.clone());
+            state.busy = true;
             state.default_directory = default_directory;
             state.items.clear();
             state.selected = None;
@@ -41,9 +67,9 @@ impl Client {
             )
             .into(),
         );
-        ui.invoke_navigate("scripts".into());
+        self.workspace_open_tool(ui, "scripts", &host);
         let store = self.store.clone();
-        self.task(
+        self.tool_task(
             async move {
                 Ok::<_, anyhow::Error>((
                     store.list_scripts(&host).await?,
@@ -54,6 +80,7 @@ impl Client {
                 if this.scripts.borrow().epoch != epoch {
                     return;
                 }
+                this.scripts.borrow_mut().busy = false;
                 match result {
                     Ok((items, bookmarks)) => {
                         ui.set_script_folders(rows(
@@ -73,16 +100,12 @@ impl Client {
         );
     }
 
-    pub(super) fn script_action(&self, ui: &MainWindow, action: &str, arg: &str) {
+    pub(super) fn script_action_inner(&self, ui: &MainWindow, action: &str, arg: &str) {
         if action == "scripts" {
-            if self
-                .scripts
-                .borrow()
-                .host
-                .as_ref()
-                .is_some_and(|host| arg.is_empty() || host.id == arg)
-            {
-                ui.invoke_navigate("scripts".into());
+            let existing = self.scripts.borrow().host.clone();
+            if let Some(existing) = existing {
+                let fresh = self.host(&existing.id).unwrap_or(existing);
+                self.load_scripts(ui, fresh, None);
                 return;
             }
             if let Some(host) = self.host(arg) {
@@ -201,7 +224,7 @@ impl Client {
                 let store = self.store.clone();
                 self.scripts.borrow_mut().busy = true;
                 let reload = host.clone();
-                self.task(
+                self.tool_task(
                     async move {
                         if remove {
                             let (id, revision) =
@@ -224,7 +247,7 @@ impl Client {
                             return;
                         }
                         match result {
-                            Ok(()) => this.load_scripts(ui, reload, default_directory),
+                            Ok(()) => this.load_scripts_inner(ui, reload, default_directory),
                             Err(e) => ui.set_status(e.to_string().into()),
                         }
                     },
@@ -283,5 +306,36 @@ impl Client {
             }
             _ => {}
         }
+    }
+}
+
+impl Scripts {
+    pub(super) fn in_progress(&self) -> bool {
+        self.busy
+    }
+    pub(super) fn restore(&mut self, host: Host) {
+        self.host = Some(host);
+        self.busy = true;
+    }
+}
+
+impl Client {
+    pub(super) fn restore_scripts_data(
+        &self,
+        ui: &MainWindow,
+        items: Vec<Script>,
+        bookmarks: Vec<String>,
+    ) {
+        ui.set_script_folders(rows(bookmarks.into_iter().map(Into::into).collect()));
+        ui.set_script_names(rows(items.iter().map(|s| s.name.as_str().into()).collect()));
+        let mut state = self.scripts.borrow_mut();
+        state.items = items;
+        state.busy = false;
+    }
+}
+
+impl Scripts {
+    pub(super) fn finish_loading(&mut self) {
+        self.busy = false;
     }
 }

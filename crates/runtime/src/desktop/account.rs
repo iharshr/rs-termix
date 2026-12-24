@@ -109,7 +109,7 @@ impl Client {
                     Ok(status) => {
                         let open = start_login
                             && !status.code.is_empty()
-                            && (ui.get_view() == "account" || ui.get_secondary_view() == "account");
+                            && ui.invoke_page_shown("account".into());
                         this.account_status(ui, status);
                         if open {
                             this.account_action(ui, "account-device-link");

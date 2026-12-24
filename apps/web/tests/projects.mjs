@@ -158,7 +158,7 @@ try {
     });
   }
   await page.getByRole('button', { name: 'Prepare AI context' }).click();
-  await page.getByRole('tabpanel', { name: 'Assistant' }).waitFor();
+  await page.getByRole('complementary', { name: 'Assistant' }).waitFor();
   assert.equal(calls.filter((x) => x.action === 'ai').length, 1);
   const prompt = page.getByLabel('Your question for the assistant');
   assert.equal(
@@ -177,6 +177,9 @@ try {
     beforeSend,
     'Chat cannot execute a project action',
   );
+  await page
+    .getByRole('button', { name: 'Close assistant', exact: true })
+    .click();
   await page.getByRole('tab', { name: 'Projects', exact: true }).click();
   await page.setViewportSize({ width: 390, height: 844 });
   await page

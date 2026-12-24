@@ -86,22 +86,16 @@ try {
   await page
     .getByRole('button', { name: 'Open AI assistant', exact: true })
     .click();
-  await page
-    .getByRole('tab', { name: 'smokeone', exact: true })
-    .click({ modifiers: ['Shift'] });
-  await page
-    .getByRole('button', { name: 'Split selected tabs', exact: true })
-    .click();
   const mixed = page.locator('.terminal-pane:not(.hidden)');
   assert.equal(await mixed.count(), 1);
-  const assistant = await page.locator('#panel-ai').boundingBox();
+  const assistant = await page.locator('.assistant-drawer').boundingBox();
   const terminal = await mixed.boundingBox();
-  assert(assistant.x + assistant.width <= terminal.x + 1);
+  assert(assistant.x >= terminal.x + terminal.width - 1);
   assert.equal(sockets.size, 2);
   assert.equal(identifications, 2);
   await screenshot('terminal-assistant');
   await page
-    .getByRole('button', { name: 'Close Assistant tab', exact: true })
+    .getByRole('button', { name: 'Close assistant', exact: true })
     .click();
   assert.equal(await mixed.count(), 1);
   await page

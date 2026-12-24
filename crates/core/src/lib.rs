@@ -1,10 +1,13 @@
 //! Local, credential-free SSH profiles and conservative Termix imports.
+mod import_credentials;
 mod network;
 pub use network::*;
 mod account;
 mod inventory;
+mod layouts;
 mod local_keys;
 pub use inventory::WorkspaceCounts;
+pub use layouts::{Layout, LayoutTab};
 pub use local_keys::KeyChange;
 mod scripts;
 mod workspace;
@@ -56,6 +59,10 @@ pub struct ImportReport {
     pub skipped: usize,
     pub warnings: Vec<String>,
     pub applied: bool,
+    pub keys_new: usize,
+    pub keys_matching: usize,
+    pub keys_unavailable: usize,
+    pub keys_existing: usize,
 }
 #[derive(Clone)]
 pub struct Store {
@@ -153,6 +160,7 @@ impl Store {
         network::init(&pool).await?;
         workspace::init(&pool).await?;
         local_keys::init(&pool).await?;
+        layouts::init(&pool).await?;
         Ok(Self { pool })
     }
     pub async fn list_hosts(&self) -> Result<Vec<Host>> {
@@ -400,6 +408,16 @@ impl Store {
         Ok(())
     }
     pub async fn import_termix(&self, bytes: &[u8], apply: bool) -> Result<ImportReport> {
+        self.import_termix_keys(bytes, apply, false, |_, _, _| Ok(None))
+            .await
+    }
+    pub async fn import_termix_keys(
+        &self,
+        bytes: &[u8],
+        apply: bool,
+        include_keys: bool,
+        mut prepare: impl FnMut(&Host, &str, bool) -> Result<Option<Vec<u8>>> + Send,
+    ) -> Result<ImportReport> {
         if bytes.len() > 16 * 1024 * 1024 {
             bail!("Import exceeds size limit");
         }
@@ -417,51 +435,90 @@ impl Store {
             .or_else(|| data.get("hosts").and_then(Value::as_array))
             .or_else(|| data.pointer("/userData/sshHosts").and_then(Value::as_array))
             .ok_or_else(|| anyhow!("Unsupported import format"))?;
-        let mut credential_users = HashMap::new();
-        if let Some(credentials) = data.get("credentials").and_then(Value::as_array) {
-            for credential in credentials {
-                if let Some(alias) = credential.get("alias").and_then(Value::as_str) {
-                    credential_users
-                        .entry(alias)
-                        .and_modify(|value| *value = None)
-                        .or_insert(Some(
-                            credential
-                                .get("username")
-                                .and_then(Value::as_str)
-                                .unwrap_or(""),
-                        ));
-                }
-            }
-        }
+        let credentials = import_credentials::Credentials::index(&data);
         let mut tx = self.pool.begin().await.map_err(db_error)?;
-        let existing = sqlx::query("SELECT address,port,username FROM hosts")
+        let existing = sqlx::query("SELECT * FROM hosts")
             .fetch_all(&mut *tx)
             .await
             .map_err(db_error)?;
         let mut seen = HashSet::new();
+        let mut matching = HashMap::new();
         for r in existing {
-            seen.insert((
-                r.get::<String, _>("address").to_lowercase(),
-                r.get::<i64, _>("port") as u16,
-                r.get::<String, _>("username"),
-            ));
+            let h = host_from_row(r)?;
+            matching.insert(
+                (h.address.to_lowercase(), h.port, h.username.clone()),
+                h.clone(),
+            );
+            seen.insert((h.address.to_lowercase(), h.port, h.username));
         }
         let mut report = ImportReport {
             hosts: vec![],
             skipped: 0,
             warnings: vec![],
             applied: apply,
+            keys_new: 0,
+            keys_matching: 0,
+            keys_unavailable: 0,
+            keys_existing: 0,
         };
         for (index, row) in rows.iter().enumerate() {
-            let parsed =
-                resolve_share_username(row, &credential_users).and_then(|row| parse_row(&row));
-            let reason = match parsed {
-                Ok(host) if seen.insert(identity(&host)) => {
-                    report.hosts.push(host);
-                    None
+            let reason = match credentials.resolve(row) {
+                Ok((host, key)) => {
+                    let fresh = seen.insert(identity(&host));
+                    let target = if fresh {
+                        let h = if apply {
+                            insert(&mut tx, host.clone()).await?
+                        } else {
+                            Host {
+                                id: String::new(),
+                                name: host.name.clone(),
+                                address: host.address.clone(),
+                                port: host.port,
+                                username: host.username.clone(),
+                                folder: host.folder.clone(),
+                                tags: host.tags.clone(),
+                                pinned: host.pinned,
+                            }
+                        };
+                        report.hosts.push(host.clone());
+                        Some(h)
+                    } else {
+                        matching.remove(&identity(&host))
+                    };
+                    if let Some(target) = target {
+                        let exists: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM local_ssh_keys WHERE host_id=?)",
+                        )
+                        .bind(&target.id)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+                        if exists {
+                            report.keys_existing += 1;
+                        } else if include_keys {
+                            let prepared = key.and_then(|key| prepare(&target, key, apply).ok());
+                            if let Some(ciphertext) = prepared {
+                                if fresh {
+                                    report.keys_new += 1;
+                                } else {
+                                    report.keys_matching += 1;
+                                }
+                                if apply {
+                                    let ciphertext = ciphertext
+                                        .ok_or_else(|| anyhow!("Identity preparation failed"))?;
+                                    if !(40..=66000).contains(&ciphertext.len()) {
+                                        bail!("Invalid encrypted identity");
+                                    }
+                                    sqlx::query("INSERT INTO local_ssh_keys (host_id,address,port,username,ciphertext) VALUES (?,?,?,?,?)").bind(&target.id).bind(&target.address).bind(target.port).bind(&target.username).bind(ciphertext).execute(&mut *tx).await.map_err(db_error)?;
+                                }
+                            } else {
+                                report.keys_unavailable += 1;
+                            }
+                        }
+                    }
+                    (!fresh).then(|| "Duplicate endpoint: profile skipped; missing key considered separately when enabled".to_owned())
                 }
-                Ok(_) => Some("Duplicate endpoint".to_owned()),
-                Err(error) => Some(error.to_string()), // Parser errors are static descriptions only.
+                Err(error) => Some(error.to_string()),
             };
             if let Some(reason) = reason {
                 report.skipped += 1;
@@ -477,11 +534,8 @@ impl Store {
                 .warnings
                 .push("Additional skipped row details omitted.".into());
         }
-        report.warnings.push("Credentials and unrecognized settings are never imported. Non-routing SSH options are ignored. Configure authentication separately.".into());
+        report.warnings.push("Passwords are excluded. Unavailable keys (missing, invalid, or not saved): attach your private key in Edit Host on this device. Non-routing SSH options are ignored.".into());
         if apply {
-            for host in &report.hosts {
-                insert(&mut tx, host.clone()).await?;
-            }
             tx.commit().await.map_err(db_error)?;
         } else {
             tx.rollback().await.map_err(db_error)?;
@@ -570,39 +624,6 @@ fn aliases<'a>(row: &'a Value, keys: &[&str]) -> Result<Option<&'a Value>> {
         }
     }
     Ok(selected)
-}
-
-fn resolve_share_username(
-    row: &Value,
-    credential_users: &HashMap<&str, Option<&str>>,
-) -> Result<Value> {
-    if !row.is_object() {
-        bail!("Invalid host row");
-    }
-    if aliases(row, &["username", "user"])?
-        .and_then(Value::as_str)
-        .is_some_and(|u| !u.is_empty())
-    {
-        return Ok(row.clone());
-    }
-    let alias = row
-        .get("credentialAlias")
-        .and_then(Value::as_str)
-        .filter(|a| !a.is_empty())
-        .ok_or_else(|| anyhow!("Missing username; no credential alias available"))?;
-    let username = credential_users
-        .get(alias)
-        .ok_or_else(|| anyhow!("Missing username; credential alias could not be resolved"))?
-        .ok_or_else(|| anyhow!("Missing username; credential alias is ambiguous"))?;
-    if !valid_username(username) {
-        bail!("Missing username; credential alias has no valid username");
-    }
-    let mut resolved = row.clone();
-    resolved
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("Invalid host row"))?
-        .insert("username".into(), Value::String(username.into()));
-    Ok(resolved)
 }
 
 fn parse_row(row: &Value) -> Result<NewHost> {

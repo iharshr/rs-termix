@@ -344,13 +344,16 @@ impl Client {
                     return Ok::<_, anyhow::Error>(None);
                 };
                 let bytes = crate::import_bytes(file.path().to_owned()).await?;
-                let preview = store.import_termix(&bytes, false).await?;
+                let include_keys = rfd::AsyncMessageDialog::new()
+                    .set_title("Import private SSH keys?")
+                    .set_description("Include available private keys from this export on this device? This can also repair identical profiles missing a key. Existing keys are kept. Passwords are excluded.")
+                    .set_buttons(rfd::MessageButtons::YesNo).show().await == rfd::MessageDialogResult::Yes;
+                let preview = crate::identity::import_termix(&store, &bytes, false, include_keys).await?;
                 let confirmation = rfd::AsyncMessageDialog::new()
                     .set_title("Import Termix profiles")
                     .set_description(format!(
-                        "Import {} new hosts? {} entries skipped. Credentials are excluded.",
-                        preview.hosts.len(),
-                        preview.skipped
+                        "Import {} new hosts and attach the selected keys? {} profile entries skipped.\n\nKeys for new hosts  {}\nKeys for matching hosts  {}\nAlready attached  {}\nUnavailable or invalid  {}\n\nYou can also attach a key in Edit Host.",
+                        preview.hosts.len(), preview.skipped, preview.keys_new, preview.keys_matching, preview.keys_existing, preview.keys_unavailable
                     ))
                     .set_buttons(rfd::MessageButtons::OkCancel)
                     .show()
@@ -358,22 +361,24 @@ impl Client {
                 if confirmation != rfd::MessageDialogResult::Ok {
                     return Ok(None);
                 }
-                let report = store.import_termix(&bytes, true).await?;
+                let report = crate::identity::import_termix(&store, &bytes, true, include_keys).await?;
                 Ok(Some((
                     store.list_hosts().await?,
                     report.hosts.len(),
                     report.skipped,
+                    report.keys_new + report.keys_matching,
+                    report.keys_unavailable,
                 )))
             },
             |this, ui, result| {
                 this.saving.set(false);
                 match result {
-                    Ok(Some((hosts, count, skipped))) => {
+                    Ok(Some((hosts, count, skipped, attached, unavailable))) => {
                         *this.hosts.borrow_mut() = hosts;
                         ui.set_search("".into());
                         ui.set_sidebar("hosts".into());
                         this.show_hosts(ui, "", 0);
-                        let message = format!("Imported {count} hosts, skipped {skipped}").into();
+                        let message = format!("Imported {count} hosts · {skipped} skipped · {attached} SSH keys attached · {unavailable} unavailable").into();
                         ui.set_status(message);
                         ui.set_activity(ui.get_status());
                     }

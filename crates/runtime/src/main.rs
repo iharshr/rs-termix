@@ -100,6 +100,11 @@ enum Command {
         file: PathBuf,
         #[arg(long, help = "Commit the previewed changes to the local database")]
         apply: bool,
+        #[arg(
+            long,
+            help = "Import available private keys locally, including matching hosts missing a key"
+        )]
+        include_keys: bool,
     },
     /// Print saved host metadata as JSON without opening SSH connections.
     Hosts,
@@ -273,11 +278,17 @@ async fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&store.list_hosts().await?)?
         ),
-        Command::Import { file, apply } => {
+        Command::Import {
+            file,
+            apply,
+            include_keys,
+        } => {
             let bytes = import_bytes(file).await?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&store.import_termix(&bytes, apply).await?)?
+                serde_json::to_string_pretty(
+                    &identity::import_termix(&store, &bytes, apply, include_keys).await?
+                )?
             );
         }
         Command::Mcp { summary_only } => mcp(store, summary_only).await?,
@@ -542,6 +553,8 @@ async fn save_host(app: App, id: &str, bytes: Bytes) -> Response {
 #[derive(Deserialize)]
 struct ImportQuery {
     #[serde(default)]
+    include_keys: bool,
+    #[serde(default)]
     apply: bool,
 }
 async fn import(
@@ -549,7 +562,7 @@ async fn import(
     Query(query): Query<ImportQuery>,
     bytes: Bytes,
 ) -> Response {
-    match app.store.import_termix(&bytes, query.apply).await {
+    match identity::import_termix(&app.store, &bytes, query.apply, query.include_keys).await {
         Ok(v) => Json(v).into_response(),
         Err(reason) => {
             let message = match reason.to_string().as_str() {

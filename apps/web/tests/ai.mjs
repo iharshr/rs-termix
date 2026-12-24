@@ -78,7 +78,10 @@ try {
     .locator('.rail')
     .getByRole('button', { name: 'Ask assistant', exact: true })
     .click();
-  const panel = page.getByRole('tabpanel', { name: 'Assistant', exact: true });
+  const panel = page.getByRole('complementary', {
+    name: 'Assistant',
+    exact: true,
+  });
   const prompt = panel.getByLabel('Your question for the assistant');
   const send = panel.getByRole('button', { name: 'Send prompt', exact: true });
   await panel

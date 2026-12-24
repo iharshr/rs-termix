@@ -9,6 +9,7 @@ mod projects;
 mod screen;
 mod scripts;
 mod sessions;
+mod tools;
 mod workspace;
 
 use rs_termix_core::{Host, Store};
@@ -48,6 +49,7 @@ struct Client {
     workspace: Rc<RefCell<workspace::Workspace>>,
     sessions: Rc<RefCell<Vec<sessions::Tab>>>,
     manager: Rc<RefCell<manager::Manager>>,
+    tools: Rc<RefCell<tools::Tools>>,
     clipboard: Rc<RefCell<Option<arboard::Clipboard>>>,
     chat_epoch: Rc<Cell<u64>>,
     chat_cancel: Rc<RefCell<Option<tokio::sync::oneshot::Sender<()>>>>,
@@ -111,6 +113,9 @@ impl Client {
 
     fn action(&self, ui: &MainWindow, action: &str, arg: &str) {
         match action {
+            "layout-list" | "layout-load" | "layout-save" | "layout-delete" => {
+                self.layouts(ui, action, arg)
+            }
             "workspace-select" | "workspace-split" | "workspace-close" => {
                 self.workspace_action(ui, action, arg)
             }
@@ -122,7 +127,7 @@ impl Client {
                 self.catalog_action(ui, action, arg)
             }
             "connect" | "quick-connect" | "select-session" | "close-session" | "disconnect"
-            | "split" | "split-direction" | "copy-terminal" | "paste-terminal" => {
+            | "reconnect" | "split" | "split-direction" | "copy-terminal" | "paste-terminal" => {
                 self.session_action(ui, action, arg)
             }
             a if a.starts_with("account-") => self.account_action(ui, a),
@@ -352,6 +357,7 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         workspace: Default::default(),
         sessions: Default::default(),
         manager: Default::default(),
+        tools: Default::default(),
         clipboard: Default::default(),
         chat_epoch: Default::default(),
         chat_cancel: Default::default(),
@@ -426,13 +432,32 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
             controller.action(&window, &action, &arg);
         }
     });
+    let controller = client.clone();
+    ui.on_tool_action(move |id, action, arg| {
+        if let Some(window) = controller.ui.upgrade() {
+            controller.tool_action(&window, &id, &action, &arg);
+        }
+    });
     client.account_action(&ui, "account-poll");
     client.install_terminal_input(&ui);
+    client.install_workspace(&ui);
     let controller = client.clone();
+    // Some native drag sources supply no cursor coordinates. In that case
+    // use the destination chooser if there is more than one file pane.
+    let pointer = Cell::new(None);
     ui.window().on_winit_window_event(move |_, event| {
         if let Some(window) = controller.ui.upgrade() {
             match event {
-                WindowEvent::DroppedFile(path) => controller.dropped(&window, path.clone()),
+                WindowEvent::CursorMoved { position, .. } => {
+                    let p = position.to_logical::<f32>(window.window().scale_factor().into());
+                    pointer.set(Some((p.x, p.y)));
+                }
+                WindowEvent::CursorLeft { .. } | WindowEvent::HoveredFileCancelled => {
+                    pointer.set(None);
+                }
+                WindowEvent::DroppedFile(path) => {
+                    controller.dropped(&window, path.clone(), pointer.get())
+                }
                 WindowEvent::RedrawRequested => controller.draw_terminals(&window),
                 _ => {}
             }

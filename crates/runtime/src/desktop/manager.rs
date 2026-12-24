@@ -227,16 +227,25 @@ fn failure(ui: &MainWindow, context: &str) {
     ui.set_status(format!("{context} failed. Check host profile, authentication, host trust, path and permissions. Reopen Files if the profile changed.").into());
 }
 impl Client {
-    pub(super) fn dropped(&self, ui: &MainWindow, path: PathBuf) {
-        if ui.get_view() != "files"
-            && ui.get_secondary_view() != "files"
-            && !ui.get_editor_open()
-            && !ui.get_overwrite_open()
-        {
+    pub(super) fn dropped(&self, ui: &MainWindow, path: PathBuf, point: Option<(f32, f32)>) {
+        use slint::Model;
+        let panels = ui.get_tool_panels();
+        let mut files = panels
+            .iter()
+            .filter(|r| r.page == "files" && ui.invoke_tab_shown(r.id.clone()));
+        let target = if let Some((x, y)) = point {
+            files.find(|r| ui.invoke_inside_pane(r.id.clone(), x, y))
+        } else {
+            files.next().filter(|_| files.next().is_none())
+        };
+        let id = target
+            .map(|r| r.id.to_string())
+            .unwrap_or_else(|| "files:".to_owned());
+        if id == "files:" {
             ui.set_sidebar("hosts".into());
             ui.invoke_navigate("destinations".into());
         }
-        self.stage_files(ui, vec![path]);
+        self.tool_scope(ui, &id, || self.stage_files(ui, vec![path]));
     }
     fn stage_files(&self, ui: &MainWindow, paths: Vec<PathBuf>) {
         {
@@ -257,7 +266,7 @@ impl Client {
             state.staging = true;
         }
         ui.set_file_busy(true);
-        self.task(
+        self.tool_task(
             async move {tokio::task::spawn_blocking(move||stage(paths)).await},
             |client,ui,result| {
                 let mut state = client.manager.borrow_mut();
@@ -282,7 +291,7 @@ impl Client {
             }
         );
     }
-    pub(super) fn file_action(&self, ui: &MainWindow, action: &str, arg: &str) {
+    pub(super) fn file_action_inner(&self, ui: &MainWindow, action: &str, arg: &str) {
         if action == "files" {
             {
                 let state = self.manager.borrow();
@@ -292,7 +301,11 @@ impl Client {
                         .as_ref()
                         .is_some_and(|host| arg.is_empty() || arg == host.id)
                     {
-                        ui.invoke_navigate("files".into());
+                        let host = state.host.clone();
+                        drop(state);
+                        if let Some(host) = host {
+                            self.workspace_open_tool(ui, "files", &host);
+                        }
                         ui.set_status("Returned to the current file operation. Finish or cancel it before changing host.".into());
                     } else {
                         ui.set_status(
@@ -317,7 +330,7 @@ impl Client {
             let store = self.store.clone();
             self.manager.borrow_mut().busy = true;
             ui.set_file_busy(true);
-            self.task(
+            self.tool_task(
                 async move {
                     let host = store.get_host(&id).await?;
                     let bookmarks = if let Some(host) = host.as_ref() {
@@ -362,8 +375,9 @@ impl Client {
                                 format!("{}@{}:{}", host.username, host.address, host.port).into(),
                             );
                             ui.set_selected_host(host.id.as_str().into());
-                            state.host = Some(host);
-                            ui.invoke_navigate("files".into());
+                            state.host = Some(host.clone());
+                            drop(state);
+                            client.workspace_open_tool(ui, "files", &host);
                             ui.set_status("Check the host. Go or Refresh connects.".into());
                         }
                         _ => ui.set_status("Select a saved host before opening Files.".into()),
@@ -481,7 +495,9 @@ impl Client {
         }
         if action == "pick-upload" || action == "pick-folder" {
             let folder = action == "pick-folder";
-            self.task(
+            self.manager.borrow_mut().busy = true;
+            ui.set_file_busy(true);
+            self.tool_task(
                 async move {
                     if folder {
                         rfd::AsyncFileDialog::new()
@@ -498,6 +514,8 @@ impl Client {
                     }
                 },
                 |client, ui, paths| {
+                    client.manager.borrow_mut().busy = false;
+                    ui.set_file_busy(false);
                     if let Some(paths) = paths {
                         client.stage_files(ui, paths);
                     }
@@ -618,7 +636,7 @@ impl Client {
         let listed_protocol = ui.get_file_protocol().to_string();
         ui.set_file_busy(true);
         ui.set_status("File operation in progress…".into());
-        self.task(
+        self.tool_task(
             async move {
                 let destination = if downloading {
                     match rfd::AsyncFileDialog::new()
@@ -734,7 +752,7 @@ impl Client {
         let selected_path = path.clone();
         self.manager.borrow_mut().busy = true;
         ui.set_file_busy(true);
-        self.task(
+        self.tool_task(
             async move {
                 let fresh = store
                     .get_host(&host.id)
@@ -851,7 +869,7 @@ impl Client {
         let conflict_path = remote.clone();
         let ftp = protocol == "ftp";
         let keep_allowed = !ftp && !item.directory;
-        self.task(
+        self.tool_task(
             async move {
                 let action = if item.directory {
                     "mkdir"
@@ -908,6 +926,27 @@ impl Client {
                 }
             },
         );
+    }
+}
+
+impl Manager {
+    pub(super) fn in_progress(&self) -> bool {
+        self.busy || self.staging || self.batch.is_some()
+    }
+    pub(super) fn restore(&mut self, host: rs_termix_core::Host) {
+        self.host = Some(host);
+    }
+    pub(super) fn adopt_selection(&mut self, other: &mut Self) -> anyhow::Result<()> {
+        add_items(&mut self.staged, other.staged.clone())?;
+        other.staged.clear();
+        Ok(())
+    }
+    pub(super) fn selection(&self) -> String {
+        if self.staged.is_empty() {
+            String::new()
+        } else {
+            selection_summary(&self.staged)
+        }
     }
 }
 

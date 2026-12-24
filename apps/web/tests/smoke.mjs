@@ -189,7 +189,7 @@ try {
   await rail
     .getByRole('button', { name: 'Ask assistant', exact: true })
     .click();
-  const assistant = page.getByRole('tabpanel', {
+  const assistant = page.getByRole('complementary', {
     name: 'Assistant',
     exact: true,
   });
@@ -204,7 +204,7 @@ try {
     .click();
   await assistant.getByRole('alert').waitFor();
   await page
-    .getByRole('button', { name: 'Close Assistant tab', exact: true })
+    .getByRole('button', { name: 'Close assistant', exact: true })
     .click();
   await rail.getByRole('button', { name: 'Docker', exact: true }).click();
   await page.getByRole('heading', { name: 'Docker access is off' }).waitFor();

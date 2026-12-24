@@ -50,5 +50,77 @@ codegen-units = 1
 opt-level = "z"
 codegen-units = 1
 
+[profile.release.package.tokio]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.hyper]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.hyper-util]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.axum]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.x11rb]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.regex-automata]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.i-slint-renderer-software]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.sqlx-core]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.serde_json]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.rustls]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.read-fonts]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.skrifa]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.image]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.rs-termix-sync]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.zbus]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.regex-syntax]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.ttf-parser]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.tungstenite]
+opt-level = "z"
+codegen-units = 1
+
 [profile.dev]
 debug = 0

@@ -249,7 +249,10 @@ kbd {
 .workspace-tab {
   display: flex;
   align-items: stretch;
-  border-right: 1px solid var(--line);
+  margin: 4px 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
   flex-shrink: 0;
   position: relative;
   max-width: min(246px, 100%);
@@ -259,8 +262,8 @@ kbd {
   height: 2px;
   position: absolute;
   bottom: 0;
-  left: 0;
-  right: 0;
+  left: 5px;
+  right: 5px;
   background: var(--accent);
 }
 .workspace-tab > button[role='tab'] {
@@ -348,7 +351,7 @@ kbd {
   box-shadow: 0 8px 30px #0008;
 }
 .all-tabs button {
-  width: 100%;
+  width: auto;
   text-align: left;
   display: flex;
   justify-content: space-between;
@@ -1177,5 +1180,95 @@ dd {
   }
   .workspace-tab > button[role='tab'] {
     flex: 1;
+  }
+}
+
+@media (min-width: 701px) {
+  .workspace-content.pane-split:is(.three-panes, .four-panes) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: repeat(2, minmax(0, 1fr));
+  }
+  .workspace-content.pane-split.stacked:is(.three-panes, .four-panes) {
+    grid-auto-flow: column;
+  }
+  .workspace-content.three-panes:not(.stacked)
+    .workspace-panel[data-lead='true'] {
+    grid-row: span 2;
+  }
+  .workspace-content.three-panes.stacked .workspace-panel[data-lead='true'] {
+    grid-column: span 2;
+  }
+}
+.tab-picker span {
+  display: none;
+}
+@container workspace-tabs (min-width: 760px) {
+  .tab-tools > .tab-picker {
+    width: auto;
+    padding-inline: 10px;
+    gap: 5px;
+  }
+  .tab-picker span {
+    display: inline;
+  }
+}
+.app-shell {
+  --assistant-width: min(410px, 100vw);
+}
+.app-shell.assistant-wide {
+  --assistant-width: min(720px, max(57vw, 410px), 100vw);
+}
+.assistant-drawer {
+  position: fixed;
+  z-index: 35;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: var(--assistant-width);
+  padding: 16px;
+  border-left: 1px solid var(--line);
+  background: #191a17;
+  overflow: auto;
+  box-shadow: -8px 0 24px #0005;
+}
+.assistant-drawer > header,
+.assistant-drawer > header strong {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.assistant-drawer > header {
+  margin-bottom: 16px;
+}
+.assistant-size {
+  margin-left: auto;
+}
+@media (max-width: 410px) {
+  .assistant-size {
+    display: none;
+  }
+}
+.layout-row {
+  display: flex;
+  align-items: center;
+}
+.layout-row > button:first-child {
+  flex: 1;
+  min-width: 0;
+}
+.all-tabs > button {
+  width: 100%;
+  color: var(--accent);
+}
+.all-tabs label {
+  display: grid;
+  gap: 5px;
+  padding: 8px;
+}
+
+@media (min-width: 1000px) {
+  .app-shell.assistant-open .main-workspace {
+    margin-right: var(--assistant-width);
   }
 }
