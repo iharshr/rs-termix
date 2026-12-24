@@ -23,7 +23,7 @@ if [ -e /Library/rs-termix/rs-termix.app ]; then
     # Check every existing descendant; Installer must never follow a planted
     # symlink or overwrite user-controlled contents as root during an upgrade.
     /usr/bin/find /Library/rs-termix/rs-termix.app -type l -print | /usr/bin/grep . && exit 1
-    /usr/bin/find /Library/rs-termix/rs-termix.app \( ! -user root -o -perm -022 \) -print | /usr/bin/grep . && exit 1
+    /usr/bin/find /Library/rs-termix/rs-termix.app \( ! -user root -o -perm -020 -o -perm -002 \) -print | /usr/bin/grep . && exit 1
 fi
 if [ -L /Library/LaunchDaemons/io.github.rs-termix.vpn.plist ]; then exit 1; fi
 if [ -e /Library/LaunchDaemons/io.github.rs-termix.vpn.plist ]; then
