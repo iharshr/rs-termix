@@ -152,8 +152,8 @@ fn pipe_name(id: &str) -> anyhow::Result<String> {
     );
     Ok(format!(r"\\.\pipe\rs-termix-vpn-{id}"))
 }
-pub(super) async fn channel() -> anyhow::Result<NamedPipeServer> {
-    let id = uuid::Uuid::new_v4().to_string();
+fn private_pipe(id: &str) -> anyhow::Result<NamedPipeServer> {
+    let name = pipe_name(id)?;
     // Protected DACL: owner, administrators and SYSTEM only; reject network clients too.
     let sddl = wide("D:P(D;;GA;;;NU)(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)");
     let mut sd = std::ptr::null_mut();
@@ -178,14 +178,18 @@ pub(super) async fn channel() -> anyhow::Result<NamedPipeServer> {
             .first_pipe_instance(true)
             .reject_remote_clients(true)
             .create_with_security_attributes_raw(
-                pipe_name(&id)?,
+                name,
                 (&sa as *const SECURITY_ATTRIBUTES).cast_mut().cast(),
             )
     };
     unsafe {
         LocalFree(sd);
     }
-    let server = server.context("Cannot create private VPN pipe.")?;
+    server.context("Cannot create private VPN pipe.")
+}
+pub(super) async fn channel() -> anyhow::Result<NamedPipeServer> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let server = private_pipe(&id)?;
     // ShellExecute may block during UAC. Never block the async runtime worker.
     let process = tokio::task::spawn_blocking(move || -> anyhow::Result<Handle> {
         let exe = wide(std::env::current_exe()?);
@@ -301,6 +305,23 @@ pub(super) async fn stop(child: &mut Child) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn private_pipe_accepts_a_local_client_and_rejects_duplicate_servers() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let server = private_pipe(&id).unwrap();
+        assert!(private_pipe(&id).is_err());
+        let _client = ClientOptions::new().open(pipe_name(&id).unwrap()).unwrap();
+        timeout(Duration::from_secs(5), server.connect())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut pid = 0;
+        assert_ne!(
+            unsafe { GetNamedPipeClientProcessId(server.as_raw_handle().cast(), &mut pid) },
+            0
+        );
+        assert_eq!(pid, std::process::id());
+    }
     #[test]
     fn peer_verification_accepts_this_program_and_user() {
         verify_peer(std::process::id()).unwrap();

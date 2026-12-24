@@ -1,10 +1,16 @@
 name: Native VPN checks
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Desktop platforms to verify
+        type: choice
+        options: [all, windows, macos]
+        default: all
 permissions:
   contents: read
 concurrency:
-  group: native-vpn-${{ github.ref }}
+  group: native-vpn-${{ github.ref }}-${{ inputs.platform }}
   cancel-in-progress: true
 jobs:
   test:
@@ -12,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [windows-latest, macos-15, macos-15-intel]
+        runner: ${{ fromJSON(inputs.platform == 'windows' && '["windows-latest"]' || inputs.platform == 'macos' && '["macos-15","macos-15-intel"]' || '["windows-latest","macos-15","macos-15-intel"]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:

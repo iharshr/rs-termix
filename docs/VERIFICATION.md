@@ -1,5 +1,26 @@
 # Linux preview verification
 
+## Windows and macOS VPN preview
+
+The [manual native checks](../.github/workflows/vpn-platforms.yml) exercise M7.3c.1 on Windows and on both Mac architectures. Use **Actions → Native VPN checks → Run workflow** and choose all platforms, Windows or both Mac architectures. The workflow builds the embedded UI, runs VPN tests, builds the desktop runtime and checks the desktop-free gateway. It has read-only repository access and publishes no packages.
+
+The fixtures use a random test credential on a disposable Windows runner or a temporary Mac keychain. A [synthetic client](../scripts/test-vpn-client.rs) receives a test cookie through stdin. Tests cover failed activation, explicit disconnect, cancellation and loss of the controlling channel. The workflow never launches a privileged tunnel or changes DNS or routes. Live elevation, signed helpers, routing and recovery remain M7.3c.2. See the [platform requirements](NETWORK.md#connect-a-system-vpn).
+
+On Fedora, both Slint and the embedded browser reconnected after a runtime restart using a private Secret Service, the installed OpenConnect client, a loopback GlobalProtect portal and simulated NetworkManager. The browser also checked that a runtime without `--enable-vpn` can save a profile, explains the restriction and offers no connection action. All 163 active Rust tests including doctests, the separate synthetic child test, 12 browser suites, desktop smoke tests, isolated SSH/SFTP, Docker and AI checks, 15 packaging tests, formatting, Svelte checks, strict Clippy and headless compilation passed.
+
+### M7.3c.1 Linux build measurements
+
+The [cross-platform VPN build](https://github.com/iharshr/rs-termix/commit/09c0343f7545dc4e643feb3822344e897df46622) measured **29,829,192 bytes** including the embedded browser. The [41 samples](benchmarks/fedora-09c0343.csv) used Fedora 45 x86-64, a Ryzen 5 3600, Slint software rendering, a private 1280 × 800 Xvfb display and 1,000 synthetic hosts. No VPN was active. Cold copies request eviction of executable pages between runs. Other system caches can remain warm.
+
+| Launch | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold copy | 275 ms | 307 ms | 676 ms | 1,084 ms | 28/30 |
+| Warm | 125 ms | 153 ms | 167 ms | 167 ms | 10/10 |
+
+Cold trials 9 and 10 missed 500 ms. Their first frames matched trial 1 pixel for pixel. Host actions appeared 32 and 29 ms later. First-frame CPU was 170 ms in each trial against a 155 ms median. System I/O pressure overlapped for 544 and 196 ms respectively, above the 24 ms median. The cause remains unconfirmed. M0.8b stays open.
+
+The separate 65-second idle run recorded 41,172,992 bytes RSS, 0.0462% of one logical CPU and zero children. Maximum sampled idle RSS was 42,033,152 bytes.
+
 ## Remembered VPN login
 
 M7.3e uses the [GlobalProtect fixture](../scripts/test-vpn.py) with an extra private session bus, a temporary home directory and a throwaway GNOME Keyring. On a Linux machine with the prerequisites below plus `secret-tool` and `gnome-keyring-daemon`, run `python3 -B scripts/test-vpn.py target/debug/rs-termix --keyring`. No personal keyring or production VPN is needed.

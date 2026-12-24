@@ -83,7 +83,18 @@ try {
   await view
     .getByRole('heading', { name: 'Office VPN', exact: true })
     .waitFor();
-  assert.ok(await button('Review connection').isDisabled());
+  await view
+    .getByText(/VPN activation is disabled.*--enable-vpn/)
+    .first()
+    .waitFor();
+  for (const name of [
+    'Review connection',
+    'OS sign-in',
+    'Connect',
+    'Connect VPN',
+  ]) {
+    assert.equal(await button(name).count(), 0);
+  }
   assert.deepEqual(errors, []);
   console.log(
     'Embedded browser forwarded loopback echo and saved an inactive VPN.',
