@@ -5,7 +5,7 @@ import {
 from "std-widgets.slint";
 export struct ProjectField { label:string, value:string, block:bool }
 export struct DockerRow { kind:string, id:string, name:string, image:string, status:string, file:string, recovery:bool, can-update:bool }
-export struct NetworkRow { id:string, name:string, state:string, detail:string, active:bool, can-start:bool }
+export struct NetworkRow { id:string, name:string, state:string, detail:string, active:bool, can-start:bool, vpn:bool }
 export struct HostRow {
     id:string, name:string, address:string, username:string, port:string, folder:string, tags:string, pinned:bool, group:string
 }
@@ -546,6 +546,18 @@ export component MainWindow inherits Window {
     in-out property <string> network-gateway;
     in-out property <int> network-protocol:0;
     in-out property <string> network-user;
+    in-out property <string> network-password;
+    in property <bool> network-password-available;
+    in property <string> network-challenge;
+    in property <string> network-challenge-id;
+    in property <string> network-server;
+    in property <string> network-cert-reason;
+    in property <string> network-pin;
+    private property <bool> network-shown:root.page-shown("network");
+    changed network-shown => { if !root.network-shown {root.network-password="";} }
+    changed network-kind => {root.network-password="";}
+    changed network-gateway => {root.network-password="";}
+    changed network-protocol => {root.network-password="";}
     in-out property <string> network-notice;
     in-out property <string> network-review;
     in-out property <string> network-confirm;
@@ -1256,7 +1268,7 @@ export component MainWindow inherits Window {
             }
             }
             if root.page-shown("network"): ToolPane {
-                usable-height:460px;
+                usable-height:root.network-challenge!="" ? 550px : 460px;
                 x:root.page-x("network"); y:root.page-y("network");
                 width:root.page-width("network"); height:root.page-height("network");
                  VerticalLayout {
@@ -1264,10 +1276,25 @@ export component MainWindow inherits Window {
                 HorizontalLayout { height:30px; spacing:8px;
                     Label { text:"Tunnels & VPN"; font-size:18px; font-weight:700; horizontal-stretch:1; }
                     Btn { text:"Refresh"; clicked=>{root.action("network-refresh","");} }
-                    Btn { text:"+ New profile"; accent:true; clicked=>{root.action("network-new","");} }
+                    Btn { text:"+ VPN"; primary:true; clicked=>{root.action("network-vpn","");} }
+                    Btn { text:root.page-width("network")<620px ? "+ Tunnel" : "+ New profile"; accent:true; clicked=>{root.action("network-new","");} }
                 }
-                Muted { text:"SSH requires a trusted host key and a noninteractive key or agent. Connections stay active between tabs."; wrap:word-wrap; height:30px; }
+                Muted { text:root.network-editing && root.network-kind==3 ? "Enter your VPN server address. GlobalProtect selects a single gateway automatically." : "Connections stay active between tabs. SSH tunnels need a trusted host key and a key or agent."; wrap:word-wrap; height:30px; }
                 if root.network-notice!="": Label { text:root.network-notice; wrap:word-wrap; height:32px; }
+                if root.network-challenge!="": Rectangle {
+                    height:184px; background:#251d14; border-width:1px; border-color:#784b29; border-radius:6px;
+                    VerticalLayout { padding:12px; spacing:6px;
+                        Label { text:root.network-cert-reason; font-weight:700; color:#ffab66; wrap:word-wrap; }
+                        Label { text:root.network-server; wrap:word-wrap; }
+                        Label { text:root.network-pin; font-size:11px; wrap:word-wrap; }
+                        Muted { text:"Compare this fingerprint with your VPN administrator before trusting this server."; wrap:word-wrap; }
+                        HorizontalLayout { height:30px; spacing:8px;
+                            Rectangle {}
+                            Btn { text:"Cancel connection"; clicked=>{root.action("network-stop",root.network-challenge-id);} }
+                            Btn { text:"Trust once"; accent:true; clicked=>{root.action("network-trust",root.network-challenge);} }
+                        }
+                    }
+                }
                 if root.network-confirm!="": Rectangle {
                     height:165px; background:#251d14; border-color:#65401d; border-width:1px;
                     VerticalLayout { padding:12px; spacing:8px;
@@ -1284,9 +1311,9 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                if root.network-editing && root.network-confirm=="": VerticalLayout {
+                if root.network-editing && root.network-confirm=="" && root.network-challenge=="": VerticalLayout {
                     spacing:8px;
-                    HorizontalLayout { height:32px; spacing:8px;
+                    if root.network-kind!=3: HorizontalLayout { height:32px; spacing:8px;
                         LineEdit { text<=>root.network-name; placeholder-text:"Profile name"; accessible-label:"Profile name"; }
                         ComboBox { width:248px; model:["Local forwarding", "Remote forwarding", "Dynamic SOCKS", "OpenConnect VPN"]; current-index<=>root.network-kind; }
                     }
@@ -1301,16 +1328,28 @@ export component MainWindow inherits Window {
                         LineEdit { width:109px; text<=>root.network-target-port; accessible-label:"Target port"; }
                     }
                     if root.network-kind==3: VerticalLayout { spacing:8px;
-                        LineEdit { text<=>root.network-gateway; placeholder-text:"[https://]vpn.example.org[:port][/group]"; height:32px; }
-                        HorizontalLayout { height:32px;
-                            ComboBox { model:["anyconnect", "gp", "nc", "pulse", "fortinet", "f5", "array"]; current-index<=>root.network-protocol; }
-                            LineEdit { text<=>root.network-user; placeholder-text:"Username hint (optional)"; }
+                        HorizontalLayout { height:32px; spacing:8px;
+                            LineEdit { text<=>root.network-gateway; placeholder-text:"VPN server · hostname or IP"; accessible-label:"VPN gateway"; }
+                            ComboBox { width:182px; model:["Cisco AnyConnect", "GlobalProtect (gp)", "Juniper (nc)", "Pulse", "Fortinet", "F5", "Array"]; current-index<=>root.network-protocol; }
+                        }
+                        HorizontalLayout { height:32px; spacing:8px;
+                            LineEdit { text<=>root.network-user; placeholder-text:"Username"; accessible-label:"VPN username"; }
+                            if root.network-password-available: LineEdit {
+                                text<=>root.network-password; input-type:InputType.password;
+                                placeholder-text:"VPN password"; accessible-label:"VPN password";
+                                accepted=>{if root.network-password!="" {root.action("network-connect","");}}
+                            }
+                        }
+                        HorizontalLayout { height:32px; spacing:8px;
+                            LineEdit { text<=>root.network-name; placeholder-text:"Profile name (optional)"; accessible-label:"Profile name"; }
+                            if root.page-width("network")>620px: Muted { text:"Leave blank to use the server address."; wrap:word-wrap; }
                         }
                     }
-                    HorizontalLayout { height:32px; spacing:8px;
-                        Muted { horizontal-stretch:1; text:root.network-kind==3 ? "Use the OS sign-in dialog for credentials." : root.network-kind==1 ? "SSH server listens → this device reaches the target" : root.network-kind==2 ? "Connect your SOCKS client to 127.0.0.1 on this device." : "This device listens → the SSH host reaches the target"; wrap:word-wrap; }
-                        Btn { text:"Cancel edit"; clicked=>{root.network-editing=false;} }
-                        Btn { text:"Save profile"; accent:true; clicked=>{root.action("network-save","");} }
+                    HorizontalLayout { height:root.network-kind==3 ? 44px : 32px; spacing:8px;
+                        Muted { horizontal-stretch:1; text:root.network-kind==3 ? (root.network-password-available ? (root.page-width("network")<620px ? "Password is not saved." : "Passwords are never saved or synced.") : "Save a profile to use OS sign-in on Linux.") : root.network-kind==1 ? "SSH server listens → this device reaches the target" : root.network-kind==2 ? "Connect your SOCKS client to 127.0.0.1 on this device." : "This device listens → the SSH host reaches the target"; wrap:word-wrap; }
+                        Btn { text:"Cancel"; clicked=>{root.network-editing=false;root.network-password="";} }
+                        Btn { text:"Save profile"; accent:root.network-kind!=3 || !root.network-password-available; clicked=>{root.action("network-save","");} }
+                        if root.network-kind==3 && root.network-password-available: Btn { text:"Save & connect"; primary:true; clicked=>{root.action("network-connect","");} }
                     }
                 }
                 ScrollView { VerticalLayout { spacing:7px;
@@ -1319,12 +1358,12 @@ export component MainWindow inherits Window {
                         height:64px; background:#1b1c18; border-color:#34352e; border-width:1px;
                         HorizontalLayout { padding-left:8px; padding-right:8px; padding-top:16px; padding-bottom:16px; spacing:8px;
                             VerticalLayout { horizontal-stretch:1;
-                                Label { text:n.name+"  ·  "+n.state; font-weight:700; overflow:elide; color:n.state=="failed" ? #ff977b : n.active ? #94d9ab : #e4e5df; }
+                                Label { text:n.name+"  ·  "+n.state; font-weight:700; overflow:elide; color:n.state=="failed" ? #ff977b : n.state=="running" ? #94d9ab : n.active ? #ffab66 : #e4e5df; }
                                 Muted { text:n.detail; overflow:elide; }
                             }
-                            if n.active: Btn { text:"Stop / cancel"; clicked=>{root.action("network-stop",n.id);} }
-                            if !n.active && n.can-start: Btn { text:"Review start"; accent:true; clicked=>{root.action("network-start",n.id);} }
-                            if !n.active: Btn { text:"Edit"; clicked=>{root.action("network-edit",n.id);} }
+                            if n.active && n.state!="verify": Btn { text:n.vpn ? (n.state=="running" ? "Disconnect" : "Cancel") : "Stop / cancel"; clicked=>{root.action("network-stop",n.id);} }
+                            if !n.active && n.can-start: Btn { text:n.vpn ? "OS sign-in" : "Review start"; accent:!n.vpn || !root.network-password-available; clicked=>{root.action("network-start",n.id);} }
+                            if !n.active: Btn { text:n.vpn && root.network-password-available ? "Connect…" : "Edit"; accent:n.vpn && root.network-password-available; clicked=>{root.action("network-edit",n.id);} }
                             if !n.active: Btn { text:"Remove"; clicked=>{root.action("network-remove",n.id);} }
                         }
                     }

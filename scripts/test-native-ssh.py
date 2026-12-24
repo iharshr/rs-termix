@@ -697,23 +697,32 @@ async def verify(binary, output, x, paste_key, workspace, repair):
                     x.click((1195,193))  # Stop
                     await until(lambda: not local_busy(),proc)
                     await asyncio.sleep(.45)
-                    x.click((1202,69))  # New VPN definition
-                    await asyncio.sleep(.3)
-                    x.click((1243,186))
-                    await asyncio.sleep(.3)
-                    x.click((1143,308))  # OpenConnect VPN
+                    x.click((1111,69))  # + VPN defaults to GlobalProtect
                     await asyncio.sleep(.3)
                     await inputs.focus((431,186))
-                    await inputs.text("office")
-                    await inputs.focus((440,225))
                     await inputs.text("vpn")
                     inputs.key(ord("."))
                     await inputs.text("invalid")
+                    await inputs.focus((440,225))
+                    await inputs.text("fixture")
+                    await inputs.focus((440,266))
+                    await inputs.text("office")
                     x.read().save(output / "network-vpn.png")
-                    x.click((1191,306))  # Save only
+                    plugin = any(Path(directory, "nm-openconnect-service").is_file() for directory in (
+                        "/usr/libexec", "/usr/lib/NetworkManager", "/usr/lib", "/usr/lib64/NetworkManager"))
+                    cli = any(Path(directory, "openconnect").is_file() for directory in ("/usr/bin", "/usr/sbin"))
+                    if plugin and cli and Path("/usr/bin/nmcli").is_file():
+                        await inputs.focus((900,225))
+                        await inputs.text("testpassword")
+                        x.click((1084,306))  # Save only
+                    else:
+                        x.click((1191,306))
                     await until(lambda: len(profiles()) == 2, proc)
                     assert profiles()[0]["kind"] == "openconnect"
                     assert profiles()[0]["gateway"] == "vpn.invalid"
+                    assert profiles()[0]["protocol"] == "gp"
+                    assert profiles()[0]["username"] == "fixture"
+                    assert "testpassword" not in str(profiles())
                     assert counts["shells"] == 5 and not local_busy()
                 result = {"result":"passed", "authenticated_shells":counts["shells"],
                           "sftp_listings":counts["listings"], "checks":["navigation hover, collapse, preview and pin",

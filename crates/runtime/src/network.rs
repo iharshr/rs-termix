@@ -8,7 +8,8 @@ use anyhow::{Result, anyhow, ensure};
 use rs_termix_core::{Endpoint, NetworkKind, NetworkProfile, NetworkSpec, Store};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+pub use vpn::Password;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
@@ -28,6 +29,18 @@ pub enum Action {
         revision: String,
         review: String,
     },
+    #[serde(rename = "connectVpn")]
+    ConnectVpn {
+        id: Option<String>,
+        revision: Option<String>,
+        spec: NetworkSpec,
+        password: Password,
+    },
+    Trust {
+        id: String,
+        revision: String,
+        challenge: String,
+    },
     Stop {
         id: String,
         revision: String,
@@ -39,6 +52,7 @@ pub enum Action {
 pub struct Listing {
     pub rows: Vec<Row>,
     pub vpn_available: bool,
+    pub vpn_password_available: bool,
     pub tunnels_enabled: bool,
     pub vpn_note: String,
 }
@@ -52,6 +66,16 @@ pub struct Row {
     pub detail: String,
     pub can_start: bool,
     pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<Certificate>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Certificate {
+    pub token: String,
+    pub server: String,
+    pub fingerprint: String,
+    pub reason: &'static str,
 }
 
 #[derive(Clone)]
@@ -67,9 +91,10 @@ struct Registry {
     closing: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Status {
     Starting,
+    Verify(Certificate),
     Running,
     Stopped,
     Failed(&'static str),
@@ -79,19 +104,21 @@ struct Job {
     profile: NetworkProfile,
     status: watch::Receiver<Status>,
     stop: Option<oneshot::Sender<()>>,
+    trust: mpsc::Sender<String>,
     task: tokio::task::JoinHandle<()>,
 }
 
 type Outcome = Result<(), &'static str>;
 
 impl Job {
-    fn launch(profile: NetworkProfile, store: Store) -> Self {
+    fn launch(profile: NetworkProfile, store: Store, password: Option<Password>) -> Self {
         let spec = profile.spec.clone();
         let (stop, cancel) = oneshot::channel();
+        let (trust, approvals) = mpsc::channel(1);
         let (tx, status) = watch::channel(Status::Starting);
         let task = tokio::spawn(async move {
             let result = if spec.kind == NetworkKind::Openconnect {
-                vpn::run(&spec, &tx, cancel).await
+                vpn::run(&spec, &tx, cancel, password, approvals).await
             } else {
                 ssh::run(&spec, &tx, cancel, &store).await
             };
@@ -104,13 +131,14 @@ impl Job {
             profile,
             status,
             stop: Some(stop),
+            trust,
             task,
         }
     }
 
     fn status(&self) -> Status {
-        match *self.status.borrow() {
-            Status::Starting | Status::Running if self.task.is_finished() => {
+        match self.status.borrow().clone() {
+            Status::Starting | Status::Verify(_) | Status::Running if self.task.is_finished() => {
                 Status::Failed("Worker exited. Check the OS network panel before reconnecting.")
             }
             state => state,
@@ -118,7 +146,10 @@ impl Job {
     }
 
     fn active(&self) -> bool {
-        matches!(self.status(), Status::Starting | Status::Running)
+        matches!(
+            self.status(),
+            Status::Starting | Status::Verify(_) | Status::Running
+        )
     }
 
     fn stop(&mut self) {
@@ -229,9 +260,15 @@ impl Manager {
         ensure!(!registry.closing, "Runtime is shutting down");
         let jobs = &mut registry.jobs;
         let (vpn_available, vpn_note) = vpn::capability(self.vpn_enabled);
+        let vpn_password_available = vpn_available && vpn::executable().is_some();
         match action {
             Action::List => {}
-            Action::Save { id, revision, spec } => {
+            Action::Save {
+                id,
+                revision,
+                mut spec,
+            } => {
+                vpn::default_name(&mut spec);
                 ensure!(
                     id.is_some() == revision.is_some(),
                     "Missing profile revision"
@@ -291,7 +328,63 @@ impl Manager {
                             anyhow!("Local port unavailable. Choose a different listen port.")
                         })?;
                 }
-                jobs.insert(id, Job::launch(profile, store.clone()));
+                jobs.insert(id, Job::launch(profile, store.clone(), None));
+            }
+            Action::ConnectVpn {
+                id,
+                revision,
+                mut spec,
+                password,
+            } => {
+                ensure!(vpn_password_available, "{vpn_note}");
+                ensure!(
+                    id.is_some() == revision.is_some(),
+                    "Missing profile revision"
+                );
+                ensure!(
+                    spec.kind == NetworkKind::Openconnect && !spec.username.is_empty(),
+                    "Enter a VPN username."
+                );
+                password.validate()?;
+                vpn::default_name(&mut spec);
+                spec.validate()?;
+                if let Some(id) = &id {
+                    ensure_idle(jobs, id)?;
+                }
+                ensure!(
+                    !jobs
+                        .values()
+                        .any(|j| j.active() && conflicts(&j.profile.spec, &spec)),
+                    "Disconnect the active VPN before connecting another."
+                );
+                // The submitted profile is the exact destination on the sign-in form.
+                // Save only its metadata. Passwords never enter the storage/sync model.
+                let profile = store
+                    .save_network_profile(id.as_deref().zip(revision.as_deref()), spec)
+                    .await?;
+                jobs.insert(
+                    profile.id.clone(),
+                    Job::launch(profile, store.clone(), Some(password)),
+                );
+            }
+            Action::Trust {
+                id,
+                revision,
+                challenge,
+            } => {
+                let job = jobs
+                    .get(&id)
+                    .filter(|j| {
+                        j.profile.revision == revision
+                            && j.stop.is_some()
+                            && matches!(j.status(), Status::Verify(c) if c.token == challenge)
+                    })
+                    .ok_or_else(|| {
+                        anyhow!("Certificate request expired. Check the connection again.")
+                    })?;
+                job.trust
+                    .try_send(challenge)
+                    .map_err(|_| anyhow!("Certificate request already answered."))?;
             }
             Action::Stop { id, revision } => {
                 let job = jobs
@@ -325,7 +418,11 @@ impl Manager {
                 .get(&profile.id)
                 .filter(|j| j.profile.revision == profile.revision);
             let state = job.map_or(Status::Stopped, Job::status);
-            let running = matches!(state, Status::Running | Status::Starting);
+            let running = matches!(
+                state,
+                Status::Running | Status::Starting | Status::Verify(_)
+            );
+            let mut certificate = None;
             let blocked = if spec.kind == NetworkKind::Openconnect {
                 (!vpn_available).then_some(vpn_note)
             } else if !self.tunnels_enabled {
@@ -346,6 +443,10 @@ impl Manager {
                         .unwrap_or_else(|| description(spec)),
                 ),
                 Status::Starting => ("starting", description(spec)),
+                Status::Verify(c) => {
+                    certificate = Some(c);
+                    ("verify", description(spec))
+                }
                 Status::Running => ("running", description(spec)),
                 Status::Failed(reason) => ("failed", reason.to_owned()),
             };
@@ -356,11 +457,13 @@ impl Manager {
                 detail,
                 can_start: !running && blocked.is_none(),
                 running,
+                certificate,
             });
         }
         Ok(Listing {
             rows,
             vpn_available,
+            vpn_password_available,
             tunnels_enabled: self.tunnels_enabled,
             vpn_note: vpn_note.into(),
         })

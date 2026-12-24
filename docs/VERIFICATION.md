@@ -1,5 +1,17 @@
 # Linux preview verification
 
+## GlobalProtect password login
+
+M7.3d was tested on Fedora 45 x86-64 with OpenConnect 9.21, libnm 1.58, a local HTTPS portal and a private D-Bus daemon. The [VPN fixture](../scripts/test-vpn.py) runs the installed OpenConnect client in authentication-only mode. A simulated NetworkManager receives requests and passes the VPN settings to the installed libnm for offline profile and secret validation.
+
+Run `python3 -B scripts/test-vpn.py target/debug/rs-termix` on Linux with OpenConnect, NetworkManager, its OpenConnect plugin, OpenSSL, dbus-daemon, dbus-python, PyGObject and the NM 1.0 introspection bindings. Use the system Python with these packages. The fixture generates a temporary certificate, credentials and database and only contacts loopback.
+
+- **Authentication.** The fixture checks the expected public-key fingerprint, cancels before sending credentials, rejects a stale approval and signs in again. The portal selects a single gateway at a different hostname. The second certificate requires its own approval. Wrong credentials fail without requesting a tunnel.
+- **OS handoff.** The fixture checks the final gateway URL, DNS override, session cookie, certificate pin, local-user permissions and activation lifetime. It reports activating, then activated, and records the exact active path used for disconnect. Password and cookie checks cover the API, SQLite files and captured runtime output.
+- **Interface.** The native app under Xvfb and the embedded browser in Chrome both completed login, certificate decisions, activation and disconnect against the local fixtures. The [browser suite](../apps/web/tests/network.mjs) also covers save without connecting, password-only reconnect, cancellation, password clearing, OS sign-in and a phone-sized viewport.
+
+The tests used no personal account or production gateway. They did not create a real interface, change routes or DNS, or test a live OS authorization dialog. These checks remain in M7.3b.
+
 ## Layout sync and startup restore
 
 M1.5g, M2.5e and M4.2g were exercised on Fedora 45 x86-64 with temporary databases, generated keys, Chrome and a private Xvfb display.

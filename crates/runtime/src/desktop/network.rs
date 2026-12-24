@@ -1,5 +1,5 @@
 use super::{Client, MainWindow, NetworkRow, rows};
-use crate::network::{Action, Row};
+use crate::network::{Action, Password, Row};
 use rs_termix_core::{Endpoint, NetworkKind, NetworkSpec};
 
 const PROTOCOLS: [&str; 7] = ["anyconnect", "gp", "nc", "pulse", "fortinet", "f5", "array"];
@@ -41,18 +41,20 @@ impl Client {
                 Action::List
             }
             "network-refresh" => Action::List,
-            "network-new" | "network-edit" => {
+            "network-new" | "network-vpn" | "network-edit" => {
+                ui.set_network_password("".into());
                 ui.set_network_confirm("".into());
                 self.network_state.borrow_mut().edit = selected
                     .as_ref()
                     .map(|r| (r.profile.id.clone(), r.profile.revision.clone()));
                 let spec = selected.map(|r| r.profile.spec);
                 ui.set_network_name(spec.as_ref().map_or("", |s| s.name.as_str()).into());
-                let default_kind = if self.network_state.borrow().hosts.is_empty() {
-                    3
-                } else {
-                    0
-                };
+                let default_kind =
+                    if action == "network-vpn" || self.network_state.borrow().hosts.is_empty() {
+                        3
+                    } else {
+                        0
+                    };
                 ui.set_network_kind(spec.as_ref().map_or(default_kind, |s| match s.kind {
                     NetworkKind::Local => 0,
                     NetworkKind::Remote => 1,
@@ -77,7 +79,7 @@ impl Client {
                 ui.set_network_protocol(
                     spec.as_ref()
                         .and_then(|s| PROTOCOLS.iter().position(|p| *p == s.protocol))
-                        .unwrap_or(0) as i32,
+                        .unwrap_or(1) as i32,
                 );
                 let state = self.network_state.borrow();
                 ui.set_network_host_index(spec.as_ref().and_then(|s| s.host.as_ref()).map_or(
@@ -93,7 +95,7 @@ impl Client {
                 ui.set_network_editing(true);
                 return;
             }
-            "network-save" => {
+            "network-save" | "network-connect" => {
                 let kind = match ui.get_network_kind() {
                     1 => NetworkKind::Remote,
                     2 => NetworkKind::Dynamic,
@@ -151,7 +153,7 @@ impl Client {
                     },
                     target_port,
                     gateway: if vpn {
-                        ui.get_network_gateway().to_string()
+                        ui.get_network_gateway().trim().to_owned()
                     } else {
                         String::new()
                     },
@@ -164,22 +166,47 @@ impl Client {
                         String::new()
                     },
                     username: if vpn {
-                        ui.get_network_user().to_string()
+                        ui.get_network_user().trim().to_owned()
                     } else {
                         String::new()
                     },
                 };
                 let edit = self.network_state.borrow().edit.clone();
-                Action::Save {
-                    id: edit.as_ref().map(|e| e.0.clone()),
-                    revision: edit.map(|e| e.1),
-                    spec,
+                let (id, revision) = (edit.as_ref().map(|e| e.0.clone()), edit.map(|e| e.1));
+                let password = Password(ui.get_network_password().to_string());
+                ui.set_network_password("".into());
+                if action == "network-connect" {
+                    Action::ConnectVpn {
+                        id,
+                        revision,
+                        spec,
+                        password,
+                    }
+                } else {
+                    Action::Save { id, revision, spec }
+                }
+            }
+            "network-trust" => {
+                let state = self.network_state.borrow();
+                let Some(row) = state
+                    .items
+                    .iter()
+                    .find(|r| r.certificate.as_ref().is_some_and(|c| c.token == id))
+                else {
+                    return;
+                };
+                Action::Trust {
+                    id: row.profile.id.clone(),
+                    revision: row.profile.revision.clone(),
+                    challenge: id.to_owned(),
                 }
             }
             "network-start" | "network-remove" => {
                 let Some(row) = selected else {
                     return;
                 };
+                ui.set_network_password("".into());
+                ui.set_network_editing(false);
                 ui.set_network_review(
                     if action == "network-remove" {
                         format!(
@@ -238,7 +265,7 @@ impl Client {
         self.network_state.borrow_mut().busy = true;
         let manager = self.network.clone();
         let store = self.store.clone();
-        let saved = action == "network-save";
+        let saved = matches!(action, "network-save" | "network-connect");
         self.task(
             async move { manager.apply(&store, request).await },
             move |this, ui, result| {
@@ -255,10 +282,25 @@ impl Client {
                                     detail: r.detail.as_str().into(),
                                     active: r.running,
                                     can_start: r.can_start,
+                                    vpn: r.profile.spec.kind == NetworkKind::Openconnect,
                                 })
                                 .collect(),
                         ));
                         ui.set_network_active(list.rows.iter().any(|row| row.running));
+                        ui.set_network_password_available(list.vpn_password_available);
+                        let pending = list
+                            .rows
+                            .iter()
+                            .find_map(|r| r.certificate.as_ref().map(|c| (&r.profile.id, c)));
+                        ui.set_network_challenge(
+                            pending.map_or("", |(_, c)| c.token.as_str()).into(),
+                        );
+                        if let Some((id, certificate)) = pending {
+                            ui.set_network_challenge_id(id.as_str().into());
+                            ui.set_network_server(certificate.server.as_str().into());
+                            ui.set_network_cert_reason(certificate.reason.into());
+                            ui.set_network_pin(certificate.fingerprint.as_str().into());
+                        }
                         ui.set_network_notice(list.vpn_note.into());
                         this.network_state.borrow_mut().items = list.rows;
                         if saved {

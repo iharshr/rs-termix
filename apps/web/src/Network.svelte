@@ -20,10 +20,17 @@
     detail: string;
     canStart: boolean;
     running: boolean;
+    certificate?: {
+      token: string;
+      server: string;
+      fingerprint: string;
+      reason: string;
+    };
   };
   type Listing = {
     rows: Row[];
     vpnAvailable: boolean;
+    vpnPasswordAvailable: boolean;
     tunnelsEnabled: boolean;
     vpnNote: string;
   };
@@ -41,11 +48,13 @@
   let listing = $state<Listing>({
     rows: [],
     vpnAvailable: false,
+    vpnPasswordAvailable: false,
     tunnelsEnabled: false,
     vpnNote: '',
   });
   let selected = $state(''),
     editing = $state(false),
+    quickVpn = $state(false),
     busy = $state(false),
     error = $state(''),
     review = $state<Row | null>(null),
@@ -58,13 +67,21 @@
     targetPort = $state<number | undefined>(80),
     gateway = $state(''),
     protocol = $state('anyconnect'),
-    username = $state('');
+    username = $state(''),
+    password = $state('');
   let pageVisible = $state(true);
   let editRevision = '';
   let removeRevision = '';
   let reviewGeneration = 0;
   let requestGeneration = 0;
   const row = $derived(listing.rows.find((r) => r.profile.id === selected));
+  const cert = $derived(row?.certificate);
+  const passwordLogin = $derived(
+    kind === 'openconnect' && listing.vpnPasswordAvailable,
+  );
+  const savedVpn = $derived(
+    row?.profile.spec.kind === 'openconnect' && listing.vpnPasswordAvailable,
+  );
   const uid = $props.id();
   async function api(action: string, extra = {}) {
     return request<Listing>('/api/network', {
@@ -78,9 +95,11 @@
     try {
       const result = await api('list');
       if (generation !== requestGeneration) return;
-      listing = result;
       error = '';
       const latest = result.rows.find((r) => r.profile.id === selected);
+      if (!editing && row?.profile.revision !== latest?.profile.revision)
+        password = '';
+      listing = result;
       if (
         (review && review.profile.revision !== latest?.profile.revision) ||
         (removing && latest?.profile.revision !== removeRevision)
@@ -97,7 +116,9 @@
         e instanceof Error ? e.message : 'Could not load network profiles.';
     }
   }
-  function choose(r?: Row, edit = false) {
+  function choose(r?: Row, edit = false, vpn = false) {
+    password = '';
+    quickVpn = vpn;
     reviewGeneration++;
     editRevision = r?.profile.revision ?? '';
     selected = r?.profile.id ?? '';
@@ -107,7 +128,7 @@
     error = '';
     const s = r?.profile.spec;
     name = s?.name ?? '';
-    kind = s?.kind ?? (hosts.length ? 'local' : 'openconnect');
+    kind = s?.kind ?? (vpn || !hosts.length ? 'openconnect' : 'local');
     hostId = s?.host
       ? (hosts.find(
           (h) =>
@@ -121,19 +142,20 @@
     target = s?.target ?? '';
     targetPort = s?.targetPort || 80;
     gateway = s?.gateway ?? '';
-    protocol = s?.protocol || 'anyconnect';
+    protocol = s?.protocol || (s ? 'anyconnect' : 'gp');
     username = s?.username ?? '';
   }
-  async function mutate(action: string) {
+  async function mutate(action: string, challenge?: string) {
     if (busy) return;
     const current = row;
-    if (action === 'save' && selected && !current) {
+    const saving = action === 'save' || action === 'connectVpn';
+    if (saving && selected && !current) {
       error =
         'This profile was removed. Cancel the editor and create a new profile.';
       return;
     }
-    if (action !== 'save' && !current) return;
-    if (action === 'save' && current?.running) return;
+    if (!saving && !current) return;
+    if (saving && current?.running) return;
     busy = true;
     requestGeneration++;
     const previousIds = new Set(listing.rows.map((r) => r.profile.id));
@@ -142,11 +164,15 @@
       let extra: Record<string, unknown> = current
         ? { id: current.profile.id, revision: current.profile.revision }
         : {};
-      if (action === 'save') {
+      if (saving && editing) {
         const h = hosts.find((h) => h.id === hostId);
         const spec: Spec = { name, kind };
         if (kind === 'openconnect') {
-          Object.assign(spec, { gateway, protocol, username });
+          Object.assign(spec, {
+            gateway: gateway.trim(),
+            protocol,
+            username: username.trim(),
+          });
         } else {
           if (!h) throw new Error('Choose a saved SSH host.');
           Object.assign(spec, {
@@ -166,6 +192,15 @@
           spec,
         };
       }
+      if (action === 'connectVpn') {
+        if (!editing) extra.spec = current?.profile.spec;
+        extra.password = password;
+      }
+      password = '';
+      if (action === 'trust') {
+        if (!challenge || challenge !== current?.certificate?.token) return;
+        extra.challenge = challenge;
+      }
       if (action === 'start') {
         if (
           !review ||
@@ -177,11 +212,14 @@
       }
       if (action === 'remove') extra.revision = removeRevision;
       listing = await api(action, extra);
-      if (action === 'save' && !current)
+      if (saving && !current)
         selected =
           listing.rows.find(
             (r) =>
-              !previousIds.has(r.profile.id) && r.profile.spec.name === name,
+              !previousIds.has(r.profile.id) &&
+              (name.trim()
+                ? r.profile.spec.name === name
+                : r.profile.spec.gateway === gateway.trim()),
           )?.profile.id ?? '';
       editing = false;
       review = null;
@@ -196,6 +234,7 @@
   }
   async function prepare() {
     if (busy) return;
+    password = '';
     const generation = ++reviewGeneration;
     const id = selected;
     review = null;
@@ -214,6 +253,7 @@
   $effect(() => {
     refresh;
     if (!visible || !pageVisible) {
+      password = '';
       reviewGeneration++;
       review = null;
       removing = false;
@@ -242,14 +282,21 @@
     <button
       class="primary"
       disabled={busy}
+      onclick={() => choose(undefined, true, true)}
+    >
+      <Plus size={15} /> VPN
+    </button>
+    <button
+      class="secondary"
+      disabled={busy}
       onclick={() => choose(undefined, true)}
     >
       <Plus size={15} /> New profile
     </button>
   </header>
   <p class="muted">
-    Connections run on this device and stay active when you close the tab. Use
-    Stop to disconnect. Saving a profile never starts it.
+    Connections stay active when you close this tab. Disconnect here or exit
+    rs-termix.
   </p>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   <div class="network-layout">
@@ -263,7 +310,7 @@
           >
             <strong>{r.profile.spec.name}</strong><span>
               {r.profile.spec.kind} ·
-              <span class={{ live: r.running }}>{r.state}</span>
+              <span class={{ live: r.state === 'running' }}>{r.state}</span>
             </span>
           </button>{:else}<p class="muted empty">
             No saved profiles
@@ -273,61 +320,96 @@
       </button>
     </aside>
     <div class="flow-card detail">
-      {#if editing}<h2>{row ? 'Edit profile' : 'New network profile'}</h2>
+      {#if editing}<h2>
+          {row
+            ? 'Edit profile'
+            : kind === 'openconnect'
+              ? 'Connect to VPN'
+              : 'New network profile'}
+        </h2>
         <form
           onsubmit={(e) => {
             e.preventDefault();
-            mutate('save');
+            mutate(
+              passwordLogin &&
+                (e.submitter?.getAttribute('value') === 'connect' ||
+                  (!e.submitter && password))
+                ? 'connectVpn'
+                : 'save',
+            );
           }}
         >
-          <label for={`${uid}-name`}>Profile name</label><input
-            id={`${uid}-name`}
-            required
-            maxlength="100"
-            bind:value={name}
-          />
-          <label for={`${uid}-kind`}>Connection type</label><select
-            id={`${uid}-kind`}
-            bind:value={kind}
-          >
-            <option value="local">Local forwarding</option><option
-              value="remote"
+          {#if !quickVpn}
+            <label for={`${uid}-name`}>Profile name</label><input
+              id={`${uid}-name`}
+              required={kind !== 'openconnect'}
+              placeholder={kind === 'openconnect'
+                ? 'Optional · defaults to the server address'
+                : ''}
+              maxlength="100"
+              bind:value={name}
+            />
+            <label for={`${uid}-kind`}>Connection type</label><select
+              id={`${uid}-kind`}
+              bind:value={kind}
+              onchange={() => (password = '')}
             >
-              Remote forwarding
-            </option><option value="dynamic">Dynamic SOCKS proxy</option><option
-              value="openconnect"
-            >
-              OpenConnect VPN
-            </option>
-          </select>
+              <option value="local">Local forwarding</option><option
+                value="remote"
+              >
+                Remote forwarding
+              </option><option value="dynamic">
+                Dynamic SOCKS proxy
+              </option><option value="openconnect"> OpenConnect VPN </option>
+            </select>
+          {/if}
           {#if kind === 'openconnect'}<label for={`${uid}-gateway`}>
               VPN gateway
             </label><input
               id={`${uid}-gateway`}
               required
-              placeholder="https://vpn.example.com/group"
+              placeholder="Server IP, hostname or https://vpn.example.com/group"
+              oninput={() => (password = '')}
               bind:value={gateway}
-            /><label for={`${uid}-protocol`}>VPN protocol</label><select
-              id={`${uid}-protocol`}
-              bind:value={protocol}
-            >
-              {#each ['anyconnect', 'gp', 'nc', 'pulse', 'fortinet', 'f5', 'array'] as p}<option
-                  value={p}
-                >
-                  {p}
-                </option>{/each}
-            </select><label for={`${uid}-username`}>
-              Username hint (optional)
-            </label><input
+            /><label for={`${uid}-username`}> Username </label><input
               id={`${uid}-username`}
               autocomplete="off"
               bind:value={username}
             />
-            <p class="warning">
-              VPN routes and DNS on the runtime machine can change. Linux
-              NetworkManager may show OS authentication prompts. Do not save
-              passwords or other secrets.
-            </p>
+            {#if passwordLogin}
+              <label for={`${uid}-password`}>VPN password</label>
+              <input
+                id={`${uid}-password`}
+                type="password"
+                autocomplete="off"
+                placeholder="This connection only"
+                bind:value={password}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void mutate('connectVpn');
+                  }
+                }}
+              />
+            {/if}
+            <label for={`${uid}-protocol`}>VPN protocol</label><select
+              id={`${uid}-protocol`}
+              bind:value={protocol}
+              onchange={() => (password = '')}
+            >
+              {#each ['gp', 'anyconnect', 'nc', 'pulse', 'fortinet', 'f5', 'array'] as p}<option
+                  value={p}
+                >
+                  {p === 'gp' ? 'GlobalProtect (gp)' : p}
+                </option>{/each}
+            </select>
+            {#if passwordLogin}
+              <p class="muted">
+                rs-termix saves your profile and username. It never saves or
+                syncs your password.
+              </p>
+            {/if}
+            <p class="warning">{listing.vpnNote}</p>
           {:else}<label for={`${uid}-host`}>Saved SSH host</label><select
               id={`${uid}-host`}
               required
@@ -375,60 +457,135 @@
               onclick={() => choose(row)}
             >
               Cancel
-            </button><button class="primary" disabled={busy || !!row?.running}>
+            </button><button
+              class={passwordLogin ? 'secondary' : 'primary'}
+              disabled={busy || !!row?.running}
+            >
               Save profile
             </button>
+            {#if passwordLogin}
+              <button
+                class="primary"
+                value="connect"
+                disabled={busy || !!row?.running}
+              >
+                Save & connect
+              </button>
+            {/if}
           </div>
         </form>{:else if row}<h2>{row.profile.spec.name}</h2>
-        <p class={{ live: row.running }} role="status">
+        <p class={{ live: row.state === 'running' }} role="status">
           {row.state}
           {row.detail && !row.review.startsWith(row.detail)
             ? '· ' + row.detail
             : ''}
         </p>
-        {#if !review}<p class="connection-summary">{row.review}</p>{/if}
-        {#if row.profile.spec.kind === 'openconnect' && row.detail !== listing.vpnNote}<p
+        {#if !review}<p class="connection-summary">
+            {savedVpn ? row.review.split('\n')[0] : row.review}
+          </p>{/if}
+        {#if row.profile.spec.kind === 'openconnect' && !row.running && row.detail !== listing.vpnNote}<p
             class="warning"
           >
             {listing.vpnNote}
           </p>{/if}
-        <div class="dialog-actions">
-          <button
-            class="secondary"
-            disabled={busy || row.running}
-            onclick={() => choose(row, true)}
-          >
-            Edit profile
-          </button><button
-            class="secondary"
-            disabled={busy || row.running}
-            onclick={() => {
-              removeRevision = row?.profile.revision ?? '';
-              removing = true;
-              review = null;
-            }}
-          >
-            Remove profile
-          </button>{#if row.running}<button
-              class="danger"
-              disabled={busy || row.state === 'stopping'}
-              onclick={() => mutate('stop')}
+        {#if cert}
+          <section class="certificate" aria-label="Verify VPN certificate">
+            <h3>Unverified certificate for {cert.server}</h3>
+            <p>{cert.reason}</p>
+            <code>{cert.fingerprint}</code>
+            <p>
+              Compare the full fingerprint with your VPN administrator before
+              trusting this server.
+            </p>
+            <div class="dialog-actions">
+              <button
+                class="secondary"
+                disabled={busy}
+                onclick={() => mutate('stop')}
+              >
+                Cancel connection
+              </button>
+              <button
+                class="primary"
+                disabled={busy}
+                onclick={() => mutate('trust', cert?.token)}
+              >
+                Trust once
+              </button>
+            </div>
+          </section>
+        {:else}
+          {#if savedVpn && !row.running && row.canStart && !review && !removing}
+            {#if row.profile.spec.username}
+              <form
+                class="vpn-login"
+                onsubmit={(e) => {
+                  e.preventDefault();
+                  void mutate('connectVpn');
+                }}
+              >
+                <label for={`${uid}-login`}>VPN password</label>
+                <input
+                  id={`${uid}-login`}
+                  type="password"
+                  autocomplete="off"
+                  required
+                  placeholder="This connection only"
+                  bind:value={password}
+                />
+                <button class="primary" disabled={busy}>Connect VPN</button>
+              </form>
+            {:else}
+              <button
+                class="primary"
+                disabled={busy}
+                onclick={() => choose(row, true)}
+              >
+                Add username & connect
+              </button>
+            {/if}
+          {/if}
+          <div class="dialog-actions">
+            <button
+              class="secondary"
+              disabled={busy || row.running}
+              onclick={() => choose(row, true)}
             >
-              {row.state === 'starting'
-                ? 'Cancel connection'
-                : 'Stop connection'}
-            </button>{:else}<button
-              class="primary"
-              disabled={busy ||
-                !row.canStart ||
-                (row.profile.spec.kind === 'openconnect'
-                  ? !listing.vpnAvailable
-                  : !listing.tunnelsEnabled)}
-              onclick={prepare}
+              Edit profile
+            </button><button
+              class="secondary"
+              disabled={busy || row.running}
+              onclick={() => {
+                password = '';
+                removeRevision = row?.profile.revision ?? '';
+                removing = true;
+                review = null;
+              }}
             >
-              Review connection
-            </button>{/if}
-        </div>
+              Remove profile
+            </button>{#if row.running}<button
+                class="danger"
+                disabled={busy || row.state === 'stopping'}
+                onclick={() => mutate('stop')}
+              >
+                {row.state === 'starting'
+                  ? 'Cancel connection'
+                  : row.profile.spec.kind === 'openconnect'
+                    ? 'Disconnect'
+                    : 'Stop connection'}
+              </button>{:else}<button
+                class={savedVpn ? 'secondary' : 'primary'}
+                disabled={busy ||
+                  !row.canStart ||
+                  (row.profile.spec.kind === 'openconnect'
+                    ? !listing.vpnAvailable
+                    : !listing.tunnelsEnabled)}
+                onclick={prepare}
+              >
+                {savedVpn ? 'OS sign-in' : 'Review connection'}
+              </button>{/if}
+          </div>
+        {/if}
         {#if removing}<div
             class="warning"
             role="group"
@@ -477,10 +634,11 @@
       {:else}<div class="empty-detail">
           <Network size={32} />
           <h2>SSH tunnels and VPN profiles</h2>
-          <p>Save a tunnel or VPN profile, then review it before each start.</p>
-          <p class="muted">
-            OpenConnect profiles work independently of SSH hosts.
+          <p>
+            Choose VPN to connect to a server, or New profile to set up an SSH
+            tunnel.
           </p>
+          <p class="muted">{listing.vpnNote}</p>
         </div>{/if}
     </div>
   </div>
@@ -627,6 +785,24 @@
   .warning {
     line-height: 1.55;
   }
+  .vpn-login {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    margin: 14px 0;
+  }
+  .certificate {
+    background: #251d14;
+    border: 1px solid #784b29;
+    border-radius: 6px;
+    padding: 12px;
+    line-height: 1.55;
+  }
+  .certificate h3 {
+    margin-top: 0;
+    color: var(--accent);
+  }
+  .certificate code {
+    user-select: all;
+  }
   .dialog-actions {
     flex-wrap: wrap;
   }
@@ -661,7 +837,8 @@
     .network-view {
       padding: 12px;
     }
-    form {
+    form,
+    .vpn-login {
       grid-template-columns: 1fr;
       gap: 6px;
     }

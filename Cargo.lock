@@ -4975,6 +4975,7 @@ dependencies = [
  "tower",
  "uuid",
  "vt100",
+ "zbus",
  "zeroize",
 ]
 

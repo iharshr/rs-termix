@@ -1,6 +1,8 @@
-//! Linux delegates authorization, secret prompts, DNS and routes to the OS.
+//! Linux delegates authorization, DNS and routes to NetworkManager.
 //! Never import a system VPN, change an existing profile, or run as root.
-use super::{NetworkSpec, Outcome, Status, oneshot, watch};
+#[cfg(target_os = "linux")]
+mod login;
+use super::{NetworkKind, NetworkSpec, Outcome, Status, mpsc, oneshot, watch};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
     process::Command,
@@ -8,6 +10,41 @@ use tokio::{
 };
 
 const NMCLI: &str = "/usr/bin/nmcli";
+pub(super) fn executable() -> Option<&'static str> {
+    ["/usr/bin/openconnect", "/usr/sbin/openconnect"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+}
+
+// A one-use login argument, deliberately neither serializable nor printable.
+#[derive(serde::Deserialize, zeroize::ZeroizeOnDrop)]
+pub struct Password(pub String);
+
+impl Password {
+    pub(super) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.0.is_empty() && self.0.len() <= 1024 && !self.0.contains(['\n', '\r', '\0']),
+            "Enter a single-line VPN password (up to 1024 bytes)."
+        );
+        Ok(())
+    }
+}
+
+pub(super) fn default_name(spec: &mut NetworkSpec) {
+    if spec.kind == NetworkKind::Openconnect && spec.name.trim().is_empty() {
+        let server = spec
+            .gateway
+            .strip_prefix("https://")
+            .unwrap_or(&spec.gateway);
+        spec.name = server
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(100)
+            .collect();
+    }
+}
 const ID: &str = "/usr/bin/id";
 const UNAVAILABLE: &str = "VPN activation requires Linux NetworkManager, its OpenConnect plugin and a desktop authentication agent.";
 const CLEANUP: &str =
@@ -35,9 +72,15 @@ pub(super) fn capability(enabled: bool) -> (bool, &'static str) {
     {
         return (false, UNAVAILABLE);
     }
+    if executable().is_none() {
+        return (
+            true,
+            "Install OpenConnect for password login, or use OS sign-in.",
+        );
+    }
     (
         true,
-        "OpenConnect uses NetworkManager. Approve sign-in in your desktop’s VPN dialog.",
+        "VPN uses NetworkManager and can change system routes and DNS on this computer.",
     )
 }
 
@@ -107,6 +150,8 @@ pub(super) async fn run(
     spec: &NetworkSpec,
     status: &watch::Sender<Status>,
     cancel: oneshot::Receiver<()>,
+    password: Option<Password>,
+    approvals: mpsc::Receiver<String>,
 ) -> Outcome {
     if !capability(true).0 {
         return Err(UNAVAILABLE);
@@ -123,6 +168,15 @@ pub(super) async fn run(
                     .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
         })
         .ok_or("Unable to determine the local desktop account.")?;
+    if let Some(password) = password {
+        #[cfg(target_os = "linux")]
+        return login::connect(spec, password, &user, status, cancel, approvals).await;
+        #[cfg(not(target_os = "linux"))]
+        {
+            drop((password, approvals));
+            return Err(UNAVAILABLE);
+        }
+    }
     manage(spec, status, cancel, &user, |args| execute(NMCLI, args)).await
 }
 
@@ -207,7 +261,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::NetworkKind;
     use std::cell::RefCell;
 
     fn spec() -> NetworkSpec {

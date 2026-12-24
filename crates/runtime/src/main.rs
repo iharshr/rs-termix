@@ -984,6 +984,16 @@ mod tests {
         })).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(listing["vpnAvailable"], false);
+        assert_eq!(listing["vpnPasswordAvailable"], false);
+        let (status, denied)=call(&app,&token,"POST",url,json!({
+            "action":"connectVpn","password":"do-not-reflect",
+            "spec":{"name":"","kind":"openconnect","gateway":"vpn.example.invalid","username":"fixture","protocol":"gp"}
+        })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(denied["error"].as_str().unwrap().contains("--enable-vpn"));
+        assert!(!denied.to_string().contains("do-not-reflect"));
+        let (_, after) = call(&app, &token, "POST", url, json!({"action":"list"})).await;
+        assert_eq!(after["rows"], listing["rows"]);
         assert_eq!(listing["tunnelsEnabled"], false);
         let row = &listing["rows"][0];
         assert_eq!(row["state"], "stopped");

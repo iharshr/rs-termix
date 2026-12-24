@@ -26,6 +26,7 @@ try {
   let rows = [],
     calls = [],
     vpnAvailable = false,
+    vpnPasswordAvailable = false,
     hosts = [host],
     failStart = false;
   let holdList = false,
@@ -33,6 +34,7 @@ try {
   const listing = () => ({
     rows,
     vpnAvailable,
+    vpnPasswordAvailable,
     tunnelsEnabled: true,
     vpnNote: 'Linux NetworkManager required.',
   });
@@ -52,7 +54,9 @@ try {
       };
     else if (path === '/api/network') {
       calls.push(input);
-      if (input.action === 'save') {
+      if (input.action === 'save' || input.action === 'connectVpn') {
+        assert.equal(input.spec.password, undefined);
+        if (input.action === 'save') assert.equal(input.password, undefined);
         if (input.spec.kind === 'openconnect')
           assert.equal(input.spec.host, undefined);
         else
@@ -63,9 +67,15 @@ try {
             port: host.port,
           });
         const profile = {
-          id: input.id || String(rows.length + 1),
+          id: input.id || crypto.randomUUID(),
           revision: crypto.randomUUID(),
-          spec: { protocol: '', listenPort: 0, targetPort: 0, ...input.spec },
+          spec: {
+            protocol: '',
+            listenPort: 0,
+            targetPort: 0,
+            ...input.spec,
+            name: input.spec.name || input.spec.gateway,
+          },
         };
         rows = rows
           .filter((r) => r.profile.id !== profile.id)
@@ -78,6 +88,26 @@ try {
             canStart: input.spec.kind !== 'openconnect' || vpnAvailable,
             running: false,
           });
+        if (input.action === 'connectVpn') {
+          assert.equal(input.password, 'fixture-password');
+          Object.assign(rows.at(-1), {
+            running: true,
+            state: 'verify',
+            certificate: {
+              token: 'one-use',
+              server: 'gateway.invalid',
+              reason: 'The certificate does not match the server name.',
+              fingerprint: 'pin-sha256:' + 'A'.repeat(43) + '=',
+            },
+          });
+        }
+      }
+      if (input.action === 'trust') {
+        const row = rows.find((r) => r.profile.id === input.id);
+        assert.equal(input.challenge, row.certificate.token);
+        assert.equal(input.revision, row.profile.revision);
+        delete row.certificate;
+        row.state = 'running';
       }
       if (input.action === 'start') {
         const row = rows.find((r) => r.profile.id === input.id);
@@ -93,6 +123,7 @@ try {
       }
       if (input.action === 'stop') {
         const row = rows.find((r) => r.profile.id === input.id);
+        delete row.certificate;
         row.state = 'stopped';
         row.running = false;
       }
@@ -296,15 +327,68 @@ try {
   );
   // VPN creation remains available without any saved SSH hosts.
   hosts = [];
+  vpnPasswordAvailable = true;
   await page.reload();
   await page.getByRole('button', { name: 'Network', exact: true }).click();
   await view.getByRole('button', { name: 'New profile', exact: true }).click();
   await view.getByLabel('Connection type').selectOption('openconnect');
   assert.equal(await view.getByLabel('VPN gateway').count(), 1);
   assert.equal(await view.getByLabel('Saved SSH host').count(), 0);
+  const button = (name) => view.getByRole('button', { name, exact: true });
+  await button('VPN').click();
+  assert.equal(await view.getByLabel('VPN protocol').inputValue(), 'gp');
+  const password = view.getByLabel('VPN password');
+  assert.equal(await password.getAttribute('type'), 'password');
+  await view.getByLabel('VPN gateway').fill('portal.invalid');
+  await view.getByLabel('Username', { exact: true }).fill('fixture');
+  await password.fill('throw-away');
+  await button('Save profile').click();
+  await button('Connect VPN').waitFor();
+  assert.equal(await password.inputValue(), '');
+  assert.equal(calls.filter((c) => c.action === 'connectVpn').length, 0);
+  await password.fill('fixture-password');
+  await button('Connect VPN').click();
+  const certificate = view.getByRole('region', {
+    name: 'Verify VPN certificate',
+  });
+  await certificate.waitFor();
+  assert.match(await certificate.innerText(), /gateway.invalid/);
+  assert.match(await certificate.innerText(), /does not match/);
+  await button('Cancel connection').click();
+  await button('Connect VPN').waitFor();
+  assert.equal(calls.filter((c) => c.action === 'trust').length, 0);
+  await button('VPN').click();
+  await view.getByLabel('VPN gateway').fill('other.invalid');
+  await view.getByLabel('Username', { exact: true }).fill('fixture');
+  await password.fill('fixture-password');
+  await button('Save & connect').click();
+  await certificate.waitFor();
+  assert.equal(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+    true,
+  );
+  assert.equal(await view.getByText('fixture-password').count(), 0);
+  await button('Trust once').click();
+  await button('Disconnect').click();
+  await button('Connect VPN').waitFor();
+  assert.equal(await password.inputValue(), '');
+  assert.equal(
+    calls
+      .filter((c) => JSON.stringify(c).includes('fixture-password'))
+      .every((c) => c.action === 'connectVpn'),
+    true,
+  );
+  await password.fill('unsent');
+  await page.getByRole('tab', { name: 'Dashboard', exact: true }).click();
+  await page.getByRole('tab', { name: 'Network', exact: true }).click();
+  assert.equal(await password.inputValue(), '');
+  await button('OS sign-in').click();
+  await button('Cancel review').click();
   assert.deepEqual(errors, []);
   console.log(
-    'Network UI: four kinds, exact review, explicit start, cancel, conflict, removal, mobile and hostless VPN passed.',
+    'Network UI passed for forwarding, OS sign-in, GlobalProtect, certificate decisions, disconnect and mobile.',
   );
 } finally {
   await browser.close();

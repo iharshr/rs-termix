@@ -122,5 +122,65 @@ codegen-units = 1
 opt-level = "z"
 codegen-units = 1
 
+[profile.release.package.wayland-protocols]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.wayland-client]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.zvariant]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.smithay-client-toolkit]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.harfrust]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.swash]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.tiny-skia]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.usvg]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.moxcms]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.icu_segmenter]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.fontique]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.parley]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.resvg]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.age]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.axum-core]
+opt-level = "z"
+codegen-units = 1
+
 [profile.dev]
 debug = 0

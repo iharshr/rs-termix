@@ -52,7 +52,7 @@ pub struct NetworkProfile {
     pub revision: String,
     pub spec: NetworkSpec,
 }
-fn valid_gateway(s: &str) -> bool {
+pub fn valid_gateway(s: &str) -> bool {
     if s.is_empty()
         || s.len() > 2048
         || !s
