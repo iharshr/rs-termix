@@ -16,6 +16,28 @@ spec.loader.exec_module(module)
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_native_vpn_build_uses_only_the_host_packager(self):
+        for kind in ("deb", "rpm"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                binary = root / "synthetic rs-termix"
+                binary.write_bytes(b"synthetic runtime")
+                stage = root / "build"
+                with patch.object(module, "run") as command:
+                    module.linux_packages(binary, "0.1.0", stage, root, kind=kind)
+                command.assert_called_once()
+                if kind == "rpm":
+                    self.assertEqual(command.call_args.args[0], "rpmbuild")
+                    spec_text = (stage / "rpm/SPECS/rs-termix.spec").read_text()
+                    self.assertIn("NetworkManager-openconnect, openconnect, libsecret", spec_text)
+                    self.assertIn("libwayland-client", spec_text)
+                    self.assertNotIn(str(binary), spec_text)
+                    self.assertEqual((stage / "rpm/SOURCES/rs-termix").read_bytes(), binary.read_bytes())
+                else:
+                    self.assertEqual(command.call_args.args[0], "dpkg-deb")
+                    control = (stage / "deb/DEBIAN/control").read_text()
+                    self.assertIn("network-manager-openconnect, openconnect, libsecret-tools", control)
+
     def test_unix_archive_marks_executable_even_on_windows(self):
         member = tarfile.TarInfo("bundle/rs-termix.app/Contents/MacOS/rs-termix")
         member.mode = 0o644

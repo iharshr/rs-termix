@@ -24,6 +24,28 @@ The optional archives bundle usage notes and the font license. The Mac archive
 also provides a Finder-launchable `.app`. Compare your file's SHA-256 digest to
 the entry with the same filename in `SHA256SUMS`. Each download has its own digest.
 
+## VPN setup preview
+
+M7.3c.3 is available for internal testing on `main`. The [manual Native VPN checks](https://github.com/iharshr/rs-termix/actions/workflows/vpn-platforms.yml) build and exercise installers on disposable runners with read-only repository access. They do not upload binaries, create releases or tag commits. The release workflow keeps the preview installers out of the asset list.
+
+| Target | Install and launch |
+| --- | --- |
+| Windows x64 | Run the setup EXE and open rs-termix from Start. The protected Program Files installation includes OpenConnect, the routing script, runtime DLLs and the signed Wintun DLL. Windows starts the service on demand. Use Installed Apps to remove it. |
+| macOS Intel and Apple Silicon | Use the matching architecture’s PKG and launch the Applications shortcut. The protected app includes OpenConnect, private libraries and the routing script. The package checks the minimum macOS version. See [upgrade and removal](macos/README.md). |
+| Ubuntu, Debian and Fedora x64 | Run the matching distro and version’s `.run` as the normal desktop user. It contains rs-termix, the native OpenConnect package and the NetworkManager plugin. The package manager can fetch remaining dependencies online. Open rs-termix from the application menu. |
+
+Disconnect and quit before upgrading or uninstalling. Installation never requests the VPN password. The installed client uses the helper without a per-connection administrator prompt. Machine policy, OS security checks and keyring access can still require approval. See the [connection guide](../docs/NETWORK.md#connect-a-system-vpn) for first login and certificate verification.
+
+### Build on the target OS
+
+Build the web workspace and run `cargo build --locked --release -p rs-termix` first. Use Python 3.11 or later and the version from `crates/runtime/Cargo.toml`. These examples use the current development version.
+
+- Windows builders need Inno Setup 6, 7-Zip and PowerShell. Run `python packaging/vpn_windows.py --binary target/release/rs-termix.exe --version 0.3.1 --output target/setup.exe`. The script checks the [pinned upstream artifact and individual files](windows/dependencies.json) and validates the Wintun signature. **Do not distribute the Windows installer.** The companion source archive is partial. [Dependency notices and source review](windows/NOTICES.md) remain open.
+- Mac builders need Xcode command line tools and a current `brew install openconnect`. Run `python3 packaging/vpn_macos.py --binary target/release/rs-termix --version 0.3.1 --output target/setup.pkg`. The script relocates library references, verifies the routing script, collects matching source archives and generates a companion archive. It applies ad-hoc signatures. Developer ID signing and notarization are pending.
+- Linux builders run `python3 packaging/vpn_linux.py --binary target/release/rs-termix --output target/setup.run` on a matching distro with fresh signed repository metadata. Use dpkg-deb and APT on Ubuntu 24.04 or Debian 13, or rpmbuild and DNF5 with the download command and trusted RPM keys on Fedora. Pass `--package PATH_TO_DEB_OR_RPM` in place of `--binary` to use a [previously built native package](#build-a-linux-package-locally). Run `./target/setup.run --info` to see the target and versions. `--simulate` skips elevation. A DNF refusal can indicate either the preview declining a transaction or a dependency error.
+
+Check the installer against a trusted digest before running it. The embedded checksums verify package integrity. They cannot authenticate the installer itself. On Linux, Python 3.11+ and desktop polkit are needed by the `.run` launcher. Installing the normal DEB or RPM through the desktop package manager also pulls OpenConnect, its plugin and secret-tool automatically.
+
 ## Run a build or release
 
 Open [Desktop packages and release](https://github.com/iharshr/rs-termix/actions/workflows/desktop.yml)

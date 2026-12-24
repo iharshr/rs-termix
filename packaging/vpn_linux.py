@@ -97,7 +97,9 @@ def download(directory, kind):
     if kind == 'deb':
         run(['/usr/bin/apt-get', *AUTH, 'download', *[name + ':amd64' for name in names]], cwd=directory)
     else:
-        run(['/usr/bin/dnf5', 'download', '--arch=x86_64', '--destdir=' + str(directory), *names])
+        run(['/usr/bin/dnf5', '--repo=fedora', '--repo=updates',
+             '--setopt=cachedir=' + str(directory / 'cache'), '--setopt=logdir=' + str(directory),
+             'download', '--arch=x86_64', '--destdir=' + str(directory), *names])
     packages = list(directory.glob('*.' + kind))
     found = {}
     for path in packages:
@@ -274,6 +276,23 @@ def install(archive_path, *, simulate=False, info=False):
             result.check_returncode()
 
 
+def from_binary(binary, output):
+    # Build only the local package format. There is no cross-distro dependency
+    # on rpmbuild for a Debian builder or dpkg-deb for a Fedora builder.
+    import tomllib
+    from package import ROOT, linux_packages
+
+    version = tomllib.loads((ROOT / 'crates/runtime/Cargo.toml').read_text())['package']['version']
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+        raise ValueError('Expected a numeric runtime version')
+    kind = host()['format']
+    with tempfile.TemporaryDirectory(prefix='rs-termix-native-', dir='/tmp') as stage:
+        directory = Path(stage)
+        linux_packages(binary.resolve(strict=True), version, directory / 'build', directory, kind=kind)
+        native, = directory.glob('*.' + kind)
+        return build(native, output)
+
+
 def main():
     if zipfile.is_zipfile(sys.argv[0]):
         parser = argparse.ArgumentParser(description='Install rs-termix and bundled OpenConnect using one native package transaction.')
@@ -284,10 +303,15 @@ def main():
         install(Path(sys.argv[0]).resolve(strict=True), simulate=args.simulate, info=args.info)
     else:
         parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument('--package', type=Path, required=True)
+        source = parser.add_mutually_exclusive_group(required=True)
+        source.add_argument('--package', type=Path)
+        source.add_argument('--binary', type=Path)
         parser.add_argument('--output', type=Path, required=True)
         args = parser.parse_args()
-        build(args.package, args.output)
+        if args.binary:
+            from_binary(args.binary, args.output)
+        else:
+            build(args.package, args.output)
         print(args.output)
 
 

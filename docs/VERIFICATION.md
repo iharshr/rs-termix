@@ -1,4 +1,25 @@
-# Linux preview verification
+# Desktop and browser verification
+
+## VPN installer preview
+
+M7.3c.3 adds an installer exercise to the manual [Native VPN checks](../.github/workflows/vpn-platforms.yml). On disposable Windows and Mac runners the workflow builds setup from the native debug binary, tests the installed files and service registration, then exercises an upgrade and removal. On Linux it builds and tests package transactions in isolated distro containers. The containers run their own package manager as root and do not simulate a graphical polkit prompt. None of these jobs publishes software or initiates a VPN connection.
+
+On Fedora the installed OpenConnect client, a temporary keyring, private D-Bus and a simulated NetworkManager exercised the saved-login and certificate rotation paths. Both Slint and the browser reconnected after a restart. The first browser fixture invocation exited abnormally during Python cleanup after its browser checks. An isolated repeat passed with exit code zero. The setup probe has its own test for acknowledging the request without starting a tunnel.
+
+The local Fedora 45 build used temporary rpm-build tools and signed Fedora packages. Native signature verification caught a difference between RPM 4 and RPM 6 output. Tests now require a valid signature line and reject a passing digest alone. A dry run also exposed an incorrect Wayland package name. After correction, the solver selected one app package, zero removals and zero additional downloads on a machine with current VPN packages. Both upstream signatures, the three package hashes and the exact optimized binary inside the app RPM were checked. No software was installed on the development system.
+
+### M7.3c.3 Linux measurements
+
+The [source revision](https://github.com/iharshr/rs-termix/commit/a18aa9a28af85331dfdc22a715d595b9d572ccf3) produced a **29,832,264-byte** Linux executable with the embedded browser. This is 3,072 bytes above the previous VPN build. Package payloads are separate. The [41 samples](benchmarks/fedora-a18aa9a.csv) used Fedora 45 x86-64, a Ryzen 5 3600, Slint software rendering, a private 1280 × 800 Xvfb display and 1,000 synthetic hosts. No tunnel was active. Cold copies request eviction of executable pages and leave other system caches alone.
+
+| Launch | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold copy | 283 ms | 316 ms | 400 ms | 768 ms | 29/30 |
+| Warm | 126 ms | 154 ms | 175 ms | 175 ms | 10/10 |
+
+Trial 27 missed 500 ms. Its first frame arrived at 738 ms, was byte-identical to trial 1 and preceded usable host actions by 30 ms. First-frame CPU was 150 ms against a median of 160 ms. I/O pressure overlapped 195 ms against a median of 28 ms. These observations do not establish a cause. M0.8b remains open.
+
+The separate 65-second idle run recorded 41,263,104 bytes RSS, 0.0154% of one logical CPU and no children. Maximum sampled idle RSS was 42,115,072 bytes.
 
 ## Windows and macOS VPN preview
 

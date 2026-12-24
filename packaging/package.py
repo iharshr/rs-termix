@@ -54,7 +54,9 @@ def verify(binary, target, scratch):
         print("Intel macOS binary architecture checked; execution needs an Intel host")
 
 
-def linux_packages(binary, version, stage, output):
+def linux_packages(binary, version, stage, output, *, kind=None):
+    if kind not in (None, "rpm", "deb"):
+        raise ValueError("Expected a native RPM or DEB")
     tree = stage / "deb"
     copy_binary(binary, tree / "usr/bin/rs-termix")
     desktop = """[Desktop Entry]
@@ -80,11 +82,18 @@ Description: Local SSH workspace with native and browser interfaces
  Development preview with a Slint desktop and embedded browser workspace.
 """)
     (tree / "DEBIAN").chmod(0o755)
-    run("dpkg-deb", "--root-owner-group", "--build", tree,
-        output / f"rs-termix_{version}_amd64.deb")
+    if kind != "rpm":
+        run("dpkg-deb", "--root-owner-group", "--build", tree,
+            output / f"rs-termix_{version}_amd64.deb")
+    if kind == "deb":
+        return
     rpm = stage / "rpm"
     for directory in ("BUILD", "BUILDROOT", "RPMS", "SOURCES", "SPECS", "SRPMS"):
         (rpm / directory).mkdir(parents=True)
+    # Keep user-supplied file names out of RPM macros and shell source.
+    for path in ("usr/bin/rs-termix", "usr/share/doc/rs-termix/OFL.txt",
+                 "usr/share/applications/rs-termix.desktop"):
+        shutil.copy2(tree / path, rpm / "SOURCES")
     # The payload is already built; rpmbuild must not strip or rewrite it.
     spec = rpm / "SPECS/rs-termix.spec"
     write(spec, f"""Name: rs-termix
@@ -93,7 +102,7 @@ Release: 1
 Summary: Local SSH workspace with native and browser interfaces
 License: LicenseRef-Proprietary
 BuildArch: x86_64
-Requires: fontconfig, libxkbcommon, libxkbcommon-x11, libX11, libxcb, libXcursor, libXi, libXrandr, libXrender, wayland-libs-client
+Requires: fontconfig, libxkbcommon, libxkbcommon-x11, libX11, libxcb, libXcursor, libXi, libXrandr, libXrender, libwayland-client
 Requires: NetworkManager, NetworkManager-openconnect, openconnect, libsecret
 Recommends: openssh-clients, xdg-desktop-portal
 %global __os_install_post %{{nil}}
@@ -102,10 +111,10 @@ Recommends: openssh-clients, xdg-desktop-portal
 Development preview with a Slint desktop and embedded browser workspace.
 %install
 mkdir -p %{{buildroot}}/usr/bin %{{buildroot}}/usr/share/applications
-cp "{binary}" %{{buildroot}}/usr/bin/rs-termix
+cp "%{{_sourcedir}}/rs-termix" %{{buildroot}}/usr/bin/rs-termix
 mkdir -p %{{buildroot}}/usr/share/licenses/rs-termix
-cp "{ROOT / 'crates/runtime/fonts/OFL.txt'}" %{{buildroot}}/usr/share/licenses/rs-termix/OFL.txt
-cp "{tree / 'usr/share/applications/rs-termix.desktop'}" %{{buildroot}}/usr/share/applications/rs-termix.desktop
+cp "%{{_sourcedir}}/OFL.txt" %{{buildroot}}/usr/share/licenses/rs-termix/OFL.txt
+cp "%{{_sourcedir}}/rs-termix.desktop" %{{buildroot}}/usr/share/applications/rs-termix.desktop
 %files
 %attr(0755,root,root) /usr/bin/rs-termix
 %license /usr/share/licenses/rs-termix/OFL.txt
