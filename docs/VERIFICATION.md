@@ -8,6 +8,21 @@ M7.3e uses the [GlobalProtect fixture](../scripts/test-vpn.py) with an extra pri
 - A different TLS key at the same endpoint stopped the connection before any HTTP request. Cancelling preserved the old login. One-time approval still prompted on the next attempt. Explicit replacement enabled another one-click login. Forgetting removed the item and a manually deleted item could also be forgotten.
 - The Slint app on Xvfb and the embedded app in Chrome both saved credentials, approved the portal and gateway separately, disconnected, reconnected and removed the item on an isolated Secret Service. NetworkManager was simulated. The Rust tests cover credential scoping, replacement, stale references and workspace sync. The browser test checks the reconnect request contains only the action and profile reference.
 
+### M7.3e build measurements
+
+The [Linux build with remembered logins](https://github.com/iharshr/rs-termix/commit/c9f888e576f53806ea3d20aa3eed98ecbbb243a5) measured **29,818,696 bytes** including the embedded browser. The [41 samples](benchmarks/fedora-c9f888e.csv) used Fedora 45 x86-64, a Ryzen 5 3600, Slint software rendering, a private 1280 × 800 Xvfb display and 1,000 synthetic hosts. No VPN was active. Cold copies request eviction of executable pages between runs. Other system caches can remain warm.
+
+| Launch | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold copy | 271 ms | 301 ms | 566 ms | 1,307 ms | 27/30 |
+| Warm | 126 ms | 154 ms | 174 ms | 174 ms | 10/10 |
+
+Cold trials 19, 20 and 26 missed 500 ms. Their first frames matched trial 1 pixel for pixel. Host actions appeared 25–30 ms later. First-frame process CPU was 150–160 ms against a 150 ms median. System I/O pressure overlapped for 144, 549 and 98 ms respectively, above the 31 ms median. These observations do not establish the cause of the delay. M0.8b remains open.
+
+The separate 65-second idle run recorded 41,373,696 bytes RSS, 0.0308% of one logical CPU and zero children. Maximum sampled idle RSS was 42,078,208 bytes.
+
+All 160 active Rust tests including doctests, 12 browser suites, the native desktop smoke and SSH suites, isolated SSH/SFTP, Docker and AI fixtures, 15 packaging tests, formatting, Svelte checks, strict Clippy and headless compilation passed. The live GitHub device test remained opt-in.
+
 ## GlobalProtect password login
 
 M7.3d was tested on Fedora 45 x86-64 with OpenConnect 9.21, libnm 1.58, a local HTTPS portal and a private D-Bus daemon. The [VPN fixture](../scripts/test-vpn.py) runs the installed OpenConnect client in authentication-only mode. A simulated NetworkManager receives requests and passes the VPN settings to the installed libnm for offline profile and secret validation.
