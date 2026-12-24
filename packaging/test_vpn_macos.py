@@ -35,7 +35,7 @@ class MacPackagingTests(unittest.TestCase):
 
     def test_resolve_rpath_and_system(self):
         with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
+            directory = Path(temporary).resolve()
             library = directory / 'libtest.dylib'
             library.touch()
             with patch.object(vpn, 'rpaths', return_value=['@loader_path']):
@@ -50,7 +50,7 @@ class MacPackagingTests(unittest.TestCase):
 
     def test_recursive_bundle_rewrites_and_signing_is_separate(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             cellar = root / 'Cellar'
             source = cellar / 'openconnect/1/sbin/openconnect'
             library = cellar / 'tls/2/lib/libtls.dylib'
