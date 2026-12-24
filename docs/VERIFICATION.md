@@ -11,6 +11,21 @@ M1.5g, M2.5e and M4.2g were exercised on Fedora 45 x86-64 with temporary databas
 
 The v4 tests used a simulated GitHub service. They did not use personal credentials or a live sync vault. Native Windows and macOS behavior still needs platform verification.
 
+### Startup and idle measurements
+
+The optimized [a9cdd6b build](https://github.com/iharshr/rs-termix/commit/a9cdd6b396eeb71ab20bcfa701ed9d3d61866550) ran with the default startup setting, 1,000 synthetic hosts and the Slint software renderer on a Ryzen 5 3600 under Xvfb at 1280 × 800. The probe waits for the first host’s actions to appear after selection. Cold trials use separate executable copies with a cache eviction hint. Shared libraries and fonts can remain cached. [All 41 trials](benchmarks/fedora-a9cdd6b.csv) include an additional 65-second idle measurement.
+
+| Launch | Median first frame | Median interactive | Interactive p95 | Maximum | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold copy | 270 ms | 298 ms | 1,774 ms | 2,076 ms | 27/30 |
+| Warm | 125 ms | 153 ms | 157 ms | 157 ms | 10/10 |
+
+Cold trials 3, 11 and 24 exceeded 500 ms. They took 2,076, 1,774 and 1,019 ms respectively. The delays occurred before the first frame. Those launches used 140–160 ms of process CPU before that frame while system I/O pressure overlapped for 515–1,152 ms, compared with a median of 27 ms. This measurement cannot isolate the cause. M0.8b remains open.
+
+The stripped Linux executable with web assets measured **29,915,848 bytes**. Peak sampled idle RSS was **42,045,440 bytes**. The long idle run measured **41,431,040 bytes**, **0.0308%** of one core and zero child processes. These measurements exclude the browser process and connected sessions.
+
+Local verification passed 155 Rust tests including doctests, all 12 web suites and 15 packaging tests. The live two-device GitHub test remained opt-in. Formatting, Svelte checks, Clippy, headless compilation, SSH/SFTP, forwarding, the synthetic Docker, Compose and volume fixtures, and AI provider routing passed.
+
 ## Four-pane workspace and Termix key repair
 
 [6d3e1f4](https://github.com/iharshr/rs-termix/commit/6d3e1f425717e3c91ba03096f2f1e1b19573902d) covers M2.5d, M1.5f and M1.3d. These checks used temporary SQLite catalogs, generated keys, disposable loopback servers and a private Xvfb display on Fedora 45 x86-64.
