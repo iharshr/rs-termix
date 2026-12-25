@@ -2,32 +2,10 @@
 use super::{Store, db_error};
 use anyhow::{Result, ensure};
 pub use rs_termix_sync::{Layout, LayoutTab};
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::SqliteConnection;
 use std::collections::BTreeMap;
 
 const MAX_LAYOUT_BYTES: usize = 128 * 1024;
-
-pub(super) async fn init(pool: &SqlitePool) -> Result<()> {
-    // Reuse existing desktop saves, including databases created before layout sync.
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS local_layouts(name TEXT PRIMARY KEY, layout TEXT NOT NULL)",
-    )
-    .execute(pool)
-    .await
-    .map_err(db_error)?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS layout_state(
-            id INTEGER PRIMARY KEY CHECK(id=1),
-            synced INTEGER NOT NULL DEFAULT 0,
-            restore INTEGER NOT NULL DEFAULT 0,
-            last_workspace TEXT
-        )",
-    )
-    .execute(pool)
-    .await
-    .map_err(db_error)?;
-    Ok(())
-}
 
 fn encode(layout: &Layout) -> Result<String> {
     layout.validate()?;
@@ -180,11 +158,7 @@ impl Store {
         let name = name.trim();
         Layout::validate_name(name)?;
         let data = encode(layout)?;
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_error)?;
+        let mut tx = self.write_tx().await?;
         let existing: Option<String> =
             sqlx::query_scalar("SELECT layout FROM local_layouts WHERE name=?")
                 .bind(name)

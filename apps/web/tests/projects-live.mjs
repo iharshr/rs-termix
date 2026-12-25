@@ -77,6 +77,15 @@ try {
   await click('Approve check');
   await results.getByText(/ansible-playbook check succeeded/).waitFor();
   await results.getByLabel('Ansible recap').waitFor();
+  // Tool output is for the local user only; the AI draft above never had it.
+  await page
+    .getByRole('log', { name: 'Tool output text' })
+    .getByText(/Verify check mode/)
+    .waitFor();
+  await page
+    .getByRole('group', { name: 'Installed tools' })
+    .getByText(/^Terraform \d/)
+    .waitFor();
   await click('Review run');
   await review.getByLabel('Ansible recap').waitFor();
   assert.doesNotMatch(await review.innerText(), /private-fixture/);

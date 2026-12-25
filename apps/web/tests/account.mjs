@@ -2,6 +2,7 @@
 import { chromium } from 'playwright-core';
 import { createServer } from 'vite';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { assertNoOverflow, until } from './harness.mjs';
 const server = await createServer({ server: { host: '127.0.0.1', port: 0 } });
 await server.listen();
@@ -20,6 +21,9 @@ try {
     external = [];
   let enabled = true,
     fail = false,
+    stale = false,
+    diagnosticsFail = false,
+    diagnosticsAuth,
     hostLoads = 0;
   const defaults = {
     railPinned: false,
@@ -83,6 +87,15 @@ try {
       hostLoads++;
       body = [];
     }
+    if (url.pathname === '/api/diagnostics') {
+      diagnosticsAuth = route.request().headers().authorization;
+      return diagnosticsFail
+        ? route.fulfill({ status: 500, json: { error: 'Synthetic failure' } })
+        : route.fulfill({
+            contentType: 'text/plain; charset=utf-8',
+            body: 'synthetic diagnostics report',
+          });
+    }
     if (url.pathname === '/api/sync') {
       const op = route.request().postDataJSON();
       calls.push(op);
@@ -131,6 +144,28 @@ try {
         state.ticket = '';
       }
       if (op.action === 'settings') state.settings = op.settings;
+      if (op.action === 'keep-mine' || op.action === 'accept-theirs') {
+        if (stale) {
+          state.held =
+            stale === 'gone'
+              ? state.held.filter((h) => h.review !== op.hold)
+              : state.held.map((h) =>
+                  h.review === op.hold
+                    ? { ...h, review: `${h.review}-new`, scripts: 3 }
+                    : h,
+                );
+          stale = false;
+          // The engine also keeps the error as the status detail.
+          state.detail =
+            'That change is different now. Review the held changes again.';
+          return route.fulfill({
+            status: 400,
+            json: { error: state.detail },
+          });
+        }
+        assert(state.held.some((h) => h.review === op.hold));
+        state.held = state.held.filter((h) => h.review !== op.hold);
+      }
       if (op.action === 'logout')
         state = {
           ...state,
@@ -379,6 +414,207 @@ try {
       (c) => c.action === 'settings' && c.settings.sidebarWidth === 340,
     ),
   );
+  const mine = { address: 'old.example', port: 22, username: 'demo' };
+  const profile = {
+    address: 'new.example',
+    port: 2200,
+    username: 'deploy',
+  };
+  const hold = (review, label, extra) => ({
+    review,
+    label,
+    deleted: false,
+    edited: false,
+    local: mine,
+    remote: profile,
+    key: false,
+    scripts: 0,
+    folders: 0,
+    remoteScripts: 0,
+    remoteFolders: 0,
+    ...extra,
+  });
+  const refresh = page.getByRole('button', {
+    name: 'Refresh status',
+    exact: true,
+  });
+  const heldSection = page.getByRole('region', {
+    name: 'Changes waiting for your decision',
+  });
+  assert.equal(await heldSection.count(), 0);
+  state.held = [
+    hold('hold-keep', 'Build box', { remoteScripts: 2 }),
+    hold('hold-accept', '<b>Database</b>', {
+      deleted: true,
+      edited: true,
+      remote: null,
+      key: true,
+      scripts: 2,
+      folders: 1,
+    }),
+    hold('hold-gone', 'Old server', { local: null }),
+    // Both devices moved it to the same destination, so the key stays.
+    hold('hold-stale', 'Worker', {
+      edited: true,
+      local: profile,
+      key: true,
+      scripts: 1,
+    }),
+  ];
+  state.detail =
+    'Encrypted workspace is up to date. 4 change(s) from another device are on hold because of SYNTHETIC-NOTICE.';
+  await refresh.click();
+  const badge = page.getByRole('button', { name: '4 changes waiting' });
+  await badge.click();
+  const focused = (locator) =>
+    until(() => locator.evaluate((node) => node === document.activeElement));
+  await focused(heldSection);
+  await page
+    .getByText('Encrypted workspace is up to date.', { exact: true })
+    .waitFor();
+  assert.equal(await page.getByText(/SYNTHETIC-NOTICE/).count(), 0);
+  const entry = (name) => heldSection.getByRole('listitem', { name });
+  const button = (name, action) =>
+    entry(name).getByRole('button', { name: action, exact: true });
+  const decisions = () =>
+    calls.filter((c) => ['keep-mine', 'accept-theirs'].includes(c.action));
+  await entry('Build box')
+    .getByText(
+      'Another device changed where this host connects, to deploy@new.example port 2200.',
+    )
+    .waitFor();
+  await entry('Build box')
+    .getByText('This device connects to demo@old.example port 22.')
+    .waitFor();
+  await entry('Build box')
+    .getByText('Keeping yours removes 2 saved scripts from your other devices.')
+    .waitFor();
+  const database = entry('<b>Database</b>');
+  await database.getByText('Another device deleted this host.').waitFor();
+  await database
+    .getByText(
+      'This device connects to demo@old.example port 22 (edited here).',
+    )
+    .waitFor();
+  await database
+    .getByText(
+      'Accepting removes this host, its private key, 2 saved scripts and 1 saved folder from this device.',
+    )
+    .waitFor();
+  await entry('Old server')
+    .getByText('You deleted it on this device.')
+    .waitFor();
+  await entry('Old server')
+    .getByText('Keeping yours removes this host from your other devices.')
+    .waitFor();
+  await entry('Worker')
+    .getByText(
+      "Accepting replaces this host's details, including your edits, and removes 1 saved script from this device.",
+    )
+    .waitFor();
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    await assertNoOverflow(page);
+  }
+  // Keeping mine asks first when it removes something elsewhere.
+  await button('Build box', 'Keep mine').click();
+  await entry('Build box')
+    .getByText('Remove 2 saved scripts from your other devices?')
+    .waitFor();
+  await page.keyboard.press('Escape');
+  await focused(button('Build box', 'Keep mine'));
+  assert.equal(decisions().length, 0);
+  await button('Build box', 'Keep mine').click();
+  await button('Build box', 'Remove and keep mine').click();
+  await entry('Build box').waitFor({ state: 'detached' });
+  await focused(heldSection);
+  assert.deepEqual(decisions(), [{ action: 'keep-mine', hold: 'hold-keep' }]);
+  const accept = button('<b>Database</b>', 'Accept theirs');
+  await accept.click();
+  await database
+    .getByText(
+      'Remove this host, its private key, 2 saved scripts and 1 saved folder from this device?',
+    )
+    .waitFor();
+  await page.keyboard.press('Escape');
+  await focused(accept);
+  assert.equal(decisions().length, 1);
+  await accept.press('Enter');
+  await button('<b>Database</b>', 'Remove and accept').click();
+  await database.waitFor({ state: 'detached' });
+  await focused(heldSection);
+  assert.deepEqual(decisions().at(-1), {
+    action: 'accept-theirs',
+    hold: 'hold-accept',
+  });
+  await button('Old server', 'Keep mine').click();
+  await entry('Old server')
+    .getByText('Remove this host from your other devices?')
+    .waitFor();
+  assert.equal(decisions().length, 2, 'No deletion before the confirmation');
+  await button('Old server', 'Remove and keep mine').click();
+  await entry('Old server').waitFor({ state: 'detached' });
+  assert.equal(decisions().at(-1).hold, 'hold-gone');
+  stale = true;
+  await button('Worker', 'Keep mine').click();
+  await page.getByText(/so nothing was applied/).waitFor();
+  await entry('Worker')
+    .getByText(
+      "Accepting replaces this host's details, including your edits, and removes 3 saved scripts from this device.",
+    )
+    .waitFor();
+  assert.equal(calls.at(-1).action, 'status');
+  assert.equal(
+    await page.getByText(/That change is different now/).count(),
+    0,
+    'One explanation only',
+  );
+  await button('Worker', 'Keep mine').click();
+  await heldSection.waitFor({ state: 'detached' });
+  await focused(page.getByRole('heading', { name: 'Signed in as fixture' }));
+  assert.equal(calls.at(-1).hold, 'hold-stale-new');
+  assert.equal(await page.getByText(/so nothing was applied/).count(), 0);
+  assert.equal(await page.getByRole('button', { name: /waiting$/ }).count(), 0);
+
+  // The other device undid its change before the decision arrived.
+  state.held = [hold('hold-undone', 'Cache', {})];
+  await refresh.click();
+  stale = 'gone';
+  await button('Cache', 'Keep mine').click();
+  const gone = page.getByText(
+    'That change is no longer waiting. Nothing was applied.',
+  );
+  await gone.waitFor();
+  assert.equal(await heldSection.count(), 0);
+  await refresh.click();
+  await gone.waitFor({ state: 'detached' });
+  assert.equal(await page.getByText(/That change is different now/).count(), 0);
+
+  await page.evaluate(() =>
+    sessionStorage.setItem('termix-token', 'fixture-token'),
+  );
+  const diagnostics = page.getByRole('button', {
+    name: 'Download diagnostics',
+  });
+  const downloading = page.waitForEvent('download', { timeout: 6000 });
+  await diagnostics.click();
+  const download = await downloading;
+  assert.equal(download.suggestedFilename(), 'rs-termix-diagnostics.txt');
+  assert.equal(
+    await readFile(await download.path(), 'utf8'),
+    'synthetic diagnostics report',
+  );
+  assert.equal(diagnosticsAuth, 'Bearer fixture-token');
+  await page.getByText('Diagnostics saved to your downloads.').waitFor();
+  await page.getByText(/so read it before sharing/).waitFor();
+  diagnosticsFail = true;
+  await diagnostics.click();
+  await page
+    .getByRole('alert')
+    .filter({ hasText: 'Could not get diagnostics' })
+    .waitFor();
+  await page.evaluate(() => sessionStorage.removeItem('termix-token'));
+
   fail = true;
   await page.getByRole('button', { name: 'Sync now', exact: true }).click();
   await page
@@ -431,7 +667,7 @@ try {
   );
   assert.deepEqual(errors, []);
   console.log(
-    'Account: mocked login, review, auto sync, settings, conflict, pause, logout and responsive views passed.',
+    'Account: mocked login, review, auto sync, settings, conflict, held changes, diagnostics, pause, logout and responsive views passed.',
   );
 } finally {
   await browser?.close();

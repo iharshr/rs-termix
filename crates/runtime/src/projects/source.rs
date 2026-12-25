@@ -204,6 +204,8 @@ pub(super) fn prompt(file: &str, fields: &[Field], job: Option<&(Request, Reply)
             "running"
         } else if out.detail.starts_with("Completed.") {
             "completed"
+        } else if out.detail.starts_with("Cancelled.") {
+            "cancelled"
         } else {
             "failed"
         };
@@ -284,6 +286,7 @@ mod tests {
         };
         let out = Reply {
             detail: "Completed. SECRET".into(),
+            output: "SECRET tool output".into(),
             changes: vec![super::super::Change {
                 name: "SECRET".into(),
                 action: "replace".into(),

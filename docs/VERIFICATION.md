@@ -1,5 +1,16 @@
 # Desktop and browser verification
 
+## Storage, diagnostics, sync holds and errors
+
+These changes are covered by Rust tests with temporary directories, synthetic databases, mock GitHub, SFTP and FTP servers and stand-in tool processes, on Linux x86-64 only. Run `cargo test --locked --workspace`.
+
+- **Storage.** [Schema tests](../crates/core/src/schema.rs) adopt the first release's tables and the unversioned preview schema with the same host IDs, restore a pre-upgrade backup, refuse a newer schema without writing, roll back a failed upgrade, report damaged files and share a database between two handles. Exclusive ownership of a data directory is not implemented.
+- **Diagnostics.** [Tests](../crates/runtime/src/diagnostics.rs) cover redaction, rotation (including a lock held elsewhere and concurrent writers within one test process), crash reports and the report on missing or damaged data. A [runtime test](../crates/runtime/src/main.rs) checks that `GET /api/diagnostics` requires authentication and returns redacted text.
+- **Sync holds.** [Merge](../crates/sync/src/reconcile.rs) and [runtime](../crates/runtime/src/github_sync.rs) tests use two databases and a mock remote. No live GitHub vault was used.
+- **Errors and Projects.** Docker, Files and Projects failures, output masking and cancellation use stand-in processes. No real Docker engine or Terraform run was repeated for these changes.
+
+Windows and macOS behavior is unverified, including the console handling of the Windows GUI-subsystem executable, the startup error dialog and process cancellation. The newer controls in Projects and for held changes have no desktop or web UI, so no interface test covers them. Startup time, idle memory and executable size were not measured again.
+
 ## VPN installer preview
 
 M7.3c.3 adds an installer exercise to the manual [Native VPN checks](../.github/workflows/vpn-platforms.yml). On disposable Windows and Mac runners the workflow builds setup from the native debug binary, tests the installed files and service registration, then exercises an upgrade and removal. On Linux it builds and tests package transactions in isolated distro containers. The containers run their own package manager as root and do not simulate a graphical polkit prompt. None of these jobs publishes software or initiates a VPN connection.

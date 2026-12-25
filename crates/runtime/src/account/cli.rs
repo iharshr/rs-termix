@@ -47,6 +47,9 @@ async fn run(exe: &Path, args: &[&str], error: &'static str) -> Result<Vec<u8>> 
     ] {
         command.env_remove(key);
     }
+    // The GUI-subsystem desktop has no console for gh to share.
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     let output = tokio::time::timeout(Duration::from_secs(40), command.output())
         .await
         .ok()

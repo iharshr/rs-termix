@@ -20,7 +20,11 @@ Add `--enable-terminal` for normal terminals and SFTP. Docker has its own permis
 
 The remote path runs the installed CLI via OpenSSH. No Docker client is needed on the workstation for an SSH target. The remote account needs a POSIX-compatible shell with a clean, noninteractive startup. Server-side archives use standard Linux tools including `sha256sum`, `ln`, `find` and `basename`. To specify an identity or trusted host file, put `--identity-file PATH` or `--known-hosts PATH` before the subcommand. SSH config aliases and forwarded agents are disabled. Authenticate to private registries on the machine doing the pull.
 
-The integration pins the default Docker context and clears alternate endpoint settings. Named contexts such as `desktop-linux` and custom sockets are outside this preview. Docker access can grant broad control of a host. rs-termix does not run sudo, add groups, or expose a daemon port. Review [Docker access precautions](INFRASTRUCTURE.md#1--docker-on-this-computer-and-over-ssh) before enabling access.
+On this device rs-termix looks for the `docker` CLI on `PATH`, then in the usual install locations. The integration pins the default Docker context and clears alternate endpoint settings. Named contexts such as `desktop-linux` and custom sockets are outside this preview. Docker access can grant broad control of a host. rs-termix does not run sudo, add groups, or expose a daemon port. Review [Docker access precautions](INFRASTRUCTURE.md#1--docker-on-this-computer-and-over-ssh) before enabling access.
+
+## When something fails
+
+Messages name the cause where rs-termix can recognize it, including a missing CLI, a stopped daemon, denied socket access, SSH host key, login or connection failures, and a container, image or volume that no longer exists. Other failures quote a short, redacted line from Docker. A failed log read quotes no container output. When the default engine is unreachable or access is denied, the message can also mention another context or engine it found. rs-termix still uses only the default context.
 
 ## Inspect a container
 

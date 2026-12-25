@@ -3,12 +3,16 @@ mod import_credentials;
 mod network;
 pub use network::*;
 mod account;
+mod error;
+pub use error::StoreError;
+use error::db_error;
 mod inventory;
 mod layouts;
 mod local_keys;
 pub use inventory::WorkspaceCounts;
 pub use layouts::{Layout, LayoutTab};
 pub use local_keys::KeyChange;
+mod schema;
 mod scripts;
 mod workspace;
 pub use scripts::*;
@@ -16,10 +20,7 @@ pub use scripts::*;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{
-    Row, Sqlite, SqlitePool, Transaction,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-};
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -68,16 +69,13 @@ pub struct ImportReport {
 pub struct Store {
     pool: SqlitePool,
 }
-fn db_error(_: sqlx::Error) -> anyhow::Error {
-    anyhow!("Profile database operation failed")
-}
 fn validate(h: &NewHost) -> Result<()> {
     if !valid_address(&h.address)
         || !valid_username(&h.username)
         || h.port == 0
         || [&h.name, &h.address, &h.username]
             .iter()
-            .any(|v| v.trim().is_empty() || v.len() > 1024 || v.chars().any(char::is_control))
+            .any(|v| v.trim().is_empty() || v.chars().any(char::is_control))
         || h.address.starts_with('-')
         || h.username.starts_with('-')
         || h.address.chars().any(char::is_whitespace)
@@ -90,6 +88,11 @@ fn validate(h: &NewHost) -> Result<()> {
             .any(|t| t.len() > 256 || t.chars().any(char::is_control))
     {
         bail!("Invalid SSH profile fields");
+    }
+    // The tightest sync limit. Address, user, folder and tag bounds above are
+    // already within theirs, so each saved host is acceptable to sync.
+    if h.name.len() > rs_termix_sync::MAX_NAME_BYTES {
+        bail!("Host name is longer than 256 bytes");
     }
     Ok(())
 }
@@ -123,45 +126,21 @@ fn identity(h: &NewHost) -> (String, u16, String) {
     (h.address.to_lowercase(), h.port, h.username.clone())
 }
 impl Store {
+    /// Open or create the catalog, upgrading an older schema in place. An
+    /// existing database is copied next to itself before any upgrade.
+    /// Failures carry a [`StoreError`].
     pub async fn open(path: &Path) -> Result<Self> {
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .busy_timeout(std::time::Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
+        schema::open(path, schema::MIGRATIONS)
             .await
-            .map_err(db_error)?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS hosts (id TEXT PRIMARY KEY, name TEXT NOT NULL, address TEXT NOT NULL COLLATE NOCASE, port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535), username TEXT NOT NULL, folder TEXT NOT NULL, tags TEXT NOT NULL, pinned INTEGER NOT NULL, UNIQUE(address,port,username))").execute(&pool).await.map_err(db_error)?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS sync_bases (repo TEXT PRIMARY KEY, ciphertext BLOB NOT NULL)").execute(&pool).await.map_err(db_error)?;
-        // Do not cascade profile deletion. Sync temporarily removes all hosts,
-        // then reconciles bookmarks against the final destinations in one transaction.
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS directory_bookmarks (
-                host_id TEXT NOT NULL, address TEXT NOT NULL, port INTEGER NOT NULL,
-                username TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(host_id,path)
-            )",
-        )
-        .execute(&pool)
-        .await
-        .map_err(db_error)?;
-        sqlx::query(
-            "CREATE TRIGGER IF NOT EXISTS clear_changed_directory_bookmarks
-             AFTER UPDATE OF address,port,username ON hosts BEGIN
-                DELETE FROM directory_bookmarks WHERE host_id=NEW.id
-                    AND (address != NEW.address COLLATE BINARY OR port != NEW.port OR username != NEW.username);
-             END",
-        )
-        .execute(&pool)
-        .await
-        .map_err(db_error)?;
-        scripts::init(&pool).await?;
-        network::init(&pool).await?;
-        layouts::init(&pool).await?;
-        workspace::init(&pool).await?;
-        local_keys::init(&pool).await?;
-        Ok(Self { pool })
+            .map(|pool| Self { pool })
+    }
+    /// Take the write lock up front. A deferred transaction that reads first
+    /// cannot wait for another process once it needs to write.
+    async fn write_tx(&self) -> Result<Transaction<'static, Sqlite>> {
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_error)
     }
     pub async fn list_hosts(&self) -> Result<Vec<Host>> {
         let rows = sqlx::query("SELECT * FROM hosts ORDER BY pinned DESC, name COLLATE NOCASE, id")
@@ -172,11 +151,12 @@ impl Store {
     }
 
     /// Local paths only. Never include project data in the profile sync snapshot.
-    /// Create the table lazily to keep this feature off the startup path.
     pub async fn project_paths(&self, opened: Option<&str>) -> Result<Vec<String>> {
-        let mut transaction = self.pool.begin().await.map_err(db_error)?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS project_paths (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE)")
-            .execute(&mut *transaction).await.map_err(db_error)?;
+        let mut transaction = if opened.is_some() {
+            self.write_tx().await?
+        } else {
+            self.pool.begin().await.map_err(db_error)?
+        };
         if let Some(path) = opened {
             if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
                 bail!("Unsupported project path")
@@ -232,11 +212,7 @@ impl Store {
         })
     }
     pub async fn delete_host(&self, id: &str) -> Result<bool> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_error)?;
+        let mut tx = self.write_tx().await?;
         sqlx::query("DELETE FROM directory_bookmarks WHERE host_id=?")
             .bind(id)
             .execute(&mut *tx)
@@ -268,11 +244,10 @@ impl Store {
             bail!("Invalid saved directory");
         }
         let mut tx = if change.is_some() {
-            self.pool.begin_with("BEGIN IMMEDIATE").await
+            self.write_tx().await?
         } else {
-            self.pool.begin().await
-        }
-        .map_err(db_error)?;
+            self.pool.begin().await.map_err(db_error)?
+        };
         let current: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM hosts
              WHERE id=? AND address=? COLLATE BINARY AND port=? AND username=?",
@@ -354,11 +329,7 @@ impl Store {
         {
             bail!("Invalid encrypted sync base size");
         }
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_error)?;
+        let mut tx = self.write_tx().await?;
         let local = transaction_snapshot(&mut tx).await?;
         let base =
             sqlx::query_scalar::<_, Vec<u8>>("SELECT ciphertext FROM sync_bases WHERE repo=?")
@@ -436,7 +407,11 @@ impl Store {
             .or_else(|| data.pointer("/userData/sshHosts").and_then(Value::as_array))
             .ok_or_else(|| anyhow!("Unsupported import format"))?;
         let credentials = import_credentials::Credentials::index(&data);
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let mut tx = if apply {
+            self.write_tx().await?
+        } else {
+            self.pool.begin().await.map_err(db_error)?
+        };
         let existing = sqlx::query("SELECT * FROM hosts")
             .fetch_all(&mut *tx)
             .await
@@ -749,6 +724,13 @@ async fn transaction_snapshot(
         .fetch_all(&mut **tx)
         .await
         .map_err(db_error)?;
+    if rows.len() > rs_termix_sync::MAX_PROFILES {
+        bail!(
+            "Sync supports up to {} hosts; this device has {}",
+            rs_termix_sync::MAX_PROFILES,
+            rows.len()
+        );
+    }
     let mut profiles = Vec::with_capacity(rows.len());
     for r in rows {
         profiles.push(rs_termix_sync::Profile {
@@ -1238,6 +1220,34 @@ mod tests {
             assert_eq!(h.tags, ["lab", "test"]);
             assert_eq!(h.name, "demo.example");
         }
+    }
+    #[tokio::test]
+    async fn saved_hosts_stay_within_sync_limits() {
+        let (_dir, s) = store().await;
+        let mut h: NewHost = serde_json::from_str(
+            r#"{"name":"Example","address":"demo.example","username":"user"}"#,
+        )
+        .unwrap();
+        h.name = "\u{96ea}".repeat(86);
+        let error = s.add_host(h.clone()).await.unwrap_err();
+        assert_eq!(error.to_string(), "Host name is longer than 256 bytes");
+        h.name = "x".repeat(256);
+        h.folder = "f".repeat(4096);
+        h.tags = vec!["t".repeat(256); 100];
+        s.add_host(h).await.unwrap();
+        s.sync_state("repo").await.unwrap();
+
+        sqlx::raw_sql(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1024)
+             INSERT INTO hosts SELECT 'id-'||i,'n','h'||i||'.invalid',22,'u','','[]',0 FROM n",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            s.sync_state("repo").await.unwrap_err().to_string(),
+            "Sync supports up to 1024 hosts; this device has 1025"
+        );
     }
     #[tokio::test]
     async fn add_validates_and_enforces_uniqueness() {

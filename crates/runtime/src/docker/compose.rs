@@ -2,7 +2,7 @@
 //! A small, generated override pins the reviewed digest. The recovery tag and
 //! container labels survive a UI restart without recording environment values.
 use super::{Op, Row, Target, backup, engine, valid_reference};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{process::Stdio, time::Duration};
 use tokio::{
@@ -215,7 +215,7 @@ async fn registry(t: &Target, track: &str) -> Result<String> {
         "Digest-pinned services cannot follow a tag"
     );
     let result=t.read(&["buildx","imagetools","inspect",track],false).await
-        .context("Cannot resolve the tag. Check Docker Buildx, registry access and credentials on the selected engine.")?;
+        .map_err(|e| anyhow!("Cannot resolve the tag. Check Docker Buildx, registry access and credentials on the selected engine. {e}"))?;
     let digest = result
         .lines()
         .find_map(|line| line.strip_prefix("Digest:"))
@@ -261,7 +261,7 @@ async fn revision(t: &Target, s: &Service) -> Result<String> {
         format!("{:x}", Sha256::digest(&bytes))
     };
     let hash=t.read(&["compose","-p",&s.project,"-f",&s.file,"config","--hash",&s.name],false).await
-        .context("Cannot resolve the trusted service definition. Check Docker Compose, file access and project environment.")?;
+        .map_err(|e| anyhow!("Cannot resolve the trusted service definition. Check Docker Compose, file access and project environment. {e}"))?;
     let mut fields = hash.split_whitespace();
     ensure!(
         fields.next() == Some(&s.name) && fields.next() == Some(&s.hash) && fields.next().is_none(),
@@ -323,10 +323,9 @@ impl Plan {
             );
             let tag = recovery(&service.previous);
             ensure!(
-                image_id(t, &tag)
-                    .await
-                    .context("The saved recovery tag is missing. Check image backups.")?
-                    == service.previous,
+                image_id(t, &tag).await.map_err(|e| {
+                    anyhow!("The saved recovery tag is missing. Check image backups. {e}")
+                })? == service.previous,
                 CHANGED
             );
             tag
@@ -395,24 +394,20 @@ impl Plan {
         // A registry update can leave this exact image dangling. Give it a
         // recovery reference before export, even if the tracked tag has moved.
         let keep = recovery(&s.image);
-        ensure!(
-            t.docker(&["image", "tag", &s.image, &keep])?
-                .status()
-                .await?
-                .success(),
-            "The running image could not be pinned. Check that it is still present in the engine and can be tagged."
-        );
+        t.run(
+            &mut t.docker(&["image", "tag", &s.image, &keep])?,
+            "The running image could not be pinned. Check that it is still present in the engine and can be tagged",
+        )
+        .await?;
         if let Some((local, remote)) = self.backup {
             progress.send_replace("Saving and verifying the running image…");
             backup::save(t, &s.image, local, remote).await?;
             progress.send_replace("Pulling the approved digest…");
-            ensure!(
-                t.docker(&["image", "pull", &self.destination])?
-                    .status()
-                    .await?
-                    .success(),
-                "Failed to pull the approved image. Service unchanged."
-            );
+            t.run(
+                &mut t.docker(&["image", "pull", &self.destination])?,
+                "Failed to pull the approved image. Service unchanged",
+            )
+            .await?;
         }
         let candidate = image_id(t, &self.destination).await?;
         if self.backup.is_none() {
@@ -460,18 +455,19 @@ impl Plan {
             &format!("{}=1", s.name),
             &s.name,
         ])?;
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .spawn()
-            .context("Could not start Compose")?;
+        const FAILED: &str = "Compose failed to recreate the service or wait for health";
+        let (mut child, errors) = t.spawn(cmd.stdin(Stdio::piped()), "Could not start Compose")?;
         let mut input = child.stdin.take().context("Compose input unavailable")?;
-        input.write_all(&serde_json::to_vec(&overlay)?).await?;
-        input.shutdown().await?;
+        let overlay = serde_json::to_vec(&overlay)?;
+        // An early exit breaks the pipe. Its own error is the useful one.
+        let sent = async {
+            input.write_all(&overlay).await?;
+            input.shutdown().await
+        }
+        .await;
         drop(input);
-        ensure!(
-            child.wait().await?.success(),
-            "Compose failed to recreate the service or wait for health"
-        );
+        t.finish(child, errors, FAILED).await?;
+        sent.context(FAILED)?;
         let first = self.current(t).await?.context(HEALTH)?;
         verify(&first, expected, s.health != "none")?;
         // A restarted process may briefly report running between failures.
@@ -551,7 +547,7 @@ impl Plan {
                     }
                 );
             }
-            Ok(Err(e)) => e.to_string(),
+            Ok(Err(e)) => e.to_string().trim_end_matches('.').to_owned(),
             Err(_) => {
                 return format!(
                     "Timed out waiting for Compose. Outcome unknown. Inspect the service and retained image {} before recovery.",

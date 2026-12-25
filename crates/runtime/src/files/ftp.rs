@@ -5,17 +5,84 @@ use tokio::{
 };
 struct Session {
     control: BufReader<TcpStream>,
+    /// Never repeat it back, even if the server echoes it.
+    password: String,
+}
+fn refused(code: u16, text: &str) -> FileFailure {
+    let lower = text.to_ascii_lowercase();
+    match code {
+        332 | 530 => FileFailure::LoginRejected,
+        452 | 552 => FileFailure::DiskFull,
+        450 | 550 | 553 if lower.contains("denied") || lower.contains("permission") => {
+            FileFailure::PermissionDenied
+        }
+        450 | 550 | 553 if lower.contains("no such") || lower.contains("not found") => {
+            FileFailure::NotFound
+        }
+        _ => FileFailure::other(&format!("FTP server replied {}", text.trim_end())),
+    }
+}
+/// Classify a refused login. Servers that insist on TLS use the same codes as for
+/// a wrong password, so only the wording tells them apart.
+fn refused_login(code: u16, text: &str, username: &str) -> FileFailure {
+    let lower = text.replace(username, "").to_ascii_lowercase();
+    if ["tls", "ssl", "encrypt"].iter().any(|w| lower.contains(w)) {
+        FileFailure::EncryptionRequired
+    } else {
+        refused(code, text)
+    }
+}
+async fn connect(address: impl tokio::net::ToSocketAddrs) -> anyhow::Result<TcpStream> {
+    // Resolve separately: lookup errors have no portable kind to recognize.
+    let addresses: Vec<_> = within(IDLE, tokio::net::lookup_host(address))
+        .await
+        .map_err(|e| {
+            if e.is::<FileFailure>() {
+                e
+            } else {
+                FileFailure::Dns.into()
+            }
+        })?
+        .collect();
+    within(IDLE, TcpStream::connect(&addresses[..]))
+        .await
+        .map_err(|e| match e.downcast_ref::<std::io::Error>() {
+            Some(io) => FileFailure::from_connect(io).into(),
+            None => e,
+        })
 }
 impl Session {
+    fn without_password(&self, text: &str) -> String {
+        if self.password.is_empty() {
+            text.to_owned()
+        } else {
+            text.replace(&self.password, "[redacted]")
+        }
+    }
+    fn refused(&self, code: u16, text: &str) -> FileFailure {
+        refused(code, &self.without_password(text))
+    }
+    /// Explain a broken data connection: a server that gives up on a transfer
+    /// closes it and says why on the control connection.
+    async fn interrupted(&mut self, error: anyhow::Error) -> anyhow::Error {
+        if !error.is::<std::io::Error>() {
+            return error;
+        }
+        match tokio::time::timeout(Duration::from_secs(10), self.response()).await {
+            Ok(Ok((code @ 400.., text))) => self.refused(code, &text).into(),
+            _ => error,
+        }
+    }
     async fn response(&mut self) -> anyhow::Result<(u16, String)> {
         let mut text = String::new();
         let mut first = None;
         for _ in 0..128 {
             let mut line = Vec::new();
-            let n = (&mut self.control)
-                .take(4097)
-                .read_until(b'\n', &mut line)
-                .await?;
+            let n = within(
+                IDLE,
+                (&mut self.control).take(4097).read_until(b'\n', &mut line),
+            )
+            .await?;
             anyhow::ensure!(n > 0 && n <= 4096, "Invalid FTP reply");
             let line = String::from_utf8(line)?;
             anyhow::ensure!(
@@ -34,8 +101,12 @@ impl Session {
     }
     async fn command(&mut self, command: &str) -> anyhow::Result<(u16, String)> {
         anyhow::ensure!(!command.contains(['\r', '\n']), "Invalid FTP command");
-        self.control.get_mut().write_all(command.as_bytes()).await?;
-        self.control.get_mut().write_all(b"\r\n").await?;
+        let control = self.control.get_mut();
+        within(IDLE, async {
+            control.write_all(command.as_bytes()).await?;
+            control.write_all(b"\r\n").await
+        })
+        .await?;
         self.response().await
     }
     async fn passive(&mut self) -> anyhow::Result<TcpStream> {
@@ -57,7 +128,9 @@ impl Session {
                 .parse::<u16>()?
         } else {
             let (code, text) = self.command("PASV").await?;
-            anyhow::ensure!(code == 227, "Passive FTP required");
+            if code != 227 {
+                return Err(self.refused(code, &text).into());
+            }
             let body = text
                 .split('(')
                 .nth(1)
@@ -71,20 +144,40 @@ impl Session {
             u16::from(values[4]) * 256 + u16::from(values[5])
         };
         anyhow::ensure!(port > 0, "Invalid data port");
-        Ok(TcpStream::connect(std::net::SocketAddr::new(peer.ip(), port)).await?)
+        connect(std::net::SocketAddr::new(peer.ip(), port)).await
     }
     async fn read_data(&mut self, command: &str) -> anyhow::Result<Vec<u8>> {
-        let data = self.passive().await?;
-        let (code, _) = self.command(command).await?;
-        anyhow::ensure!(code == 150 || code == 125, "Transfer refused");
+        let mut data = self.passive().await?;
+        let (code, text) = self.command(command).await?;
+        if code != 150 && code != 125 {
+            return Err(self.refused(code, &text).into());
+        }
         let mut bytes = vec![];
-        data.take((LIMIT + 1) as u64)
-            .read_to_end(&mut bytes)
-            .await?;
-        anyhow::ensure!(bytes.len() <= LIMIT, "File too large");
-        let (code, _) = self.response().await?;
-        anyhow::ensure!(code == 226 || code == 250, "Transfer failed");
+        let mut chunk = vec![0; 32768];
+        loop {
+            let n = match within(IDLE, data.read(&mut chunk)).await {
+                Ok(n) => n,
+                Err(error) => {
+                    drop(data);
+                    return Err(self.interrupted(error).await);
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            anyhow::ensure!(bytes.len() + n <= LIMIT, FileFailure::TooLarge);
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+        drop(data);
+        self.completed().await?;
         Ok(bytes)
+    }
+    async fn completed(&mut self) -> anyhow::Result<()> {
+        let (code, text) = self.response().await?;
+        if code != 226 && code != 250 {
+            return Err(self.refused(code, &text).into());
+        }
+        Ok(())
     }
 }
 pub(super) async fn run(
@@ -92,21 +185,27 @@ pub(super) async fn run(
     req: &FileRequest,
     bytes: &[u8],
 ) -> anyhow::Result<FileReply> {
-    let stream = TcpStream::connect((host.address.as_str(), host.port)).await?;
+    let stream = connect((host.address.as_str(), host.port)).await?;
     let mut s = Session {
         control: BufReader::new(stream),
+        password: req.password.clone(),
     };
-    let (code, _) = s.response().await?;
-    anyhow::ensure!(code == 220, "FTP unavailable");
-    let (code, _) = s.command(&format!("USER {}", host.username)).await?;
-    if code == 331 {
-        let (code, _) = s.command(&format!("PASS {}", req.password)).await?;
-        anyhow::ensure!(code == 230, "Authentication failed");
-    } else {
-        anyhow::ensure!(code == 230, "Authentication failed");
+    let (code, text) = s.response().await?;
+    if code != 220 {
+        return Err(s.refused(code, &text).into());
     }
-    let (code, _) = s.command("TYPE I").await?;
-    anyhow::ensure!(code == 200, "Binary mode required");
+    let (mut code, mut text) = s.command(&format!("USER {}", host.username)).await?;
+    if code == 331 {
+        (code, text) = s.command(&format!("PASS {}", req.password)).await?;
+    }
+    match code {
+        230 => {}
+        _ => return Err(refused_login(code, &s.without_password(&text), &host.username).into()),
+    }
+    let (code, text) = s.command("TYPE I").await?;
+    if code != 200 {
+        return Err(s.refused(code, &text).into());
+    }
     let mut reply = FileReply::default();
     match req.action.as_str() {
         "list" => {
@@ -151,11 +250,14 @@ pub(super) async fn run(
             }
         }
         "mkdir" => {
-            let (code, _) = s.command(&format!("MKD {}", req.path)).await?;
+            let (code, text) = s.command(&format!("MKD {}", req.path)).await?;
             if code != 257 {
                 // MLSD on the requested path must succeed: an existing regular
                 // file or missing parent must never be mistaken for a directory.
-                s.read_data(&format!("MLSD {}", req.path)).await?;
+                // If it fails, the MKD reply says why creation was refused.
+                s.read_data(&format!("MLSD {}", req.path))
+                    .await
+                    .map_err(|_| s.refused(code, &text))?;
             }
         }
         "download" => {
@@ -168,13 +270,22 @@ pub(super) async fn run(
                 return Err(Conflict.into());
             }
             let mut data = s.passive().await?;
-            let (code, _) = s.command(&format!("STOR {}", req.path)).await?;
-            anyhow::ensure!(code == 150 || code == 125, "Upload refused");
-            data.write_all(bytes).await?;
-            data.shutdown().await?;
+            let (code, text) = s.command(&format!("STOR {}", req.path)).await?;
+            if code != 150 && code != 125 {
+                return Err(s.refused(code, &text).into());
+            }
+            let sent = async {
+                for chunk in bytes.chunks(32768) {
+                    within(IDLE, data.write_all(chunk)).await?;
+                }
+                within(IDLE, data.shutdown()).await
+            }
+            .await;
             drop(data);
-            let (code, _) = s.response().await?;
-            anyhow::ensure!(code == 226 || code == 250, "Upload failed");
+            if let Err(error) = sent {
+                return Err(s.interrupted(error).await);
+            }
+            s.completed().await?;
         }
         _ => unreachable!(),
     }
@@ -291,6 +402,114 @@ mod tests {
         }
         server.await.unwrap();
     }
+    #[test]
+    fn replies_are_typed() {
+        for (code, text, expected) in [
+            (530, "530 Login incorrect", FileFailure::LoginRejected),
+            (550, "550 Permission denied.", FileFailure::PermissionDenied),
+            (550, "550 No such file or directory", FileFailure::NotFound),
+            (552, "552 Exceeded storage", FileFailure::DiskFull),
+        ] {
+            assert_eq!(refused(code, text), expected);
+        }
+    }
+    #[test]
+    fn login_replies_are_typed() {
+        for (code, text, expected) in [
+            (530, "530 Login incorrect.", FileFailure::LoginRejected),
+            (332, "332 Need account", FileFailure::LoginRejected),
+            (
+                530,
+                "530 Non-anonymous sessions must use encryption.",
+                FileFailure::EncryptionRequired,
+            ),
+            (421, "421 TLS is required", FileFailure::EncryptionRequired),
+            // The user name says nothing about the server.
+            (
+                530,
+                "530 User ssl-admin cannot log in.",
+                FileFailure::LoginRejected,
+            ),
+            (
+                500,
+                "500 Unknown command",
+                FileFailure::Other("FTP server replied 500 Unknown command".into()),
+            ),
+        ] {
+            assert_eq!(refused_login(code, text, "ssl-admin"), expected, "{text}");
+        }
+    }
+    #[tokio::test]
+    async fn failed_lookup_is_reported_as_dns() {
+        // Rejected before any query is sent.
+        let error = connect(("invalid\0name", 21)).await.unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&FileFailure::Dns));
+    }
+    #[tokio::test]
+    async fn aborted_upload_reports_the_control_reply() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut control = BufReader::new(stream);
+            control.get_mut().write_all(b"220 test\r\n").await.unwrap();
+            let data = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let passive = format!("229 Ok (|||{}|)", data.local_addr().unwrap().port());
+            for response in ["230 OK", "200 OK", passive.as_str(), "150 Ready"] {
+                let mut line = String::new();
+                control.read_line(&mut line).await.unwrap();
+                let response = format!("{response}\r\n");
+                control
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let (mut stream, _) = data.accept().await.unwrap();
+            stream.read_exact(&mut [0; 1024]).await.unwrap();
+            drop(stream);
+            control
+                .get_mut()
+                .write_all(b"552 Quota exceeded\r\n")
+                .await
+                .unwrap();
+            // Keep the control connection open until the client has gone.
+            let _ = control.read_line(&mut String::new()).await;
+        });
+        let host = rs_termix_core::Host {
+            id: "test".into(),
+            name: "test".into(),
+            address: "127.0.0.1".into(),
+            username: "test".into(),
+            port,
+            folder: String::new(),
+            tags: vec![],
+            pinned: false,
+        };
+        let req = FileRequest {
+            host_id: host.id.clone(),
+            address: host.address.clone(),
+            username: host.username.clone(),
+            port,
+            protocol: "ftp".into(),
+            password: String::new(),
+            action: "upload".into(),
+            path: "/large".into(),
+            data: String::new(),
+            replace: true,
+        };
+        let error = run(&host, &req, &vec![0; LIMIT]).await.err().unwrap();
+        assert_eq!(error.downcast_ref(), Some(&FileFailure::DiskFull));
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn refused_connection_is_reported() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let error = connect(addr).await.unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&FileFailure::Refused));
+    }
     #[tokio::test]
     async fn malformed_unicode_reply_is_rejected_without_panic() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -301,6 +520,7 @@ mod tests {
         });
         let mut s = Session {
             control: BufReader::new(TcpStream::connect(addr).await.unwrap()),
+            password: String::new(),
         };
         assert!(s.response().await.is_err());
         server.await.unwrap();

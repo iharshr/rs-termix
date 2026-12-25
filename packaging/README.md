@@ -20,7 +20,7 @@ chmod +x rs-termix-0.3.1-linux-x64
 ./rs-termix-0.3.1-linux-x64
 ```
 
-The optional archives bundle usage notes and the font license. The Mac archive
+The optional archives bundle usage notes, the project licence and the font license. The Mac archive
 also provides a Finder-launchable `.app`. Compare your file's SHA-256 digest to
 the entry with the same filename in `SHA256SUMS`. Each download has its own digest.
 
@@ -91,6 +91,20 @@ the native desktop. For the browser workspace use `rs-termix serve
 --enable-terminal` and open the full startup URL locally. SSH transfers and
 terminals need the system OpenSSH tools. FTP is plaintext. Profiles are stored
 in the normal per-user application data directory, outside the extracted app.
+Logs and crash reports go to `logs/` in the same directory. `rs-termix
+diagnostics` prints a report for bug reports. Read it before sharing.
+
+Windows release builds of the desktop open no console window. A command run from
+a terminal writes to it, but the shell may not wait for it to finish. Use `start
+/wait` or `Start-Process -Wait` where that matters. This has not been verified on
+Windows.
+
+## Licence
+
+rs-termix is licensed under GPL-3.0-only. The archives include `LICENSE`, and the
+`.deb` and `.rpm` install it with the package documentation. Third-party
+components keep their own licences. Rust dependency notices are not yet
+collected.
 
 The macOS bundle is unsigned and may be blocked by Gatekeeper; review and
 approve it through macOS Privacy & Security if you trust its source. Windows

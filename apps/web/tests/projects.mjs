@@ -19,7 +19,18 @@ try {
     calls = [],
     assistantRequests = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  let failStatus = false;
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  let failStatus = false,
+    longRun = false,
+    cancelRequested = false,
+    stopped = false,
+    dropStatus = 0,
+    runOutput = '';
+  const lines = (from, to) =>
+    Array.from({ length: to - from }, (_, i) => `line ${from + i}\n`).join('');
+  const installed = { terraform: true, 'ansible-playbook': false, git: false };
+  const stoppingNote =
+    'Interrupt sent. Terraform finishes changes already in progress.';
   let text =
     'resource "local_file" "example" {\n  filename = "hello.txt"\n  content = "Hello infrastructure"\n}\n';
   const fields = () => [
@@ -63,7 +74,19 @@ try {
       calls.push(op);
       if (op.action === 'recent')
         body = { recent: ['/tmp/fixture-infrastructure'] };
-      else if (op.action === 'connect')
+      else if (op.action === 'tools')
+        body = {
+          tools: Object.entries(installed).map(([name, found]) => ({
+            name,
+            found,
+            path: found ? `/usr/bin/${name}` : '',
+            version: found ? `${name} v1.2.3` : '',
+          })),
+        };
+      else if (op.action === 'cancel') {
+        cancelRequested = true;
+        body = { running: true, detail: stoppingNote };
+      } else if (op.action === 'connect')
         body = {
           project: 'fixture',
           source: '/tmp/fixture-infrastructure',
@@ -83,8 +106,22 @@ try {
         body = { prompt: 'Explain this synthetic infrastructure plan.' };
       else if (op.action === 'status' && failStatus)
         return route.fulfill({ status: 400, json: { error: 'Unknown job' } });
+      else if (op.action === 'status' && dropStatus) {
+        dropStatus--;
+        return route.abort();
+      } else if (op.action === 'status' && longRun)
+        body = {
+          running: !stopped,
+          detail: stopped
+            ? 'Cancelled. The run was stopped.'
+            : cancelRequested
+              ? stoppingNote
+              : 'Running synthetic apply',
+          output: runOutput,
+        };
       else if (op.action === 'status')
         body = {
+          output: 'Synthetic <img src=x onerror=alert(1)> output\n',
           running: false,
           detail: 'plan succeeded',
           changes: [{ name: 'local_file.example', action: 'create' }],
@@ -113,7 +150,15 @@ try {
   });
   await page.goto(server.resolvedUrls.local[0] + '#token=fixture');
   await page.getByRole('button', { name: 'Projects', exact: true }).click();
+  const installedTools = page.getByRole('group', { name: 'Installed tools' });
+  await installedTools.getByText('Terraform 1.2.3').waitFor();
+  await installedTools.getByText('Ansible not found').waitFor();
+  const connectButton = page.getByRole('button', { name: 'Connect project' });
+  await page.getByLabel('Project location').fill('owner/repository');
+  await page.getByText(/Git is needed to clone from GitHub/).waitFor();
+  assert.equal(await connectButton.isDisabled(), true);
   await page.getByLabel('Project location').fill('/tmp/fixture-infrastructure');
+  assert.equal(await connectButton.isDisabled(), false);
   await page.getByRole('button', { name: 'Connect project' }).click();
   await page.getByRole('button', { name: 'main.tf', exact: true }).click();
   await page
@@ -149,6 +194,13 @@ try {
   }
   await page.getByRole('button', { name: 'Approve plan', exact: true }).click();
   await page.getByText('plan succeeded', { exact: true }).waitFor();
+  const toolOutput = page.getByRole('region', { name: 'Tool output' });
+  const outputText = page.getByRole('log', { name: 'Tool output text' });
+  await toolOutput
+    .getByRole('heading', { name: 'Output · plan main.tf' })
+    .waitFor();
+  assert.match(await outputText.innerText(), /<img src=x onerror=alert\(1\)>/);
+  assert.equal(await outputText.locator('img').count(), 0, 'Output is text');
   await page
     .getByRole('button', { name: 'Visual editor', exact: true })
     .click();
@@ -194,6 +246,16 @@ try {
     });
   await page.getByRole('button', { name: 'deploy.yml', exact: true }).click();
   await page.getByLabel('Inventory file').fill('inventory.ini');
+  await page.getByText(/Ansible not found on this runtime/).waitFor();
+  for (const name of ['syntax', 'check', 'Review run'])
+    assert.equal(
+      await page.getByRole('button', { name, exact: true }).isDisabled(),
+      true,
+    );
+  assert.equal(await toolOutput.count(), 1, 'Output stays across files');
+  installed['ansible-playbook'] = true;
+  await installedTools.getByRole('button', { name: 'Check again' }).click();
+  await installedTools.getByText('Ansible 1.2.3').waitFor();
   await page.getByRole('button', { name: 'check', exact: true }).click();
   await page.getByLabel('Host limit').fill('web');
   assert.equal(
@@ -230,6 +292,64 @@ try {
     .getByRole('alertdialog')
     .getByRole('button', { name: 'Discard draft', exact: true })
     .click();
+  longRun = true;
+  runOutput = lines(0, 200);
+  await page.getByRole('button', { name: 'check', exact: true }).click();
+  await page
+    .getByRole('button', { name: 'Approve check', exact: true })
+    .click();
+  await outputText.getByText('line 199').waitFor();
+  const gap = () =>
+    outputText.evaluate(
+      (el) => el.scrollHeight - el.scrollTop - el.clientHeight,
+    );
+  assert.ok((await gap()) < 2, 'Follows the tail');
+  runOutput += lines(200, 260);
+  await outputText.getByText('line 259').waitFor();
+  assert.ok((await gap()) < 2, 'Keeps following');
+  await outputText.evaluate((el) => {
+    el.scrollTop = 0;
+    el.dispatchEvent(new Event('scroll'));
+  });
+  runOutput += '[... some output omitted ...]\nfinal line\n';
+  await outputText.getByText('final line').waitFor();
+  assert.equal(await outputText.evaluate((el) => el.scrollTop), 0);
+  await toolOutput.getByText(/too long to keep in full/).waitFor();
+  await toolOutput.getByRole('button', { name: 'Copy output' }).click();
+  await toolOutput.getByRole('button', { name: 'Copied' }).waitFor();
+  assert.equal(
+    await page.evaluate(() => navigator.clipboard.readText()),
+    runOutput,
+  );
+  if (process.env.RS_TERMIX_SCREENSHOTS)
+    await page.screenshot({
+      path: join(process.env.RS_TERMIX_SCREENSHOTS, 'projects-output.png'),
+      fullPage: true,
+    });
+  // A lost connection keeps the run, its output and Cancel available.
+  const results = page.getByRole('region', { name: 'Project results' });
+  dropStatus = 3;
+  await results
+    .getByText(/Job status is unavailable.*Retrying/)
+    .waitFor({ timeout: 15000 });
+  await page.getByRole('button', { name: 'Cancel run', exact: true }).waitFor();
+  await results
+    .getByText('Running synthetic apply')
+    .waitFor({ timeout: 15000 });
+  assert.equal(await page.getByRole('alert').count(), 0, 'Alert clears');
+  await page.getByRole('button', { name: 'Cancel run', exact: true }).click();
+  await results.getByText(stoppingNote).waitFor();
+  const cancelling = page.getByRole('button', { name: 'Cancelling…' });
+  assert.equal(await cancelling.isDisabled(), true);
+  stopped = true;
+  await page.getByText('Cancelled. The run was stopped.').waitFor();
+  assert.equal(calls.findLast((x) => x.action === 'cancel').job, 'job-1');
+  assert.equal(
+    await page.getByRole('button', { name: /Cancel run|Cancelling/ }).count(),
+    0,
+  );
+  assert.match(await outputText.innerText(), /final line/);
+  longRun = false;
   failStatus = true;
   const statuses = calls.filter((op) => op.action === 'status').length;
   await page.getByRole('button', { name: 'check', exact: true }).click();
@@ -245,7 +365,7 @@ try {
   );
   assert.deepEqual(errors, []);
   console.log(
-    'Projects: visual edits, reviewed save/plan, polling, AI and responsive smoke passed',
+    'Projects: visual edits, reviewed save/plan, polling, output, cancel, missing tools, AI and responsive smoke passed',
   );
 } finally {
   await browser.close();

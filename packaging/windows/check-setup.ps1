@@ -57,8 +57,9 @@ function Assert-Installation {
     if (-not ('TermixConsole' -as [type])) { Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class TermixConsole { [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId(); }' }
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
     if ($session -ne 0 -and $session -eq [TermixConsole]::WTSGetActiveConsoleSessionId()) {
-        & (Join-Path $root 'rs-termix.exe') --check-vpn
-        if ($LASTEXITCODE -ne 0) { throw 'Installed console VPN diagnostic failed' }
+        # Release builds use the GUI subsystem: & neither waits for them nor sets $LASTEXITCODE.
+        $p = Start-Process -FilePath (Join-Path $root 'rs-termix.exe') -ArgumentList '--check-vpn' -NoNewWindow -Wait -PassThru
+        if ($p.ExitCode -ne 0) { throw "Installed console VPN diagnostic failed with exit $($p.ExitCode)" }
     } else { Write-Host 'Skipping --check-vpn outside the physical console session.' }
 }
 try {

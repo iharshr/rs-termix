@@ -18,7 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use rs_termix_core::Store;
-use rs_termix_sync::{Passphrase, Settings};
+use rs_termix_sync::{Change, Decision, HeldChange, Passphrase, Profile, Settings};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -35,6 +35,7 @@ const CHECK_SECS: u64 = 4;
 const FETCH_SECS: u64 = 90;
 const LOGIN_REQUIRED: &str = "Sign in to GitHub first.";
 const EXPIRED: &str = "Sync preview expired or changed. Preview again.";
+const STALE_HOLD: &str = "That change is different now. Review the held changes again.";
 const KEY_ERROR: &str =
     "Could not remember this device. Unlock the OS credential store or continue without Remember.";
 fn now() -> u64 {
@@ -54,8 +55,61 @@ pub struct Request {
     pub repo: String,
     pub passphrase: String,
     pub ticket: String,
+    /// `review` of the held change that `keep-mine` or `accept-theirs` settles.
+    pub hold: String,
     pub remember: bool,
     pub settings: Option<Settings>,
+}
+
+/// A change from another device that waits for `keep-mine` or `accept-theirs`.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Held {
+    /// Identifies exactly this pair of versions, including the contents of their scripts
+    /// and folders. It changes when either side changes.
+    pub review: String,
+    pub label: String,
+    /// Deleted on the other device, or moved to a new destination.
+    pub deleted: bool,
+    /// Also changed or deleted here.
+    pub edited: bool,
+    pub local: Option<Profile>,
+    pub remote: Option<Profile>,
+    pub key: bool,
+    pub scripts: usize,
+    pub folders: usize,
+    /// Saved for the host on the other device. `keep-mine` removes them.
+    pub remote_scripts: usize,
+    pub remote_folders: usize,
+}
+impl From<&HeldChange> for Held {
+    fn from(held: &HeldChange) -> Self {
+        let mut view = Self {
+            review: held.id.clone(),
+            label: held.label.clone(),
+            deleted: held.change == Change::Deleted,
+            edited: held.edited,
+            local: held.local.clone(),
+            remote: held.remote.clone(),
+            key: held.key,
+            scripts: held.scripts,
+            folders: held.folders,
+            remote_scripts: held.remote_data.scripts.len(),
+            remote_folders: held.remote_data.folders.len(),
+        };
+        // Commands and paths only enter the digest, never the status.
+        let (mine, theirs) = (&held.local_data, &held.remote_data);
+        let content = Zeroizing::new(
+            serde_json::to_vec(&(
+                &view,
+                (&mine.scripts, &mine.folders),
+                (&theirs.scripts, &theirs.folders),
+            ))
+            .unwrap_or_default(),
+        );
+        view.review = format!("{:x}", Sha256::digest(&*content));
+        view
+    }
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -76,6 +130,8 @@ pub struct Status {
     pub ticket: String,
     pub generation: u64,
     pub last_sync: u64,
+    /// Changes on hold after the last sync. Everything else is in sync.
+    pub held: Vec<Held>,
     pub settings: Settings,
 }
 
@@ -125,6 +181,9 @@ struct Session {
     last_tick: Option<i64>,
     last_attempt: Option<Instant>,
     failed: bool,
+    held: Vec<HeldChange>,
+    /// Encrypted base and remote file of the last sync while a hold keeps them apart.
+    settled: Option<(Vec<u8>, Vec<u8>)>,
 }
 struct Inner {
     store: Store,
@@ -311,11 +370,14 @@ impl Inner {
         s.last_tick = None;
         s.last_attempt = None;
         s.failed = false;
+        s.held.clear();
+        s.settled = None;
         if logout {
             s.access = None
         }
         {
             let mut v = self.view();
+            v.held.clear();
             v.automatic = false;
             v.needs_setup = false;
             v.ticket.clear();
@@ -481,7 +543,6 @@ impl Inner {
                 let github = self.github(s).await?;
                 let id = Uuid::new_v4().to_string();
                 let tick = self.store.sync_tick().await?;
-                let incoming = plan.incoming();
                 if req.remember {
                     self.save_credentials(&id, s.access.as_ref().context(LOGIN_REQUIRED)?, &vault)
                         .await?;
@@ -506,14 +567,22 @@ impl Inner {
                         s.marker = Some(id);
                     }
                 }
-                result?;
+                let done = result?;
                 s.vault = Some(vault);
-                self.succeeded(s, tick, incoming);
+                self.committed(s, tick, done);
                 self.worker(s);
             }
             "sync" => {
                 ensure!(s.vault.is_some(), "Enable sync first.");
                 self.attempt(s).await?;
+            }
+            "keep-mine" | "accept-theirs" => {
+                let decision = if req.action == "keep-mine" {
+                    Decision::KeepMine
+                } else {
+                    Decision::AcceptTheirs
+                };
+                self.settle(s, &req.hold, decision).await?;
             }
             _ => bail!("Unknown account action"),
         }
@@ -566,6 +635,41 @@ impl Inner {
             }
         });
     }
+    /// Settle one held change exactly as the user saw it in [`Status::held`].
+    async fn settle(&self, s: &mut Session, review: &str, decision: Decision) -> Result<()> {
+        ensure!(s.vault.is_some(), "Enable sync first.");
+        let held = s.held.iter().find(|h| Held::from(*h).review == review);
+        let held = held.cloned().context(STALE_HOLD)?;
+        let github = self.github(s).await?;
+        let vault = s.vault.as_ref().context("Enable sync first.")?;
+        let tick = self.store.sync_tick().await?;
+        let result = github_sync::resolve(
+            &self.store,
+            &vault.repo,
+            vault.secret(),
+            &github,
+            &held,
+            decision,
+        )
+        .await;
+        match result {
+            Ok(done) => {
+                self.committed(s, tick, done);
+                Ok(())
+            }
+            Err(e) if e.downcast_ref() == Some(&rs_termix_sync::Error::StaleDecision) => {
+                // Refresh the list, so the user can decide about the current versions.
+                self.attempt(s).await?;
+                bail!(STALE_HOLD)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn committed(&self, s: &mut Session, tick: i64, done: github_sync::Committed) {
+        s.settled = (!done.held.is_empty()).then_some((done.base, done.remote));
+        s.held = done.held;
+        self.succeeded(s, tick, done.incoming);
+    }
     fn succeeded(&self, s: &mut Session, tick: i64, incoming: bool) {
         s.last_attempt = Some(Instant::now());
         s.failed = false;
@@ -581,6 +685,11 @@ impl Inner {
                     .into();
         } else {
             v.detail = "Encrypted workspace is up to date.".into();
+        }
+        v.held = s.held.iter().map(Held::from).collect();
+        if !s.held.is_empty() {
+            let notice = github_sync::HoldNotice(&s.held);
+            v.detail = format!("{} {notice}", v.detail);
         }
     }
 
@@ -647,8 +756,15 @@ impl Inner {
             // base is only trusted after this session has unlocked this vault.
             github.verify_private(&vault.repo).await?;
             let (_, base) = self.store.sync_state(&vault.repo).await?;
+            // While a change is held the two files differ, so compare both with the
+            // last sync. A key attached or removed since can change what is held.
+            let keys = self.store.private_key_hosts().await?;
+            let same_holds = s.held.iter().all(|h| h.key == keys.contains(&h.id));
             if let (Some(base), Some(remote)) = (base, github.read(&vault.repo).await?)
-                && base == remote.bytes
+                && match &s.settled {
+                    Some((b, r)) => same_holds && *b == base && *r == remote.bytes,
+                    None => base == remote.bytes,
+                }
                 && self.store.sync_tick().await? == tick
             {
                 self.succeeded(s, tick, false);
@@ -657,9 +773,9 @@ impl Inner {
         }
         let plan =
             github_sync::prepare(&self.store, &vault.repo, vault.secret(), &github, true).await?;
-        let incoming = plan.incoming();
-        github_sync::commit(&self.store, &vault.repo, vault.secret(), &github, plan).await?;
-        self.succeeded(s, tick, incoming);
+        let done =
+            github_sync::commit(&self.store, &vault.repo, vault.secret(), &github, plan).await?;
+        self.committed(s, tick, done);
         Ok(())
     }
 }

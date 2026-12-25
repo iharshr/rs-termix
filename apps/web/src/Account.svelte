@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
-  import type { AccountRequest, AccountStatus } from './account';
+  import { onDestroy, tick } from 'svelte';
+  import { fetchDiagnostics } from './account';
+  import type { AccountRequest, AccountStatus, HeldChange } from './account';
   let {
     enabled,
     status,
@@ -31,6 +32,128 @@
   onDestroy(() => {
     alive = false;
   });
+
+  const held = $derived(status?.held ?? []);
+  // How the engine's answer to an outdated decision begins.
+  const STALE_PREFIX = 'That change is different now';
+  // The section below explains holds and outdated decisions in its own words.
+  const detail = $derived.by(() => {
+    const text = status?.detail ?? '';
+    if (text.startsWith(STALE_PREFIX)) return '';
+    return held.length
+      ? text.split(/ \d+ change\(s\) from another device/)[0]
+      : text;
+  });
+  type Choice = 'keep-mine' | 'accept-theirs';
+  let confirming = $state<{ review: string; action: Choice } | null>(null);
+  let stale = $state(false);
+  let heldSection = $state<HTMLElement>();
+  let cardHeading = $state<HTMLElement>();
+
+  const count = (n: number, noun: string) =>
+    `${n} ${noun}${n === 1 ? '' : 's'}`;
+  const list = (items: string[]) =>
+    items.length > 1
+      ? `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`
+      : (items[0] ?? '');
+  const saved = (scripts: number, folders: number) => [
+    ...(scripts ? [count(scripts, 'saved script')] : []),
+    ...(folders ? [count(folders, 'saved folder')] : []),
+  ];
+  function theirChange(change: HeldChange) {
+    const to = change.remote;
+    return change.deleted || !to
+      ? 'Another device deleted this host.'
+      : `Another device changed where this host connects, to ${to.username}@${to.address} port ${to.port}.`;
+  }
+  // The attached key survives when the destination stays the same.
+  const moved = ({ local, remote }: HeldChange) =>
+    !local ||
+    !remote ||
+    local.address !== remote.address ||
+    local.port !== remote.port ||
+    local.username !== remote.username;
+  // What accepting removes from this device.
+  function losses(change: HeldChange) {
+    if (!change.local) return [];
+    return [
+      ...(change.deleted ? ['this host'] : []),
+      ...(change.key && moved(change) ? ['its private key'] : []),
+      ...saved(change.scripts, change.folders),
+    ];
+  }
+  // What keeping this device's version removes from the other devices.
+  const keepLosses = (change: HeldChange) => [
+    ...(change.local ? [] : ['this host']),
+    ...saved(change.remoteScripts, change.remoteFolders),
+  ];
+  const replaced = (change: HeldChange) =>
+    `this host's details${change.edited ? ', including your edits,' : ''}`;
+  function acceptSummary(change: HeldChange) {
+    const lost = losses(change);
+    if (!change.local) return 'Accepting adds this host back on this device.';
+    if (!change.remote)
+      return `Accepting removes ${list(lost)} from this device.`;
+    const also = lost.length ? ` and removes ${list(lost)} from` : ' on';
+    return `Accepting replaces ${replaced(change)}${also} this device.`;
+  }
+  function acceptQuestion(change: HeldChange) {
+    const lost = losses(change);
+    if (!change.local) return 'Add this host back on this device?';
+    if (!change.remote) return `Remove ${list(lost)} from this device?`;
+    const also = lost.length ? ` and remove ${list(lost)} from` : ' on';
+    return `Replace ${replaced(change)}${also} this device?`;
+  }
+  const keeping = $derived(confirming?.action === 'keep-mine');
+  // Only adding a deleted host back removes and replaces nothing.
+  const destroys = (change: HeldChange) => keeping || !!change.local;
+  async function ask(review: string, action: Choice) {
+    confirming = { review, action };
+    await tick();
+    heldSection?.querySelector<HTMLElement>('[data-cancel]')?.focus();
+  }
+  async function cancel() {
+    if (!confirming) return;
+    const { review, action } = confirming;
+    confirming = null;
+    await tick();
+    heldSection
+      ?.querySelector<HTMLElement>(`[data-${action}="${review}"]`)
+      ?.focus();
+  }
+  async function decide(action: Choice, hold: string) {
+    confirming = null;
+    invalidate();
+    await send({ action, hold });
+    // Nothing was written. Reload the list the engine has just refreshed.
+    if (error.startsWith(STALE_PREFIX)) {
+      stale = true;
+      await send({ action: 'status' });
+    }
+    // The control that had focus is gone.
+    await tick();
+    (heldSection?.isConnected ? heldSection : cardHeading)?.focus();
+  }
+  function showHeld() {
+    heldSection?.scrollIntoView({ block: 'nearest' });
+    heldSection?.focus({ preventScroll: true });
+  }
+
+  let diagnostics = $state<'idle' | 'loading' | 'saved' | 'failed'>('idle');
+  async function downloadDiagnostics() {
+    diagnostics = 'loading';
+    try {
+      const url = URL.createObjectURL(await fetchDiagnostics());
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'rs-termix-diagnostics.txt';
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      diagnostics = 'saved';
+    } catch {
+      diagnostics = 'failed';
+    }
+  }
 
   // The tab must be created during the click. Never pass the runtime URL,
   // verification code or a return token to GitHub in the navigation.
@@ -96,6 +219,7 @@
   }
   function invalidate() {
     review = '';
+    stale = false;
   }
   async function preview() {
     review = '';
@@ -129,14 +253,121 @@
     </div>
   {:else}
     <div class="flow-card">
-      <h2>
-        {status?.login ? `Signed in as ${status.login}` : 'Connect GitHub'}
-      </h2>
+      <div class="card-heading">
+        <h2 tabindex="-1" bind:this={cardHeading}>
+          {status?.login ? `Signed in as ${status.login}` : 'Connect GitHub'}
+        </h2>
+        {#if held.length}<button class="held-badge" onclick={showHeld}>
+            {count(held.length, 'change')} waiting
+          </button>{/if}
+      </div>
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       {#if pending || status?.busy}<p role="status">Working…</p>{/if}
-      {#if status?.detail && !review}<p class="account-detail" role="status">
-          {status.detail}
+      {#if detail && !review}<p class="account-detail" role="status">
+          {detail}
         </p>{/if}
+      {#if stale}<p class="warning" role="status">
+          {held.length
+            ? 'That change was updated in the meantime, so nothing was applied. Review the current list before deciding.'
+            : 'That change is no longer waiting. Nothing was applied.'}
+        </p>{/if}
+      {#if held.length}<section
+          class="held"
+          aria-labelledby="held-heading"
+          tabindex="-1"
+          bind:this={heldSection}
+        >
+          <h3 id="held-heading">Changes waiting for your decision</h3>
+          <p>
+            This device keeps its version until you decide. Everything else
+            syncs.
+          </p>
+          <ul>
+            {#each held as change (change.review)}
+              <li aria-label={change.label}>
+                <strong>{change.label}</strong>
+                <p>
+                  {theirChange(change)}
+                  {#if !change.local}You deleted it on this device.{/if}
+                </p>
+                {#if change.local}<p>
+                    This device connects to {change.local.username}@{change
+                      .local.address} port {change.local.port}{change.edited
+                      ? ' (edited here)'
+                      : ''}.
+                  </p>{/if}
+                <p>{acceptSummary(change)}</p>
+                {#if keepLosses(change).length}<p>
+                    Keeping yours removes {list(keepLosses(change))} from your other
+                    devices.
+                  </p>{/if}
+                {#if confirming?.review === change.review}
+                  <div
+                    class="held-actions"
+                    role="group"
+                    aria-label={`Confirm ${keeping ? 'keeping your version of' : 'accepting the change to'} ${change.label}`}
+                  >
+                    <span>
+                      {keeping
+                        ? `Remove ${list(keepLosses(change))} from your other devices?`
+                        : acceptQuestion(change)}
+                    </span>
+                    <button
+                      onkeydown={(e) => {
+                        if (e.key === 'Escape') void cancel();
+                      }}
+                      class={destroys(change) ? 'danger' : 'primary'}
+                      disabled={blocked}
+                      onclick={() =>
+                        void decide(
+                          keeping ? 'keep-mine' : 'accept-theirs',
+                          change.review,
+                        )}
+                    >
+                      {keeping
+                        ? 'Remove and keep mine'
+                        : losses(change).length
+                          ? 'Remove and accept'
+                          : 'Apply change'}
+                    </button>
+                    <button
+                      class="secondary"
+                      onkeydown={(e) => {
+                        if (e.key === 'Escape') void cancel();
+                      }}
+                      data-cancel
+                      onclick={() => void cancel()}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                {:else}
+                  <div class="held-actions">
+                    <button
+                      class="secondary"
+                      data-keep-mine={change.review}
+                      disabled={blocked}
+                      onclick={() =>
+                        void (keepLosses(change).length
+                          ? ask(change.review, 'keep-mine')
+                          : decide('keep-mine', change.review))}
+                    >
+                      Keep mine
+                    </button>
+                    <button
+                      class="secondary destructive"
+                      data-accept-theirs={change.review}
+                      disabled={blocked}
+                      onclick={() => void ask(change.review, 'accept-theirs')}
+                    >
+                      Accept theirs
+                    </button>
+                  </div>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        </section>{/if}
       {#if !status?.login}
         {#if status?.managed && !status.code}
           <div
@@ -299,7 +530,10 @@
         {#if status.automatic}<button
             class="primary"
             disabled={blocked}
-            onclick={() => send({ action: 'sync' })}
+            onclick={() => {
+              invalidate();
+              void send({ action: 'sync' });
+            }}
           >
             Sync now
           </button><button
@@ -491,6 +725,28 @@
       </div>
     </div>
   {/if}
+  <div class="flow-card diagnostics">
+    <h2>Diagnostics</h2>
+    <p id="diagnostics-note">
+      A text report for troubleshooting. Known secrets are removed and nothing
+      is sent. It can still include local paths, your account name and host
+      details, so read it before sharing.
+    </p>
+    <button
+      class="secondary"
+      aria-describedby="diagnostics-note"
+      disabled={diagnostics === 'loading'}
+      onclick={() => void downloadDiagnostics()}
+    >
+      {diagnostics === 'loading' ? 'Preparing…' : 'Download diagnostics'}
+    </button>
+    {#if diagnostics === 'saved'}<p role="status">
+        Diagnostics saved to your downloads.
+      </p>{:else if diagnostics === 'failed'}<p class="error" role="alert">
+        Could not get diagnostics. Check that rs-termix is running, then try
+        again.
+      </p>{/if}
+  </div>
 </section>
 
 <style>
@@ -587,6 +843,52 @@
   h3 {
     font-size: 13px;
     margin: 0;
+  }
+  .card-heading,
+  .held-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .held-badge {
+    padding: 2px 9px;
+    font-size: 11px;
+    border-radius: 999px;
+    border: 1px solid var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent);
+    cursor: pointer;
+  }
+  .held {
+    padding: 12px;
+    border: 1px solid var(--accent);
+    border-radius: 5px;
+    background: var(--panel);
+    display: grid;
+    gap: 10px;
+  }
+  .held ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 10px;
+  }
+  .held li {
+    display: grid;
+    gap: 6px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border, #35394a);
+    overflow-wrap: anywhere;
+  }
+  .destructive {
+    color: #efb1a1;
+    border-color: #b63e30;
+  }
+  .diagnostics {
+    margin-top: 20px;
+    align-items: flex-start;
   }
   .account-panel > .flow-heading {
     margin-bottom: 12px;

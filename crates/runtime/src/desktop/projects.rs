@@ -1,6 +1,6 @@
 //! Native project editor. Source revisions and approval tickets stay in the controller.
 use super::{Client, MainWindow, ProjectField, rows};
-use crate::projects::{Field, Reply, Request};
+use crate::projects::{Field, Reply, Request, ToolError, ToolStatus};
 use slint::Model;
 
 #[derive(Default)]
@@ -13,12 +13,98 @@ pub(super) struct State {
     fields: Vec<Field>,
     pending: Option<Request>,
     job: String,
+    /// Complete output of the last job. The window shows only its end.
+    output: String,
+    /// Approved command that has started or is about to.
+    running: Option<String>,
+    checking_tools: bool,
     busy: bool,
 }
+impl State {
+    pub(super) fn start(&mut self, action: &str) {
+        self.running = Some(action.into());
+    }
+    /// The running command if it can change infrastructure.
+    pub(super) fn changing(&self) -> Option<&'static str> {
+        match self.running.as_deref() {
+            Some("apply") => Some("apply"),
+            Some("run") => Some("run"),
+            _ => None,
+        }
+    }
+}
+
+/// Laying out the engine's full 256 KiB twice a second would stall the window.
+const SHOWN_OUTPUT: usize = 48 * 1024;
+
+fn shown_output(output: &str) -> String {
+    if output.len() <= SHOWN_OUTPUT {
+        return output.into();
+    }
+    let start = output.ceil_char_boundary(output.len() - SHOWN_OUTPUT);
+    let tail = &output[start..];
+    let tail = tail.split_once('\n').map_or(tail, |(_, rest)| rest);
+    format!("[Earlier output hidden. Copy output includes it.]\n{tail}")
+}
+
+/// Whether the engine can ask a tool to stop. Elsewhere it lets an apply run on
+/// and kills it at its limit. Matches `SIGNALS` in `projects/process.rs`.
+pub(super) const CAN_INTERRUPT: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
+/// What closing the window does to the running command, and the button that does it.
+pub(super) fn closing(action: &str, can_interrupt: bool) -> (&'static str, &'static str) {
+    match (action, can_interrupt) {
+        ("apply", true) => (
+            "Closing asks Terraform to stop. In the background, it finishes the changes in progress and saves its state. The remaining changes are not applied. If it is still running after 10 minutes it is forced to stop, which can lose state.",
+            "Stop and close",
+        ),
+        ("apply", false) => (
+            "Terraform cannot be interrupted safely on this system. After the window closes, it keeps applying all remaining changes in the background. If it is still running after 10 minutes it is forced to stop, which can lose state.",
+            "Close anyway",
+        ),
+        _ => (
+            "Closing stops the playbook. Tasks that already ran are not undone and the remaining tasks are skipped.",
+            "Stop and close",
+        ),
+    }
+}
+
+/// The engine clones every source that is not an absolute path.
+pub(super) fn clones(source: &str) -> bool {
+    let source = source.trim();
+    !source.is_empty() && !std::path::Path::new(source).is_absolute()
+}
+
+fn tool_summary(tools: &[ToolStatus]) -> String {
+    tools
+        .iter()
+        .map(|tool| {
+            let name = match tool.name.as_str() {
+                "terraform" => "Terraform",
+                "ansible-playbook" => "Ansible",
+                "git" => "Git",
+                other => other,
+            };
+            format!("{name} {}", if tool.found { "found" } else { "not found" })
+        })
+        .collect::<Vec<_>>()
+        .join("  ·  ")
+}
+
 impl Client {
     pub(super) fn project_action(&self, ui: &MainWindow, action: &str, arg: &str) {
+        match action {
+            "project-stop" => return self.project_stop(ui),
+            "project-tools" => return self.project_tools(ui),
+            "project-copy-output" => {
+                let output = self.project_state.borrow().output.clone();
+                return self.copy(ui, output);
+            }
+            _ => {}
+        }
         if action == "project-open" {
             ui.invoke_navigate("projects".into());
+            self.project_tools(ui);
             // Preserve the last result and any open review when returning from chat.
             if self.project_state.borrow().busy || !self.project_state.borrow().project.is_empty() {
                 return;
@@ -238,7 +324,72 @@ impl Client {
         drop(state);
         self.project_request(ui, request);
     }
+    fn project_tools(&self, ui: &MainWindow) {
+        if std::mem::replace(&mut self.project_state.borrow_mut().checking_tools, true) {
+            return;
+        }
+        ui.set_project_checking_tools(true);
+        let service = self.projects.clone();
+        self.task(
+            async move { service.preflight().await },
+            |this, ui, tools| {
+                this.project_state.borrow_mut().checking_tools = false;
+                ui.set_project_checking_tools(false);
+                this.project_show_tools(ui, &tools);
+            },
+        );
+    }
+    pub(super) fn project_show_tools(&self, ui: &MainWindow, tools: &[ToolStatus]) {
+        let missing = |name: &str| tools.iter().any(|tool| tool.name == name && !tool.found);
+        ui.set_project_no_terraform(missing("terraform"));
+        ui.set_project_no_ansible(missing("ansible-playbook"));
+        ui.set_project_no_git(missing("git"));
+        ui.set_project_tool_status(tool_summary(tools).into());
+    }
+    fn project_stop(&self, ui: &MainWindow) {
+        // The property is set only once the job id is known.
+        if ui.get_project_running().is_empty() || ui.get_project_stopping() {
+            return;
+        }
+        ui.set_project_stopping(true);
+        let service = self.projects.clone();
+        let job = self.project_state.borrow().job.clone();
+        self.task(
+            async move { service.cancel(&job).await },
+            |_, ui, result| {
+                // The status poll reports the end of the job.
+                if ui.get_project_running().is_empty() {
+                    return;
+                }
+                match result {
+                    Ok(reply) if reply.running => ui.set_project_detail(reply.detail.into()),
+                    Ok(_) => {}
+                    Err(error) => {
+                        ui.set_project_stopping(false);
+                        ui.set_project_detail(error.to_string().into());
+                    }
+                }
+            },
+        );
+    }
+    fn project_output(&self, ui: &MainWindow, output: String) {
+        let mut state = self.project_state.borrow_mut();
+        if state.output != output {
+            ui.set_project_output(shown_output(&output).into());
+            state.output = output;
+        }
+    }
+    fn project_stopped(&self, ui: &MainWindow) {
+        self.project_state.borrow_mut().running = None;
+        ui.set_project_running("".into());
+        ui.set_project_stopping(false);
+        // The warning describes a job that has ended.
+        ui.set_close_warning("".into());
+    }
     fn project_request(&self, ui: &MainWindow, request: Request) {
+        if !request.ticket.is_empty() && request.action != "save" {
+            self.project_state.borrow_mut().start(&request.action);
+        }
         self.project_state.borrow_mut().busy = true;
         ui.set_project_busy(true);
         let service = self.projects.clone();
@@ -251,6 +402,11 @@ impl Client {
                 match result {
                     Ok(reply) => this.project_reply(ui, sent, reply),
                     Err(error) => {
+                        this.project_stopped(ui);
+                        if let Some(failed) = error.downcast_ref::<ToolError>() {
+                            this.project_output(ui, failed.output.clone());
+                            ui.set_project_show_output(!failed.output.is_empty());
+                        }
                         this.project_state.borrow_mut().pending = None;
                         ui.set_project_review("".into());
                         ui.set_project_detail(error.to_string().into());
@@ -259,7 +415,23 @@ impl Client {
             },
         );
     }
-    fn project_reply(&self, ui: &MainWindow, mut request: Request, reply: Reply) {
+    pub(super) fn project_reply(&self, ui: &MainWindow, mut request: Request, mut reply: Reply) {
+        let started = reply.running && request.action != "status";
+        if started {
+            ui.set_project_running(request.action.as_str().into());
+            ui.set_project_stopping(false);
+        } else if !reply.running {
+            self.project_stopped(ui);
+        }
+        if started || matches!(request.action.as_str(), "status" | "connect" | "read") {
+            self.project_output(ui, std::mem::take(&mut reply.output));
+        }
+        if started {
+            ui.set_project_show_output(true);
+        } else if matches!(request.action.as_str(), "connect" | "read" | "inspect") {
+            // These update the editor, which the output would cover.
+            ui.set_project_show_output(false);
+        }
         let mut state = self.project_state.borrow_mut();
         ui.set_project_detail(
             format!(
@@ -453,6 +625,56 @@ impl Client {
                     );
                 }
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_output_keeps_whole_lines_from_the_end() {
+        assert_eq!(shown_output("a\nb"), "a\nb");
+        let long: String = (0..20_000).map(|i| format!("é line {i}\n")).collect();
+        let shown = shown_output(&long);
+        assert!(shown.len() < SHOWN_OUTPUT + 100);
+        assert!(shown.starts_with("[Earlier output hidden"));
+        assert!(shown.lines().nth(1).unwrap().starts_with("é line "));
+        assert!(shown.ends_with("é line 19999\n"));
+    }
+
+    #[test]
+    fn closing_during_an_apply_is_described_for_each_system() {
+        let (text, button) = closing("apply", true);
+        assert!(text.contains("asks Terraform to stop") && text.contains("10 minutes"));
+        assert_eq!(button, "Stop and close");
+        let (text, button) = closing("apply", false);
+        assert!(text.contains("cannot be interrupted") && text.contains("all remaining"));
+        assert!(text.contains("10 minutes") && !text.contains("asks Terraform"));
+        assert_eq!(button, "Close anyway");
+        assert!(closing("run", true).0.contains("playbook"));
+    }
+
+    #[test]
+    fn only_repositories_need_git() {
+        let root = std::env::temp_dir();
+        assert!(!clones("") && !clones(root.to_str().unwrap()));
+        assert!(clones("owner/repo") && clones("https://github.com/owner/repo"));
+    }
+
+    #[test]
+    fn only_infrastructure_changes_hold_the_window_open() {
+        let mut state = State::default();
+        assert_eq!(state.changing(), None);
+        for (action, expected) in [
+            ("plan", None),
+            ("check", None),
+            ("apply", Some("apply")),
+            ("run", Some("run")),
+        ] {
+            state.running = Some(action.into());
+            assert_eq!(state.changing(), expected);
         }
     }
 }

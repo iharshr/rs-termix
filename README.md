@@ -63,6 +63,29 @@ The HTTP server binds to `127.0.0.1`. Use the exact printed address. Never forwa
 
 The CLI stores the database at `$XDG_DATA_HOME/rs-termix/hosts.sqlite3`, then under `%LOCALAPPDATA%` if defined, otherwise under `~/.local/share/rs-termix/`. Use `--db PATH` before the subcommand to select a different database. Protect this file and its backups. Profile metadata is plaintext locally.
 
+On Windows the release desktop build opens no console window. Commands started from a terminal write to that terminal, but the shell may not wait for them. Use `start /wait` in `cmd` or `Start-Process -Wait` in PowerShell when the order matters. This behavior has not been verified on Windows.
+
+## Upgrades and database backups
+
+The database records its schema version. Before a newer rs-termix upgrades an existing database, it saves a verified copy beside it, named like `hosts.sqlite3.v0-<UTC time>.bak`. After a successful upgrade it keeps the newest copy for each older schema version and up to three copies in total, or more if there are more versions. These copies exist only for upgrades and are no substitute for your own backups. They contain the whole database in plaintext apart from the encrypted key attachments. An older database from a preview release is upgraded in place with its host IDs.
+
+A database written by a newer schema is refused and left unchanged. Update rs-termix to open it. Errors distinguish a busy database, a damaged file, missing permissions and a full disk. A damaged-database message names the latest automatic backup if there is one. Nothing is restored automatically. To restore, stop every rs-termix process, move the database and any `-wal` and `-shm` files with the same name aside, then copy the backup to the original database name. Changes made after the backup are lost.
+
+The database uses SQLite's write-ahead log, so keep it on a local disk. Close rs-termix before copying the file yourself. rs-termix does not yet stop two processes from using one data directory.
+
+## Logs and diagnostics
+
+rs-termix writes a log to `logs/` beside the database, rotating at 1 MiB with two older files. Processes that share a data directory coordinate rotation through a lock file, so one does not overwrite another's history. A crash saves a report there and the five newest are kept. Records pass through a filter that removes private key blocks, passwords, tokens and URL credentials. The filter is best-effort. Set `RS_TERMIX_LOG` to `error`, `warn`, `info`, `debug`, `trace` or `off`, or add `--verbose`.
+
+```sh
+./target/release/rs-termix diagnostics
+./target/release/rs-termix diagnostics --output report.txt
+```
+
+An authenticated browser runtime returns the same text from `GET /api/diagnostics`. Neither UI has a button for it yet.
+
+`diagnostics` collects the version, system, installed tool versions, database size and header details, the latest crash report and the end of the log. It works when the database is locked or damaged and writes only to a new file. Nothing is sent anywhere. The report can include local paths, your account name and host details from error messages, so read it before sharing.
+
 ## Attach an SSH key to a host
 
 Use [v0.3.1](https://github.com/iharshr/rs-termix/releases/tag/v0.3.1) or later for per-host keys and saved workspaces.
@@ -112,6 +135,8 @@ Use **AI assistant** for a typed message and **MCP integration** to copy the std
 ## Work with Terraform and Ansible
 
 Choose **Projects** on desktop or start the browser workspace with `rs-termix serve --enable-projects`. Enter an absolute folder on the runtime machine or a GitHub `owner/repo` and optional branch. A GitHub connection creates a local copy. Browse files without running code. Edit individual fields or switch to source, then compare the before and after versions before approving the save.
+
+The Projects engine also keeps redacted tool output in memory, can cancel a run and can report which tools are installed. The desktop and browser views have no controls or output panel for these yet.
 
 Only run projects you trust. Terraform applies the reviewed saved plan. Ansible runs require a successful check with the selected inventory, limit and tags. Even a check may execute code. The AI button prepares an editable summary for chat. See the [Projects guide](docs/PROJECTS.md) for prerequisites, credentials, examples and limits.
 
@@ -178,7 +203,9 @@ You can switch folders while staging files. Once you confirm an upload, the dest
 
 - **SFTP** uses the saved host port, a trusted server key and a noninteractive identity. Connect in the terminal first and independently verify the fingerprint. Encrypted keys generally need a loaded agent. To set an isolated identity and trust file, put `--identity-file PATH --known-hosts PATH` before `desktop` or `serve`. These options apply to all sessions in that process.
 - **FTP** uses the port of the selected profile. Create a separate profile for an FTP service on a different port. FTP is unencrypted, requires passive mode and uses MLSD for listings. Every FTP upload needs permission to create or replace a file. Use SFTP for sensitive data.
-- Each file is limited to **8 MiB**. The native queue permits 512 entries and 64 MiB total. A folder is sent entry by entry. An interruption can leave a partial file. Archive streaming, resume and automatic extraction remain on the roadmap.
+- Each file is limited to **8 MiB**. The native queue permits 512 entries and 64 MiB total. A folder is sent entry by entry. Archive streaming, resume and automatic extraction remain on the roadmap.
+- Errors name the cause where it is known, such as an untrusted or changed host key, failed authentication, a refused connection, denied permission or a full disk. A server that stays silent for 60 seconds times out, and any one operation stops after 15 minutes.
+- **Replace** over SFTP writes a temporary `.rs-termix-*.part` file beside the target and renames it into place when the server supports that. It writes in place when the server cannot rename that way, or refuses a step needed for the replacement, such as keeping the original's owner or permissions. A replacement made by rename is a new file: it keeps the owner and mode, but not hard links, ACLs, extended attributes or single-file bind mounts. FTP writes in place. An interruption can leave a partial file, so check the destination before retrying.
 
 ## Use the browser workspace
 
@@ -246,8 +273,16 @@ The app copies a one-time code and opens GitHub. Paste that code and approve the
 
 Enter your sync passphrase, preview and approve. Automatic sync includes navigation and split settings, named layouts, SSH profiles, bookmarks, saved script text, tunnels and VPN definitions. It never starts a connection or runs a command. **Remember on this device** uses the runtime machine's credential store.
 
+If another device deletes or retargets a host that has edits, a private key, scripts or saved folders here, sync [holds that host change](docs/GITHUB-SYNC.md#held-changes) on this device and reports it.
+
 Back up your local data and update all devices before migrating. The manual CLI remains available. Use `sync OWNER/rs-termix-config --workspace` for a full preview. Add `--apply` to commit it. The [sync guide](docs/GITHUB-SYNC.md) covers GitHub setup, second devices, legacy CLI behavior, encryption and recovery.
 
 ## Verification scope
 
-The Linux checks use synthetic profiles, temporary SQLite databases, mock GitHub and AI responses, an MCP subprocess, headless Chrome and a temporary authenticated SSH/SFTP server. Native tests type into both panes and read the rendered output through the clipboard on a private X display. The adapter expects `/usr/bin/ssh` on Unix and `C:\Windows\System32\OpenSSH\ssh.exe` on Windows. Two independently authorized processes on one Linux computer also exchanged encrypted test records through real GitHub. Separate physical machines, interactive Windows and macOS checks and production deployment require further verification. See [AGENTS.md](AGENTS.md) and the [verification report](docs/VERIFICATION.md).
+The Linux checks use synthetic profiles, temporary SQLite databases, mock GitHub and AI responses, an MCP subprocess, headless Chrome and a temporary authenticated SSH/SFTP server. Native tests type into both panes and read the rendered output through the clipboard on a private X display. The adapter expects `/usr/bin/ssh` on Unix and `C:\Windows\System32\OpenSSH\ssh.exe` on Windows. Two independently authorized processes on one Linux computer also exchanged encrypted test records through real GitHub. Separate physical machines, interactive Windows and macOS checks and production deployment require further verification. Database upgrades, logging and crash reports, the Windows console behavior, held sync changes and the newer error handling have not been verified on Windows or macOS. See [AGENTS.md](AGENTS.md) and the [verification report](docs/VERIFICATION.md).
+
+## Licence
+
+rs-termix is licensed under the [GNU General Public License version 3 only](LICENSE) (SPDX `GPL-3.0-only`). The native desktop uses [Slint](https://slint.dev/) under its GPL-3.0-only option.
+
+Bundled third-party components keep their own licences. See [THIRD-PARTY-NOTICES](apps/web/public/THIRD-PARTY-NOTICES.txt) for the web packages and fonts, and [the font licence](crates/runtime/fonts/OFL.txt) for the font in the native desktop. These files do not yet list the Rust dependencies.

@@ -14,15 +14,6 @@ impl Store {
 
     /// A random ID binds an opt-in keychain entry to this installation.
     pub async fn remembered_device(&self) -> Result<Option<String>> {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_device')",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(db_error)?;
-        if !exists {
-            return Ok(None);
-        }
         let key: Option<String> = sqlx::query_scalar("SELECT device FROM sync_device WHERE id=1")
             .fetch_optional(&self.pool)
             .await
@@ -38,13 +29,7 @@ impl Store {
         if let Some(s) = new {
             ensure!(uuid::Uuid::parse_str(s).is_ok(), "Invalid device marker");
         }
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_error)?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS sync_device (id INTEGER PRIMARY KEY CHECK(id=1), device TEXT NOT NULL)")
-            .execute(&mut *tx).await.map_err(db_error)?;
+        let mut tx = self.write_tx().await?;
         let current: Option<String> =
             sqlx::query_scalar("SELECT device FROM sync_device WHERE id=1")
                 .fetch_optional(&mut *tx)

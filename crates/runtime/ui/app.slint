@@ -4,6 +4,7 @@ import {
 }
 from "std-widgets.slint";
 export struct ProjectField { label:string, value:string, block:bool }
+export struct HeldRow { review:string, title:string, theirs:string, mine:string, accept-loss:string, keep-loss:string }
 export struct DockerRow { kind:string, id:string, name:string, image:string, status:string, file:string, recovery:bool, can-update:bool }
 export struct NetworkRow { id:string, name:string, state:string, detail:string, active:bool, can-start:bool, vpn:bool, saved-password:bool, saved-pins:int }
 export struct HostRow {
@@ -43,6 +44,7 @@ component Btn inherits Rectangle {
     in property <string> label:text;
     in property <bool> accent:false;
     in property <bool> primary:false;
+    in property <bool> danger:false;
     in property <bool> flat:false;
     in property <TextHorizontalAlignment> text-alignment: center;
     in property <image> icon;
@@ -61,14 +63,15 @@ component Btn inherits Rectangle {
     horizontal-stretch:0;
     border-radius:5px;
     border-width:root.flat && !button-focus.has-focus ? 0px : 1px;
-    border-color:button-focus.has-focus ? #ffb478 : root.primary ? #f59145 : accent ? #784b29 : #383a35;
+    border-color:button-focus.has-focus ? #ffb478 : root.primary ? #f59145 : root.danger ? #97412e : accent ? #784b29 : #383a35;
     background:root.primary ? (touch.pressed ? #da7932 : touch.has-hover ? #ffac6d : #f59145) :
+        root.danger ? (touch.pressed ? #59261c : touch.has-hover ? #4a2119 : #341a15) :
         touch.pressed ? #3a342d : touch.has-hover ? #2c2e29 : accent ? #302217 : root.flat ? transparent : #20211e;
     HorizontalLayout {
         padding-left:root.text!="" && root.icon.width>0 ? 28px : root.flat ? 4px : 9px;
         padding-right:root.flat ? 4px : 9px;
         Label { text:root.text; font-size:root.text=="×" ? 17px : 12px;
-            color:root.primary ? #19130e : root.accent ? #ffab66 : #d8dad2;
+            color:root.primary ? #19130e : root.danger ? #ff977b : root.accent ? #ffab66 : #d8dad2;
             overflow:elide; horizontal-alignment:root.text-alignment; }
     }
     Image { source:root.icon; width:16px; height:16px; x:root.icon-left; y:(parent.height - self.height)/2; }
@@ -271,6 +274,37 @@ component TerminalPane inherits Rectangle {
         }
     }
 }
+component BusyBar inherits Rectangle {
+    clip:true;
+    background:#2c2d28;
+    accessible-role:progress-indicator;
+    accessible-label:"Working";
+    Rectangle {
+        width:parent.width * 0.3;
+        x:-self.width + (parent.width + self.width) * mod(animation-tick(),1.6s) / 1.6s;
+        background:#f59145;
+    }
+}
+// Tool output that follows its end until the user scrolls up.
+component OutputLog inherits TextEdit {
+    private property <length> last-height;
+    read-only:true;
+    width:100%; height:100%;
+    wrap:no-wrap;
+    font-size:12px;
+    accessible-label:"Tool output";
+    function show-end() {
+        // The text input scrolls back to its cursor, so the cursor moves too.
+        self.set-selection-offsets(1000000000,1000000000);
+        self.content-y=min(0px,self.visible-height - self.content-height);
+        self.last-height=self.content-height;
+    }
+    init => { root.show-end(); }
+    changed text => {
+        if self.text=="" || self.content-y <= self.visible-height - self.last-height + 24px { root.show-end(); }
+        self.last-height=self.content-height;
+    }
+}
 // Keep each tool usable when the user drags a divider past its controls.
 component ToolPane inherits ScrollView {
     in property <length> usable-width:460px;
@@ -334,6 +368,22 @@ export component MainWindow inherits Window {
     in-out property <string> project-inventory;
     in-out property <string> project-limit:"all";
     in-out property <string> project-tags;
+    in-out property <string> project-output;
+    in-out property <bool> project-show-output;
+    in property <string> project-running;
+    in-out property <bool> project-stopping;
+    in property <string> project-tool-status;
+    in property <bool> project-checking-tools;
+    in property <bool> project-no-terraform;
+    in property <bool> project-no-ansible;
+    in property <bool> project-no-git;
+    // Local folders open without Git.
+    pure callback project-clones(string)->bool;
+    in-out property <string> close-warning;
+    in property <string> close-warning-text;
+    in property <string> close-warning-button;
+    in property <bool> diagnostics-busy;
+    in property <string> diagnostics-notice;
     init => { Palette.color-scheme = ColorScheme.dark; }
     title:"rs-termix";
     preferred-width:1280px;
@@ -484,6 +534,9 @@ export component MainWindow inherits Window {
     in-out property <bool> account-remember:false;
     in-out property <bool> account-busy:false;
     in-out property <bool> account-request-busy:false;
+    in property <[HeldRow]> account-held;
+    // "keep:" or "accept:" and the review that waits for a second click.
+    in-out property <string> account-hold-confirm;
     private property <bool> account-working:root.account-busy || root.account-request-busy;
     Timer { interval:root.account-busy || root.account-code!="" ? 5000ms : 15000ms; running:root.page-shown("account") || root.account-automatic || root.account-busy || root.account-code!=""; triggered=>{root.action("account-poll","");} }
     Timer { interval:10000ms; running:root.page-shown("account") && root.account-needs-setup && root.account-checks-left>0; triggered=>{root.account-checks-left -= 1; if !root.account-working {root.action("account-check-install","");}} }
@@ -541,6 +594,7 @@ export component MainWindow inherits Window {
     in-out property <bool> docker-remote:false;
     in property <bool> docker-busy;
     in property <bool> docker-running;
+    private property <bool> docker-working:root.docker-busy || root.docker-running;
     in property <string> docker-tab:"containers";
     Timer { interval:1500ms; running:root.docker-running; triggered=>{root.action("docker-poll","");} }
     in-out property <[NetworkRow]> network-rows;
@@ -988,10 +1042,10 @@ export component MainWindow inherits Window {
                     }
                     Btn {
                         icon:@image-url("account.svg"); icon-left:7px;
-                        width:root.workspace-width>=740px ? (root.account-login=="" ? 90px : 112px) : 30px;
-                        text:root.workspace-width>=740px ? (root.account-login=="" ? "Sign in" : root.account-login) : "";
-                        label:root.account-login=="" ? "Account · Sign in" : "Account · "+root.account-login;
-                        accent:root.page-shown("account"); clicked=>{root.action("account-open","");}
+                        width:root.workspace-width>=740px ? (root.account-held.length>0 ? 124px : root.account-login=="" ? 90px : 112px) : 30px;
+                        text:root.workspace-width>=740px ? (root.account-held.length>0 ? root.account-held.length+" to decide" : root.account-login=="" ? "Sign in" : root.account-login) : "";
+                        label:root.account-login=="" ? "Account · Sign in" : "Account · "+root.account-login+(root.account-held.length>0 ? " · "+root.account-held.length+" synced changes need a decision" : "");
+                        accent:root.page-shown("account") || root.account-held.length>0; clicked=>{root.action("account-open","");}
                     }
                     Rectangle { width:5px; Rectangle { x:2px; y:5px; width:1px; height:20px; background:#383a35; } }
                     Btn {
@@ -1059,7 +1113,46 @@ export component MainWindow inherits Window {
                 }
                 if root.account-remembered && root.account-login=="": Btn { text:"Forget saved login"; enabled:!root.account-working; clicked=>{root.action("account-logout","");} }
                 if root.account-login!="": VerticalLayout { spacing:8px; alignment:start; vertical-stretch:0;
-                    Label { text:root.account-automatic ? "Automatic encrypted sync is on" : "2 · Review encrypted sync"; color:#ff9633; height:24px; }
+                    Label { text:root.account-automatic ? "Automatic encrypted sync is on"+(root.account-held.length==0 ? "" : root.account-held.length==1 ? " · 1 change needs a decision" : " · "+root.account-held.length+" changes need a decision") : "2 · Review encrypted sync"; color:#ff9633; height:24px; }
+                    if root.account-held.length>0: Muted { text:"Another device changed or deleted hosts with data saved here. This device keeps its version until you choose. Everything else is in sync."; wrap:word-wrap; }
+                    for held in root.account-held: Rectangle {
+                        private property <bool> keeping:root.account-hold-confirm=="keep:"+held.review;
+                        private property <bool> accepting:root.account-hold-confirm=="accept:"+held.review;
+                        background:#251d14; border-color:#65401d; border-width:1px; border-radius:5px;
+                        VerticalLayout { padding:10px; spacing:4px;
+                            Label { text:held.title; font-weight:700; overflow:elide; }
+                            Muted { text:held.theirs; wrap:word-wrap; }
+                            Muted { text:held.mine; wrap:word-wrap; }
+                            if held.accept-loss!="": Muted { text:held.accept-loss; wrap:word-wrap; color:accepting ? #ff977b : #d3a77f; }
+                            if held.keep-loss!="": Muted { text:held.keep-loss; wrap:word-wrap; color:keeping ? #ff977b : #d3a77f; }
+                            // The confirmation takes the other button's place, so a double click cannot confirm.
+                            HorizontalLayout { height:36px; padding-top:6px; spacing:8px;
+                                Btn {
+                                    width:164px; enabled:!root.account-working; danger:accepting; accent:!accepting && !keeping;
+                                    text:accepting ? "Yes, accept theirs" : keeping ? "Cancel" : "Keep mine";
+                                    label:self.text+" · "+held.title;
+                                    clicked=>{
+                                        if accepting {root.action("account-accept-theirs",held.review);}
+                                        else if keeping {root.account-hold-confirm="";}
+                                        else if held.keep-loss=="" {root.action("account-keep-mine",held.review);}
+                                        else {root.account-hold-confirm="keep:"+held.review;}
+                                    }
+                                }
+                                Btn {
+                                    width:164px; enabled:!root.account-working; danger:keeping;
+                                    text:keeping ? "Yes, keep mine" : accepting ? "Cancel" : "Accept theirs";
+                                    label:self.text+" · "+held.title;
+                                    clicked=>{
+                                        if keeping {root.action("account-keep-mine",held.review);}
+                                        else if accepting {root.account-hold-confirm="";}
+                                        else if held.accept-loss=="" {root.action("account-accept-theirs",held.review);}
+                                        else {root.account-hold-confirm="accept:"+held.review;}
+                                    }
+                                }
+                                Rectangle { horizontal-stretch:1; }
+                            }
+                        }
+                    }
                     if root.account-oauth: Muted { text:"OAuth sync repository · " + root.account-repo; wrap:word-wrap; }
                     if root.account-oauth: Btn { text:"Review or revoke OAuth access on GitHub"; clicked=>{root.action("account-oauth-link","");} }
                     if !root.account-oauth: LineEdit { text<=>root.account-repo; placeholder-text:"owner/rs-termix-config"; enabled:!root.account-working && !root.account-automatic; edited=>{root.action("account-edit","");} }
@@ -1104,6 +1197,11 @@ export component MainWindow inherits Window {
                     Label { text:root.sidebar-width; width:30px; horizontal-alignment:center; }
                     Btn { text:"+"; width:30px; clicked=>{root.sidebar-width=min(460,root.sidebar-width + 10);root.action("account-settings","");} }
                 }
+                Rectangle { height:1px; background:#30312c; }
+                HorizontalLayout { height:44px; spacing:8px;
+                    Muted { text:root.diagnostics-notice!="" ? root.diagnostics-notice : "Save a report to share when something goes wrong. Known secrets are removed."; wrap:word-wrap; overflow:elide; horizontal-stretch:1; }
+                    VerticalLayout { alignment:center; Btn { width:164px; text:root.diagnostics-busy ? "Exporting…" : "Export diagnostics"; enabled:!root.diagnostics-busy; clicked=>{root.action("diagnostics","");} } }
+                }
                 Rectangle { vertical-stretch:1; }
             } }
             }
@@ -1113,7 +1211,7 @@ export component MainWindow inherits Window {
                 width:root.page-width("projects"); height:root.page-height("projects");
                 ScrollView { VerticalLayout {
                 min-width:460px;
-                min-height:root.project-review=="" ? 620px : 420px;
+                min-height:root.project-review=="" ? 690px : 420px;
                 padding:16px; spacing:8px;
                 HorizontalLayout { height:30px; spacing:8px;
                     Label { text:"Infrastructure projects"; font-size:18px; font-weight:700; }
@@ -1121,9 +1219,9 @@ export component MainWindow inherits Window {
                 }
                 if root.project-review=="": HorizontalLayout { height:32px; spacing:6px;
                     LineEdit { text<=>root.project-source; placeholder-text:root.page-width("projects")<650px ? "/path or GitHub repo" : "Absolute folder path or GitHub owner/repository"; edited(v)=>{root.action("project-cancel","");} enabled:!root.project-busy; }
-                    Btn { text:"Folder…"; clicked=>{root.action("project-folder","");} }
-                    Btn { text:"File…"; clicked=>{root.action("project-picker","");} }
-                    Btn { text:"Open / clone"; accent:true; clicked=>{root.action("project-connect","");} }
+                    Btn { text:"Folder…"; enabled:!root.project-busy; clicked=>{root.action("project-folder","");} }
+                    Btn { text:"File…"; enabled:!root.project-busy; clicked=>{root.action("project-picker","");} }
+                    Btn { text:"Open / clone"; accent:true; enabled:!root.project-busy && !(root.project-no-git && root.project-clones(root.project-source)); clicked=>{root.action("project-connect","");} }
                 }
                 if root.project-review=="" && root.project-recent.length>0 && root.project-files.length==0: HorizontalLayout { height:30px; spacing:8px;
                     Muted { text:"Recent"; }
@@ -1136,16 +1234,17 @@ export component MainWindow inherits Window {
                     ComboBox { model:root.project-files; current-index<=>root.project-index; enabled:!root.project-busy; selected(i)=>{root.action("project-read",i);} }
                 }
                 if root.project-review=="": HorizontalLayout { height:32px; spacing:8px;
-                    Btn { text:root.project-form ? "View source" : "Visual editor"; clicked=>{root.project-form=!root.project-form;} }
-                    Btn { text:"Refresh form"; clicked=>{root.action("project-inspect","");} }
-                    Btn { text:"Review save"; accent:true; clicked=>{root.action("project-save","");} }
-                    Btn { text:"AI draft →"; clicked=>{root.action("project-ai","");} }
+                    Btn { text:root.project-form ? "View source" : "Visual editor"; clicked=>{root.project-form=!root.project-form;root.project-show-output=false;} }
+                    Btn { text:"Refresh form"; enabled:!root.project-busy; clicked=>{root.action("project-inspect","");} }
+                    Btn { text:"Review save"; enabled:!root.project-busy; accent:true; clicked=>{root.action("project-save","");} }
+                    Btn { text:"AI draft →"; enabled:!root.project-busy; clicked=>{root.action("project-ai","");} }
                     Rectangle { horizontal-stretch:1; }
                 }
                 if root.project-review=="": Rectangle {
                     vertical-stretch:1; background:#131410; border-width:1px; border-color:#30312b;
-                    if !root.project-form: TextEdit { text<=>root.project-text; enabled:!root.project-busy; wrap:no-wrap; }
-                    if root.project-form: ScrollView { VerticalLayout { padding:12px; spacing:6px;
+                    if root.project-show-output: OutputLog { text:root.project-output; placeholder-text:root.project-running!="" ? "Waiting for output…" : "No output yet. Run a command to see it here."; }
+                    if !root.project-show-output && !root.project-form: TextEdit { text<=>root.project-text; enabled:!root.project-busy; wrap:no-wrap; }
+                    if !root.project-show-output && root.project-form: ScrollView { VerticalLayout { padding:12px; spacing:6px;
                         if root.project-fields.length==0: Muted { text:"Open a file to edit its source and structured fields."; height:36px; }
                         for field[i] in root.project-fields: HorizontalLayout { height:32px; spacing:12px;
                             if field.block: Label { text:field.label; horizontal-stretch:1; overflow:elide; color:#ff9633; }
@@ -1162,13 +1261,13 @@ export component MainWindow inherits Window {
                         VerticalLayout { Muted {text:"AFTER · current draft";} TextEdit { text:root.project-text; read-only:true; wrap:no-wrap; } }
                     }
                     HorizontalLayout { height:32px; spacing:8px;
-                        Btn { text:"Approve reviewed action"; accent:true; clicked=>{root.action("project-approve","");} }
-                        Btn { text:"Back to editor"; clicked=>{root.action("project-cancel","");} }
+                        Btn { text:"Approve reviewed action"; accent:true; danger:root.project-review-action=="apply" || root.project-review-action=="run"; enabled:!root.project-busy; clicked=>{root.action("project-approve","");} }
+                        Btn { text:"Back to editor"; enabled:!root.project-busy; clicked=>{root.action("project-cancel","");} }
                     }
                 }
                 if root.project-review=="": HorizontalLayout { height:30px; spacing:8px;
                     CheckBox { text:"I trust this project to run local commands"; checked<=>root.project-trust; enabled:!root.project-busy; }
-                    Muted { text:root.project-busy ? "Operation running…" : root.project-file; overflow:elide; }
+                    Muted { text:root.project-file; overflow:elide; }
                 }
                 if root.project-review=="" && (root.project-file.ends-with(".yml") || root.project-file.ends-with(".yaml")): VerticalLayout { spacing:5px;
                     HorizontalLayout { height:30px; spacing:6px;
@@ -1185,13 +1284,25 @@ export component MainWindow inherits Window {
                 }
                 if root.project-review=="": HorizontalLayout { height:32px; spacing:6px;
                     if root.project-file.ends-with(".tf") || root.project-file.ends-with(".tfvars"): HorizontalLayout { spacing:6px;
-                        for command in ["init","validate","plan","apply"]: Btn { text:command; clicked=>{root.action("project-run",command);} }
+                        for command in ["init","validate","plan","apply"]: Btn { text:command; enabled:!root.project-busy && !root.project-no-terraform; clicked=>{root.action("project-run",command);} }
                     }
                     if root.project-file.ends-with(".yml") || root.project-file.ends-with(".yaml"): HorizontalLayout { spacing:6px;
-                        for command in ["syntax","check","run"]: Btn { text:command; clicked=>{root.action("project-run",command);} }
+                        for command in ["syntax","check","run"]: Btn { text:command; enabled:!root.project-busy && !root.project-no-ansible; clicked=>{root.action("project-run",command);} }
                     }
-                    Btn { text:"Discard draft"; clicked=>{root.action("project-discard","");} }
+                    Btn { text:"Discard draft"; enabled:!root.project-busy; clicked=>{root.action("project-discard","");} }
                     Rectangle { horizontal-stretch:1; }
+                }
+                if root.project-review=="": HorizontalLayout { height:30px; spacing:6px;
+                    Label { horizontal-stretch:1; overflow:elide; color:root.project-running!="" ? #ff9633 : #a5a79e;
+                        text:root.project-stopping ? "Stopping " + root.project-running + "…" : root.project-running!="" ? "Running " + root.project-running + "…" : root.project-busy ? "Working…" : "No command running"; }
+                    if root.project-show-output: Btn { text:"Copy output"; enabled:root.project-output!=""; clicked=>{root.action("project-copy-output","");} }
+                    Btn { width:106px; text:root.project-show-output ? "Show editor" : "Show output"; clicked=>{root.project-show-output=!root.project-show-output;} }
+                    Btn { width:78px; text:"Cancel"; label:"Cancel the running command"; danger:root.project-running!=""; enabled:root.project-running!="" && !root.project-stopping; clicked=>{root.action("project-stop","");} }
+                }
+                if root.project-review=="": HorizontalLayout { height:30px; spacing:6px;
+                    Muted { horizontal-stretch:1; overflow:elide; color:(root.project-no-terraform && (root.project-file.ends-with(".tf") || root.project-file.ends-with(".tfvars"))) || (root.project-no-ansible && (root.project-file.ends-with(".yml") || root.project-file.ends-with(".yaml"))) || (root.project-no-git && root.project-clones(root.project-source)) ? #ffb074 : #a5a79e;
+                        text:root.project-tool-status=="" ? "Checking installed tools…" : root.project-tool-status; }
+                    Btn { width:106px; text:root.project-checking-tools ? "Checking…" : "Check again"; label:"Check installed tools again"; enabled:!root.project-checking-tools; clicked=>{root.action("project-tools","");} }
                 }
                 if root.project-review=="": TextEdit { height:root.height<700px ? 55px : 90px; text:root.project-detail; read-only:true; }
             } }
@@ -1204,34 +1315,41 @@ export component MainWindow inherits Window {
                 padding:16px; spacing:8px;
                 HorizontalLayout { height:30px; spacing:8px;
                     Label { text:"Docker"; font-size:18px; font-weight:700; }
-                    ComboBox { model:root.docker-hosts; current-index<=>root.docker-host-index;
+                    ComboBox { model:root.docker-hosts; current-index<=>root.docker-host-index; enabled:!root.docker-working;
                         selected(index)=>{root.action("docker-target","");}
                     }
-                    Btn { text:"Refresh"; clicked=>{root.action("docker-refresh","");} }
+                    Btn { width:86px; text:root.docker-working ? "Working…" : "Refresh"; enabled:!root.docker-working; clicked=>{root.action("docker-refresh","");} }
                 }
-                Muted { text:"Manage Docker here or on a saved SSH host. Image and volume archives are separate backups."; wrap:word-wrap; height:30px; }
+                Rectangle { height:30px;
+                    if !root.docker-running: Muted { width:parent.width; height:parent.height; text:"Manage Docker here or on a saved SSH host. Image and volume archives are separate backups."; wrap:word-wrap; }
+                    if root.docker-running: HorizontalLayout { width:parent.width; height:parent.height; spacing:8px;
+                        Label { text:"Docker operation running…"; color:#ff9633; horizontal-stretch:1; }
+                        Btn { text:"Cancel job"; danger:true; clicked=>{root.action("docker-cancel","");} }
+                    }
+                }
+                Rectangle { height:3px; if root.docker-working: BusyBar { width:parent.width; height:parent.height; } }
                 HorizontalLayout { height:30px; spacing:8px;
-                    Btn { text:"Containers"; accent:root.docker-tab=="containers"; clicked=>{root.action("docker-containers","");} }
-                    Btn { text:"Images"; accent:root.docker-tab=="images"; clicked=>{root.action("docker-images","");} }
-                    Btn { text:"Compose"; accent:root.docker-tab=="compose"; clicked=>{root.action("docker-compose","");} }
-                    Btn { text:"Volumes"; accent:root.docker-tab=="volumes"; clicked=>{root.action("docker-volumes","");} }
-                    Btn { text:"Backups"; accent:root.docker-tab=="backups"; clicked=>{root.action("docker-backups","");} }
+                    Btn { text:"Containers"; enabled:!root.docker-working; accent:root.docker-tab=="containers"; clicked=>{root.action("docker-containers","");} }
+                    Btn { text:"Images"; enabled:!root.docker-working; accent:root.docker-tab=="images"; clicked=>{root.action("docker-images","");} }
+                    Btn { text:"Compose"; enabled:!root.docker-working; accent:root.docker-tab=="compose"; clicked=>{root.action("docker-compose","");} }
+                    Btn { text:"Volumes"; enabled:!root.docker-working; accent:root.docker-tab=="volumes"; clicked=>{root.action("docker-volumes","");} }
+                    Btn { text:"Backups"; enabled:!root.docker-working; accent:root.docker-tab=="backups"; clicked=>{root.action("docker-backups","");} }
                     Rectangle { horizontal-stretch:1; }
                 }
                 if root.docker-tab=="images": HorizontalLayout { height:32px; spacing:8px;
                     LineEdit { text<=>root.docker-image; placeholder-text:"Image reference (registry/name:tag)"; edited=>{root.action("docker-options","");} }
-                    Btn { text:"Review pull"; clicked=>{root.action("docker-pull","");} }
+                    Btn { text:"Review pull"; enabled:!root.docker-working; clicked=>{root.action("docker-pull","");} }
                 }
                 if root.docker-tab=="images" || root.docker-tab=="compose" || root.docker-tab=="volumes": HorizontalLayout { height:30px; spacing:12px;
-                    CheckBox { text:"On workstation"; checked<=>root.docker-local; toggled=>{root.action("docker-options","");} }
-                    if root.docker-host-index>0: CheckBox { text:"On remote server"; checked<=>root.docker-remote; toggled=>{root.action("docker-options","");} }
+                    CheckBox { text:"On workstation"; enabled:!root.docker-working; checked<=>root.docker-local; toggled=>{root.action("docker-options","");} }
+                    if root.docker-host-index>0: CheckBox { text:"On remote server"; enabled:!root.docker-working; checked<=>root.docker-remote; toggled=>{root.action("docker-options","");} }
                 }
                 if root.docker-tab=="compose": Muted {
                     text:"Only trust files you know. An update recreates one service, checks Docker health and attempts image rollback on failure. Volume data stays separate.";
                     wrap:word-wrap; height:36px;
                 }
                 if root.docker-tab=="volumes": VerticalLayout { spacing:4px;
-                    CheckBox { text:"Allow live volume backup"; checked<=>root.docker-live; toggled=>{root.action("docker-options","");} }
+                    CheckBox { text:"Allow live volume backup"; enabled:!root.docker-working; checked<=>root.docker-live; toggled=>{root.action("docker-options","");} }
                     Muted { text:"Live archives may be inconsistent. Stop writers or use a database-aware backup."; wrap:word-wrap; height:36px; }
                 }
                 if root.docker-tab=="backups": LineEdit {
@@ -1243,13 +1361,13 @@ export component MainWindow inherits Window {
                     VerticalLayout { padding:10px; spacing:8px;
                         ScrollView { VerticalLayout { Label { text:root.docker-review; wrap:word-wrap; } } }
                         HorizontalLayout {
-                            Btn { text:"Cancel review"; clicked=>{root.action("docker-cancel-review","");} }
-                            Btn { text:"Approve operation"; accent:true; clicked=>{root.action("docker-confirm","");} }
+                            Btn { text:"Cancel review"; enabled:!root.docker-working; clicked=>{root.action("docker-cancel-review","");} }
+                            Btn { text:"Approve operation"; enabled:!root.docker-working; accent:true; clicked=>{root.action("docker-confirm","");} }
                         }
                     }
                 }
                 ScrollView { VerticalLayout { spacing:7px;
-                    if root.docker-rows.length==0: Muted { text:"No items. Refresh to inspect this Docker engine."; height:35px; }
+                    if root.docker-rows.length==0: Muted { text:root.docker-running ? "The list refreshes when the operation ends." : root.docker-busy ? "Loading "+root.docker-tab+"…" : "No items. Refresh to inspect this Docker engine."; height:35px; }
                     for d in root.docker-rows: Rectangle {
                         height:d.kind=="service" ? 132px : d.kind=="local" || d.kind=="remote" || d.kind=="vol_local" || d.kind=="vol_remote" ? 106px : 88px; background:#1b1c18; border-color:#34352e; border-width:1px;
                         VerticalLayout { padding:8px; spacing:5px;
@@ -1257,28 +1375,24 @@ export component MainWindow inherits Window {
                             Muted { text:d.kind=="local" || d.kind=="remote" || d.kind=="vol_local" || d.kind=="vol_remote" ? "Archive: "+d.id : d.image; wrap:word-wrap; height:d.kind=="local" || d.kind=="remote" || d.kind=="vol_local" || d.kind=="vol_remote" ? 32px : 16px; overflow:elide; }
                             if d.kind=="service": Muted { text:"Compose file: "+d.file; wrap:word-wrap; height:36px; overflow:elide; }
                             HorizontalLayout { spacing:6px;
-                                if d.kind=="service": CheckBox { text:"I trust this file"; checked:root.docker-trusted-id==d.id; toggled=>{root.docker-trusted-id=self.checked ? d.id : ""; root.action("docker-options","");} }
-                                if d.kind=="service" && root.docker-trusted-id==d.id: Btn { text:"Back up & update"; clicked=>{root.action("docker-deploy",d.id);} }
-                                if d.kind=="service" && d.recovery && root.docker-trusted-id==d.id: Btn { text:"Review rollback"; clicked=>{root.action("docker-rollback",d.id);} }
-                                if d.kind=="volume": Btn { text:"Review volume backup"; clicked=>{root.action("docker-volume-backup",d.id);} }
-                                if d.kind=="vol_local" || d.kind=="vol_remote": Btn { text:"Review volume restore"; clicked=>{root.action("docker-volume-restore",d.kind+":"+d.id);} }
-                                if d.kind=="container": Btn { text:"Start"; clicked=>{root.action("docker-start",d.id);} }
-                                if d.kind=="container": Btn { text:"Stop"; clicked=>{root.action("docker-stop",d.id);} }
-                                if d.kind=="container": Btn { text:"Restart"; clicked=>{root.action("docker-restart",d.id);} }
-                                if d.kind=="container": Btn { text:"Logs"; clicked=>{root.action("docker-logs",d.id);} }
-                                if d.kind=="container": Btn { text:root.page-width("docker")<660px ? "AI" : "Diagnose with AI"; label:"Diagnose with AI"; clicked=>{root.action("docker-diagnose",d.id);} }
-                                if d.kind=="image": Btn { text:"Review backup"; clicked=>{root.action("docker-backup",d.id);} }
-                                if d.can-update: Btn { text:"Back up & pull"; clicked=>{root.action("docker-update",d.id);} }
-                                if d.kind=="local" || d.kind=="remote": Btn { text:"Review image restore"; clicked=>{root.action("docker-restore",d.kind+":"+d.id);} }
+                                if d.kind=="service": CheckBox { text:"I trust this file"; enabled:!root.docker-working; checked:root.docker-trusted-id==d.id; toggled=>{root.docker-trusted-id=self.checked ? d.id : ""; root.action("docker-options","");} }
+                                if d.kind=="service" && root.docker-trusted-id==d.id: Btn { text:"Back up & update"; enabled:!root.docker-working; clicked=>{root.action("docker-deploy",d.id);} }
+                                if d.kind=="service" && d.recovery && root.docker-trusted-id==d.id: Btn { text:"Review rollback"; enabled:!root.docker-working; clicked=>{root.action("docker-rollback",d.id);} }
+                                if d.kind=="volume": Btn { text:"Review volume backup"; enabled:!root.docker-working; clicked=>{root.action("docker-volume-backup",d.id);} }
+                                if d.kind=="vol_local" || d.kind=="vol_remote": Btn { text:"Review volume restore"; enabled:!root.docker-working; clicked=>{root.action("docker-volume-restore",d.kind+":"+d.id);} }
+                                if d.kind=="container": Btn { text:"Start"; enabled:!root.docker-working; clicked=>{root.action("docker-start",d.id);} }
+                                if d.kind=="container": Btn { text:"Stop"; enabled:!root.docker-working; clicked=>{root.action("docker-stop",d.id);} }
+                                if d.kind=="container": Btn { text:"Restart"; enabled:!root.docker-working; clicked=>{root.action("docker-restart",d.id);} }
+                                if d.kind=="container": Btn { text:"Logs"; enabled:!root.docker-working; clicked=>{root.action("docker-logs",d.id);} }
+                                if d.kind=="container": Btn { text:root.page-width("docker")<660px ? "AI" : "Diagnose with AI"; enabled:!root.docker-working; label:"Diagnose with AI"; clicked=>{root.action("docker-diagnose",d.id);} }
+                                if d.kind=="image": Btn { text:"Review backup"; enabled:!root.docker-working; clicked=>{root.action("docker-backup",d.id);} }
+                                if d.can-update: Btn { text:"Back up & pull"; enabled:!root.docker-working; clicked=>{root.action("docker-update",d.id);} }
+                                if d.kind=="local" || d.kind=="remote": Btn { text:"Review image restore"; enabled:!root.docker-working; clicked=>{root.action("docker-restore",d.kind+":"+d.id);} }
                                 Rectangle { horizontal-stretch:1; }
                             }
                         }
                     }
                 } }
-                if root.docker-running: HorizontalLayout { height:30px;
-                    Label { text:"Docker operation running…"; color:#ff9633; }
-                    Btn { text:"Cancel job"; clicked=>{root.action("docker-cancel","");} }
-                }
                 TextEdit { text:root.docker-detail; read-only:true; height:root.height<700px ? 64px : 88px; }
             }
             }
@@ -2291,6 +2405,45 @@ export component MainWindow inherits Window {
                         text:"Delete Host";
                         accent:true;
                         clicked=>{root.action("confirm-delete",root.edit-id);}
+                    }
+                }
+            }
+        }
+    }
+    if root.close-warning!="": Rectangle{
+        background:#040503bb;
+        TouchArea {}
+        // The dialog is inside the scope, so Escape also reaches it from the buttons.
+        FocusScope {
+            init=>{self.focus();}
+            key-pressed(event)=>{if event.text==Key.Escape {root.close-warning="";return accept;} return reject;}
+            Rectangle{
+                width:min(496px,parent.width - 40px);
+                height:204px;
+                x:(parent.width - self.width)/2;
+                y:(parent.height - self.height)/2;
+                background:#191a17;
+                border-radius:5px;
+                border-width:1px;
+                border-color:#946431;
+                VerticalLayout{
+                    padding:16px;
+                    spacing:12px;
+                    Label{
+                        text:root.close-warning=="apply" ? "Terraform is still applying changes" : "A playbook is still running";
+                        font-size:18px;
+                        overflow:elide;
+                    }
+                    Muted{
+                        text:root.close-warning-text;
+                        wrap:word-wrap;
+                    }
+                    HorizontalLayout{
+                        height:30px;
+                        spacing:10px;
+                        Rectangle{}
+                        Btn{ text:"Keep open"; accent:true; clicked=>{root.close-warning="";} }
+                        Btn{ text:root.close-warning-button; danger:true; clicked=>{root.action("window-close","");} }
                     }
                 }
             }

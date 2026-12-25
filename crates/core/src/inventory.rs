@@ -1,8 +1,7 @@
 //! Read-only projections shared by the assistant preview and local MCP clients.
-use super::{Host, Store, db_error, host_from_row};
+use super::{Host, Store, db_error, host_from_row, schema};
 use anyhow::Result;
 use serde::Serialize;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::path::Path;
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -17,12 +16,7 @@ pub struct WorkspaceCounts {
 impl Store {
     /// Open an existing workspace without running startup migrations or taking a write lock.
     pub async fn open_read_only(path: &Path) -> Result<Self> {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(SqliteConnectOptions::new().filename(path).read_only(true))
-            .await
-            .map_err(db_error)?;
-        Ok(Self { pool })
+        schema::open_read_only(path).await.map(|pool| Self { pool })
     }
 
     /// One consistent snapshot. No user-supplied names, addresses, paths or script bodies

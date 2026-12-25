@@ -12,6 +12,12 @@ pub(super) struct State {
     job: Option<String>,
     items: Vec<Row>,
 }
+#[cfg(test)]
+impl State {
+    pub(super) fn set_job(&mut self, job: &str) {
+        self.job = Some(job.into());
+    }
+}
 impl Client {
     pub(super) fn docker_action(&self, ui: &MainWindow, action: &str, id: &str) {
         if action == "docker-open" {
@@ -26,7 +32,8 @@ impl Client {
             ui.set_docker_host_index(self.docker_state.borrow().target);
             return;
         }
-        if ui.get_docker_busy() {
+        // A status poll in flight must not swallow a request to stop the job.
+        if ui.get_docker_busy() && !(action == "docker-cancel" && ui.get_docker_running()) {
             return;
         }
         if ui.get_docker_running()

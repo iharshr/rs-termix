@@ -4958,6 +4958,7 @@ dependencies = [
  "getrandom 0.4.4",
  "keyring",
  "libc",
+ "log",
  "miniz_oxide 0.9.1",
  "portable-pty",
  "reqwest",

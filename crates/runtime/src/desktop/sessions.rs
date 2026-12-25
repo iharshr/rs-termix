@@ -375,7 +375,7 @@ impl Client {
             "split-direction" => {
                 self.layout_orientation.set(false);
                 ui.set_split_vertical(!ui.get_split_vertical());
-                self.account_action(ui, "account-settings");
+                self.account_action(ui, "account-settings", "");
                 if !ui.get_split() {
                     self.session_action(ui, "split", "");
                 }

@@ -3,7 +3,7 @@
 use super::{Host, Store, db_error, valid_directory};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{Row, Sqlite, Transaction};
 use uuid::Uuid;
 
 #[derive(Clone, Serialize)]
@@ -148,31 +148,6 @@ impl Script {
     }
 }
 
-pub(super) async fn init(pool: &SqlitePool) -> Result<()> {
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS host_scripts (
-            id TEXT PRIMARY KEY, revision TEXT NOT NULL, host_id TEXT NOT NULL,
-            address TEXT NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL,
-            name TEXT NOT NULL, command TEXT NOT NULL, directory TEXT NOT NULL,
-            UNIQUE(host_id,name COLLATE NOCASE)
-        )",
-    )
-    .execute(pool)
-    .await
-    .map_err(db_error)?;
-    sqlx::query(
-        "CREATE TRIGGER IF NOT EXISTS clear_changed_host_scripts
-         AFTER UPDATE OF address,port,username ON hosts BEGIN
-            DELETE FROM host_scripts WHERE host_id=NEW.id AND
-            (address != NEW.address COLLATE BINARY OR port != NEW.port OR username != NEW.username);
-         END",
-    )
-    .execute(pool)
-    .await
-    .map_err(db_error)?;
-    Ok(())
-}
-
 // Profile sync replaces the host table inside a transaction. Compare against
 // the final destinations so a sync or a rename never detaches valid scripts.
 pub(super) async fn reconcile(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
@@ -231,11 +206,10 @@ impl Store {
 
     async fn script_tx(&self, host: &Host, write: bool) -> Result<Transaction<'_, Sqlite>> {
         let mut tx = if write {
-            self.pool.begin_with("BEGIN IMMEDIATE").await
+            self.write_tx().await?
         } else {
-            self.pool.begin().await
-        }
-        .map_err(db_error)?;
+            self.pool.begin().await.map_err(db_error)?
+        };
         let current = sqlx::query_scalar::<_, i64>(
             "SELECT 1 FROM hosts WHERE id=? AND address=? COLLATE BINARY AND port=? AND username=?",
         )

@@ -2,7 +2,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rs_termix_core::{Store, validate_sync};
-use rs_termix_sync::{MAX_CIPHERTEXT_BYTES, Passphrase, Snapshot};
+use rs_termix_sync::{
+    Change, Conflict, ConflictKind, Decision, DeviceData, HeldChange, MAX_CIPHERTEXT_BYTES,
+    Passphrase, Reconciled, RecordKind, Snapshot, SyncPlan,
+};
 use serde_json::{Value, json};
 const GITHUB_CIPHERTEXT_LIMIT: usize = 1_000_000;
 const REMOTE_PATH: &str = "rs-termix/profiles.age";
@@ -273,7 +276,8 @@ pub async fn run(store: &Store, repo: &str, apply: bool, workspace: bool) -> Res
     };
     let plan = prepare(store, &repo, passphrase.clone(), &transport, workspace).await?;
     if apply {
-        commit(store, &repo, passphrase, &transport, plan).await
+        let done = commit(store, &repo, passphrase, &transport, plan).await?;
+        Ok(done.summary)
     } else {
         Ok(format!(
             "Preview. {} No changes written. Use --apply to commit.",
@@ -287,20 +291,165 @@ async fn decrypt(bytes: Vec<u8>, passphrase: Passphrase) -> Result<Snapshot> {
         .context("Snapshot worker failed")?
         .map_err(Into::into)
 }
+async fn encrypt(snapshot: Snapshot, passphrase: Passphrase) -> Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || rs_termix_sync::encrypt(&snapshot, passphrase))
+        .await
+        .context("Encryption worker failed")?
+        .map_err(Into::into)
+}
+/// Every record that stops a sync, for callers that downcast. The message counts
+/// categories only; names and versions stay in the structured records.
+#[derive(Debug)]
+pub(super) struct SyncConflicts(pub(super) Vec<Conflict>);
+impl std::error::Error for SyncConflicts {}
+impl std::fmt::Display for SyncConflicts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = |test: fn(&Conflict) -> bool| self.0.iter().filter(|c| test(c)).count();
+        let layouts = count(|c| c.record == RecordKind::Layout);
+        if layouts == self.0.len() {
+            return write!(
+                f,
+                "Sync has {layouts} conflicting saved layout(s). Save a copy under a different name and reconcile the original on both devices. Nothing was published or applied."
+            );
+        }
+        write!(f, "Sync has {} unresolved conflicts:", self.0.len())?;
+        let mut separator = " ";
+        for (number, what) in [
+            (
+                count(|c| {
+                    c.record == RecordKind::Host && c.kind != ConflictKind::DuplicateEndpoint
+                }),
+                "host(s) changed on both devices",
+            ),
+            (
+                count(|c| c.record == RecordKind::Script && c.kind != ConflictKind::DuplicateName),
+                "script(s) changed on both devices",
+            ),
+            (
+                count(|c| c.record == RecordKind::Network && c.kind != ConflictKind::DuplicateName),
+                "network profile(s) changed on both devices",
+            ),
+            (layouts, "conflicting saved layout(s)"),
+            (
+                count(|c| c.kind == ConflictKind::DuplicateEndpoint),
+                "host(s) saved separately on both devices",
+            ),
+            (
+                count(|c| c.kind == ConflictKind::DuplicateName),
+                "script(s) or network profile(s) saved separately under one name",
+            ),
+        ] {
+            if number > 0 {
+                write!(f, "{separator}{number} {what}")?;
+                separator = ", ";
+            }
+        }
+        f.write_str(
+            ". Nothing was published or applied. Reconcile the edits on the devices and retry.",
+        )?;
+        // Only copies that are new on both devices can be joined under one ID.
+        let separate =
+            |c: &Conflict| c.local_change == Change::Added && c.remote_change == Change::Added;
+        let endpoints = || {
+            self.0
+                .iter()
+                .filter(|c| c.kind == ConflictKind::DuplicateEndpoint)
+        };
+        if endpoints().any(separate) {
+            f.write_str(" To join a host saved separately, give both copies the same details and remove the private key from this device's copy, then attach it again after syncing. Or delete this device's copy.")?;
+        }
+        if endpoints().any(|c| !separate(c)) {
+            f.write_str(" A host that was deleted and added again, or moved to the destination of another saved host, cannot be joined. To keep this device's copy, delete the other device's copy there and sync both devices. Or delete this device's copy, which also removes its private key, scripts and folders.")?;
+        }
+        if count(|c| c.kind == ConflictKind::DuplicateName) > 0 {
+            f.write_str(" Rename a script or network profile that shares a name, or make both copies identical without a saved login here.")?;
+        }
+        Ok(())
+    }
+}
+
+/// Describes changes that wait for a decision on this device. This is a state to report
+/// next to the result of a sync, not a failure: every other record is in sync.
+pub(super) struct HoldNotice<'a>(pub(super) &'a [HeldChange]);
+impl std::fmt::Display for HoldNotice<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const SHOWN: usize = 3;
+        write!(
+            f,
+            "{} change(s) from another device are on hold because they would remove or replace data saved here:",
+            self.0.len()
+        )?;
+        for (index, held) in self.0.iter().take(SHOWN).enumerate() {
+            let name: String = held.label.chars().take(64).collect();
+            write!(f, "{} \"{name}\" ", if index > 0 { "," } else { "" })?;
+            match &held.remote {
+                None => f.write_str("was deleted")?,
+                Some(host) => write!(
+                    f,
+                    "moved to {}@{} port {}",
+                    host.username, host.address, host.port
+                )?,
+            }
+            let theirs = &held.remote_data;
+            if !theirs.scripts.is_empty() || !theirs.folders.is_empty() {
+                write!(
+                    f,
+                    " with {} scripts, {} folders there",
+                    theirs.scripts.len(),
+                    theirs.folders.len()
+                )?;
+            }
+            if held.local.is_none() {
+                f.write_str(" (deleted here)")?;
+                continue;
+            }
+            write!(
+                f,
+                " ({}{}{} scripts, {} folders here)",
+                if held.edited { "edited, " } else { "" },
+                if held.key { "private key, " } else { "" },
+                held.scripts,
+                held.folders
+            )?;
+        }
+        if self.0.len() > SHOWN {
+            write!(f, " and {} more", self.0.len() - SHOWN)?;
+        }
+        f.write_str(
+            ". This device keeps its version and everything else syncs. To settle a change, delete the host on both devices or give both copies the same details.",
+        )
+    }
+}
+
+async fn device_data(store: &Store, local: &Snapshot) -> Result<DeviceData> {
+    let mut data = DeviceData {
+        host_keys: store.private_key_hosts().await?.into_iter().collect(),
+        network_logins: store.vpn_logins().await?.into_keys().collect(),
+        ..Default::default()
+    };
+    for script in local.scripts() {
+        *data.host_scripts.entry(script.host_id.clone()).or_default() += 1;
+    }
+    Ok(data)
+}
+
 /// A user approval is tied to the exact three-way merge shown in the preview.
 /// No source, credentials or decrypted values are exposed to the frontends.
 pub(super) struct Plan {
     local: Snapshot,
     base_bytes: Option<Vec<u8>>,
     remote: Option<Remote>,
+    /// The complete merge, which the remote receives.
     merged: Snapshot,
+    /// This device's next state. It differs from `merged` only by held changes.
+    applied: Snapshot,
+    /// The next common ancestor when a hold keeps it apart from the remote file.
+    held_base: Option<Snapshot>,
+    keep_base: bool,
+    held: Vec<HeldChange>,
+    device: DeviceData,
     remote_changed: bool,
     pub(super) summary: String,
-}
-impl Plan {
-    pub(super) fn incoming(&self) -> bool {
-        self.local != self.merged
-    }
 }
 
 pub(super) async fn prepare(
@@ -309,6 +458,36 @@ pub(super) async fn prepare(
     passphrase: Passphrase,
     transport: &impl Transport,
     workspace: bool,
+) -> Result<Plan> {
+    plan(store, repo, passphrase, transport, workspace, None).await
+}
+
+/// Settle one held change and sync everything else in the same step. `KeepMine` publishes
+/// this device's host over the remote deletion or move. `AcceptTheirs` applies the remote
+/// change, which drops the folders, scripts and key that belong to the old destination.
+///
+/// `held` is the change the user reviewed. If it differs from the current one, nothing is
+/// written and the error is [`rs_termix_sync::Error::StaleDecision`].
+pub(super) async fn resolve(
+    store: &Store,
+    repo: &str,
+    passphrase: Passphrase,
+    transport: &impl Transport,
+    held: &HeldChange,
+    decision: Decision,
+) -> Result<Committed> {
+    let decision = Some((held.clone(), decision));
+    let plan = plan(store, repo, passphrase.clone(), transport, true, decision).await?;
+    commit(store, repo, passphrase, transport, plan).await
+}
+
+async fn plan(
+    store: &Store,
+    repo: &str,
+    passphrase: Passphrase,
+    transport: &impl Transport,
+    workspace: bool,
+    decision: Option<(HeldChange, Decision)>,
 ) -> Result<Plan> {
     transport.verify_private(repo).await?;
     let (local, base_bytes) = store.sync_state(repo).await?;
@@ -352,27 +531,37 @@ pub(super) async fn prepare(
         Snapshot::with_bookmarks(local.profiles().to_vec(), local.bookmarks().clone())?
     };
     let remote_for_merge = remote_snapshot.clone();
-    let merged = tokio::task::spawn_blocking(move || {
-        rs_termix_sync::merge(&base, &local_for_merge, &remote_for_merge)
+    let device = device_data(store, &local).await?;
+    let device_for_merge = device.clone();
+    let (base, outcome) = tokio::task::spawn_blocking(move || {
+        let (local, remote, device) = (&local_for_merge, &remote_for_merge, &device_for_merge);
+        let outcome = match &decision {
+            None => rs_termix_sync::reconcile(&base, local, remote, device),
+            Some((held, decision)) => {
+                rs_termix_sync::resolve(&base, local, remote, device, held, *decision)
+            }
+        };
+        (base, outcome)
     })
     .await
-    .context("Merge worker failed")??;
-    if !merged.layout_conflicts().is_empty() {
-        bail!(
-            "Sync has {} conflicting saved layout(s). Save a copy under a different name and reconcile the original on both devices. Nothing was published or applied.",
-            merged.layout_conflicts().len()
-        )
-    }
-    if !merged.conflicts().is_empty() {
-        bail!(
-            "Sync has {} unresolved conflicts. Nothing was published or applied. Reconcile the edits on the devices and retry.",
-            merged.conflicts().len()
-        )
-    }
-    let merged = merged.into_snapshot()?;
+    .context("Merge worker failed")?;
+    let SyncPlan {
+        published: merged,
+        applied,
+        base: next_base,
+        held,
+        adopted,
+    } = match outcome? {
+        Reconciled::Ready(plan) => *plan,
+        Reconciled::Conflicts(conflicts) => return Err(SyncConflicts(conflicts).into()),
+    };
     validate_sync(&merged)?;
+    validate_sync(&applied)?;
+    // Reuse the stored bytes while a hold leaves the ancestor as it was.
+    let held_base = (!held.is_empty()).then_some(next_base);
+    let keep_base = held_base.as_ref() == Some(&base);
     let remote_changed = remote_legacy || merged != remote_snapshot;
-    let local_counts = counts(&local, &merged);
+    let local_counts = counts(&local, &applied);
     let remote_counts = counts(&remote_snapshot, &merged);
     let path_counts = |before: &Snapshot, after: &Snapshot| {
         let paths = |s: &Snapshot| {
@@ -385,7 +574,7 @@ pub(super) async fn prepare(
         let a = paths(after);
         (a.difference(&b).count(), b.difference(&a).count())
     };
-    let folders = path_counts(&local, &merged);
+    let folders = path_counts(&local, &applied);
     let published = path_counts(&remote_snapshot, &merged);
     let mut summary = format!(
         "{} merged profiles. Local {} added, {} changed, {} deleted. Remote {} added, {} changed, {} deleted. Saved folders local {} added, {} deleted; remote {} added, {} deleted.",
@@ -417,10 +606,13 @@ pub(super) async fn prepare(
             vpn,
             merged.layouts().len()
         ));
-        for (side, before) in [("Local", &local), ("Remote", &remote_snapshot)] {
-            let script_delta = delta(before.scripts(), merged.scripts(), |s| &s.id);
-            let network_delta = delta(before.networks(), merged.networks(), |n| &n.id);
-            let preferences = if before.settings() != merged.settings() {
+        for (side, before, after) in [
+            ("Local", &local, &applied),
+            ("Remote", &remote_snapshot, &merged),
+        ] {
+            let script_delta = delta(before.scripts(), after.scripts(), |s| &s.id);
+            let network_delta = delta(before.networks(), after.networks(), |n| &n.id);
+            let preferences = if before.settings() != after.settings() {
                 "changed"
             } else {
                 "unchanged"
@@ -428,8 +620,8 @@ pub(super) async fn prepare(
             summary.push_str(&format!(
                 " {side} settings {preferences}. Scripts {script_delta}. Network {network_delta}."
             ));
-            if merged.has_layout_data() {
-                let layouts = merged.layouts();
+            if after.has_layout_data() {
+                let layouts = after.layouts();
                 let old = before.layouts();
                 let added = layouts.keys().filter(|k| !old.contains_key(*k)).count();
                 let edited = layouts
@@ -442,13 +634,14 @@ pub(super) async fn prepare(
                 ));
             }
         }
-    } else {
-        let affected = store.script_removals(&merged).await?;
-        if affected > 0 {
-            summary.push_str(&format!(
-                " Changed or deleted destinations remove {affected} local script(s)."
-            ))
-        }
+    }
+    if adopted > 0 {
+        summary.push_str(&format!(
+            " {adopted} identical record(s) saved on both devices are joined."
+        ));
+    }
+    if !held.is_empty() {
+        summary.push_str(&format!(" {}", HoldNotice(&held)));
     }
     if remote.is_some() && (remote_legacy || merged.version() > remote_snapshot.version()) {
         summary.push_str(&format!(
@@ -461,6 +654,11 @@ pub(super) async fn prepare(
         base_bytes,
         remote,
         merged,
+        applied,
+        held_base,
+        keep_base,
+        held,
+        device,
         remote_changed,
         summary,
     })
@@ -483,30 +681,52 @@ fn delta<T: PartialEq>(before: &[T], after: &[T], id: fn(&T) -> &str) -> String 
     )
 }
 
+/// A completed sync. Held changes are part of the result, whether or not others applied.
+pub(super) struct Committed {
+    /// Counts and hold notice, for people.
+    pub(super) summary: String,
+    pub(super) held: Vec<HeldChange>,
+    /// Whether this device's workspace was changed.
+    pub(super) incoming: bool,
+    /// The stored encrypted ancestor and the remote file it goes with. They are equal
+    /// unless a change is held.
+    pub(super) base: Vec<u8>,
+    pub(super) remote: Vec<u8>,
+}
+
+/// Publish and apply a reviewed plan.
 pub(super) async fn commit(
     store: &Store,
     repo: &str,
     passphrase: Passphrase,
     transport: &impl Transport,
     plan: Plan,
-) -> Result<String> {
+) -> Result<Committed> {
     let Plan {
         local,
         base_bytes,
         remote,
         merged,
+        applied,
+        held_base,
+        keep_base,
+        held,
+        device,
         remote_changed,
         summary,
     } = plan;
     let summary = format!("Applied. {summary}");
     if !remote_changed && remote.is_none() {
-        return Ok(summary);
+        return Ok(Committed {
+            summary,
+            held,
+            incoming: false,
+            base: vec![],
+            remote: vec![],
+        });
     }
     let ciphertext = if remote_changed {
-        let snapshot = merged.clone();
-        tokio::task::spawn_blocking(move || rs_termix_sync::encrypt(&snapshot, passphrase))
-            .await
-            .context("Encryption worker failed")??
+        encrypt(merged, passphrase.clone()).await?
     } else {
         remote
             .as_ref()
@@ -515,6 +735,11 @@ pub(super) async fn commit(
             .clone()
     };
     check_ciphertext(&ciphertext)?;
+    let next_base = match (held_base, &base_bytes) {
+        (Some(_), Some(bytes)) if keep_base => bytes.clone(),
+        (Some(snapshot), _) => encrypt(snapshot, passphrase).await?,
+        (None, _) => ciphertext.clone(),
+    };
     // A review may have been on screen for two minutes. Require both the
     // observed SHA and the exact encrypted bytes even for pull-only changes.
     transport.verify_private(repo).await?;
@@ -522,7 +747,10 @@ pub(super) async fn commit(
         bail!("GitHub changed after review. Nothing was written. Preview again.")
     }
     let (current, current_base) = store.sync_state(repo).await?;
-    if current != local || current_base != base_bytes {
+    if current != local
+        || current_base != base_bytes
+        || device_data(store, &current).await? != device
+    {
         bail!("Local workspace or sync base changed. Nothing was written. Preview again.")
     }
     if remote_changed {
@@ -530,26 +758,35 @@ pub(super) async fn commit(
             .publish(repo, remote.as_ref().map(|r| r.sha.as_str()), &ciphertext)
             .await?;
     }
-    let unchanged = merged == local
-        || (!merged.has_workspace_data()
-            && merged.profiles() == local.profiles()
-            && merged.bookmarks() == local.bookmarks());
-    if unchanged && base_bytes.as_deref() == Some(ciphertext.as_slice()) {
-        return Ok(summary);
-    }
-    if store
-        .apply_sync(repo, &local, base_bytes.as_deref(), &merged, &ciphertext)
-        .await
-        .is_err()
-    {
-        if remote_changed {
-            bail!(
-                "Encrypted snapshot was published but local state changed. Keep this database and passphrase and retry to reconcile."
-            )
+    let unchanged = applied == local
+        || (!applied.has_workspace_data()
+            && applied.profiles() == local.profiles()
+            && applied.bookmarks() == local.bookmarks());
+    if !(unchanged && base_bytes.as_deref() == Some(next_base.as_slice())) {
+        // The upload can take a while, and a key attached meanwhile is not part of the
+        // snapshot that apply_sync compares.
+        let current = device_data(store, &local).await? == device;
+        if !current
+            || store
+                .apply_sync(repo, &local, base_bytes.as_deref(), &applied, &next_base)
+                .await
+                .is_err()
+        {
+            if remote_changed {
+                bail!(
+                    "Encrypted snapshot was published but local state changed. Keep this database and passphrase and retry to reconcile."
+                )
+            }
+            bail!("Local state changed. No remote update was needed. Retry the preview.")
         }
-        bail!("Local state changed. No remote update was needed. Retry the preview.")
     }
-    Ok(summary)
+    Ok(Committed {
+        summary,
+        held,
+        incoming: !unchanged,
+        base: next_base,
+        remote: ciphertext,
+    })
 }
 
 #[cfg(test)]
@@ -562,7 +799,8 @@ async fn synchronize(
 ) -> Result<String> {
     let plan = prepare(store, repo, passphrase.clone(), transport, true).await?;
     if apply {
-        commit(store, repo, passphrase, transport, plan).await
+        let done = commit(store, repo, passphrase, transport, plan).await?;
+        Ok(done.summary)
     } else {
         Ok(format!("Preview. {}", plan.summary))
     }
@@ -598,6 +836,8 @@ mod tests {
         puts: Mutex<usize>,
         private: bool,
         reject_publish: bool,
+        /// Attach a key to this host while the upload is in flight.
+        attach_during_publish: Mutex<Option<(Store, String)>>,
     }
     impl Transport for Mock {
         async fn verify_private(&self, _: &str) -> Result<()> {
@@ -615,6 +855,14 @@ mod tests {
         async fn publish(&self, _: &str, previous: Option<&str>, bytes: &[u8]) -> Result<()> {
             if self.reject_publish {
                 bail!("Revision changed; conditional update rejected")
+            }
+            let attach = self.attach_during_publish.lock().unwrap().take();
+            if let Some((store, id)) = attach {
+                store
+                    .save_host(Some(&id), host("Plain"), |_| {
+                        Ok(rs_termix_core::KeyChange::Replace(vec![7; 80]))
+                    })
+                    .await?;
             }
             let mut remote = self.remote.lock().unwrap();
             if remote.as_ref().map(|r| r.sha.as_str()) != previous {
@@ -811,8 +1059,525 @@ mod tests {
         let _ = tokio::fs::remove_file(path_a).await;
         let _ = tokio::fs::remove_file(path_b).await;
     }
+    fn empty_workspace() -> Snapshot {
+        Snapshot::with_workspace(
+            vec![],
+            Default::default(),
+            vec![],
+            vec![],
+            Default::default(),
+        )
+        .unwrap()
+    }
+    async fn put(remote: &Mock, repo: &str, snapshot: &Snapshot) {
+        let previous = remote.remote.lock().unwrap().as_ref().unwrap().sha.clone();
+        let bytes = rs_termix_sync::encrypt(snapshot, pass()).unwrap();
+        remote.publish(repo, Some(&previous), &bytes).await.unwrap();
+    }
+    async fn sync(store: &Store, repo: &str, remote: &Mock) -> Committed {
+        let plan = prepare(store, repo, pass(), remote, true).await.unwrap();
+        commit(store, repo, pass(), remote, plan).await.unwrap()
+    }
+    fn remote_state(remote: &Mock) -> Snapshot {
+        let bytes = remote
+            .remote
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .bytes
+            .clone();
+        rs_termix_sync::decrypt(&bytes, pass()).unwrap()
+    }
     #[tokio::test]
-    async fn folder_edit_conflicts_with_remote_host_removal_without_writes() {
+    async fn remote_deletion_or_retarget_never_drops_an_attached_key() {
+        let repo = "owner/config";
+        for retarget in [false, true] {
+            let (store, path) = store().await;
+            let remote = Mock {
+                private: true,
+                ..Default::default()
+            };
+            let keyed = store
+                .save_host(None, host("Keyed"), |_| {
+                    Ok(rs_termix_core::KeyChange::Replace(vec![7; 80]))
+                })
+                .await
+                .unwrap();
+            store.save_bookmark(&keyed, "/srv").await.unwrap();
+            store
+                .save_script(
+                    &keyed,
+                    None,
+                    rs_termix_core::NewScript {
+                        name: "Cleanup".into(),
+                        command: "echo local".into(),
+                        directory: String::new(),
+                    },
+                )
+                .await
+                .unwrap();
+            synchronize(&store, repo, true, pass(), &remote)
+                .await
+                .unwrap();
+
+            // Another device removes or moves the host and adds an unrelated one.
+            let shared = remote_state(&remote);
+            let mut profiles = shared.profiles().to_vec();
+            let mut added = profiles[0].clone();
+            added.id = uuid::Uuid::new_v4().to_string();
+            added.address = "added.example.test".into();
+            if retarget {
+                profiles[0].address = "moved.example.test".into();
+            } else {
+                profiles.clear();
+            }
+            profiles.push(added.clone());
+            let theirs = Snapshot::with_workspace(
+                profiles,
+                Default::default(),
+                vec![],
+                vec![],
+                shared.settings().unwrap().clone(),
+            )
+            .unwrap();
+            put(&remote, repo, &theirs).await;
+
+            // Preview reports the hold and writes nothing.
+            let before = store.sync_state(repo).await.unwrap();
+            let puts = *remote.puts.lock().unwrap();
+            let preview = synchronize(&store, repo, false, pass(), &remote)
+                .await
+                .unwrap();
+            assert!(preview.contains("1 change(s) from another device are on hold"));
+            assert!(preview.contains("private key, 1 scripts, 1 folders here"));
+            assert!(!preview.contains("/srv") && !preview.contains("echo local"));
+            assert_eq!(store.sync_state(repo).await.unwrap(), before);
+
+            // The unrelated host arrives. The keyed host and its data stay.
+            let done = sync(&store, repo, &remote).await;
+            assert_eq!(done.held.len(), 1);
+            assert!(done.summary.contains("Local 1 added, 0 changed, 0 deleted"));
+            assert!(
+                done.summary
+                    .contains("1 change(s) from another device are on hold")
+            );
+            assert_eq!(*remote.puts.lock().unwrap(), puts);
+            assert_eq!(store.list_hosts().await.unwrap().len(), 2);
+            let intact = async || {
+                let identity = store.encrypted_identity(&(&keyed).into()).await.unwrap();
+                assert_eq!(identity, Some(vec![7; 80]));
+                assert_eq!(store.list_bookmarks(&keyed).await.unwrap(), ["/srv"]);
+                assert_eq!(store.list_scripts(&keyed).await.unwrap().len(), 1);
+            };
+            intact().await;
+
+            // With nothing else to do, the same hold is reported and writes nothing.
+            let settled = (
+                store.sync_state(repo).await.unwrap(),
+                store.sync_tick().await.unwrap(),
+            );
+            for _ in 0..2 {
+                let done = sync(&store, repo, &remote).await;
+                let held = &done.held;
+                assert_eq!((held.len(), held[0].id.as_str()), (1, keyed.id.as_str()));
+                assert_eq!(held[0].change == Change::Modified, retarget);
+                let theirs = held[0].remote.as_ref().map(|h| h.address.as_str());
+                assert_eq!(theirs, retarget.then_some("moved.example.test"));
+                assert_eq!(
+                    done.summary.contains("moved to user@moved.example.test"),
+                    retarget
+                );
+                assert_ne!(done.base, done.remote);
+            }
+            assert_eq!(
+                settled,
+                (
+                    store.sync_state(repo).await.unwrap(),
+                    store.sync_tick().await.unwrap()
+                )
+            );
+            assert_eq!(*remote.puts.lock().unwrap(), puts);
+
+            // Unrelated local edits still publish, without restoring the held host.
+            let mut other = host("Other");
+            other.address = "other.example.test".into();
+            store.add_host(other).await.unwrap();
+            assert_eq!(sync(&store, repo, &remote).await.held.len(), 1);
+            let published = remote_state(&remote);
+            assert_eq!(
+                published.profiles().len(),
+                theirs.profiles().len() + 1,
+                "only the new host is published"
+            );
+            assert!(
+                theirs
+                    .profiles()
+                    .iter()
+                    .all(|p| published.profiles().contains(p))
+            );
+            intact().await;
+
+            // Making the same change here accepts it.
+            if retarget {
+                let mut moved = host("Keyed");
+                moved.address = "moved.example.test".into();
+                store.update_host(&keyed.id, moved).await.unwrap();
+            } else {
+                store.delete_host(&keyed.id).await.unwrap();
+            }
+            synchronize(&store, repo, true, pass(), &remote)
+                .await
+                .unwrap();
+            assert_eq!(store.sync_state(repo).await.unwrap().0, published);
+            drop(store);
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+    #[tokio::test]
+    async fn undone_move_keeps_local_data_and_a_new_remote_script_voids_the_review() {
+        for key in [false, true] {
+            let (store, path) = store().await;
+            let repo = "owner/config";
+            let remote = Mock {
+                private: true,
+                ..Default::default()
+            };
+            let mine = store
+                .save_host(None, host("Mine"), |_| {
+                    Ok(if key {
+                        rs_termix_core::KeyChange::Replace(vec![7; 80])
+                    } else {
+                        rs_termix_core::KeyChange::Keep
+                    })
+                })
+                .await
+                .unwrap();
+            store.save_bookmark(&mine, "/srv").await.unwrap();
+            let script = |name: &str| rs_termix_core::NewScript {
+                name: name.into(),
+                command: "echo local".into(),
+                directory: String::new(),
+            };
+            store.save_script(&mine, None, script("Run")).await.unwrap();
+            sync(&store, repo, &remote).await;
+            let original = store.sync_state(repo).await.unwrap().0;
+            let theirs = uuid::Uuid::new_v4().to_string();
+            let with = |address: &str, scripts: &[&str]| {
+                let mut profile = original.profiles()[0].clone();
+                profile.address = address.into();
+                let scripts = scripts
+                    .iter()
+                    .map(|id| rs_termix_sync::Script {
+                        id: (*id).into(),
+                        name: "Theirs".into(),
+                        command: "echo remote".into(),
+                        address: address.into(),
+                        ..original.scripts()[0].clone()
+                    })
+                    .collect();
+                Snapshot::with_workspace(
+                    vec![profile],
+                    Default::default(),
+                    scripts,
+                    vec![],
+                    original.settings().unwrap().clone(),
+                )
+                .unwrap()
+            };
+
+            put(&remote, repo, &with("moved.example.test", &[])).await;
+            let held = sync(&store, repo, &remote).await.held.remove(0);
+            assert_eq!((held.key, held.scripts, held.folders), (key, 1, 1));
+
+            // The other device saves a script at the new destination after the review.
+            put(&remote, repo, &with("moved.example.test", &[&theirs])).await;
+            let before = (
+                store.sync_state(repo).await.unwrap(),
+                *remote.puts.lock().unwrap(),
+            );
+            let stale = resolve(&store, repo, pass(), &remote, &held, Decision::KeepMine)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                stale.downcast_ref::<rs_termix_sync::Error>(),
+                Some(&rs_termix_sync::Error::StaleDecision)
+            );
+            let after = (
+                store.sync_state(repo).await.unwrap(),
+                *remote.puts.lock().unwrap(),
+            );
+            assert_eq!(after, before);
+            let done = sync(&store, repo, &remote).await;
+            assert!(done.summary.contains("with 1 scripts, 0 folders there"));
+            assert!(!done.summary.contains("echo remote"));
+
+            // It then moves the host back. Its own scripts and folders are gone.
+            put(&remote, repo, &with("example.test", &[])).await;
+            assert!(sync(&store, repo, &remote).await.held.is_empty());
+            assert_eq!(store.sync_state(repo).await.unwrap().0, original);
+            assert_eq!(remote_state(&remote), original);
+            assert_eq!(store.has_private_key(&mine.id).await.unwrap(), key);
+            drop(store);
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+    #[tokio::test]
+    async fn recreated_host_conflict_gives_advice_that_works() {
+        let (store, path) = store().await;
+        let repo = "owner/config";
+        let remote = Mock {
+            private: true,
+            ..Default::default()
+        };
+        let mine = store.add_host(host("Mine")).await.unwrap();
+        store.save_bookmark(&mine, "/srv").await.unwrap();
+        sync(&store, repo, &remote).await;
+        let mut again = remote_state(&remote).profiles()[0].clone();
+        again.id = uuid::Uuid::new_v4().to_string();
+        let recreated = Snapshot::with_workspace(
+            vec![again],
+            Default::default(),
+            vec![],
+            vec![],
+            Default::default(),
+        )
+        .unwrap();
+        put(&remote, repo, &recreated).await;
+        let error = synchronize(&store, repo, true, pass(), &remote)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot be joined") && !error.contains("To join a host"));
+
+        // Deleting the other copy there resumes sync and keeps this one.
+        put(&remote, repo, &empty_workspace()).await;
+        assert_eq!(sync(&store, repo, &remote).await.held.len(), 1);
+        assert_eq!(store.list_bookmarks(&mine).await.unwrap(), ["/srv"]);
+        // Deleting this device's copy takes the other one.
+        put(&remote, repo, &recreated).await;
+        store.delete_host(&mine.id).await.unwrap();
+        assert!(sync(&store, repo, &remote).await.held.is_empty());
+        assert_eq!(store.sync_state(repo).await.unwrap().0, recreated);
+        drop(store);
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    #[tokio::test]
+    async fn key_attached_during_review_is_not_dropped() {
+        let (store, path) = store().await;
+        let repo = "owner/config";
+        let remote = Mock {
+            private: true,
+            ..Default::default()
+        };
+        let target = store.add_host(host("Plain")).await.unwrap();
+        synchronize(&store, repo, true, pass(), &remote)
+            .await
+            .unwrap();
+        put(&remote, repo, &empty_workspace()).await;
+        let plan = prepare(&store, repo, pass(), &remote, true).await.unwrap();
+        assert!(plan.held.is_empty());
+        store
+            .save_host(Some(&target.id), host("Plain"), |_| {
+                Ok(rs_termix_core::KeyChange::Replace(vec![7; 80]))
+            })
+            .await
+            .unwrap();
+        assert!(commit(&store, repo, pass(), &remote, plan).await.is_err());
+        assert!(store.has_private_key(&target.id).await.unwrap());
+        drop(store);
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    #[tokio::test]
+    async fn key_attached_during_upload_is_not_dropped() {
+        let (store, path) = store().await;
+        let repo = "owner/config";
+        let remote = Mock {
+            private: true,
+            ..Default::default()
+        };
+        let target = store.add_host(host("Plain")).await.unwrap();
+        synchronize(&store, repo, true, pass(), &remote)
+            .await
+            .unwrap();
+        put(&remote, repo, &empty_workspace()).await;
+        // A local addition makes this sync publish before it applies the deletion.
+        let mut other = host("Other");
+        other.address = "other.example.test".into();
+        store.add_host(other).await.unwrap();
+        *remote.attach_during_publish.lock().unwrap() = Some((store.clone(), target.id.clone()));
+        let error = synchronize(&store, repo, true, pass(), &remote)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("published but local state"));
+        assert!(store.has_private_key(&target.id).await.unwrap());
+        // The next sync sees the key and holds the deletion.
+        let done = sync(&store, repo, &remote).await;
+        assert!(done.held.len() == 1 && done.held[0].key);
+        assert!(store.has_private_key(&target.id).await.unwrap());
+        assert_eq!(remote_state(&remote).profiles().len(), 1);
+        drop(store);
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    #[tokio::test]
+    async fn edited_held_host_keeps_syncing_and_settles_either_way() {
+        use Decision::{AcceptTheirs, KeepMine};
+        tokio::join!(
+            edit_and_settle(false, KeepMine),
+            edit_and_settle(false, AcceptTheirs),
+            edit_and_settle(true, KeepMine),
+            edit_and_settle(true, AcceptTheirs),
+        );
+    }
+    async fn edit_and_settle(retarget: bool, decision: Decision) {
+        let repo = "owner/config";
+        let (store, path) = store().await;
+        let remote = Mock {
+            private: true,
+            ..Default::default()
+        };
+        let keyed = store
+            .save_host(None, host("Keyed"), |_| {
+                Ok(rs_termix_core::KeyChange::Replace(vec![7; 80]))
+            })
+            .await
+            .unwrap();
+        sync(&store, repo, &remote).await;
+        let mut profiles = remote_state(&remote).profiles().to_vec();
+        if retarget {
+            profiles[0].address = "moved.example.test".into();
+            profiles[0].name = "Theirs".into();
+        } else {
+            profiles.clear();
+        }
+        let theirs = Snapshot::with_workspace(
+            profiles,
+            Default::default(),
+            vec![],
+            vec![],
+            Default::default(),
+        )
+        .unwrap();
+        put(&remote, repo, &theirs).await;
+        let first = sync(&store, repo, &remote).await.held;
+
+        // The host stays in use here, next to unrelated work.
+        let mut pinned = host("Renamed");
+        pinned.pinned = true;
+        let mine = store.update_host(&keyed.id, pinned).await.unwrap();
+        store.save_bookmark(&mine, "/srv").await.unwrap();
+        let mut other = host("Other");
+        other.address = "other.example.test".into();
+        let other = store.add_host(other).await.unwrap();
+        let done = sync(&store, repo, &remote).await;
+        let held = done.held[0].clone();
+        assert!(held.edited && held.key && held.folders == 1);
+        let published = remote_state(&remote);
+        assert!(published.profiles().iter().any(|p| p.id == other.id));
+        assert!(
+            theirs
+                .profiles()
+                .iter()
+                .all(|p| published.profiles().contains(p))
+        );
+
+        // An answer to what was shown earlier writes nothing.
+        let before = store.sync_state(repo).await.unwrap();
+        let puts = *remote.puts.lock().unwrap();
+        let stale = resolve(&store, repo, pass(), &remote, &first[0], decision)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            stale.downcast_ref::<rs_termix_sync::Error>(),
+            Some(&rs_termix_sync::Error::StaleDecision)
+        );
+        assert_eq!(store.sync_state(repo).await.unwrap(), before);
+        assert_eq!(*remote.puts.lock().unwrap(), puts);
+
+        let done = resolve(&store, repo, pass(), &remote, &held, decision)
+            .await
+            .unwrap();
+        assert!(done.held.is_empty() && done.base == done.remote);
+        let state = store.sync_state(repo).await.unwrap().0;
+        assert_eq!(state, remote_state(&remote));
+        let keep = decision == Decision::KeepMine;
+        assert_eq!(store.has_private_key(&keyed.id).await.unwrap(), keep);
+        if keep {
+            assert_eq!(state, before.0);
+        } else {
+            assert_eq!(state, published);
+            assert!(state.bookmarks().is_empty());
+        }
+        assert!(sync(&store, repo, &remote).await.held.is_empty());
+        drop(store);
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    #[tokio::test]
+    async fn separate_imports_and_widths_join_and_a_sealed_key_is_a_typed_conflict() {
+        let (a, path_a) = store().await;
+        let (b, path_b) = store().await;
+        let repo = "owner/config";
+        let remote = Mock {
+            private: true,
+            ..Default::default()
+        };
+        let width = |sidebar_width| rs_termix_sync::Settings {
+            sidebar_width,
+            ..Default::default()
+        };
+        let first = a.add_host(host("Same")).await.unwrap();
+        a.save_settings(&width(300)).await.unwrap();
+        synchronize(&a, repo, true, pass(), &remote).await.unwrap();
+
+        let own = b
+            .save_host(None, host("Same"), |_| {
+                Ok(rs_termix_core::KeyChange::Replace(vec![7; 80]))
+            })
+            .await
+            .unwrap();
+        b.save_bookmark(&own, "/b").await.unwrap();
+        b.save_settings(&width(400)).await.unwrap();
+        let before = b.sync_state(repo).await.unwrap();
+        let error = synchronize(&b, repo, true, pass(), &remote)
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("Same"));
+        assert!(error.to_string().contains("To join a host"));
+        assert!(!error.to_string().contains("cannot be joined"));
+        let found = &error.downcast_ref::<SyncConflicts>().unwrap().0;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, ConflictKind::DuplicateEndpoint);
+        assert_eq!(
+            (found[0].id.as_str(), found[0].other_id.as_deref()),
+            (own.id.as_str(), Some(first.id.as_str()))
+        );
+        assert_eq!(found[0].label, "Same");
+        assert_eq!(b.sync_state(repo).await.unwrap(), before);
+        assert!(b.has_private_key(&own.id).await.unwrap());
+        assert_eq!(*remote.puts.lock().unwrap(), 1);
+
+        b.save_host(Some(&own.id), host("Same"), |_| {
+            Ok(rs_termix_core::KeyChange::Remove)
+        })
+        .await
+        .unwrap();
+        let summary = synchronize(&b, repo, true, pass(), &remote).await.unwrap();
+        assert!(summary.contains("1 identical record(s)"));
+        synchronize(&a, repo, true, pass(), &remote).await.unwrap();
+        for store in [&a, &b] {
+            let hosts = store.list_hosts().await.unwrap();
+            assert_eq!((hosts.len(), &hosts[0].id), (1, &first.id));
+            assert_eq!(store.list_bookmarks(&hosts[0]).await.unwrap(), ["/b"]);
+            assert_eq!(store.settings().await.unwrap().sidebar_width, 400);
+        }
+        drop((a, b));
+        let _ = tokio::fs::remove_file(path_a).await;
+        let _ = tokio::fs::remove_file(path_b).await;
+    }
+    #[tokio::test]
+    async fn folder_edit_holds_a_remote_host_removal_without_publishing() {
         let (store, path) = store().await;
         let repo = "owner/config";
         let target = store.add_host(host("Sensitive")).await.unwrap();
@@ -832,28 +1597,14 @@ mod tests {
             remote: Mutex::new(Some(Remote {
                 sha: "1".repeat(40),
                 // A host deletion on a peer using the same schema must reach
-                // the conflict check, independently of downgrade protection.
-                bytes: rs_termix_sync::encrypt(
-                    &Snapshot::with_workspace(
-                        vec![],
-                        Default::default(),
-                        vec![],
-                        vec![],
-                        Default::default(),
-                    )
-                    .unwrap(),
-                    pass(),
-                )
-                .unwrap(),
+                // the merge, independently of downgrade protection.
+                bytes: rs_termix_sync::encrypt(&empty_workspace(), pass()).unwrap(),
             })),
             ..Default::default()
         };
-        let error = synchronize(&store, repo, true, pass(), &remote)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("conflicts"));
-        assert!(!error.contains("/private") && !error.contains("Sensitive"));
+        let done = sync(&store, repo, &remote).await;
+        assert_eq!((done.held.len(), done.held[0].folders), (1, 1));
+        assert!(!done.summary.contains("/private"));
         assert_eq!(*remote.puts.lock().unwrap(), 0);
         assert_eq!(store.sync_state(repo).await.unwrap(), before);
         drop(store);

@@ -799,3 +799,181 @@ async fn encrypted_workspace_on_two_devices_auto_push_pull_restore_and_logout() 
     assert!(credentials::get(&key).await.is_err());
     assert_eq!(mock.lock().unwrap().revision, 4);
 }
+
+/// Two synced devices. The second one deleted the host that has local data on the first.
+async fn device_with_a_held_deletion(
+    p: &Provider,
+    dbs: [&Db; 2],
+) -> (Manager, rs_termix_core::Host) {
+    let a = open(dbs[0], p).await;
+    let host = seed_workspace(&a.inner.store).await;
+    sign_in(&a).await;
+    let plan = a.request(preview()).await.unwrap();
+    a.request(enable(plan.ticket, false)).await.unwrap();
+    a.request(action("pause")).await.unwrap();
+    let b = open(dbs[1], p).await;
+    sign_in(&b).await;
+    let plan = b.request(preview()).await.unwrap();
+    b.request(enable(plan.ticket, false)).await.unwrap();
+    b.inner.store.delete_host(&host.id).await.unwrap();
+    b.request(action("sync")).await.unwrap();
+    b.request(action("pause")).await.unwrap();
+    (a, host)
+}
+
+#[tokio::test]
+async fn automatic_sync_starts_while_a_change_is_held() {
+    let (mock, p) = server().await;
+    let (db_a, db_b) = (Db::new(), Db::new());
+    let (a, host) = device_with_a_held_deletion(&p, [&db_a, &db_b]).await;
+    // The second round has nothing left to report except the hold.
+    for remember in [false, true] {
+        let plan = a.request(preview()).await.unwrap();
+        assert!(plan.detail.contains("on hold"));
+        let on = a.request(enable(plan.ticket, remember)).await.unwrap();
+        assert!(on.automatic && on.last_sync > 0 && on.remembered == remember);
+        assert!(on.detail.contains("on hold") && !on.detail.contains("needs attention"));
+        if !remember {
+            a.request(action("pause")).await.unwrap();
+        }
+    }
+    let id = a.inner.store.remembered_device().await.unwrap().unwrap();
+    assert!(credentials::get(&a.inner.key(&id).unwrap()).await.is_ok());
+    // The worker runs: a new host is published without a manual sync.
+    let revision = mock.lock().unwrap().revision;
+    let extra = json!({"name":"Extra","address":"extra.invalid","port":22,"username":"demo"});
+    let store = &a.inner.store;
+    store
+        .add_host(serde_json::from_value(extra).unwrap())
+        .await
+        .unwrap();
+    let state = wait_for(&a, |_| mock.lock().unwrap().revision > revision).await;
+    assert!(state.automatic && !state.detail.contains("needs attention"));
+    assert_eq!(store.list_scripts(&host).await.unwrap().len(), 1);
+    a.request(action("logout")).await.unwrap();
+}
+
+#[tokio::test]
+async fn held_change_is_listed_idles_cheaply_and_is_settled_by_review() {
+    for keep in [false, true] {
+        let (mock, p) = server().await;
+        let (db_a, db_b) = (Db::new(), Db::new());
+        let (a, host) = device_with_a_held_deletion(&p, [&db_a, &db_b]).await;
+        let settle = |review: &str| Request {
+            hold: review.into(),
+            ..action(if keep { "keep-mine" } else { "accept-theirs" })
+        };
+        assert!(a.request(settle("")).await.is_err());
+        let plan = a.request(preview()).await.unwrap();
+        let on = a.request(enable(plan.ticket, false)).await.unwrap();
+        assert_eq!(on.held.len(), 1);
+        let held = &on.held[0];
+        assert!(held.deleted && held.remote.is_none() && !held.edited && !held.key);
+        assert_eq!((held.scripts, held.folders), (1, 1));
+        assert_eq!((held.remote_scripts, held.remote_folders), (0, 0));
+        assert_eq!(held.local.as_ref().unwrap().address, "test.invalid");
+        let json = serde_json::to_string(&on).unwrap();
+        for secret in ["echo private", "/secret/folder", PHRASE, TOKEN] {
+            assert!(!json.contains(secret));
+        }
+
+        // An idle check needs no passphrase work and keeps reporting the hold.
+        {
+            let mut s = a.inner.session.lock().await;
+            let phrase = std::mem::replace(
+                &mut s.vault.as_mut().unwrap().passphrase,
+                "not the passphrase".into(),
+            );
+            a.inner.attempt(&mut s).await.unwrap();
+            s.vault.as_mut().unwrap().passphrase = phrase;
+        }
+        let idle = a.request(action("status")).await.unwrap();
+        assert!(idle.detail.contains("on hold"));
+        assert_eq!(idle.held[0].review, held.review);
+
+        // An answer to an older version is refused and the list is refreshed.
+        let store = &a.inner.store;
+        store.save_bookmark(&host, "/new").await.unwrap();
+        a.request(action("sync")).await.unwrap();
+        let old = a.request(settle(&held.review)).await.err().unwrap();
+        assert_eq!(old.to_string(), STALE_HOLD);
+        let now = a.request(action("status")).await.unwrap().held.remove(0);
+        // Swapping a folder keeps the counts but not the review.
+        store.remove_bookmark(&host, "/new").await.unwrap();
+        store.save_bookmark(&host, "/newer").await.unwrap();
+        let old = a.request(settle(&now.review)).await.err().unwrap();
+        assert_eq!(old.to_string(), STALE_HOLD);
+        assert_eq!(store.list_hosts().await.unwrap().len(), 1);
+
+        let revision = mock.lock().unwrap().revision;
+        let now = a.request(action("status")).await.unwrap().held.remove(0);
+        assert_eq!(now.folders, 2);
+        let done = a.request(settle(&now.review)).await.unwrap();
+        assert!(done.held.is_empty() && !done.detail.contains("on hold"));
+        assert_eq!(store.list_hosts().await.unwrap().len(), usize::from(keep));
+        assert_eq!(
+            store
+                .list_bookmarks(&host)
+                .await
+                .map_or(0, |paths| paths.len()),
+            if keep { 2 } else { 0 }
+        );
+        assert_eq!(mock.lock().unwrap().revision, revision + u64::from(keep));
+        a.request(action("logout")).await.unwrap();
+    }
+}
+
+#[test]
+fn review_covers_script_and_folder_contents_without_showing_them() {
+    let profile: Profile = serde_json::from_value(json!({
+        "id":"a","name":"A","address":"a.test","port":22,"username":"demo",
+        "folder":"","tags":[],"pinned":false
+    }))
+    .unwrap();
+    let script = |command: &str| rs_termix_sync::Script {
+        id: "s".into(),
+        host_id: "a".into(),
+        address: "a.test".into(),
+        port: 22,
+        username: "demo".into(),
+        name: "Run".into(),
+        command: command.into(),
+        directory: String::new(),
+    };
+    let data = |command: &str, folder: &str| rs_termix_sync::HostData {
+        scripts: vec![script(command)],
+        folders: vec![folder.into()],
+    };
+    let held = HeldChange {
+        id: "a".into(),
+        label: "A".into(),
+        change: Change::Modified,
+        edited: false,
+        local: Some(profile.clone()),
+        remote: Some(profile),
+        key: false,
+        scripts: 1,
+        folders: 1,
+        local_data: data("echo one", "/one"),
+        remote_data: data("echo two", "/two"),
+    };
+    let view = Held::from(&held);
+    assert_eq!((view.remote_scripts, view.remote_folders), (1, 1));
+    let shown = serde_json::to_string(&view).unwrap();
+    assert!(!shown.contains("echo") && !shown.contains("/one") && !shown.contains("/two"));
+    let mut reviews = std::collections::BTreeSet::from([view.review]);
+    for (local, remote) in [
+        (data("echo x", "/one"), data("echo two", "/two")),
+        (data("echo one", "/x"), data("echo two", "/two")),
+        (data("echo one", "/one"), data("echo x", "/two")),
+        (data("echo one", "/one"), data("echo two", "/x")),
+        (data("echo two", "/two"), data("echo one", "/one")),
+    ] {
+        let changed = HeldChange {
+            local_data: local,
+            remote_data: remote,
+            ..held.clone()
+        };
+        assert!(reviews.insert(Held::from(&changed).review));
+    }
+}

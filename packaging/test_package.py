@@ -33,10 +33,17 @@ class ArchiveTests(unittest.TestCase):
                     self.assertIn("libwayland-client", spec_text)
                     self.assertNotIn(str(binary), spec_text)
                     self.assertEqual((stage / "rpm/SOURCES/rs-termix").read_bytes(), binary.read_bytes())
+                    self.assertIn("License: GPL-3.0-only\n", spec_text)
+                    self.assertIn("%license /usr/share/licenses/rs-termix/LICENSE\n", spec_text)
+                    self.assertEqual((stage / "rpm/SOURCES/LICENSE").read_bytes(),
+                                     (module.ROOT / "LICENSE").read_bytes())
                 else:
                     self.assertEqual(command.call_args.args[0], "dpkg-deb")
                     control = (stage / "deb/DEBIAN/control").read_text()
                     self.assertIn("network-manager-openconnect, openconnect, libsecret-tools", control)
+                    notice = (stage / "deb/usr/share/doc/rs-termix/copyright").read_text(encoding="utf-8")
+                    self.assertIn("GPL-3.0-only", notice)
+                    self.assertIn("GNU GENERAL PUBLIC LICENSE", notice)
 
     def test_unix_archive_marks_executable_even_on_windows(self):
         member = tarfile.TarInfo("bundle/rs-termix.app/Contents/MacOS/rs-termix")
@@ -55,6 +62,7 @@ class ArchiveTests(unittest.TestCase):
             (root / "crates/runtime/Cargo.toml").write_text('[package]\nversion="0.1.0"\n')
             (root / "crates/runtime/fonts").mkdir()
             (root / "crates/runtime/fonts/OFL.txt").write_text("Font notice")
+            (root / "LICENSE").write_text("Project licence")
             (root / "packaging").mkdir()
             (root / "packaging/README.md").write_text('Synthetic usage notes')
             binary = root / "target" / target / "release" / ("rs-termix.exe" if "windows" in target else "rs-termix")
@@ -76,11 +84,14 @@ class ArchiveTests(unittest.TestCase):
                 with zipfile.ZipFile(next(output.glob("*.zip"))) as archive:
                     self.assertEqual(archive.read(f"rs-termix-0.1.0-{platform}/rs-termix.exe"), direct.read_bytes())
                     self.assertTrue(any(name.endswith('/README.md') for name in archive.namelist()))
+                    self.assertEqual(archive.read(f"rs-termix-0.1.0-{platform}/LICENSE"), b"Project licence")
             else:
                 with tarfile.open(next(output.glob("*.tar.gz"))) as archive:
                     executable = next(info for info in archive.getmembers() if info.name.endswith('/rs-termix'))
                     self.assertTrue(executable.mode & 0o111)
                     self.assertEqual(archive.extractfile(executable).read(), direct.read_bytes())
+                    self.assertEqual(archive.extractfile(f"rs-termix-0.1.0-{platform}/LICENSE").read(),
+                                     b"Project licence")
                     if "apple" in target:
                         info = next(info for info in archive.getmembers() if info.name.endswith('/Info.plist'))
                         plist = plistlib.loads(archive.extractfile(info).read())

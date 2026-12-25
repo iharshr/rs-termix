@@ -65,7 +65,7 @@ As an alternative, [create a fine-grained personal access token](https://github.
 | OpenConnect gateway, protocol and optional username hint | VPN passwords, certificates and active sessions |
 | Pinned navigation, sidebar visibility and width, stacked or side-by-side terminal layout | Window placement, open sessions, API keys, AI chats, project paths, files and plans |
 
-**Literal text in a saved script is included.** Avoid embedding credentials in scripts. Sync never executes a command, opens a port, connects to SSH, activates a VPN or transfers host trust. Review received commands and destinations before use. Retargeting or deleting a host clears its bound scripts and bookmarks. Tunnels retain their original endpoint and require a fresh edit after the destination changes.
+**Literal text in a saved script is included.** Avoid embedding credentials in scripts. Sync never executes a command, opens a port, connects to SSH, activates a VPN or transfers host trust. Review received commands and destinations before use. Retargeting or deleting a host clears its bound scripts and bookmarks, except that a change arriving through sync is [held](#held-changes) on a device that would lose data. Tunnels retain their original endpoint and require a fresh edit after the destination changes.
 
 ## Saved layouts
 
@@ -93,14 +93,29 @@ The runtime decrypts a common ancestor and the remote snapshot, merges independe
 
 | Situation | Recovery |
 | --- | --- |
-| Competing edits, deletion versus edit, or duplicate identities | Publication stops. Compare the records on the devices. Save matching values or undo one side, then use **Sync now**. Automatic retries never choose a winner for you. |
+| Competing edits or deletion versus edit of a host, script, network profile or layout, other than a [held change](#held-changes) | Publication stops and the message counts the conflicts by category. Compare the records on the devices. Save matching values or undo one side, then use **Sync now**. Automatic retries never choose a winner for you. |
+| The same host saved separately on two devices with different details or an attached key | Publication stops. Give both copies the same details and remove the private key from this device's copy, then attach it again after syncing. You can instead delete this device's copy. |
+| A host deleted and added again on another device while this device holds the deletion, or moved to the destination of another saved host | Publication stops, and the copies cannot be joined. To keep this device's copy, delete the other device's copy there and sync both devices. A deletion that affects data here is then [held](#held-changes). Or delete this device's copy, which also removes its private key, scripts and folders. |
+| Different scripts or network profiles saved under one name | Publication stops. Rename one, or make both copies identical without a saved login on this device. |
 | A reviewed source or revision changed | Preview again. The previous approval cannot be reused. |
 | Wrong passphrase or invalid encrypted data | Confirm the repository and passphrase. Preserve both copies. Do not replace the remote file with an empty catalog. |
 | Deleted snapshot with a known local base | Restore the intended encrypted file from repository history before retrying. |
 | Remote write succeeded but local commit failed | Keep the database, passphrase and encrypted base. Retry the merge after checking the local changes. |
 | Rewritten history or older valid ciphertext | Pause and compare with an independent backup. A valid encrypted snapshot alone cannot prove freshness. |
 
+Records created separately on two devices with identical content are joined under the published ID. Window and navigation settings do not block sync. When two devices change the same setting, the device that publishes last wins.
+
+Sync accepts up to 1,024 hosts, and host names are limited to 256 bytes.
+
 The encrypted file has a 1,000,000-byte limit. GitHub can observe timing, file size, commit history and repository ownership. Keep independent backups. This feature does not rotate vault keys or provide a conflict editor.
+
+## Held changes
+
+A merge can replace data that matters on this device. Sync holds a host deletion, or a new address, port or username, from another device when this device has edited or deleted that host itself, or has a private key, saved scripts or saved folders for it. This device keeps its version. The remote file keeps the other device's change, and every other record syncs as usual.
+
+A hold is reported alongside a successful sync or preview. It is not an error, including with `--apply`. The preview and the sync status name up to three held hosts, where each one moved or that it was deleted, and what would be affected here. The notice returns until the difference is resolved. In either UI, delete the host on both devices or give both copies the same details. If the other device moves the host back to its earlier destination, the hold ends. The scripts and folders saved here stay and are published again. If both devices then have different versions of one script, sync stops with a conflict.
+
+A hold can also be settled with the `keep-mine` and `accept-theirs` account actions. These exist in the engine and API only: desktop and web have no control for them, and the manual CLI has no option. In a browser runtime with sync enabled, the status from `POST /api/sync` lists each hold in `held`. An authenticated client sends either action with that entry's `review` value in `hold`. The entry also counts the scripts and folders saved for the host on each device. `keep-mine` publishes this device's host, folders and scripts, and removes the ones the other device saved for that host. `accept-theirs` applies the other change. It discards the folders and scripts saved here for that host, and any attached key unless the destination stays the same. The `review` value covers the contents of the scripts and folders on both sides, not only their number. If the held change is different by then, nothing is applied for it and the list is refreshed.
 
 ## Manual CLI
 

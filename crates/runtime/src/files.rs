@@ -2,9 +2,15 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+mod failure;
 mod ftp;
 mod sftp;
+pub(crate) use failure::FileFailure;
 const LIMIT: usize = 8 * 1024 * 1024;
+/// Longest silence tolerated from a server before an operation is abandoned.
+const IDLE: Duration = Duration::from_secs(60);
+/// Backstop against a server that trickles data forever.
+const CEILING: Duration = Duration::from_secs(15 * 60);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FileRequest {
@@ -45,6 +51,16 @@ impl std::fmt::Display for Conflict {
 impl std::error::Error for Conflict {}
 pub(super) fn is_conflict(error: &anyhow::Error) -> bool {
     error.is::<Conflict>()
+}
+/// One network step: it must make progress within `idle`.
+async fn within<T, E: Into<anyhow::Error>>(
+    idle: Duration,
+    step: impl std::future::Future<Output = Result<T, E>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(idle, step)
+        .await
+        .map_err(|_| FileFailure::Timeout)?
+        .map_err(Into::into)
 }
 
 #[derive(Deserialize)]
@@ -138,13 +154,25 @@ pub(super) async fn handle(State(app): State<App>, Json(req): Json<FileRequest>)
     match execute(&app.store, host, req).await {
         Ok(reply) => Json(reply).into_response(),
         Err(e) if is_conflict(&e) => error(StatusCode::CONFLICT, "Destination already exists"),
-        Err(_) => error(
-            StatusCode::BAD_REQUEST,
-            "File operation failed. Check destination, permissions, authentication and host trust.",
-        ),
+        // `execute` only returns conflicts and `FileFailure`s, which are safe to show.
+        Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
+/// Every error is either a conflict or a [`FileFailure`].
 pub(super) async fn execute(
+    store: &rs_termix_core::Store,
+    host: rs_termix_core::Host,
+    req: FileRequest,
+) -> anyhow::Result<FileReply> {
+    attempt(store, host, req).await.map_err(|e| {
+        if is_conflict(&e) || e.is::<FileFailure>() {
+            e
+        } else {
+            FileFailure::other(&e.to_string()).into()
+        }
+    })
+}
+async fn attempt(
     store: &rs_termix_core::Store,
     host: rs_termix_core::Host,
     req: FileRequest,
@@ -175,24 +203,27 @@ pub(super) async fn execute(
         ) || (req.action == "upload_copy" && req.protocol == "sftp" && !req.replace),
         "Invalid action"
     );
-    anyhow::ensure!(req.data.len() <= LIMIT.div_ceil(3) * 4, "File too large");
+    anyhow::ensure!(
+        req.data.len() <= LIMIT.div_ceil(3) * 4,
+        FileFailure::TooLarge
+    );
     let bytes = STANDARD.decode(&req.data)?;
-    anyhow::ensure!(bytes.len() <= LIMIT, "File too large");
-    tokio::time::timeout(Duration::from_secs(60), async {
+    anyhow::ensure!(bytes.len() <= LIMIT, FileFailure::TooLarge);
+    within(CEILING, async {
         match req.protocol.as_str() {
             "sftp" => {
                 anyhow::ensure!(
                     req.password.is_empty(),
                     "SFTP requires key or agent authentication"
                 );
-                let key = crate::identity::resolve(store, &(&host).into()).await?;
+                let key = within(IDLE, crate::identity::resolve(store, &(&host).into())).await?;
                 sftp::run(&host, &req, &bytes, key.as_ref()).await
             }
             "ftp" => ftp::run(&host, &req, &bytes).await,
             _ => anyhow::bail!("Select SFTP or explicit plain FTP"),
         }
     })
-    .await?
+    .await
 }
 
 #[cfg(test)]
@@ -225,6 +256,37 @@ mod tests {
         let store = rs_termix_core::Store::open(std::path::Path::new(":memory:"))
             .await
             .unwrap();
-        assert!(execute(&store, host, req).await.is_err());
+        let error = execute(&store, host, req).await.err().unwrap();
+        assert_eq!(error.to_string(), "File operation failed: Profile changed");
+    }
+    #[tokio::test]
+    async fn oversized_upload_states_the_limit() {
+        let host = rs_termix_core::Host {
+            id: "test".into(),
+            name: "test".into(),
+            address: "127.0.0.1".into(),
+            username: "test".into(),
+            port: 1,
+            folder: String::new(),
+            tags: vec![],
+            pinned: false,
+        };
+        let req = FileRequest {
+            host_id: host.id.clone(),
+            address: host.address.clone(),
+            username: host.username.clone(),
+            port: 1,
+            protocol: "ftp".into(),
+            password: String::new(),
+            action: "upload".into(),
+            path: "large".into(),
+            data: STANDARD.encode(vec![0; LIMIT + 1]),
+            replace: false,
+        };
+        let store = rs_termix_core::Store::open(std::path::Path::new(":memory:"))
+            .await
+            .unwrap();
+        let error = execute(&store, host, req).await.err().unwrap();
+        assert_eq!(error.downcast_ref(), Some(&FileFailure::TooLarge));
     }
 }

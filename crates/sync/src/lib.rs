@@ -11,7 +11,9 @@
 //! authorize hosts and safely encode data for their destination. IDs are caller-assigned,
 //! case-sensitive ASCII identifiers; preserve them across edits and renames, never reuse a
 //! deleted ID for an unrelated profile. Missing records represent deletions relative to
-//! the supplied ancestor. No timestamps or field-level guesses influence a merge.
+//! the supplied ancestor. No timestamps or field-level guesses influence a merge. The only
+//! side preference is for cosmetic [`Settings`], where the publishing device wins.
+//! [`reconcile`] adds what an unattended sync needs: identity matching and deletion holds.
 //!
 //! JSON and ciphertext sizes, record counts, and fields are bounded. Unknown schema
 //! versions, unknown fields, duplicate IDs, and control characters are rejected. Encryption
@@ -50,6 +52,10 @@ use zeroize::Zeroizing;
 /// Portable saved workspace layouts.
 pub mod layouts;
 pub use layouts::{Layout, LayoutConflict, LayoutTab};
+mod reconcile;
+pub use reconcile::{
+    Decision, DeviceData, HeldChange, HostData, Reconciled, SyncPlan, reconcile, resolve,
+};
 
 /// Secret type accepted by age; redacted on debug and zeroized on drop.
 pub use age::secrecy::SecretString as Passphrase;
@@ -105,6 +111,9 @@ pub enum Error {
     /// A merge has unresolved conflicts and cannot become a snapshot.
     #[error("merge has unresolved conflicts")]
     UnresolvedConflicts,
+    /// A decision was made about a held change that no longer looks the same.
+    #[error("the held change is different now; review it again")]
+    StaleDecision,
 }
 
 /// A portable SSH profile; no sibling-crate types or local file access are required.
@@ -899,15 +908,69 @@ pub enum ConflictKind {
     BookmarkDestination,
     /// A saved layout has competing versions; see layout_conflicts().
     Layout,
+    /// Two host IDs share one address, port and username.
+    DuplicateEndpoint,
+    /// Two scripts of one host, or two network profiles, share a name.
+    DuplicateName,
 }
 
-/// All three versions of a conflicting record; `None` means absence/deletion.
+/// Category of a conflicting record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    /// SSH host profile, including its saved folders.
+    Host,
+    /// Saved script.
+    Script,
+    /// Tunnel or VPN definition.
+    Network,
+    /// Saved layout.
+    Layout,
+}
+
+/// What one side did to a record since the common ancestor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Same as the ancestor.
+    Unchanged,
+    /// Absent from the ancestor.
+    Added,
+    /// Differs from the ancestor.
+    Modified,
+    /// Present only in the ancestor.
+    Deleted,
+}
+impl Change {
+    fn between<T: PartialEq>(before: Option<&T>, after: Option<&T>) -> Self {
+        match (before, after) {
+            (None, Some(_)) => Self::Added,
+            (Some(_), None) => Self::Deleted,
+            (a, b) if a == b => Self::Unchanged,
+            _ => Self::Modified,
+        }
+    }
+}
+
+/// One conflicting record, with the changed sides and a label to show the user.
+///
+/// `ancestor`, `local` and `remote` hold the three host versions, where `None` means
+/// absence/deletion. They are always `None` for other record kinds and for duplicates;
+/// look those records up by ID in the input snapshots.
 ///
 /// Contents are sensitive; the Debug implementation redacts all record values and IDs.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Conflict {
-    /// Stable record ID shared by the available versions.
+    /// Category of the record.
+    pub record: RecordKind,
+    /// Stable record ID shared by the available versions; the exact name for a layout.
     pub id: String,
+    /// The other record's ID when two different IDs collide.
+    pub other_id: Option<String>,
+    /// Display name, from the local version if there is one. Sensitive, like the versions.
+    pub label: String,
+    /// What this device did.
+    pub local_change: Change,
+    /// What the remote snapshot did (to `other_id` for a duplicate).
+    pub remote_change: Change,
     /// Classification independent of which side is called local.
     pub kind: ConflictKind,
     /// Version in the full common ancestor (absent for an add/add conflict).
@@ -918,9 +981,52 @@ pub struct Conflict {
     pub remote: Option<Profile>,
 }
 
+impl Conflict {
+    /// Classify a record that both sides changed. Host versions are attached by the caller.
+    fn new<T: PartialEq>(
+        record: RecordKind,
+        id: &str,
+        label: fn(&T) -> &str,
+        [b, l, r]: [Option<&T>; 3],
+    ) -> Self {
+        Self {
+            record,
+            id: id.to_owned(),
+            other_id: None,
+            label: l.or(r).or(b).map(label).unwrap_or_default().to_owned(),
+            local_change: Change::between(b, l),
+            remote_change: Change::between(b, r),
+            kind: if b.is_none() {
+                ConflictKind::AddAdd
+            } else if l.is_none() || r.is_none() {
+                ConflictKind::DeleteModify
+            } else {
+                ConflictKind::ModifyModify
+            },
+            ancestor: None,
+            local: None,
+            remote: None,
+        }
+    }
+    fn with_versions(
+        self,
+        ancestor: Option<&Profile>,
+        local: Option<&Profile>,
+        remote: Option<&Profile>,
+    ) -> Self {
+        Self {
+            ancestor: ancestor.cloned(),
+            local: local.cloned(),
+            remote: remote.cloned(),
+            ..self
+        }
+    }
+}
+
 impl fmt::Debug for Conflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Conflict")
+            .field("record", &self.record)
             .field("kind", &self.kind)
             .finish_non_exhaustive()
     }
@@ -953,7 +1059,7 @@ impl MergeOutcome {
         &self.accepted
     }
 
-    /// Explicit conflicts in ID order, each preserving all available input versions.
+    /// Explicit conflicts: hosts, then scripts, networks and layouts, each in ID order.
     pub fn conflicts(&self) -> &[Conflict] {
         &self.conflicts
     }
@@ -989,7 +1095,9 @@ impl MergeOutcome {
 ///
 /// If local equals remote, choose that value (including absence). Otherwise if one side
 /// equals the ancestor, choose the other side. All remaining cases are explicit conflicts.
-/// No clocks, side preferences, or field-level merges are used. Input order is irrelevant;
+/// No clocks, side preferences, or field-level merges are used for records. Cosmetic settings
+/// never conflict: they merge per field and the local value wins a tie, so the last device to
+/// publish decides. Input order is irrelevant;
 /// the accepted records and conflicts are sorted by stable ID. The report may contain up
 /// to twice `MAX_PROFILES` surviving records, bounded by its inputs; final snapshot limits
 /// are enforced by `MergeOutcome::into_snapshot`.
@@ -1040,13 +1148,17 @@ pub fn merge(
             && ((lp != bp && b.map(endpoint) != r.map(endpoint))
                 || (rp != bp && b.map(endpoint) != l.map(endpoint)));
         if incompatible {
-            conflicts.push(Conflict {
-                id: id.to_owned(),
-                kind: ConflictKind::BookmarkDestination,
-                ancestor: b.cloned(),
-                local: l.cloned(),
-                remote: r.cloned(),
-            });
+            let mut conflict = Conflict::new(RecordKind::Host, id, |p| &p.name, [b, l, r]);
+            conflict.kind = ConflictKind::BookmarkDestination;
+            for (change, paths) in [
+                (&mut conflict.local_change, lp),
+                (&mut conflict.remote_change, rp),
+            ] {
+                if *change == Change::Unchanged && paths != bp {
+                    *change = Change::Modified;
+                }
+            }
+            conflicts.push(conflict.with_versions(b, l, r));
             continue;
         }
         let selected = if l == r {
@@ -1056,19 +1168,9 @@ pub fn merge(
         } else if r == b {
             l
         } else {
-            conflicts.push(Conflict {
-                id: id.to_owned(),
-                kind: if b.is_none() {
-                    ConflictKind::AddAdd
-                } else if l.is_none() || r.is_none() {
-                    ConflictKind::DeleteModify
-                } else {
-                    ConflictKind::ModifyModify
-                },
-                ancestor: b.cloned(),
-                local: l.cloned(),
-                remote: r.cloned(),
-            });
+            conflicts.push(
+                Conflict::new(RecordKind::Host, id, |p| &p.name, [b, l, r]).with_versions(b, l, r),
+            );
             continue;
         };
         if let Some(profile) = selected {
@@ -1101,36 +1203,37 @@ pub fn merge(
             accepted.push(profile.clone());
         }
     }
-    fn choose<T: PartialEq + Clone>(b: &T, l: &T, r: &T) -> Option<T> {
-        if l == r || r == b {
-            Some(l.clone())
-        } else if l == b {
-            Some(r.clone())
-        } else {
-            None
-        }
+    // The local value wins a tie: publishing it makes this device the last writer.
+    fn prefer<T: PartialEq + Copy>(b: T, l: T, r: T) -> T {
+        if l == b { r } else { l }
     }
     fn records<T: PartialEq + Clone>(
-        b: &[T],
-        l: &[T],
-        r: &[T],
-        id: impl Fn(&T) -> &str,
-    ) -> Option<Vec<T>> {
-        let b: BTreeMap<_, _> = b.iter().map(|v| (id(v), v)).collect();
-        let l: BTreeMap<_, _> = l.iter().map(|v| (id(v), v)).collect();
-        let r: BTreeMap<_, _> = r.iter().map(|v| (id(v), v)).collect();
+        kind: RecordKind,
+        [b, l, r]: [&[T]; 3],
+        id: fn(&T) -> &str,
+        label: fn(&T) -> &str,
+        conflicts: &mut Vec<Conflict>,
+    ) -> Vec<T> {
+        let [b, l, r] = [b, l, r].map(|rows| {
+            rows.iter()
+                .map(|v| (id(v), v))
+                .collect::<BTreeMap<&str, &T>>()
+        });
         let ids: BTreeSet<_> = b.keys().chain(l.keys()).chain(r.keys()).copied().collect();
         let mut out = Vec::new();
         for id in ids {
-            if let Some(v) = choose(
-                &b.get(id).copied(),
-                &l.get(id).copied(),
-                &r.get(id).copied(),
-            )? {
-                out.push(v.clone());
-            }
+            let [b, l, r] = [&b, &l, &r].map(|rows| rows.get(id).copied());
+            let selected = if l == r || r == b {
+                l
+            } else if l == b {
+                r
+            } else {
+                conflicts.push(Conflict::new(kind, id, label, [b, l, r]));
+                continue;
+            };
+            out.extend(selected.cloned());
         }
-        Some(out)
+        out
     }
     let mut workspace = if local.has_workspace_data() || remote.has_workspace_data() {
         let defaults = Settings::default();
@@ -1147,41 +1250,27 @@ pub fn merge(
         let b = ancestor.settings.as_ref().unwrap_or(&defaults);
         let l = local.settings.as_ref().unwrap_or(&defaults);
         let r = remote.settings.as_ref().unwrap_or(&defaults);
-        let settings = match (
-            choose(&b.rail_pinned, &l.rail_pinned, &r.rail_pinned),
-            choose(&b.sidebar_open, &l.sidebar_open, &r.sidebar_open),
-            choose(&b.split_stacked, &l.split_stacked, &r.split_stacked),
-            choose(&b.sidebar_width, &l.sidebar_width, &r.sidebar_width),
-        ) {
-            (Some(rail_pinned), Some(sidebar_open), Some(split_stacked), Some(sidebar_width)) => {
-                Some(Settings {
-                    rail_pinned,
-                    sidebar_open,
-                    split_stacked,
-                    sidebar_width,
-                })
-            }
-            _ => None,
+        let settings = Settings {
+            rail_pinned: prefer(b.rail_pinned, l.rail_pinned, r.rail_pinned),
+            sidebar_open: prefer(b.sidebar_open, l.sidebar_open, r.sidebar_open),
+            split_stacked: prefer(b.split_stacked, l.split_stacked, r.split_stacked),
+            sidebar_width: prefer(b.sidebar_width, l.sidebar_width, r.sidebar_width),
         };
-        let scripts = records(&ancestor.scripts, &local.scripts, &remote.scripts, |v| {
-            &v.id
-        });
-        let networks = records(&ancestor.networks, &local.networks, &remote.networks, |v| {
-            &v.id
-        });
-        match (scripts, networks, settings) {
-            (Some(s), Some(n), Some(t)) => Some((s, n, t)),
-            _ => {
-                conflicts.push(Conflict {
-                    id: "workspace".into(),
-                    kind: ConflictKind::ModifyModify,
-                    ancestor: None,
-                    local: None,
-                    remote: None,
-                });
-                None
-            }
-        }
+        let scripts = records(
+            RecordKind::Script,
+            [&ancestor.scripts, &local.scripts, &remote.scripts],
+            |v| &v.id,
+            |v| &v.name,
+            &mut conflicts,
+        );
+        let networks = records(
+            RecordKind::Network,
+            [&ancestor.networks, &local.networks, &remote.networks],
+            |v| &v.id,
+            |v| &v.spec.name,
+            &mut conflicts,
+        );
+        Some((scripts, networks, settings))
     } else {
         None
     };
@@ -1196,25 +1285,23 @@ pub fn merge(
                 return true;
             }
             if !ancestor.scripts.contains(script) {
+                let versions = [ancestor, local, remote]
+                    .map(|s| s.scripts.iter().find(|other| other.id == script.id));
                 conflicts.push(Conflict {
-                    id: format!("script:{}", script.id),
                     kind: ConflictKind::BookmarkDestination,
-                    ancestor: None,
-                    local: None,
-                    remote: None,
+                    ..Conflict::new(RecordKind::Script, &script.id, |s| &s.name, versions)
                 });
             }
             false
         });
     }
     let (layouts, layout_conflicts) = layouts::merge(ancestor, local, remote);
-    for _ in &layout_conflicts {
+    for c in &layout_conflicts {
+        let versions = [&c.ancestor, &c.local, &c.remote].map(Option::as_ref);
         conflicts.push(Conflict {
-            id: "layout".into(),
             kind: ConflictKind::Layout,
-            ancestor: None,
-            local: None,
-            remote: None,
+            label: c.name.clone(),
+            ..Conflict::new(RecordKind::Layout, &c.name, |_| "", versions)
         });
     }
     Ok(MergeOutcome {
@@ -1729,6 +1816,86 @@ mod workspace_tests {
                 .into_snapshot()
                 .is_err()
         );
+    }
+    #[test]
+    fn cosmetic_settings_never_conflict_and_converge_on_the_last_publisher() {
+        let width = |sidebar_width| Settings {
+            sidebar_width,
+            ..Settings::default()
+        };
+        // base, local, remote, expected
+        for (b, l, r, expected) in [
+            (290, 290, 290, 290),
+            (290, 300, 290, 300),
+            (290, 290, 350, 350),
+            (290, 300, 350, 300),
+            (290, 350, 350, 350),
+        ] {
+            let [base, local, remote] = [b, l, r].map(|w| snapshot(vec![], width(w)));
+            let published = merge(&base, &local, &remote)
+                .unwrap()
+                .into_snapshot()
+                .unwrap();
+            assert_eq!(published.settings().unwrap().sidebar_width, expected);
+            // The other device last synced `remote` and has no newer edit.
+            let other = merge(&remote, &remote, &published)
+                .unwrap()
+                .into_snapshot()
+                .unwrap();
+            assert_eq!(other, published);
+        }
+    }
+    #[test]
+    fn conflicts_identify_every_record_and_side() {
+        let base = snapshot(vec![script("a"), script("b")], Settings::default());
+        let edit = |ids: &[(&str, &str)]| {
+            let rows = ids.iter().map(|(id, command)| Script {
+                command: (*command).into(),
+                name: format!("{id} {command}"),
+                ..script(id)
+            });
+            snapshot(rows.collect(), Settings::default())
+        };
+        let outcome = merge(&base, &edit(&[("a", "one"), ("b", "two")]), &{
+            edit(&[("a", "three")])
+        })
+        .unwrap();
+        let found: Vec<_> = outcome
+            .conflicts()
+            .iter()
+            .map(|c| {
+                (
+                    c.record,
+                    c.id.as_str(),
+                    c.label.as_str(),
+                    c.kind,
+                    c.local_change,
+                    c.remote_change,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    RecordKind::Script,
+                    "a",
+                    "a one",
+                    ConflictKind::ModifyModify,
+                    Change::Modified,
+                    Change::Modified
+                ),
+                (
+                    RecordKind::Script,
+                    "b",
+                    "b two",
+                    ConflictKind::DeleteModify,
+                    Change::Modified,
+                    Change::Deleted
+                ),
+            ]
+        );
+        assert!(!format!("{:?}", outcome.conflicts()).contains("a one"));
     }
     #[test]
     fn destination_deletion_conflicts_only_with_independent_script_edits() {

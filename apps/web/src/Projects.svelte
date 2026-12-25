@@ -9,7 +9,20 @@
     ShieldCheck,
     Save,
     RefreshCw,
+    Square,
   } from '@lucide/svelte';
+  import ProjectOutput from './ProjectOutput.svelte';
+  type Tool = {
+    name: string;
+    found: boolean;
+    path: string;
+    version: string;
+  };
+  const toolNames: Record<string, string> = {
+    terraform: 'Terraform',
+    'ansible-playbook': 'Ansible',
+    git: 'Git',
+  };
   type Field = {
     line: number;
     kind: string;
@@ -32,6 +45,8 @@
     recent?: string[];
     fields?: Field[];
     changes?: { name: string; action: string }[];
+    output?: string;
+    tools?: Tool[];
   };
   type Op = Record<string, string | boolean>;
   let {
@@ -71,10 +86,22 @@
     } | null>(null),
     view = $state('visual'),
     discard = $state<(() => void) | null>(null),
-    changes = $state<{ name: string; action: string }[]>([]);
+    changes = $state<{ name: string; action: string }[]>([]),
+    tools = $state<Tool[]>([]),
+    checkingTools = $state(true),
+    cancelling = $state(false),
+    // Output of the last run or clone. It stays while files are edited.
+    run = $state<{ id: string; title: string; output: string } | null>(null);
+  // Unknown is not missing: the engine reports a missing tool itself.
+  const missing = (name: string) =>
+    tools.some((tool) => tool.name === name && !tool.found);
+  const localPath = $derived(/^(\/|[a-z]:[\\/]|\\\\)/i.test(source.trim()));
+  const needsGit = $derived(!!source.trim() && !localPath && missing('git'));
   const dirty = $derived(text !== saved);
   const terraform = $derived(/\.(tf|tfvars)$/.test(file));
   const executable = $derived(terraform || /\.ya?ml$/.test(file));
+  const runner = $derived(terraform ? 'terraform' : 'ansible-playbook');
+  const unavailable = $derived(executable && missing(runner));
   let timer: ReturnType<typeof setTimeout> | undefined;
   let destroyed = false;
   let reviewPanel = $state<HTMLElement>();
@@ -104,7 +131,18 @@
     trusted;
     review = null;
   });
+  async function checkTools() {
+    checkingTools = true;
+    try {
+      tools = (await api({ action: 'tools' })).tools || [];
+    } catch {
+      tools = [];
+    } finally {
+      checkingTools = false;
+    }
+  }
   onMount(() => {
+    void checkTools();
     api({ action: 'recent' })
       .then((r) => (recent = r.recent || []))
       .catch((e) => (error = e.message));
@@ -136,8 +174,19 @@
       inventory = '';
       limit = 'all';
       tags = '';
-      const r = await api({ action: 'connect', source, branch });
+      let r: Reply;
+      try {
+        r = await api({ action: 'connect', source, branch });
+      } catch (e) {
+        const { output } = e as { output?: string };
+        if (output)
+          run = { id: `clone-${Date.now()}`, title: 'Clone output', output };
+        throw e;
+      }
       project = r.project || '';
+      run = r.output
+        ? { id: project, title: 'Clone output', output: r.output }
+        : null;
       resolved = r.source || source;
       files = r.files || [];
       file = '';
@@ -222,6 +271,12 @@
         job = r.job || '';
         running = !!r.running;
         changes = r.changes || [];
+        cancelling = false;
+        run = {
+          id: job,
+          title: `Output · ${op.action} ${op.file}`,
+          output: r.output || '',
+        };
         if (running) timer = setTimeout(poll, 500);
       }
     });
@@ -231,21 +286,47 @@
     try {
       const r = await api({ action: 'status', job });
       if (destroyed) return;
+      // Drop the alert from a poll that has since recovered.
+      if (pollFailures) error = '';
       pollFailures = 0;
       detail = r.detail || '';
       changes = r.changes || [];
       running = !!r.running;
+      if (run) run.output = r.output || run.output;
       if (running) timer = setTimeout(poll, 500);
+      else {
+        // The job is over, so a failed cancel request no longer matters.
+        cancelling = false;
+      }
     } catch (e) {
       error = e instanceof Error ? e.message : 'Unable to read job status';
       review = null;
       const status = (e as { status?: number }).status;
-      if ((status && status >= 400 && status < 500) || ++pollFailures >= 3) {
+      // Only a refusal ends polling. A lost connection keeps the run
+      // cancellable until the runtime answers again.
+      if (status && status >= 400 && status < 500) {
         running = false;
         job = '';
         detail =
           'Job status is unavailable. Execution may still be running on this runtime. Verify its state before starting another operation.';
+      } else if (++pollFailures >= 3) {
+        detail =
+          'Job status is unavailable. The run may still be active on this runtime. Retrying…';
+        timer = setTimeout(poll, 5000);
       } else timer = setTimeout(poll, 2000);
+    }
+  }
+  async function cancel() {
+    if (cancelling) return;
+    cancelling = true;
+    error = '';
+    try {
+      const r = await api({ action: 'cancel', job });
+      // The next status poll reports the end of the job.
+      if (running && r.running) detail = r.detail || detail;
+    } catch (e) {
+      cancelling = false;
+      error = e instanceof Error ? e.message : 'Unable to cancel the run';
     }
   }
   async function ai() {
@@ -336,10 +417,35 @@
         disabled={busy || running}
       />
     </label>
-    <button class="primary" disabled={!source.trim() || busy || running}>
+    <button
+      class="primary"
+      disabled={!source.trim() || needsGit || busy || running}
+      aria-describedby={needsGit ? 'project-git-missing' : undefined}
+    >
       <FolderGit2 size={16} /> Connect project
     </button>
   </form>
+  <div class="tools" role="group" aria-label="Installed tools">
+    {#if checkingTools && !tools.length}<span>Checking installed tools…</span>
+    {:else if !tools.length}<span>Could not check installed tools.</span>
+    {:else}{#each tools as tool (tool.name)}<span
+          class={['tool', { absent: !tool.found }]}
+          title={tool.found ? `${tool.path}\n${tool.version}` : undefined}
+        >
+          {toolNames[tool.name] || tool.name}
+          {tool.found
+            ? tool.version.match(/\d+(\.\d+)+/)?.[0] || 'found'
+            : 'not found'}
+        </span>{/each}{/if}
+    <button disabled={checkingTools} onclick={checkTools}>
+      <RefreshCw size={13} /> Check again
+    </button>
+    {#if needsGit}<p id="project-git-missing">
+        Git is needed to clone from GitHub. Git not found on this runtime.
+        Install it, then check again. If you changed PATH, restart the runtime
+        first. You can also open a local folder.
+      </p>{/if}
+  </div>
   {#if !project}<div class="welcome">
       <FolderGit2 size={40} />
       <h2>Your infrastructure, in one workspace</h2>
@@ -503,7 +609,11 @@
               </div>{/if}
             <div class="run-actions">
               {#if executable}{#each terraform ? ['init', 'validate', 'plan', 'apply'] : ['syntax', 'check', 'run'] as action}<button
-                    disabled={busy ||
+                    aria-describedby={unavailable
+                      ? 'project-tool-missing'
+                      : undefined}
+                    disabled={unavailable ||
+                      busy ||
                       running ||
                       dirty ||
                       !trusted ||
@@ -520,6 +630,10 @@
                 <Bot size={16} /> Prepare AI context
               </button>
             </div>
+            {#if unavailable}<p class="warning" id="project-tool-missing">
+                {toolNames[runner]} not found on this runtime. Install it, then check
+                again. If you changed PATH, restart the runtime first.
+              </p>{/if}
             {#if dirty}<p>
                 Save this draft before running tools or preparing AI context.
               </p>{/if}
@@ -569,11 +683,28 @@
         Cancel review
       </button>
     </section>{/if}
-  {#if detail}<section class="result" aria-label="Project results">
-      <h2>{running ? '● Running on this runtime' : 'Activity & results'}</h2>
+  {#if detail}<section
+      class={['result', { unsuccessful: /^(Failed|Cancelled)\./.test(detail) }]}
+      aria-label="Project results"
+    >
+      <div class="result-heading">
+        <h2>{running ? '● Running on this runtime' : 'Activity & results'}</h2>
+        {#if running && job}<button
+            class="danger"
+            disabled={cancelling}
+            onclick={cancel}
+          >
+            <Square size={13} />
+            {cancelling ? 'Cancelling…' : 'Cancel run'}
+          </button>{/if}
+      </div>
       <pre role="status">{detail}</pre>
       {@render changeSummary(changes)}
     </section>{/if}
+  {#if run}{#key run.id}<ProjectOutput
+        title={run.title}
+        output={run.output}
+      />{/key}{/if}
   {#if discard}<div
       class="discard"
       role="alertdialog"
@@ -641,6 +772,52 @@
   .change.replace span,
   .change.delete span {
     color: inherit;
+  }
+  .tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+    min-height: 30px;
+    font-size: 12px;
+    color: var(--muted, #999);
+  }
+  .tool {
+    padding: 4px 9px;
+    border: 1px solid #ffffff20;
+    border-radius: 5px;
+  }
+  .tool.absent,
+  .tools p,
+  p.warning {
+    color: #ffd183;
+  }
+  .tool.absent {
+    border-color: #d6943a65;
+  }
+  .tools p {
+    flex-basis: 100%;
+    margin: 0;
+  }
+  .result-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    min-height: 30px;
+  }
+  .result-heading h2 {
+    margin: 0;
+  }
+  .danger {
+    color: #ffb2af;
+    border-color: #e0707065;
+    min-width: 120px;
+  }
+  .unsuccessful {
+    border-color: #e0707065;
   }
   .review:focus {
     outline: 1px solid var(--accent);

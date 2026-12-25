@@ -2,7 +2,7 @@
 use super::{Host, Store, db_error, valid_address, valid_username};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool};
+use sqlx::Row;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -190,19 +190,6 @@ impl NetworkSpec {
         Ok(())
     }
 }
-pub(super) async fn init(pool: &SqlitePool) -> Result<()> {
-    sqlx::query("CREATE TABLE IF NOT EXISTS network_profiles (id TEXT PRIMARY KEY, revision TEXT NOT NULL, name TEXT NOT NULL UNIQUE COLLATE NOCASE, spec TEXT NOT NULL)").execute(pool).await.map_err(db_error)?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS local_vpn_logins (
-        profile_id TEXT UNIQUE, revision TEXT NOT NULL, marker TEXT PRIMARY KEY, binding TEXT NOT NULL,
-        has_password INTEGER NOT NULL, pin_count INTEGER NOT NULL
-    )",
-    )
-    .execute(pool)
-    .await
-    .map_err(db_error)?;
-    Ok(())
-}
 impl Store {
     /// Match the local revision too. A profile replaced by sync cannot claim a prior login.
     pub async fn vpn_logins(&self) -> Result<std::collections::HashMap<String, VpnLogin>> {
@@ -250,11 +237,7 @@ impl Store {
         old: Option<&str>,
         new: Option<&VpnLogin>,
     ) -> Result<()> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_error)?;
+        let mut tx = self.write_tx().await?;
         let stored: Option<String> =
             sqlx::query_scalar("SELECT spec FROM network_profiles WHERE id=? AND revision=?")
                 .bind(&profile.id)
@@ -333,12 +316,7 @@ impl Store {
         spec: NetworkSpec,
     ) -> Result<NetworkProfile> {
         spec.validate()?;
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
-        // Acquire SQLite's write reservation before checking the reviewed endpoint.
-        sqlx::query("UPDATE network_profiles SET revision=revision WHERE 0")
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
+        let mut tx = self.write_tx().await?;
         if let Some(h) = &spec.host {
             let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hosts WHERE id=? AND address=? COLLATE BINARY AND port=? AND username=?").bind(&h.id).bind(&h.address).bind(h.port).bind(&h.username).fetch_one(&mut *tx).await.map_err(db_error)?;
             ensure!(
@@ -429,7 +407,7 @@ impl Store {
         Ok(NetworkProfile { id, revision, spec })
     }
     pub async fn remove_network_profile(&self, id: &str, revision: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let mut tx = self.write_tx().await?;
         let result = sqlx::query("DELETE FROM network_profiles WHERE id=? AND revision=?")
             .bind(id)
             .bind(revision)

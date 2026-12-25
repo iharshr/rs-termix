@@ -69,6 +69,10 @@ Categories=System;TerminalEmulator;
 """
     write(tree / "usr/share/applications/rs-termix.desktop", desktop)
     write(tree / "usr/share/doc/rs-termix/README.md", (ROOT / "packaging/README.md").read_text())
+    write(tree / "usr/share/doc/rs-termix/copyright",
+          "rs-termix is licensed under GPL-3.0-only. Third-party components keep their own licences.\n\n"
+          + (ROOT / "LICENSE").read_text(encoding="utf-8"))
+    shutil.copy2(ROOT / "LICENSE", tree / "usr/share/doc/rs-termix/LICENSE")
     write(tree / "usr/share/doc/rs-termix/OFL.txt", (ROOT / "crates/runtime/fonts/OFL.txt").read_text())
     write(tree / "DEBIAN/control", f"""Package: rs-termix
 Version: {version}
@@ -92,7 +96,7 @@ Description: Local SSH workspace with native and browser interfaces
         (rpm / directory).mkdir(parents=True)
     # Keep user-supplied file names out of RPM macros and shell source.
     for path in ("usr/bin/rs-termix", "usr/share/doc/rs-termix/OFL.txt",
-                 "usr/share/applications/rs-termix.desktop"):
+                 "usr/share/doc/rs-termix/LICENSE", "usr/share/applications/rs-termix.desktop"):
         shutil.copy2(tree / path, rpm / "SOURCES")
     # The payload is already built; rpmbuild must not strip or rewrite it.
     spec = rpm / "SPECS/rs-termix.spec"
@@ -100,7 +104,7 @@ Description: Local SSH workspace with native and browser interfaces
 Version: {version}
 Release: 1
 Summary: Local SSH workspace with native and browser interfaces
-License: LicenseRef-Proprietary
+License: GPL-3.0-only
 BuildArch: x86_64
 Requires: fontconfig, libxkbcommon, libxkbcommon-x11, libX11, libxcb, libXcursor, libXi, libXrandr, libXrender, libwayland-client
 Requires: NetworkManager, NetworkManager-openconnect, openconnect, libsecret
@@ -114,9 +118,11 @@ mkdir -p %{{buildroot}}/usr/bin %{{buildroot}}/usr/share/applications
 cp "%{{_sourcedir}}/rs-termix" %{{buildroot}}/usr/bin/rs-termix
 mkdir -p %{{buildroot}}/usr/share/licenses/rs-termix
 cp "%{{_sourcedir}}/OFL.txt" %{{buildroot}}/usr/share/licenses/rs-termix/OFL.txt
+cp "%{{_sourcedir}}/LICENSE" %{{buildroot}}/usr/share/licenses/rs-termix/LICENSE
 cp "%{{_sourcedir}}/rs-termix.desktop" %{{buildroot}}/usr/share/applications/rs-termix.desktop
 %files
 %attr(0755,root,root) /usr/bin/rs-termix
+%license /usr/share/licenses/rs-termix/LICENSE
 %license /usr/share/licenses/rs-termix/OFL.txt
 /usr/share/applications/rs-termix.desktop
 """)
@@ -145,6 +151,7 @@ def package(args):
         bundle = stage / name
         bundle.mkdir()
         shutil.copy2(ROOT / "packaging/README.md", bundle / "README.md")
+        shutil.copy2(ROOT / "LICENSE", bundle / "LICENSE")
         shutil.copy2(ROOT / "crates/runtime/fonts/OFL.txt", bundle / "OFL.txt")
         if args.target.endswith("apple-darwin"):
             contents = bundle / "rs-termix.app/Contents"

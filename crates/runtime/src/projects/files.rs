@@ -1,5 +1,10 @@
 //! No project tooling runs during discovery or source editing.
-use super::{Reply, Request, id, runner, source};
+use super::{
+    Reply, Request, ToolError, id,
+    output::Log,
+    process::{self, Control},
+    runner, source, tools,
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
@@ -8,7 +13,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
 use tokio::process::Command;
@@ -21,6 +25,8 @@ const GIT_ERROR: &str = "GitHub checkout failed. Check Git, network, branch and 
 pub(super) struct Project {
     pub root: PathBuf,
     pub files: Vec<String>,
+    /// Where installed tools are looked up.
+    pub tools: Vec<PathBuf>,
 }
 
 fn source_file(name: &str) -> bool {
@@ -229,13 +235,8 @@ fn walk(root: &Path, mut hasher: Option<&mut Sha256>) -> Result<Vec<String>> {
     Ok(files)
 }
 
-fn executable(name: &str, root: &Path) -> Result<PathBuf> {
-    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    let paths = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::split_paths(&paths)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(&exe))
-        .find(|p| p.is_file())
+fn executable(name: &str, root: &Path, dirs: &[PathBuf]) -> Result<PathBuf> {
+    let path = tools::locate(name, dirs)
         .with_context(|| format!("Install {name} on the runtime machine and put it on PATH."))?;
     ensure!(
         !path
@@ -282,9 +283,10 @@ impl Project {
         let inventory = req.inventory.clone();
         let file = req.file.clone();
         let revision = req.revision.clone();
+        let dirs = self.tools.clone();
         tokio::task::spawn_blocking(move || {
             let mut h = Sha256::new();
-            let tool = executable(cli, &root)?;
+            let tool = executable(cli, &root, &dirs)?;
             frame(&mut h, tool.as_os_str().as_encoded_bytes());
             digest_file(
                 &mut h,
@@ -383,7 +385,7 @@ fn github_repo(input: &str, branch: &str) -> Result<String> {
     Ok(input.to_string())
 }
 
-async fn clone_github(base: &Path, req: &Request) -> Result<PathBuf> {
+async fn clone_github(base: &Path, req: &Request, dirs: &[PathBuf]) -> Result<(PathBuf, String)> {
     let repo = github_repo(req.source.trim(), req.branch.trim())?;
     fs::create_dir_all(base).context("Cannot create the projects directory")?;
     ensure!(
@@ -393,15 +395,10 @@ async fn clone_github(base: &Path, req: &Request) -> Result<PathBuf> {
     let base = base.canonicalize().context(FILE_ERROR)?;
     let dir = base.join(format!("{}-{}", repo.replace('/', "-"), &id()[..12]));
     private_dir(&dir)?;
-    let mut command = Command::new("git");
-    command
-        .current_dir(&base)
-        .env_clear()
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for key in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
+    let mut command = Command::new(executable("git", &dir, dirs)?);
+    command.current_dir(&base).env_clear();
+    let base_keys = ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"];
+    for key in base_keys.iter().chain(runner::PROXY) {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
@@ -431,6 +428,7 @@ async fn clone_github(base: &Path, req: &Request) -> Result<PathBuf> {
     if !req.branch.trim().is_empty() {
         command.args(["--branch", req.branch.trim()]);
     }
+    let mut secrets = runner::secrets();
     // Use a separate read-only credential scoped to one explicitly named repo.
     // It never enters a URL, .git/config, the project tools or profile sync.
     if std::env::var("RS_TERMIX_PROJECTS_GITHUB_REPO").is_ok_and(|v| v.eq_ignore_ascii_case(&repo))
@@ -439,44 +437,52 @@ async fn clone_github(base: &Path, req: &Request) -> Result<PathBuf> {
             .ok()
             .filter(|s| !s.is_empty())
             .context("Set the project repository read token")?;
+        let header = STANDARD.encode(format!("x-access-token:{token}"));
+        secrets.extend([token, header.clone()]);
         command
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
             .env(
                 "GIT_CONFIG_VALUE_0",
-                format!(
-                    "Authorization: Basic {}",
-                    STANDARD.encode(format!("x-access-token:{token}"))
-                ),
+                format!("Authorization: Basic {header}"),
             );
     }
     command
         .arg("--")
         .arg(format!("https://github.com/{repo}.git"))
         .arg(&dir);
-    let status = tokio::time::timeout(Duration::from_secs(180), command.status())
-        .await
-        .context(GIT_ERROR)?
-        .context(GIT_ERROR)?;
-    ensure!(status.success(), GIT_ERROR);
-    Ok(dir)
+    let (_sender, control) = Control::new(Duration::from_secs(180), Log::new(secrets));
+    let result = process::run(command, &control, true).await;
+    if !matches!(&result, Ok((status, _)) if status.success()) {
+        return Err(ToolError {
+            message: GIT_ERROR.into(),
+            output: control.output(),
+        }
+        .into());
+    }
+    Ok((dir, control.output()))
 }
 
-pub(super) async fn connect(base: &Path, req: &Request) -> Result<(Project, String)> {
+pub(super) async fn connect(
+    base: &Path,
+    req: &Request,
+    dirs: &[PathBuf],
+) -> Result<(Project, String, String)> {
+    let tools = dirs.to_vec();
     let input = req.source.trim();
     ensure!(
         !input.is_empty(),
         "Choose a local directory or GitHub repository"
     );
     let local = Path::new(input).is_absolute();
-    let root = if local {
+    let (root, output) = if local {
         ensure!(
             req.branch.trim().is_empty(),
             "Clear the GitHub branch to open a local folder"
         );
-        PathBuf::from(input)
+        (PathBuf::from(input), String::new())
     } else {
-        clone_github(base, req).await?
+        clone_github(base, req, dirs).await?
     };
     tokio::task::spawn_blocking(move || {
         let root = root
@@ -492,7 +498,7 @@ pub(super) async fn connect(base: &Path, req: &Request) -> Result<(Project, Stri
             "{from} • {} supported files. Browse mode. Nothing has run.",
             files.len()
         );
-        Ok((Project { root, files }, detail))
+        Ok((Project { root, files, tools }, detail, output))
     })
     .await
     .context(FILE_ERROR)?

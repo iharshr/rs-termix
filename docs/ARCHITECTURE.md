@@ -82,6 +82,8 @@ Image transfers use streams separate from the interactive file manager. Temporar
 
 The AI draft is constructed from validated container state fields. Log text, environment variables, user and host identities, and arbitrary inspection JSON stay outside the draft. The user can edit the message before sending it. MCP exposes no Docker commands.
 
+Docker, Files and Projects turn recognized failures into fixed messages. Any quoted child or server text is short and redacted.
+
 ### Compose updates and volume archives
 
 The Compose tab reads a bounded set of container fields and project labels on demand. Preparing a deployment checks the trusted file path against the selected container, verifies the service hash and file fingerprint, resolves a registry digest, and binds those values to the pending review. Confirmation checks them again. The manager saves the running image before pulling the selected digest and revalidates the service after the transfer. A separate recovery tag keeps the old image available on the selected engine.
@@ -92,13 +94,17 @@ Volume backups reuse the streaming archive paths and checksum verification. Thei
 
 ### Project sources and tool execution
 
-The [Projects workspace](PROJECTS.md) uses one Rust manager. Slint calls it directly. The browser imports the editor on demand and submits authenticated JSON to `POST /api/projects` with a separate `--enable-projects` launch permission. Git and the project CLIs start only on explicit requests. A GitHub source becomes a shallow local checkout with no automatic publication. SQLite keeps a bounded list of recent local paths, initialized on first use and excluded from the profile sync schema.
+The [Projects workspace](PROJECTS.md) uses one Rust manager. Slint calls it directly. The browser imports the editor on demand and submits authenticated JSON to `POST /api/projects` with a separate `--enable-projects` launch permission. Git and the project CLIs start only on explicit requests. A GitHub source becomes a shallow local checkout with no automatic publication. SQLite keeps a bounded list of recent local paths, excluded from the profile sync schema.
 
 The file list belongs to a runtime-issued project ID. Reading a source returns a revision and a line-based projection. Each form control carries the original prefix, literal, suffix and line number. Both editors modify the draft only while that line still matches. Saving requires the original revision and a two-minute, single-use approval for the exact proposed bytes. A temporary sibling file is synced and renamed after another revision check. This is optimistic concurrency control. It cannot exclude an independent writer racing the last filesystem operation.
 
-The manager serializes operations and permits one active tool execution across views. Review binds the project, source, tool, selected options and a digest of the working tree and allowed environment. The selected machine's installed command runs with fixed arguments and a controlled environment after trust and approval. Only a redacted result survives the run. The last successful Terraform plan or Ansible check is eligible for a separately reviewed apply or run for up to ten minutes. Terraform reads a private saved plan. Its hash is checked around inspection and again during both stages of apply. CLI cancellation, remote runners, credential file identity, external dynamic inventories and durable recovery remain outside this first implementation.
+The manager serializes operations and permits one active tool execution across views. Review binds the project, source, tool, selected options and a digest of the working tree and allowed environment. The selected machine's installed command runs with fixed arguments and a controlled environment after trust and approval. A run keeps a redacted result and a bounded, redacted copy of the tool output in memory for the local user. Neither is logged, persisted or passed to the assistant. The last successful Terraform plan or Ansible check is eligible for a separately reviewed apply or run for up to ten minutes. Terraform reads a private saved plan. Its hash is checked around inspection and again during both stages of apply. The engine can cancel a run and check which tools are installed. On Linux and macOS stopping a tool interrupts its process group before using stronger signals, with a much longer first wait during an apply. Elsewhere only the direct child is killed. See [stopping a tool](PROJECTS.md#stopping-a-tool). Neither UI exposes these or the output yet. Remote runners, credential file identity, external dynamic inventories and durable recovery remain outside this first implementation.
 
 The AI handoff only constructs an editable chat draft from fixed terms, line references, counts and status. It cannot access tool approval tickets. No project execution or file operation is exposed to MCP.
+
+### Logs and diagnostics
+
+The runtime writes a bounded, rotating log and crash reports to `logs/` in the data directory. A lock file keeps rotation safe when several processes share it. Only rs-termix's own records are accepted, so dependency logs cannot add request bodies or SQL, and each record passes a best-effort redaction filter. `rs-termix diagnostics` and the authenticated `GET /api/diagnostics` assemble a text report without opening the catalog as a database. Nothing is transmitted. Release desktop builds on Windows use the GUI subsystem and attach to the invoking terminal for commands.
 
 ### SSH and sessions
 
@@ -146,6 +152,8 @@ A live session has an owner, target, dimensions, subscribers, bounded output buf
 
 The target is one engine owner per data directory. A local MCP process will attach through an authenticated Unix socket or Windows named pipe. The read-only MCP tools can query the same SQLite file independently. Use versioned migrations, transactions, backups before upgrades, short writes and a local filesystem. [SQLite WAL](https://www.sqlite.org/wal.html) requires local coordination. Never place the live database in a Git checkout or a network share.
 
+The current store applies append-only numbered migrations and records the version in `PRAGMA user_version`. An existing database is copied and the copy checked before an upgrade, and pending steps commit together. A newer version is refused without changes. The database runs in WAL mode, writers take the lock up front and wait up to five seconds, and storage failures are typed. Read-only opens never migrate. Exclusive ownership of a data directory is not implemented.
+
 | Data | Local storage | GitHub sync default |
 | --- | --- | --- |
 | Hosts, folders, tags, pins and remote directory bookmarks | SQLite with stable host IDs | Encrypted logical records |
@@ -165,6 +173,8 @@ SQLite profile metadata is sensitive. The preview database is plaintext on disk.
 Each `directory_bookmarks` row belongs to a stable host ID and its exact address, port and username. The store verifies the destination inside the transaction. Metadata edits preserve folders and scripts. Changing the destination or deleting a host removes the local definitions for that destination.
 
 Version 2 snapshots carry sorted remote paths by host ID. The merge compares the presence of each path on both devices with their common ancestor. Retargeting or deleting a host conflicts with concurrent bookmark edits. A v1 common ancestor starts with no synced paths, so upgrading two devices includes both sets of local folders. A known v2 base rejects a v1 downgrade. Before publishing, the runtime checks for local changes and uses the observed GitHub revision for conditional writes. The final SQLite transaction rechecks profiles, bookmarks and the encrypted base, applies merged profiles and paths, and removes scripts whose original targets disappeared.
+
+An unattended merge protects data on each device. A remote host deletion or new destination is held where this device has edited the host or has an attached key, scripts or saved folders for it. Other records still merge and publish, while the device keeps its own host and earlier ancestor, so the change stays pending until both sides agree or a reviewed `keep-mine` or `accept-theirs` decision settles it. Those decisions are account actions with no desktop, web or CLI control yet. Identical records created separately take the published ID, and differing duplicates block publication. See [held changes](GITHUB-SYNC.md#held-changes).
 
 ### GitHub configuration contract
 

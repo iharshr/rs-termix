@@ -9,6 +9,8 @@ mod projects;
 mod screen;
 mod scripts;
 mod sessions;
+#[cfg(test)]
+mod tests;
 mod tools;
 mod workspace;
 
@@ -17,7 +19,7 @@ use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEve
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -70,6 +72,8 @@ struct Client {
     account_review_valid: Rc<Cell<bool>>,
     account_settings: Rc<RefCell<Option<rs_termix_sync::Settings>>>,
     account_generation: Rc<Cell<Option<u64>>>,
+    // The user confirmed closing while a project changes infrastructure.
+    closing: Rc<Cell<bool>>,
 }
 
 fn rows<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -77,6 +81,41 @@ fn rows<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 }
 
 impl Client {
+    fn new(ui: &MainWindow, store: Store, hosts: Vec<Host>, db: PathBuf) -> Self {
+        ui.on_project_clones(|source| projects::clones(&source));
+        Self {
+            ui: ui.as_weak(),
+            store: store.clone(),
+            hosts: Rc::new(RefCell::new(hosts)),
+            saving: Default::default(),
+            edit_private_key: Default::default(),
+            workspace: Default::default(),
+            sessions: Default::default(),
+            manager: Default::default(),
+            tools: Default::default(),
+            clipboard: Default::default(),
+            chat_epoch: Default::default(),
+            chat_cancel: Default::default(),
+            scripts: Default::default(),
+            docker: crate::docker::Manager::new(&db, true),
+            docker_state: Default::default(),
+            projects: crate::projects::Manager::new(&db, store.clone(), true),
+            project_state: Default::default(),
+            network: crate::network::Manager::new(&db, true, true),
+            network_state: Default::default(),
+            account: crate::account::Manager::new(store, &db, true),
+            account_pending: Default::default(),
+            layout_orientation: Default::default(),
+            startup_write: Default::default(),
+            account_settings_dirty: Default::default(),
+            account_review_valid: Default::default(),
+            account_settings: Default::default(),
+            account_generation: Default::default(),
+            closing: Default::default(),
+            db,
+        }
+    }
+
     // Run network and database operations on Tokio. Only the Slint thread
     // touches widget handles, the PTY display or other view state.
     fn task<T: Send + 'static>(
@@ -134,11 +173,16 @@ impl Client {
             | "reconnect" | "split" | "split-direction" | "copy-terminal" | "paste-terminal" => {
                 self.session_action(ui, action, arg)
             }
-            a if a.starts_with("account-") => self.account_action(ui, a),
+            a if a.starts_with("account-") => self.account_action(ui, a, arg),
             a if a.starts_with("project-") => self.project_action(ui, a, arg),
             a if a.starts_with("docker-") => self.docker_action(ui, action, arg),
             a if a.starts_with("network-") => self.network_action(ui, action, arg),
             a if a.starts_with("script") => self.script_action(ui, action, arg),
+            "diagnostics" => self.export_diagnostics(ui),
+            "window-close" => {
+                self.closing.set(true);
+                let _ = slint::quit_event_loop();
+            }
             "copy-mcp" => self.copy(ui, ui.get_mcp_command().to_string()),
             "ai-send" => self.ask(ui),
             "ai-stop" => self.stop_ai(ui),
@@ -204,6 +248,47 @@ impl Client {
                 ui.set_ai_key("".into());
             }
             _ => self.file_action(ui, action, arg),
+        }
+    }
+
+    fn export_diagnostics(&self, ui: &MainWindow) {
+        if ui.get_diagnostics_busy() {
+            return;
+        }
+        ui.set_diagnostics_busy(true);
+        ui.set_diagnostics_notice("Choose where to save the report…".into());
+        let db = self.db.clone();
+        self.task(
+            async move {
+                let file = rfd::AsyncFileDialog::new()
+                    .set_title("Save diagnostics")
+                    .set_file_name("rs-termix-diagnostics.txt")
+                    .save_file()
+                    .await?;
+                Some(save_diagnostics(&db, file.path()).await)
+            },
+            |_, ui, saved| {
+                ui.set_diagnostics_busy(false);
+                let notice = diagnostics_notice(saved);
+                ui.set_diagnostics_notice(notice.as_str().into());
+                ui.set_status(notice.into());
+            },
+        );
+    }
+
+    /// Whether the window may close now. While a project changes infrastructure
+    /// the user confirms first. A termination signal does not come here.
+    fn may_close(&self, ui: &MainWindow) -> bool {
+        let running = self.project_state.borrow().changing();
+        match running {
+            Some(action) if !self.closing.get() => {
+                let (text, button) = projects::closing(action, projects::CAN_INTERRUPT);
+                ui.set_close_warning_text(text.into());
+                ui.set_close_warning_button(button.into());
+                ui.set_close_warning(action.into());
+                false
+            }
+            _ => true,
         }
     }
 
@@ -340,6 +425,20 @@ impl Client {
     }
 }
 
+async fn save_diagnostics(db: &Path, file: &Path) -> std::io::Result<PathBuf> {
+    let report = crate::diagnostics::report(db).await;
+    tokio::fs::write(file, report).await?;
+    Ok(file.into())
+}
+
+fn diagnostics_notice(saved: Option<std::io::Result<PathBuf>>) -> String {
+    match saved {
+        Some(Ok(path)) => format!("Diagnostics saved to {}", path.display()),
+        Some(Err(error)) => format!("Could not save diagnostics. {error}"),
+        None => "Diagnostics export cancelled.".into(),
+    }
+}
+
 fn ai_base() -> String {
     std::env::var("RS_TERMIX_AI_BASE_URL").unwrap_or_else(|_| "https://api.deepseek.com".into())
 }
@@ -353,36 +452,7 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         .select()
         .map_err(|e| anyhow::anyhow!("Could not start window system: {e}"))?;
     let ui = MainWindow::new().map_err(|e| anyhow::anyhow!("Could not open rs-termix: {e}"))?;
-    let client = Client {
-        ui: ui.as_weak(),
-        store: store.clone(),
-        hosts: Rc::new(RefCell::new(hosts)),
-        saving: Default::default(),
-        edit_private_key: Default::default(),
-        workspace: Default::default(),
-        sessions: Default::default(),
-        manager: Default::default(),
-        tools: Default::default(),
-        clipboard: Default::default(),
-        chat_epoch: Default::default(),
-        chat_cancel: Default::default(),
-        db: std::path::absolute(&db)?,
-        scripts: Default::default(),
-        docker: crate::docker::Manager::new(&db, true),
-        docker_state: Default::default(),
-        projects: crate::projects::Manager::new(&db, store.clone(), true),
-        project_state: Default::default(),
-        network: crate::network::Manager::new(&db, true, true),
-        network_state: Default::default(),
-        account: crate::account::Manager::new(store.clone(), &db, true),
-        account_pending: Default::default(),
-        layout_orientation: Default::default(),
-        startup_write: Default::default(),
-        account_settings_dirty: Default::default(),
-        account_review_valid: Default::default(),
-        account_settings: Default::default(),
-        account_generation: Default::default(),
-    };
+    let client = Client::new(&ui, store.clone(), hosts, std::path::absolute(&db)?);
     client.show_hosts(&ui, "", 0);
     client.workspace_action(&ui, "open-page", "dashboard");
     ui.set_version_text(concat!("v", env!("CARGO_PKG_VERSION")).into());
@@ -454,8 +524,16 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
             controller.tool_action(&window, &id, &action, &arg);
         }
     });
-    client.account_action(&ui, "account-poll");
+    client.account_action(&ui, "account-poll", "");
     client.install_terminal_input(&ui);
+    let controller = client.clone();
+    ui.window()
+        .on_close_requested(move || match controller.ui.upgrade() {
+            Some(window) if !controller.may_close(&window) => {
+                slint::CloseRequestResponse::KeepWindowShown
+            }
+            _ => slint::CloseRequestResponse::HideWindow,
+        });
     client.install_workspace(&ui);
     let controller = client.clone();
     // Some native drag sources supply no cursor coordinates. In that case
@@ -485,8 +563,21 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         super::shutdown_signal().await;
         let _ = slint::quit_event_loop();
     });
-    let result = ui.run();
+    // A panic in a callback unwinds through the event loop. Close connections
+    // before the process exits instead of leaving a dead window and its children.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ui.run()));
     shutdown.abort();
+    let Ok(result) = result else {
+        // Not stop_ai: leave the failed window alone.
+        if let Some(cancel) = client.chat_cancel.borrow_mut().take() {
+            let _ = cancel.send(());
+        }
+        client.network.shutdown().await;
+        client.sessions.borrow_mut().clear();
+        anyhow::bail!(
+            "rs-termix stopped after an unexpected error. A crash report was saved in the logs folder of its data directory."
+        );
+    };
     // Finish an explicit preference change even if the window closed immediately.
     let pending = client.startup_write.borrow_mut().take();
     if let Some(mut pending) = pending {

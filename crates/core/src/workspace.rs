@@ -3,33 +3,6 @@ use super::*;
 use anyhow::ensure;
 use rs_termix_sync::{Settings, Snapshot};
 
-pub(super) async fn init(pool: &sqlx::SqlitePool) -> Result<()> {
-    let mut tx = pool.begin().await.map_err(db_error)?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS workspace_settings (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)").execute(&mut *tx).await.map_err(db_error)?;
-    sqlx::query("INSERT OR IGNORE INTO workspace_settings VALUES (1,?)")
-        .bind(serde_json::to_string(&Settings::default())?)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS sync_clock (id INTEGER PRIMARY KEY CHECK(id=1), tick INTEGER NOT NULL)").execute(&mut *tx).await.map_err(db_error)?;
-    sqlx::query("INSERT OR IGNORE INTO sync_clock VALUES (1,0)")
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
-    for table in [
-        "hosts",
-        "directory_bookmarks",
-        "host_scripts",
-        "network_profiles",
-        "local_layouts",
-        "workspace_settings",
-    ] {
-        for event in ["INSERT", "UPDATE", "DELETE"] {
-            sqlx::query(&format!("CREATE TRIGGER IF NOT EXISTS sync_clock_{table}_{event} AFTER {event} ON {table} BEGIN UPDATE sync_clock SET tick=tick+1 WHERE id=1; END")).execute(&mut *tx).await.map_err(db_error)?;
-        }
-    }
-    tx.commit().await.map_err(db_error)
-}
 impl Store {
     pub async fn sync_tick(&self) -> Result<i64> {
         sqlx::query_scalar("SELECT tick FROM sync_clock WHERE id=1")

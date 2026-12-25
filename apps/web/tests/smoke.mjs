@@ -1,5 +1,6 @@
 // Synthetic-only CRUD and navigation; every browser request stays on loopback.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { launchApp, until, assertNoOverflow } from './harness.mjs';
 const app = await launchApp();
 const { page, api, screenshot } = app;
@@ -411,9 +412,19 @@ try {
       ),
     'profile deleted',
   );
+  await rail
+    .getByRole('button', { name: 'GitHub account & sync', exact: true })
+    .click();
+  const downloading = page.waitForEvent('download', { timeout: 8000 });
+  await page.getByRole('button', { name: 'Download diagnostics' }).click();
+  const report = await downloading;
+  assert.equal(report.suggestedFilename(), 'rs-termix-diagnostics.txt');
+  const text = await readFile(await report.path(), 'utf8');
+  assert(text.includes(runtime.version), 'Diagnostics name the version');
+  assert(!text.includes(app.token), 'Diagnostics omit the runtime token');
   app.assertClean();
   console.log(
-    'Browser smoke passed: CRUD, pin, copy, tree/search, import preview/apply, authenticated runtime, disabled AI/terminal consent, responsive shell, no external requests.',
+    'Browser smoke passed: CRUD, pin, copy, tree/search, import preview/apply, authenticated runtime, diagnostics download, disabled AI/terminal consent, responsive shell, no external requests.',
   );
 } finally {
   await app.close();

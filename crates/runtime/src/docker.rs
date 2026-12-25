@@ -2,7 +2,9 @@
 //! The browser has a separate permission because Docker can control its host.
 mod backup;
 mod compose;
+mod discovery;
 mod engine;
+mod failure;
 mod volume;
 
 use super::{App, Bytes, IntoResponse, Json, Response, State, StatusCode, error, header};
@@ -426,7 +428,7 @@ impl Manager {
                 .context("Too many Docker requests")?;
             return timeout(Duration::from_secs(35), target.query(&op))
                 .await
-                .context("Docker inspection timed out")?;
+                .context("Docker inspection timed out. Check that the engine or SSH server is responding.")?;
         }
         let plan = if ticket.is_none() && matches!(op, Op::Deploy { .. } | Op::Rollback { .. }) {
             let _permit = self

@@ -4,6 +4,8 @@ The product target is an independent replacement for a personal Termix deploymen
 
 Use the task IDs in branches, commits and handoffs. Check an item only after its acceptance check passes. For cross-platform work, record the OS and architecture actually tested. The release gates are cumulative. An implementation in a later milestone can land early without advancing the release label.
 
+The [2026-12-24 audit](AUDIT-2026-12-24.md) of commit `90c27c7` is the reference backlog. Its findings describe that commit, and some have since been addressed.
+
 | Milestone | Outcome | Depends on |
 | --- | --- | --- |
 | M0 | Reproducible development preview and platform decisions | None |
@@ -32,7 +34,8 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
 
 ## M1 · First working path through every integration
 
-- [ ] **M1.1 · Schema lifecycle** — add numbered SQLx migrations with a pre-upgrade backup, a restore test and exclusive ownership for each running data directory. Migrate a copy of the preview schema without losing IDs.
+- [x] **M1.1a · Schema lifecycle** — apply numbered migrations tracked by `PRAGMA user_version`, back up before an upgrade and refuse a newer schema. Tests on Linux restore a backup and upgrade synthetic preview schemas without losing IDs. Windows and macOS are unverified. [Checks](VERIFICATION.md#storage-diagnostics-sync-holds-and-errors)
+- [ ] **M1.1b · Data directory ownership** — give one running process exclusive ownership of each data directory and define how other processes attach or read.
 - [ ] **M1.2 · Shared operations** — model actor, runtime, host, typed action, scope, decision, result and audit event. Route desktop calls, web, MCP and AI through the same policy. Test denial, expiry, replay and a target that changes after approval.
 - [x] **M1.3a · Desktop** — use in-process Rust services from Slint, without a web server. Show SQLite profiles offline, preview a Termix import, launch authenticated OpenSSH PTYs, and display AI and MCP setup.
 - [ ] **M1.3b · Credentials** — integrate OS storage for per-host secrets and verify cancellation, lock, expired access and removal.
@@ -162,6 +165,7 @@ Use the task IDs in branches, commits and handoffs. Check an item only after its
   - [x] **M7.5a.1 · Folder and GitHub sources** — local checkouts, SQLite recent paths, inert discovery, visual fields and source, before/after review, guarded saves and AI drafts on desktop and web.
   - [x] **M7.5b.1 · Local Terraform** — review init and validation, inspect redacted plan actions, recheck inputs and saved plan bytes before a separately approved apply.
   - [x] **M7.5c.1 · Local Ansible controller** — review syntax and check runs with inventory, limit and tags, show numeric recap, require a matching check before a live run.
+  - [ ] **M7.5a.3 · Run output and control** — the engine returns redacted tool output, cancels runs and checks installed tools. Add these to desktop and web, and verify cancellation on Windows and macOS.
   - [ ] **M7.5a.2 · Project lifecycle** — attach SSH folders and remote runners, support commit selection, review pulls and publish changes to an explicit branch or PR.
   - [ ] **M7.5b.2 · Terraform scope** — verify account and workspace identity, show a resource dependency graph and sensitive-aware attribute changes.
   - [ ] **M7.5c.2 · Ansible targeting** — show resolved host and task lists, structured events, staged approvals and interrupted-run recovery.

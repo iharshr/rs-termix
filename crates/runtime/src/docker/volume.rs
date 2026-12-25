@@ -1,6 +1,6 @@
 //! Named volume archives use an isolated helper and separate archive namespace.
 use super::{Op, Row, Target, backup};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 
@@ -20,7 +20,7 @@ async fn output(target: &Target, args: &[&str]) -> Result<String> {
     target
         .read(args, false)
         .await
-        .context("Docker volume operation failed")
+        .map_err(|e| anyhow!("Docker volume operation failed. {e}"))
 }
 
 pub(super) async fn list(target: &Target) -> Result<Vec<Row>> {
@@ -176,16 +176,14 @@ pub(super) async fn execute(target: &Target, op: Op) -> Result<String> {
             let (temp, mut file) = backup::temporary(&target.dir).await?;
             let mut cmd = target.docker(&refs)?;
             cmd.stdout(Stdio::piped());
-            let mut child = cmd.spawn().context("Cannot start volume backup")?;
+            let (mut child, errors) = target.spawn(&mut cmd, "Cannot start volume backup")?;
             let (digest, size) = backup::stream(
                 &mut child.stdout.take().context("Missing backup stream")?,
                 &mut file,
             )
             .await?;
-            ensure!(
-                child.wait().await?.success() && size > 0,
-                "Volume backup failed"
-            );
+            target.finish(child, errors, "Volume backup failed").await?;
+            ensure!(size > 0, "Volume backup failed");
             file.sync_all().await?;
             backup::verify(&mut file, &digest).await?;
             let filename = format!("{prefix}.{digest}.{}.tar", uuid::Uuid::new_v4().simple());
@@ -261,16 +259,19 @@ pub(super) async fn execute(target: &Target, op: Op) -> Result<String> {
             } else {
                 Stdio::piped()
             });
-            let mut child = cmd.spawn().context("Cannot start volume restore")?;
+            const FAILED: &str = "Volume restore failed; new volume may contain partial data";
+            let (mut child, errors) = target.spawn(&mut cmd, "Cannot start volume restore")?;
+            let mut sent = Ok(());
             if let Some(ref mut source) = source {
                 let mut stdin = child.stdin.take().context("Missing restore stream")?;
-                tokio::io::copy(source, &mut stdin).await?;
-                stdin.shutdown().await?;
+                sent = async {
+                    tokio::io::copy(source, &mut stdin).await?;
+                    stdin.shutdown().await
+                }
+                .await;
             }
-            ensure!(
-                child.wait().await?.success(),
-                "Volume restore failed; new volume may contain partial data"
-            );
+            target.finish(child, errors, FAILED).await?;
+            sent.context(FAILED)?;
             Ok(format!("Verified and restored volume {name}"))
         }
         _ => bail!("Not a volume modification"),

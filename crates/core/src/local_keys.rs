@@ -2,28 +2,13 @@
 //! deliberately have no credential field, reference or private path.
 use super::{Endpoint, Host, NewHost, Store, db_error, insert, validate};
 use anyhow::{Result, ensure};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Sqlite, Transaction};
 use std::collections::HashSet;
 
 pub enum KeyChange {
     Keep,
     Remove,
     Replace(Vec<u8>),
-}
-
-pub(super) async fn init(pool: &SqlitePool) -> Result<()> {
-    // Sync temporarily rebuilds the catalog. Reconcile after the final insert
-    // instead of cascading a transient deletion to the device credentials.
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS local_ssh_keys (
-        host_id TEXT PRIMARY KEY, address TEXT NOT NULL, port INTEGER NOT NULL,
-        username TEXT NOT NULL, ciphertext BLOB NOT NULL
-    )",
-    )
-    .execute(pool)
-    .await
-    .map_err(db_error)?;
-    Ok(())
 }
 
 pub(super) async fn reconcile(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
@@ -49,7 +34,7 @@ impl Store {
         key: impl FnOnce(&Host) -> Result<KeyChange> + Send,
     ) -> Result<Host> {
         validate(&draft)?;
-        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let mut tx = self.write_tx().await?;
         let host = if let Some(id) = id {
             let host = Self::update_in(&mut tx, id, draft).await?;
             reconcile(&mut tx).await?;

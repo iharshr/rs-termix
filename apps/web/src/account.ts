@@ -4,6 +4,25 @@ export type SyncSettings = {
   splitStacked: boolean;
   sidebarWidth: number;
 };
+type HeldProfile = {
+  address: string;
+  port: number;
+  username: string;
+};
+/** A change from another device that waits for a decision on this one. */
+export type HeldChange = {
+  review: string;
+  label: string;
+  deleted: boolean;
+  edited: boolean;
+  local: HeldProfile | null;
+  remote: HeldProfile | null;
+  key: boolean;
+  scripts: number;
+  folders: number;
+  remoteScripts: number;
+  remoteFolders: number;
+};
 export type AccountStatus = {
   configured: boolean;
   managed: boolean;
@@ -20,6 +39,7 @@ export type AccountStatus = {
   ticket: string;
   generation: number;
   lastSync: number;
+  held?: HeldChange[];
   settings: SyncSettings;
 };
 export type AccountRequest = {
@@ -30,6 +50,23 @@ export type AccountRequest = {
   repo?: string;
   passphrase?: string;
   ticket?: string;
+  hold?: string;
   remember?: boolean;
   settings?: SyncSettings;
 };
+
+// The workspace keeps the runtime token here for the lifetime of the browser tab.
+export async function fetchDiagnostics(): Promise<Blob> {
+  let token = '';
+  try {
+    token = sessionStorage.getItem('termix-token') || '';
+  } catch {}
+  const response = await fetch('/api/diagnostics', {
+    headers: {
+      'X-Rs-Termix-Request': '1',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+  });
+  if (!response.ok) throw new Error('Diagnostics request failed');
+  return response.blob();
+}

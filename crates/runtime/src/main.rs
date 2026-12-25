@@ -1,8 +1,15 @@
+// The desktop must not open a console window. diagnostics::console reconnects
+// command-line use to the invoking terminal.
+#![cfg_attr(
+    all(windows, feature = "desktop", not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
 mod account;
 mod ai;
 mod credentials;
 #[cfg(feature = "desktop")]
 mod desktop;
+mod diagnostics;
 mod docker;
 mod files;
 mod github_sync;
@@ -52,6 +59,9 @@ struct Cli {
     /// Require a matching host key in this dedicated OpenSSH known_hosts file.
     #[arg(long)]
     known_hosts: Option<PathBuf>,
+    /// Write more detail to the log file. RS_TERMIX_LOG=error|warn|info|debug|trace|off sets the level.
+    #[arg(long, global = true)]
+    verbose: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -112,6 +122,12 @@ enum Command {
     },
     /// Print saved host metadata as JSON without opening SSH connections.
     Hosts,
+    /// Collect version, tool and log details for a bug report, with secrets removed.
+    Diagnostics {
+        /// Write a new file instead of printing.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Preview encrypted profiles and bookmarks. Add --workspace for all supported categories.
     #[command(
         after_help = "Requires RS_TERMIX_GITHUB_TOKEN and RS_TERMIX_SYNC_PASSPHRASE (at least 12 characters). Uses only rs-termix/profiles.age. No remote or local changes without --apply. Conflicts block publication; use a separate private configuration repo, never the rs-termix source repo."
@@ -129,12 +145,28 @@ enum Command {
         workspace: bool,
     },
 }
+impl Command {
+    /// The name for the log, without arguments.
+    fn name(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "desktop")]
+            Self::Desktop => "desktop",
+            Self::Serve { .. } => "serve",
+            Self::Mcp { .. } => "mcp",
+            Self::Import { .. } => "import",
+            Self::Hosts => "hosts",
+            Self::Diagnostics { .. } => "diagnostics",
+            Self::Sync { .. } => "sync",
+        }
+    }
+}
 #[derive(Clone)]
 struct App {
     account: account::Manager,
     store: Store,
     authority: String,
     started: std::time::Instant,
+    db: PathBuf,
     ai: Arc<ai::Manager>,
     terminal: Arc<terminal_gateway::TerminalState>,
     network: network::Manager,
@@ -225,7 +257,20 @@ fn main() -> Result<()> {
         );
         return network::service_main();
     }
-    run()
+    #[cfg(windows)]
+    diagnostics::console::attach_parent();
+    finish(run)
+}
+
+/// Exit with the panic status only after `run` has returned and so dropped its
+/// runtime. Dropping it stops the tasks that own `kill_on_drop` children.
+fn finish(run: impl FnOnce() -> Result<()>) -> Result<()> {
+    let result = run();
+    if diagnostics::crashed() {
+        // Connections are closed. Do not wait for anything else.
+        std::process::exit(101);
+    }
+    result
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -263,20 +308,25 @@ async fn run() -> Result<()> {
         println!("{}", network::check_installation().await?);
         return Ok(());
     }
+    #[cfg(feature = "desktop")]
+    let desktop = matches!(cli.command, None | Some(Command::Desktop));
+    #[cfg(not(feature = "desktop"))]
+    let desktop = false;
     #[cfg(all(feature = "desktop", target_os = "linux"))]
-    if matches!(cli.command, None | Some(Command::Desktop)) {
+    if desktop {
         desktop::prefetch();
     }
-    terminal::configure(cli.identity_file, cli.known_hosts)?;
-    let path = cli.db.unwrap_or_else(db_path);
-    let store = if matches!(cli.command, Some(Command::Mcp { .. })) && path.try_exists()? {
-        Store::open_read_only(&path).await?
-    } else {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        Store::open(&path).await?
-    };
+    let path = cli.db.clone().unwrap_or_else(db_path);
+    diagnostics::init(&path, cli.verbose);
+    let result = execute(cli, path).await;
+    match &result {
+        Ok(()) => log::info!("stopped"),
+        Err(e) => diagnostics::fatal(e, desktop),
+    }
+    result
+}
+
+async fn execute(cli: Cli, path: PathBuf) -> Result<()> {
     let command = match cli.command {
         Some(c) => c,
         #[cfg(feature = "desktop")]
@@ -284,6 +334,45 @@ async fn run() -> Result<()> {
         #[cfg(not(feature = "desktop"))]
         None => bail!("Specify a command, for example serve --enable-terminal"),
     };
+    log::info!(
+        "rs-termix {} starting {} on {} {}, process {}",
+        env!("CARGO_PKG_VERSION"),
+        command.name(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::process::id()
+    );
+    log::info!("data directory: {}", diagnostics::data_dir(&path).display());
+    // Works without a usable catalog, which can be the reason for the report.
+    if let Command::Diagnostics { output } = command {
+        let report = diagnostics::report(&path).await;
+        match output {
+            Some(file) => {
+                use std::io::Write;
+                diagnostics::private_file()
+                    .write(true)
+                    .create_new(true)
+                    .open(&file)
+                    .and_then(|mut f| f.write_all(report.as_bytes()))
+                    .with_context(|| {
+                        format!("Could not create a new file at {}", file.display())
+                    })?;
+                println!("Diagnostics written to {}", file.display());
+            }
+            None => print!("{report}"),
+        }
+        return Ok(());
+    }
+    terminal::configure(cli.identity_file, cli.known_hosts)?;
+    let store = if matches!(command, Command::Mcp { .. }) && path.try_exists()? {
+        Store::open_read_only(&path).await?
+    } else {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        Store::open(&path).await?
+    };
+    log::info!("catalog opened");
     match command {
         #[cfg(feature = "desktop")]
         Command::Desktop => desktop::run(store, path).await?,
@@ -306,11 +395,17 @@ async fn run() -> Result<()> {
                 store,
                 authority: format!("127.0.0.1:{port}"),
                 started: std::time::Instant::now(),
+                db: path.clone(),
                 ai: Arc::new(ai::Manager::new(&path, enable_ai_runners)?),
                 terminal: Arc::new(terminal_gateway::TerminalState::new(enable_terminal)),
                 network: network.clone(),
                 docker: docker::Manager::new(&path, enable_docker),
             };
+            // The printed URL carries the access token. Log only the address.
+            log::info!(
+                "listening on {} (terminal {enable_terminal}, vpn {enable_vpn}, docker {enable_docker}, projects {enable_projects}, sync {enable_sync}, ai runners {enable_ai_runners})",
+                app.authority
+            );
             eprintln!(
                 "rs-termix listening at http://127.0.0.1:{port}{}",
                 app.terminal.fragment()
@@ -319,6 +414,7 @@ async fn run() -> Result<()> {
             let result = axum::serve(listener, router(app))
                 .with_graceful_shutdown(async move {
                     shutdown_signal().await;
+                    log::info!("shutdown requested");
                     // Stop forwarding even if an HTTP request is still draining.
                     sessions.shutdown().await;
                 })
@@ -352,6 +448,7 @@ async fn run() -> Result<()> {
             let summary = github_sync::run(&store, &repo, apply, workspace).await?;
             println!("{summary}");
         }
+        Command::Diagnostics { .. } => unreachable!("handled before opening the catalog"),
     }
     Ok(())
 }
@@ -371,6 +468,7 @@ async fn shutdown_signal() {
 fn router(app: App) -> Router {
     let router = Router::new()
         .route("/api/runtime", get(runtime_info))
+        .route("/api/diagnostics", get(diagnostics_bundle))
         .route(
             "/api/hosts",
             get(hosts)
@@ -539,6 +637,10 @@ async fn runtime_info(State(app): State<App>) -> Response {
         "aiProviders": providers,
     }))
     .into_response()
+}
+/// The same redacted text as `rs-termix diagnostics`.
+async fn diagnostics_bundle(State(app): State<App>) -> String {
+    diagnostics::report(&app.db).await
 }
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -755,6 +857,9 @@ mod tests {
     async fn app_enabled(enabled: bool) -> (Router, String, PathBuf) {
         let path =
             std::env::temp_dir().join(format!("rs-termix-test-{}.sqlite", uuid::Uuid::new_v4()));
+        app_at(path, enabled).await
+    }
+    async fn app_at(path: PathBuf, enabled: bool) -> (Router, String, PathBuf) {
         let terminal = Arc::new(terminal_gateway::TerminalState::new(enabled));
         let token = terminal.fragment().trim_start_matches("#token=").to_owned();
         let store = Store::open(&path).await.unwrap();
@@ -765,6 +870,7 @@ mod tests {
                 store,
                 authority: "127.0.0.1:4317".into(),
                 started: std::time::Instant::now(),
+                db: path.clone(),
                 ai: Arc::new(ai::Manager::disabled(&path)),
                 network: network::Manager::new(&path, enabled, false),
                 docker: docker::Manager::new(&path, false),
@@ -1003,6 +1109,68 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
     #[tokio::test]
+    async fn project_cancel_status_and_tools_follow_project_permission() {
+        let url = "/api/projects";
+        let actions = [
+            json!({"action":"tools"}),
+            json!({"action":"status","job":"missing"}),
+            json!({"action":"cancel","job":"missing"}),
+        ];
+        let (app, token, path) = app_enabled(true).await;
+        for data in &actions {
+            assert_eq!(
+                call(&app, "wrong", "POST", url, data.clone()).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+            let (status, reply) = call(&app, &token, "POST", url, data.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--enable-projects")
+            );
+        }
+        drop(app);
+
+        let terminal = Arc::new(terminal_gateway::TerminalState::new(false));
+        let token = terminal.fragment().trim_start_matches("#token=").to_owned();
+        let store = Store::open(&path).await.unwrap();
+        let app = router(App {
+            account: account::Manager::new(store.clone(), &path, false),
+            projects: projects::Manager::new(&path, store.clone(), true),
+            store,
+            authority: "127.0.0.1:4317".into(),
+            started: std::time::Instant::now(),
+            db: path.clone(),
+            ai: Arc::new(ai::Manager::disabled(&path)),
+            network: network::Manager::new(&path, false, false),
+            docker: docker::Manager::new(&path, false),
+            terminal,
+        });
+        let [tools, unknown @ ..] = actions;
+        let (status, reply) = call(&app, &token, "POST", url, tools).await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<_> = reply["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| {
+                assert!(tool["found"].is_boolean());
+                tool["name"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(names, ["terraform", "ansible-playbook", "git"]);
+        for data in unknown {
+            let (status, reply) = call(&app, &token, "POST", url, data).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(reply["error"], "Unknown or superseded run");
+            assert!(reply.get("output").is_none());
+        }
+        drop(app);
+        let _ = std::fs::remove_file(path);
+    }
+    #[tokio::test]
     async fn docker_access_is_separate_from_terminal_permission() {
         let (app, token, path) = app_enabled(true).await;
         for url in ["/api/docker", "/api/docker/download"] {
@@ -1145,6 +1313,165 @@ mod tests {
         assert_eq!(info["aiProviders"].as_array().unwrap().len(), 4);
         assert_eq!(info.as_object().unwrap().len(), 8);
         let _ = tokio::fs::remove_file(path).await;
+    }
+    #[tokio::test]
+    async fn diagnostics_export_is_authenticated_redacted_text() {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::write(logs.join("rs-termix.log"), "kept\npassword=hunter2\n").unwrap();
+        let (app, token, _) = app_at(root.path().join("hosts.sqlite3"), false).await;
+        let url = "/api/diagnostics";
+        let (status, body) = call(&app, "wrong", "GET", url, Value::Null).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(!body.to_string().contains("kept"));
+        assert_eq!(
+            call(&app, &token, "POST", url, Value::Null).await.0,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        let request = axum::http::Request::builder()
+            .uri(url)
+            .header("host", "127.0.0.1:4317")
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.starts_with("rs-termix diagnostics\n"), "{text}");
+        assert!(
+            text.contains("[log]\nkept\npassword=[redacted]\n"),
+            "{text}"
+        );
+        assert!(!text.contains("hunter2") && !text.contains(&token));
+    }
+    // The logger and signal handlers are process-wide, so `serve` runs in a
+    // child test process.
+    #[cfg(unix)]
+    #[test]
+    fn serve_token_never_reaches_the_log() {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        use std::process::{Command as Process, Stdio};
+        const CHILD: &str = "RS_TERMIX_TEST_SERVE_DB";
+        if let Some(db) = std::env::var_os(CHILD) {
+            let db = PathBuf::from(db);
+            diagnostics::init(&db, true);
+            let cli = Cli::parse_from(["rs-termix", "serve", "--port", "0"]);
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(execute(cli, db))
+                .unwrap();
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut child = Process::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::serve_token_never_reaches_the_log",
+                "--nocapture",
+            ])
+            .env(CHILD, root.path().join("hosts.sqlite3"))
+            .env("RS_TERMIX_LOG", "trace")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        let url = loop {
+            line.clear();
+            assert!(stderr.read_line(&mut line).unwrap() > 0, "serve stopped");
+            if let Some((_, url)) = line.split_once("listening at http://") {
+                break url.trim().to_owned();
+            }
+        };
+        let (authority, token) = url.split_once("#token=").unwrap();
+        assert!(token.len() >= 16);
+        let request = |path: &str| {
+            let mut stream = std::net::TcpStream::connect(authority).unwrap();
+            write!(
+                stream,
+                "GET {path} HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bearer {token}\r\nconnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{path}");
+            assert!(!response.contains(token), "{path}");
+        };
+        request("/api/runtime");
+        request("/api/diagnostics");
+        let status = Process::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(child.wait().unwrap().success());
+        let log = std::fs::read_to_string(root.path().join("logs/rs-termix.log")).unwrap();
+        assert!(log.contains(&format!("listening on {authority}")));
+        assert!(log.contains("shutdown requested"));
+        assert!(!log.contains(token));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn crash_exit_follows_the_runtime_drop_that_stops_children() {
+        use std::process::{Command as Process, Stdio};
+        const CHILD: &str = "RS_TERMIX_TEST_CRASH_DIR";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(dir);
+            diagnostics::init(&dir.join("hosts.sqlite3"), false);
+            let _ = finish(|| {
+                let runtime = tokio::runtime::Runtime::new()?;
+                runtime.block_on(async {
+                    let mut sleeper = tokio::process::Command::new("sleep")
+                        .arg("60")
+                        .kill_on_drop(true)
+                        .spawn()
+                        .unwrap();
+                    std::fs::write(dir.join("pid"), sleeper.id().unwrap().to_string()).unwrap();
+                    tokio::spawn(async move { sleeper.wait().await });
+                    assert!(std::panic::catch_unwind(|| panic!("window failed")).is_err());
+                });
+                Ok(())
+            });
+            unreachable!("a crashed process exits");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let status = Process::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::crash_exit_follows_the_runtime_drop_that_stops_children",
+            ])
+            .env(CHILD, root.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(101));
+        let pid = std::fs::read_to_string(root.path().join("pid")).unwrap();
+        // Nothing may reap an orphan in a container, so a zombie counts as dead.
+        let alive = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(") ")
+                    .is_some_and(|(_, state)| !state.starts_with(['Z', 'X']))
+            })
+        };
+        for _ in 0..200 {
+            if !alive() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let _ = Process::new("kill").arg(&pid).status();
+        panic!("the child outlived the crashed process");
     }
     #[tokio::test]
     async fn quick_connect_is_ephemeral_validated_and_authorized() {
