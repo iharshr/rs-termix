@@ -30,6 +30,13 @@ jobs:
         working-directory: apps/web
       - run: npm run build
         working-directory: apps/web
+      - run: python3 scripts/tokens.py --check
+      - run: npm run check:bundle
+        working-directory: apps/web
+      - run: npm run test:kit
+        working-directory: apps/web
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

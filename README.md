@@ -26,7 +26,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | Folder shortcuts | Save SFTP directories per host in SQLite. Reopen them in Files or start a terminal there on desktop and web |
 | One-click scripts | Review a saved command, optionally fill in inputs and run once in a separate SSH tab. Start a new script from an SFTP folder |
 | SSH tunnels | Save, review, start and stop local, reverse and dynamic SOCKS forwarding in Network. The listening address requested is always 127.0.0.1 |
-| OpenConnect | Connect a system VPN on Linux, Windows and macOS. Optionally save the password and verified server fingerprints in the OS keyring for one-click reconnect |
+| [VPN](#manage-tunnels-and-vpns) | OpenVPN and OpenConnect in source builds: add a server or import a `.ovpn` file, then one switch. Real tunnels tested on Linux in containers only. Windows and macOS compiled only |
 | [Docker](docs/DOCKER.md) | Manage containers, deploy one Compose service with health checks and image rollback, and back up images or named volumes locally, on an SSH server or both |
 | [Projects](docs/PROJECTS.md) | Browse a folder or GitHub checkout, edit Terraform and Ansible in forms or source, review changes and execute installed tools on the runtime machine |
 | File manager | Browse folders, create directories, download files and stage uploads. Keep both copies of an SFTP file when names collide. Filter and page through large listings in the browser. Transfers allow up to 8 MiB per file |
@@ -96,7 +96,7 @@ The database records its schema version. Before a newer rs-termix upgrades an ex
 
 A database written by a newer schema is refused and left unchanged. Update rs-termix to open it. Errors distinguish a busy database, a damaged file, missing permissions and a full disk. A damaged-database message names the latest automatic backup if there is one. Nothing is restored automatically. To restore, stop every rs-termix process, move the database and any `-wal` and `-shm` files with the same name aside, then copy the backup to the original database name. Changes made after the backup are lost.
 
-The database uses SQLite's write-ahead log, so keep it on a local disk. Close rs-termix before copying the file yourself. rs-termix does not yet stop two processes from using one data directory.
+The database uses SQLite's write-ahead log, so keep it on a local disk. Close rs-termix before copying the file yourself. Only one `desktop` or `serve` process can use a database at a time. Other commands, such as `mcp`, are not blocked.
 
 ## Logs and diagnostics
 
@@ -175,17 +175,31 @@ In **Compose**, choose a trusted service and select **Back up & update**. Review
 
 ## Manage tunnels and VPNs
 
-Choose **Network → New profile**. For SSH, select a saved host, choose the forwarding direction and fill in the ports. Local forwarding listens on this device. Remote forwarding listens on the SSH server. A dynamic tunnel provides a SOCKS proxy on this device. Review the listener, destination and server policy before starting. With the built-in engine you can accept a new host key and sign in when the tunnel starts, and a lost tunnel reconnects. A tunnel on system OpenSSH needs a trusted key and a noninteractive key or agent.
+**Tunnels.** Open **Network → Add tunnel**, select a saved host, choose the direction and fill in the ports. Local and dynamic (SOCKS) forwarding listen on this device. Remote forwarding listens on the SSH server. Review it once, then use the switch. With the built-in engine you can accept a new host key and sign in when it starts, and a lost tunnel reconnects. A tunnel on system OpenSSH needs a trusted key and a noninteractive key or agent.
 
-For a system VPN, open **Network → + VPN**, enter the server, VPN username and VPN password, then choose **Save & connect**. GlobalProtect (`gp`) is the default. Use **Disconnect** to stop the VPN.
+**VPN.** This is in source builds, not in a published release.
 
-For one-click reconnect, check **Remember password** before connecting. If OpenConnect shows a certificate warning, verify the entire fingerprint with your administrator. Choose **Trust & remember** to save that decision or **Trust once** for this session. After a successful connection, use **Connect** next time. **Forget login** removes both choices and keeps the profile. The password and trusted fingerprints stay in the OS keyring on this machine and are excluded from SQLite and GitHub sync.
+1. Choose **Add VPN**. Enter the server, the type, your username and password. Or choose **Import .ovpn** and check the review.
+2. Tick **Remember on this device** to store the password in the OS keyring.
+3. Choose **Save & Connect**. After that, one switch per VPN turns it on and off.
 
-The [VPN setup preview](docs/NETWORK.md#connect-a-system-vpn) on `main` includes OpenConnect. Approve installation once, then run the installed app as a normal desktop user. Windows and macOS start a privileged helper on demand. Linux uses NetworkManager and the desktop's existing authorization policy. The OS may still request a keyring unlock or enforce additional permissions. Use `rs-termix --check-vpn` to check setup without connecting. [Installer builds](packaging/README.md#vpn-setup-preview) are separate from the portable downloads and have not been released.
+A lost VPN reconnects without asking anything. **Connect when rs-termix starts** can be set for one VPN. One VPN runs at a time, with a one-click switch to another. A status chip shows the state. On desktop, closing the window keeps rs-termix in the tray while a VPN or tunnel is active (this can be changed).
 
-The browser needs `rs-termix serve --enable-vpn`. The VPN affects the computer running rs-termix, including other apps on that machine. Add `--enable-terminal` separately for SSH tunnels.
+rs-termix never takes an administrator password, has no kill switch (traffic can leave outside the VPN while it reconnects), no browser (SAML) sign-in and no WireGuard or IKEv2.
 
-Closing a browser tab leaves connections active. Stop them from **Network** or exit the runtime normally. Encrypted workspace sync includes tunnel and OpenConnect definitions. Connections and VPN credentials stay on the runtime machine. See the [setup guide and implementation plan](docs/NETWORK.md) for examples, server exposure risks and OS requirements.
+| Tested with real tunnels in containers | Simulated sign-in only | Not tested |
+| --- | --- | --- |
+| OpenVPN, AnyConnect (against ocserv) | GlobalProtect, Fortinet, F5, NC | Pulse, Array, and any vendor gateway |
+
+| System | State |
+| --- | --- |
+| Linux | Needs NetworkManager and its plugins. Tested in Debian 12 and 13 containers, not yet on a real desktop session |
+| Windows | Compiled only, never run. Not available to end users until the installer is signed and reviewed |
+| macOS | Type-checked only, never built or run. Not available to end users until the package is signed and reviewed |
+
+The browser needs `rs-termix serve --enable-vpn`. The VPN affects the computer running rs-termix, including other programs on it. `rs-termix --check-vpn` checks the installed VPN files without connecting. Closing a browser tab leaves connections active.
+
+Workspace sync carries the definitions. Passwords, keys, certificates and saved trust stay on the device. The [VPN and tunnel guide](docs/NETWORK.md) has the details.
 
 ## Save a working directory
 
@@ -304,7 +318,7 @@ Back up your local data and update all devices before migrating. The manual CLI 
 
 ## Verification scope
 
-The Linux checks use synthetic profiles, temporary SQLite databases, mock GitHub and AI responses, an MCP subprocess, headless Chrome and temporary SSH/SFTP servers. The built-in engine is tested against an embedded server and a disposable OpenSSH container. Native tests type into both panes and read the rendered output through the clipboard on a private X display. The system OpenSSH adapter expects `/usr/bin/ssh` on Unix and `C:\Windows\System32\OpenSSH\ssh.exe` on Windows. Two independently authorized processes on one Linux computer also exchanged encrypted test records through real GitHub. Separate physical machines, interactive Windows and macOS checks and production deployment require further verification. The built-in SSH engine, its keyring storage, database upgrades, logging and crash reports, the Windows console behavior, held sync changes and the newer error handling have not been verified on Windows or macOS. See [AGENTS.md](AGENTS.md) and the [verification report](docs/VERIFICATION.md).
+The Linux checks use synthetic profiles, temporary SQLite databases, mock GitHub and AI responses, an MCP subprocess, headless Chrome and temporary SSH/SFTP servers. The built-in engine is tested against an embedded server and a disposable OpenSSH container. Native tests type into both panes and read the rendered output through the clipboard on a private X display. The system OpenSSH adapter expects `/usr/bin/ssh` on Unix and `C:\Windows\System32\OpenSSH\ssh.exe` on Windows. Two independently authorized processes on one Linux computer also exchanged encrypted test records through real GitHub. VPN tunnels were tested against real ocserv and OpenVPN servers in containers only, never on a real desktop session or a vendor gateway. Separate physical machines, interactive Windows and macOS checks and production deployment require further verification. The built-in SSH engine, its keyring storage, database upgrades, logging and crash reports, the Windows console behavior, held sync changes and the newer error handling have not been verified on Windows or macOS. See [AGENTS.md](AGENTS.md) and the [verification report](docs/VERIFICATION.md).
 
 ## Licence
 

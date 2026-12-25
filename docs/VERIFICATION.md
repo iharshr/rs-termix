@@ -27,6 +27,67 @@ Not verified: Windows and macOS in any form, a real Secret Service or OS keyring
 
 **Size.** The 30,000,000-byte budget is exceeded. A release build in the build container measured 30,690,256 bytes before russh and 32,778,608 bytes with a russh client linked in. The finished tree was not measured, and neither were startup time, idle memory or CPU with SSH sessions.
 
+## VPN stage 3
+
+Run on 2026-12-25 on Fedora 45 x86-64, from the working tree on `m1-foundation-hardening`, with generated accounts, certificates and keys. The tunnels existed only inside rootless podman containers. The host's NetworkManager, routes, DNS and keyring were not changed.
+
+### Real tunnels in the lab
+
+`BINARY` is a debug build from `cargo build --locked -p rs-termix`.
+
+| Command | Result |
+| --- | --- |
+| `RS_TERMIX_CONTAINER=podman python3 -B scripts/test-vpn-lab.py BINARY --client bookworm` | 73 of 76 passed (28 lab self-checks, 48 product cases). Failed: `ocserv-server-paused`, `no-secrets-left`, `lab-secrets-in-memory` |
+| The same with `--client trixie` | 75 of 76 passed. Failed: `lab-secrets-in-memory` |
+| bookworm with `--case ocserv-server-paused --case no-secrets-left` | 2 of 2 passed |
+| Each client with `--case openvpn-password --case openvpn-app-killed --case lab-secrets-in-memory`, after the lab fix | 3 of 3 passed on each |
+
+The `lab-secrets-in-memory` failure was a fault in the lab. After `kill -9`, `openvpn-app-killed` leaves a key file in the user's runtime folder, and the lab's client container kept that folder on disk. It is now a tmpfs, as on a desktop. The whole lab was not run again after that one-line change.
+
+Passed with real tunnels on both clients:
+
+- **OpenConnect against ocserv:** password, wrong password, one-time code, group, unknown group, certificate, certificate and password, full tunnel, banner, non-ASCII password.
+- **OpenVPN:** certificate, encrypted key, password, wrong password, `tls-crypt`, `tls-crypt-v2`, static challenge, dynamic challenge (bookworm: the expected `challenge-unsupported`; trixie: a tunnel), UDP, TCP, full tunnel, split routing with all traffic and with VPN networks only.
+- **Both:** HTTP, status, restored routes and DNS, the app killed, the client killed, the server restarted, the session kicked, switching between the two, permission denied. `ocserv-server-paused` and `no-secrets-left` passed on trixie in the full run and on bookworm only when run again. OpenVPN's paused server case passed on both.
+- **Sign-in only:** GlobalProtect, Fortinet, F5 and NC against OpenConnect's simulated servers, with no tunnel. Refusal of browser sign-in.
+
+Two results on bookworm are unsteady. Each was run again once and passed. Their cause is not established.
+
+- `ocserv-server-paused`: with the server paused for 35 s, the status stayed "connected" for the whole silence. "Reconnecting" appeared only after the server was resumed, then "connected".
+- `no-secrets-left`: the fifth connection, an OpenVPN password sign-in, ended with the code `permission`, although the polkit rule was in place and the same process had made four tunnels before. NetworkManager's log was not kept.
+
+### Other checks
+
+Run on the same day and host:
+
+- The runtime crate's tests: 632 passed, 5 ignored.
+- Clippy with `-D warnings` for Linux.
+- A compile-and-lint of the Windows code (GNU target). Nothing was linked or run.
+- A type-check and lint of the macOS code with stand-in C tools. Nothing was linked or run.
+- The browser suites `smoke`, `network`, `vpn`, `terminal` and `files`.
+
+### The scripts
+
+`scripts/test-vpn-lab.py BINARY [--client bookworm|trixie|fedora]` builds its images and starts, on a network without a way out, a server with ocserv, OpenVPN and OpenConnect's simulated gateways, and a client container with a real NetworkManager. The product runs there as an ordinary user with `serve --enable-vpn` and is driven through its HTTP API. It needs rootless podman and `/dev/net/tun`. `--case NAME` runs one case. It exits 77 without a container tool. Docker was not tried. The `fedora` client was not run.
+
+`scripts/test-vpn.py BINARY` needs no container. It runs the installed OpenConnect client against a loopback GlobalProtect portal, and replaces the system bus of the child process with a private D-Bus daemon and a simulated NetworkManager that asks the product's secret agent for the session. It drives the HTTP API and covers certificate questions, redirect to a gateway, refusal, a tunnel request and stop. `--keyring` adds a disposable Secret Service and tests restart, a rotated certificate and forgetting. Its requirements are those [below](#globalprotect-password-login). It was rewritten for this stage and **was not run**.
+
+`rs-termix --check-vpn` is a check of installed files. It looks for the NetworkManager plugins on Linux and starts `openconnect --version`. On an installed Windows or macOS copy it also asks the local helper. It contacts no gateway. The command itself was not run in this stage.
+
+### Not verified
+
+- Windows and macOS VPN backends. Nothing here runs them. This includes routes and DNS, driver installation, resume from sleep, Remote Desktop, tray and notifications, and signed or notarized installation.
+- Real vendor gateways (Cisco, GlobalProtect, Fortinet, F5, Juniper or Pulse) and OpenVPN Access Server. Pulse and Array are not tested at all.
+- Browser or SAML sign-in. Only its refusal is shown.
+- IPv6 inside or outside the tunnel.
+- SELinux enforcing. The containers run with `label=disable`.
+- systemd-resolved and other DNS managers. The client containers use NetworkManager writing `resolv.conf`.
+- A real desktop session: the polkit approval dialog, a locked keyring, suspend and resume, switching between Wi-Fi and wired networks.
+- Desktop (Slint) and web UI behaviour against a real tunnel. The lab drives the HTTP API only.
+- That the next start removes the key files a `kill -9` left behind. No lab case restarts on the same database.
+- Fedora and other distributions than Debian bookworm and trixie, and CPU architectures other than x86-64.
+- The CI job `vpn` on an Ubuntu runner.
+
 ## Reproduce the checked-in Linux tests
 
 [`scripts/verify-env/run.sh`](../scripts/verify-env/run.sh) runs a command in a fresh container built from the [Containerfile](../scripts/verify-env/Containerfile): Debian bookworm with OpenSSH, Xvfb, Chromium, Node 22 and the Python test packages. It needs podman or docker (`RS_TERMIX_CONTAINER` chooses), builds the image on first use and exits 77 when neither is installed. The checkout is mounted read-only. There is no network beyond loopback unless `--net` is given, and `--out DIR` adds one writable directory at `/out`. Your home directory, SSH agent, display and D-Bus stay outside.
@@ -152,6 +213,8 @@ Cold trials 9 and 10 missed 500 ms. Their first frames matched trial 1 pixel for
 The separate 65-second idle run recorded 41,172,992 bytes RSS, 0.0462% of one logical CPU and zero children. Maximum sampled idle RSS was 42,033,152 bytes.
 
 ## Remembered VPN login
+
+This section and the GlobalProtect one below record the earlier VPN code. For what `test-vpn.py` does now, see [VPN stage 3](#the-scripts).
 
 M7.3e uses the [GlobalProtect fixture](../scripts/test-vpn.py) with an extra private session bus, a temporary home directory and a throwaway GNOME Keyring. On a Linux machine with the prerequisites below plus `secret-tool` and `gnome-keyring-daemon`, run `python3 -B scripts/test-vpn.py target/debug/rs-termix --keyring`. No personal keyring or production VPN is needed.
 

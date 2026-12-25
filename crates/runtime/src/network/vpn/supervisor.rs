@@ -1364,8 +1364,16 @@ impl<B: VpnBackend> Actor<B> {
                         quiet.back();
                         shared.publish(|status| works(status, &*tunnel));
                     }
-                    TunnelEvent::Lost(error) => {
+                    TunnelEvent::Lost(mut error) => {
                         run.session = tunnel.session();
+                        // A restarted server no longer knows the session, and the client
+                        // reports that as a request to sign in. The reconnect does so
+                        // silently, and ends there if it needs the user (8.1).
+                        if error == VpnError::NeedsSignIn(Need::Password)
+                            && run.session.take().is_some()
+                        {
+                            error = VpnError::Lost;
+                        }
                         // The client may have signed in again by itself.
                         match error {
                             VpnError::Rejected => {

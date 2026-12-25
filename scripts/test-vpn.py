@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Run with a local binary, OpenConnect, openssl, dbus-python and PyGObject with libnm.
+"""Run with a local binary, OpenConnect, its NetworkManager plugin's .name file,
+openssl, dbus-python and PyGObject with libnm.
 
 The portal and gateway listen on loopback. A private D-Bus daemon replaces the
-system bus for the child runtime. No host NetworkManager or tunnel is used.
+system bus for the child runtime, with a fake NetworkManager that asks the
+product's secret agent for the session. No host NetworkManager or tunnel is used.
+The runtime is driven through its HTTP API, as the web page does.
 Add --keyring to run a disposable Secret Service and test restart and rotation.
 """
 import base64
@@ -48,7 +51,9 @@ class Portal(http.server.BaseHTTPRequestHandler):
                    "</prelogin-response>")
         elif path == "/global-protect/getconfig.esp":
             if body.get("passwd") == ["wrong-fixture-password"]:
-                self.send_error(403)
+                # What GlobalProtect answers for a wrong password, as does
+                # OpenConnect's own fake GlobalProtect server.
+                self.send_error(512, "Invalid username or password")
                 return
             assert body["user"] == ["fixture"] and body["passwd"] == ["fixture-password"]
             xml = ('<policy><portal-name>Test</portal-name><gateways><external><list>'
@@ -85,33 +90,87 @@ def portal(root):
 
 NM = "org.freedesktop.NetworkManager"
 MANAGER = "/org/freedesktop/NetworkManager"
+AGENT_MANAGER = MANAGER + "/AgentManager"
+AGENT = MANAGER + "/SecretAgent"
 ACTIVE = MANAGER + "/ActiveConnection/1"
+ACTIVE_INTERFACE = NM + ".Connection.Active"
+ADDRESS = "10.255.77.2"
+
+
+def variant(field):
+    """A dbus-python value as GLib's, so that libnm can read it."""
+    if isinstance(field, (dbus.String, dbus.ObjectPath)):
+        return GLib.Variant("s", str(field))
+    for kind, signature in ((dbus.Boolean, "b"), (dbus.Int32, "i"), (dbus.UInt32, "u"),
+                            (dbus.Int64, "x"), (dbus.UInt64, "t"), (dbus.Byte, "y")):
+        if isinstance(field, kind):
+            return GLib.Variant(signature, int(field))
+    if isinstance(field, dbus.Array):
+        items = [variant(item) for item in field]
+        return GLib.Variant.new_array(GLib.VariantType(str(field.signature)), items)
+    if isinstance(field, dbus.Dictionary):
+        key, value = str(field.signature)[0], str(field.signature)[1:]
+        entries = [GLib.Variant.new_dict_entry(
+            GLib.Variant(key, str(name)),
+            GLib.Variant.new_variant(variant(item)) if value == "v" else variant(item))
+            for name, item in field.items()]
+        return GLib.Variant.new_array(GLib.VariantType(f"{{{field.signature}}}"), entries)
+    raise TypeError(type(field))
 
 
 class Manager(dbus.service.Object):
+    """NetworkManager, as far as one OpenConnect activation needs it."""
     SUPPORTS_MULTIPLE_OBJECT_PATHS = True
-    starts = stops = checks = 0
+    starts = stops = 0
     fail_activation = False
+    state = 4
+    uuid = ""
 
-    @dbus.service.method(NM, in_signature="a{sa{sv}}ooa{sv}", out_signature="ooa{sv}")
-    def AddAndActivateConnection2(self, settings, device, specific, options):
+    def __init__(self, name, path, bus):
+        super().__init__(name, path)
+        self.bus = bus
+        self.failures = []
+
+    @dbus.service.method(NM, in_signature="", out_signature="a{ss}")
+    def GetPermissions(self):
+        return {NM + ".network-control": "yes", NM + ".settings.modify.own": "yes"}
+
+    @dbus.service.method(NM + ".AgentManager", in_signature="su", out_signature="")
+    def RegisterWithCapabilities(self, identifier, capabilities):
+        assert identifier.startswith("rs-termix.")
+
+    @dbus.service.method("org.freedesktop.DBus.ObjectManager", in_signature="", out_signature="a{oa{sa{sv}}}")
+    def GetManagedObjects(self):
+        if self.state == 4:
+            return dbus.Dictionary({}, signature="oa{sa{sv}}")
+        config = MANAGER + "/IP4Config/1"
+        address = dbus.Dictionary({"address": ADDRESS, "prefix": dbus.UInt32(32)}, signature="sv")
+        return {
+            ACTIVE: {ACTIVE_INTERFACE: {"Uuid": self.uuid, "State": dbus.UInt32(self.state),
+                                        "Vpn": dbus.Boolean(True), "Ip4Config": dbus.ObjectPath(config)}},
+            config: {NM + ".IP4Config": {"AddressData": dbus.Array([address], signature="a{sv}")}},
+        }
+
+    @dbus.service.method(NM, in_signature="a{sa{sv}}ooa{sv}", out_signature="ooa{sv}",
+                         sender_keyword="sender")
+    def AddAndActivateConnection2(self, settings, device, specific, options, sender=None):
+        try:
+            self.check_request(settings, device, specific, options)
+        except BaseException as error:
+            self.failures.append(repr(error))
+            raise
+        self.uuid = str(settings["connection"]["uuid"])
+        self.state = 2
+        GLib.idle_add(self.ask_for_secrets, settings, sender)
+        return dbus.ObjectPath(MANAGER + "/Settings/1"), dbus.ObjectPath(ACTIVE), {}
+
+    def check_request(self, settings, device, specific, options):
         # Let the installed NetworkManager library validate the request offline.
         # SimpleConnection never opens a system bus or changes host settings.
-        def variant(field):
-            if isinstance(field, dbus.String):
-                return GLib.Variant("s", field)
-            if isinstance(field, dbus.Boolean):
-                return GLib.Variant("b", bool(field))
-            if isinstance(field, dbus.Array):
-                return GLib.Variant("a" + field.signature, field)
-            if isinstance(field, dbus.Dictionary):
-                return GLib.Variant("a{" + field.signature + "}", field)
-            raise TypeError(type(field))
-
-        sections = {section: {key: variant(value) for key, value in fields.items()}
+        sections = {str(section): {str(key): variant(value) for key, value in fields.items()}
                     for section, fields in settings.items()}
         profile = LibNM.SimpleConnection.new_from_dbus(GLib.Variant("a{sa{sv}}", sections))
-        assert profile.verify() and profile.verify_secrets()
+        assert profile.verify()
         assert options == {"persist": "volatile", "bind-activation": "dbus-client"}
         assert device == specific == "/"
         account = pwd.getpwuid(os.getuid()).pw_name
@@ -121,27 +180,60 @@ class Manager(dbus.service.Object):
         vpn = settings["vpn"]
         assert vpn["service-type"] == NM + ".openconnect"
         assert vpn["data"]["protocol"] == "gp"
-        secrets = vpn["secrets"]
-        assert "fixture-password" not in str(settings)
-        assert "authcookie=fixture-cookie" in secrets["cookie"]
-        assert secrets["gwcert"] == self.pin
-        assert secrets["gateway"] == f"https://localhost:{self.port}/"
-        assert secrets["resolve"] == "localhost:127.0.0.1"
-        self.starts += 1
-        return MANAGER + "/Settings/1", ACTIVE, {}
+        # The session is handed out through the secret agent only, and never stored.
+        assert "secrets" not in vpn
+        assert all(vpn["data"][f"{key}-flags"] == "2" for key in ("cookie", "gateway", "gwcert", "resolve"))
+        assert "fixture-password" not in str(settings) and "fixture-cookie" not in str(settings)
+
+    def ask_for_secrets(self, settings, sender):
+        def answered(reply):
+            try:
+                secrets = reply["vpn"]["secrets"]
+                assert "authcookie=fixture-cookie" in secrets["cookie"]
+                assert secrets["gwcert"] == self.pin
+                assert secrets["gateway"] == f"https://localhost:{self.port}/"
+                assert secrets["resolve"] == "localhost:127.0.0.1"
+            except BaseException as error:
+                self.failures.append(repr(error))
+                self.end(0)
+                return
+            if self.fail_activation:
+                self.end(0)
+                return
+            self.starts += 1
+            self.state = 2
+            self.VpnStateChanged(5, 1)
+
+        def refused(error):
+            self.failures.append(f"no secrets: {error}")
+            self.end(0)
+
+        agent = self.bus.get_object(sender, AGENT, introspect=False)
+        agent.GetSecrets(settings, dbus.ObjectPath(MANAGER + "/Settings/1"), "vpn",
+                         dbus.Array([], signature="s"), dbus.UInt32(0),
+                         dbus_interface=NM + ".SecretAgent", signature="a{sa{sv}}osasu",
+                         reply_handler=answered, error_handler=refused)
+        return False
+
+    def end(self, reason):
+        self.state = 4
+        self.VpnStateChanged(7, reason)
+
+    # Sent from every path of this object; the product listens to the active one.
+    @dbus.service.signal(NM + ".VPN.Connection", signature="uu")
+    def VpnStateChanged(self, state, reason):
+        pass
 
     @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
     def Get(self, interface, prop):
-        assert interface == NM + ".Connection.Active" and prop == "State"
-        self.checks += 1
-        if self.fail_activation:
-            return dbus.UInt32(4)
-        return dbus.UInt32(1 if self.checks == 1 else 2)
+        assert interface == ACTIVE_INTERFACE and prop == "State"
+        return dbus.UInt32(self.state)
 
     @dbus.service.method(NM, in_signature="o", out_signature="")
     def DeactivateConnection(self, path):
         assert path == ACTIVE
         self.stops += 1
+        GLib.idle_add(lambda: self.end(2) and False)
 
 
 @contextmanager
@@ -188,7 +280,7 @@ def entries(address):
     return len(unlocked) + len(locked)
 
 
-def exercise(proc, manager, server, phase, session):
+def exercise(proc, manager, server, phase, session, findings):
     match = None
     while line := proc.stdout.readline():
         match = re.search(rb"(http://127\.0\.0\.1:\d+)/?#token=([A-Za-z0-9-]+)", line)
@@ -198,176 +290,233 @@ def exercise(proc, manager, server, phase, session):
     base, token = [s.decode() for s in match.groups()]
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def call(action, reject=False, **data):
-        request = urllib.request.Request(base + "/api/network", json.dumps(dict(action=action, **data)).encode(),
+    def http(path, body=None, status=200):
+        request = urllib.request.Request(
+            base + path, None if body is None else json.dumps(body).encode(),
             headers={"Authorization": "Bearer " + token, "Origin": base, "Content-Type": "application/json"})
         try:
-            with client.open(request, timeout=5) as response:
-                result = response.read()
-                assert not reject
+            with client.open(request, timeout=15) as response:
+                code, result = response.status, response.read()
         except urllib.error.HTTPError as error:
-            assert reject and error.code == 400
-            result = error.read()
+            code, result = error.code, error.read()
         assert b"fixture-password" not in result and b"fixture-cookie" not in result
-        return json.loads(result).get("rows", [])
+        assert code == status, f"{path} answered {code}: {result[:600]}"
+        return json.loads(result)
 
-    def wait(state, target=None):
-        for _ in range(120):
-            row = call("list")[0]
-            assert state == "failed" or row["state"] != "failed", row["detail"]
-            if row["state"] == state and (not target or row["certificate"]["server"] == target):
-                return row
+    def call(action, status=200, **data):
+        return http("/api/network", dict(action=action, **data), status).get("rows", [])
+
+    def answer(prompt, value, status=200):
+        http("/api/ssh", {"action": "answer", "id": prompt["id"], "answer": value}, status)
+
+    def poll():
+        reply = http("/api/status")
+        return reply.get("vpn") or {"stage": "off"}, reply.get("prompts", [])
+
+    def wait(what, condition, seconds=20):
+        end = time.monotonic() + seconds
+        while True:
+            vpn, prompts = poll()
+            if condition(vpn, prompts):
+                return vpn, prompts
+            assert not manager.failures, manager.failures
+            assert time.monotonic() < end, f"expected {what}, found {vpn} {prompts}"
             time.sleep(.05)
-        raise AssertionError(f"Expected {state}, found {row['state']}")
+
+    def stage(name):
+        return wait(name, lambda vpn, prompts: vpn["stage"] == name and not prompts)[0]
+
+    def question(kind, target=None):
+        _, prompts = wait(f"a {kind} question", lambda vpn, prompts: any(
+            p["kind"] == kind and (not target or p.get("server") == target) for p in prompts))
+        return next(p for p in prompts if p["kind"] == kind)
+
+    def trust_both(kind="trust-once", changed=False):
+        """The portal's certificate, then the one of the gateway it sends us to."""
+        for host in ("127.0.0.1", "localhost"):
+            prompt = question("certificate", host)
+            assert prompt["changed"] == changed and prompt["port"] == server.server_port, prompt
+            assert prompt["fingerprint"] == server.current, prompt
+            answer(prompt, {"type": kind})
+
+    def connect(password=None, remember=False, status=200):
+        call("connect", status, **ref(), remember=remember,
+             **({"password": password} if password is not None else {}))
+
+    def row():
+        return call("list")[0]
+
+    def ref():
+        profile = row()["profile"]
+        return dict(id=profile["id"], revision=profile["revision"])
+
+    def off():
+        call("disconnect", id=ref()["id"])
+        stage("off")
+
+    def failed(code):
+        vpn = wait(f"a failure with {code}", lambda vpn, prompts: vpn["stage"] in ("failed", "needs-sign-in"))[0]
+        assert vpn["error"]["code"] == code, vpn
+        return vpn
 
     gateway = f"127.0.0.1:{server.server_port}"
     spec = dict(kind="openconnect", name="", gateway=gateway, username="fixture", protocol="gp")
-    if phase in ("locked", "reopen"):
-        row = call("list")[0]
-        assert row["savedPassword"] and row["savedPins"] == 2
-        ref = dict(id=row["profile"]["id"], revision=row["profile"]["revision"])
+    server.current = server.pin
+
+    if phase == "locked":
+        saved = row()
+        assert saved["savedPassword"] and saved["savedPins"] == 2, saved
+        call("connect", 400, id=saved["profile"]["id"], revision="stale")
         before = len(server.paths)
-        call("connectSavedVpn", reject=True, **ref, spec=spec)
-        call("connectSavedVpn", reject=True, id=ref["id"], revision="stale")
-        call("save", reject=True, **ref, spec=dict(spec, gateway="new.invalid"))
-        call("connectSavedVpn", **ref)
-        if phase == "locked":
-            assert "keyring" in wait("failed")["detail"]
-            assert len(server.paths) == before
-            call("forgetVpn", reject=True, **ref)
-            assert call("list")[0]["savedPassword"] and entries(session) == 1
-            return
-        wait("running")
-        assert len(server.paths) == before + 3
-        call("forgetVpn", reject=True, **ref)
-        call("stop", **ref)
-        wait("stopped")
+        connect()
+        # The saved pins cannot be read, so the server is not contacted.
+        vpn = failed("certificate-unknown")
+        assert "keyring" in vpn["notice"], vpn
+        assert len(server.paths) == before
+        call("forgetVpnLogin", 400, id=saved["profile"]["id"])
+        assert row()["savedPassword"] and entries(session) >= 1
+        return
+
+    if phase == "reopen":
+        before = len(server.paths)
+        connect()
+        vpn = stage("connected")
+        assert vpn["address"] == ADDRESS and len(server.paths) == before + 3, vpn
+        # Not while it is in use.
+        call("forgetVpnLogin", 400, id=ref()["id"])
+        call("save", 400, **ref(), spec=dict(spec, name="other", gateway="new.invalid"))
+        off()
         # Replace the TLS identity on the same port. No credentials may be
         # posted until a new trust decision is made, even after a restart.
         with tempfile.TemporaryDirectory() as rotated:
             other = portal(Path(rotated))
             try:
                 server.socket.context.load_cert_chain(Path(rotated) / "cert", Path(rotated) / "key")
+                server.current = manager.pin = other.pin
                 before = len(server.paths)
-                call("connectSavedVpn", **ref)
-                cert = wait("verify", "127.0.0.1")["certificate"]
-                assert cert["changed"] and cert["fingerprint"] == other.pin
+                connect()
+                prompt = question("certificate", "127.0.0.1")
+                assert prompt["changed"] and prompt["fingerprint"] == other.pin, prompt
                 assert len(server.paths) == before
-                call("stop", **ref)
-                wait("stopped")
+                off()
                 # One-time approval of a changed peer must not overwrite saved trust.
-                manager.pin = other.pin
-                for remember in (False, True):
-                    call("connectSavedVpn", **ref)
-                    for host in ("127.0.0.1", "localhost"):
-                        cert = wait("verify", host)["certificate"]
-                        assert cert["changed"] and cert["fingerprint"] == other.pin
-                        call("trust", challenge=cert["token"], remember=remember, **ref)
-                    wait("running")
-                    call("stop", **ref)
-                    wait("stopped")
-                call("connectSavedVpn", **ref)
-                wait("running")
-                call("stop", **ref)
-                wait("stopped")
+                for kind in ("trust-once", "trust"):
+                    connect()
+                    trust_both(kind, changed=True)
+                    stage("connected")
+                    off()
+                connect()
+                stage("connected")
+                off()
             finally:
                 other.shutdown()
                 other.server_close()
-        assert entries(session) == 1
-        row = call("forgetVpn", **ref)[0]
-        assert not row["savedPassword"] and row["savedPins"] == 0 and not entries(session)
-        call("connectSavedVpn", reject=True, **ref)
+        call("forgetVpnLogin", id=ref()["id"])
+        saved = row()
+        assert not saved["savedPassword"] and saved["savedPins"] == 0 and not entries(session), saved
+        # Without a saved sign-in it asks again, and sends no credentials meanwhile.
+        before = len(server.paths)
+        connect()
+        answer(question("certificate", "127.0.0.1"), {"type": "trust-once"})
+        question("password")
+        assert server.paths[before:] in ([], ["/global-protect/prelogin.esp"]), server.paths[before:]
+        off()
         # Remember just the password and manually remove the item from the
         # disposable Secret Service. Forget must also work with a missing item.
-        call("connectVpn", spec=spec, password="fixture-password", remember=True, **ref)
-        for host in ("127.0.0.1", "localhost"):
-            cert = wait("verify", host)["certificate"]
-            assert not cert["changed"]
-            call("trust", challenge=cert["token"], **ref)
-        row = wait("running")
-        assert row["savedPassword"] and row["savedPins"] == 0 and entries(session) == 1
-        call("stop", **ref)
-        wait("stopped")
+        connect("fixture-password", remember=True)
+        trust_both()
+        stage("connected")
+        saved = row()
+        assert saved["savedPassword"] and saved["savedPins"] == 0 and entries(session) == 1, saved
+        off()
         subprocess.run(["/usr/bin/secret-tool", "clear", "application", "rs-termix"],
                        env={"DBUS_SESSION_BUS_ADDRESS": session}, check=True, timeout=4)
         assert not entries(session)
-        assert not call("forgetVpn", **ref)[0]["savedPassword"]
+        call("forgetVpnLogin", id=ref()["id"])
+        assert not row()["savedPassword"]
         # Certificate-only trust survives reconnects with manually entered passwords.
-        call("connectVpn", spec=spec, password="fixture-password", **ref)
-        for host in ("127.0.0.1", "localhost"):
-            cert = wait("verify", host)["certificate"]
-            call("trust", challenge=cert["token"], remember=True, **ref)
-        row = wait("running")
-        assert not row["savedPassword"] and row["savedPins"] == 2
-        call("stop", **ref)
-        wait("stopped")
-        call("connectSavedVpn", reject=True, **ref)
-        call("connectVpn", spec=spec, password="fixture-password", **ref)
-        wait("running")
-        call("stop", **ref)
-        wait("stopped")
-        assert not call("remove", **ref) and not entries(session)
+        connect("fixture-password")
+        trust_both("trust")
+        stage("connected")
+        saved = row()
+        assert not saved["savedPassword"] and saved["savedPins"] == 2, saved
+        off()
+        connect()
+        answer(question("password"), {"type": "secret", "value": "fixture-password"})
+        stage("connected")
+        off()
+        assert not call("remove", **ref()) and not entries(session)
         return
-    call("connectVpn", spec=spec, password="a\nyes", reject=True)
+
+    # The phases "once" and "save".
+    call("saveVpn", 400, spec=spec, password="a\nyes", remember=False, connect=True)
     assert not call("list")
-    call("connectVpn", spec=spec, password="fixture-password")
-    row = wait("verify", "127.0.0.1")
-    profile = row["profile"]
-    assert profile["spec"]["name"] == gateway
-    ref = dict(id=profile["id"], revision=profile["revision"])
-    old = row["certificate"]["token"]
-    assert row["certificate"]["fingerprint"] == server.pin
-    call("connectVpn", spec=spec, password="fixture-password", reject=True)
+    saved = call("saveVpn", spec=spec, remember=False, connect=False)[0]
+    assert saved["profile"]["spec"]["name"] == "127.0.0.1", saved["profile"]
+    # A question that is cancelled: nothing was sent.
+    connect("fixture-password")
+    old = question("certificate", "127.0.0.1")
+    assert old["fingerprint"] == server.pin and not old["changed"]
     assert not server.paths and not manager.starts
-    call("stop", **ref)
-    wait("stopped")
-    call("connectVpn", spec=spec, password="fixture-password", **ref)
-    cert = wait("verify", "127.0.0.1")["certificate"]
-    call("trust", challenge=old, reject=True, **ref)
+    off()
+    assert not poll()[1]
+    connect("fixture-password")
+    assert question("certificate", "127.0.0.1")["id"] != old["id"]
+    answer(old, {"type": "trust-once"}, 409)
     assert not server.paths
-    call("trust", challenge=cert["token"], **ref)
-    second = wait("verify", "localhost")["certificate"]
-    assert second["token"] != cert["token"]
-    assert second["fingerprint"] == cert["fingerprint"]
-    assert second["fingerprint"] == server.pin
-    call("trust", challenge=cert["token"], reject=True, **ref)
-    call("trust", challenge=second["token"], **ref)
-    wait("running")
+    trust_both()
+    vpn = stage("connected")
+    assert vpn["address"] == ADDRESS, vpn
     assert server.paths == ["/global-protect/prelogin.esp", "/global-protect/getconfig.esp", "/ssl-vpn/login.esp"]
-    call("stop", **ref)
-    wait("stopped")
-    assert manager.starts == manager.stops == 1 and manager.checks >= 2
-    call("connectVpn", spec=spec, password="wrong-fixture-password", remember=phase == "save", **ref)
-    cert = wait("verify", "127.0.0.1")["certificate"]
-    call("trust", challenge=cert["token"], remember=phase == "save", **ref)
-    failed = wait("failed")
-    assert "login failed" in failed["detail"]
-    assert not failed["savedPassword"] and not failed["savedPins"]
+    off()
+    assert manager.starts == manager.stops == 1, (manager.starts, manager.stops)
+
+    def refused(password, remember):
+        """Every time the client asks again, the same wrong answer."""
+        connect(password, remember=remember)
+        answered = set()
+
+        def ended(vpn, prompts):
+            for prompt in prompts:
+                if prompt["id"] not in answered:
+                    answered.add(prompt["id"])
+                    if prompt["kind"] == "certificate":
+                        answer(prompt, {"type": "trust-once"})
+                    elif prompt["kind"] == "password":
+                        answer(prompt, {"type": "secret", "value": password, "remember": remember})
+                    else:
+                        assert prompt["kind"] == "interactive" and len(prompt["fields"]) == 1, prompt
+                        answer(prompt, {"type": "fields", "values": [password]})
+            return vpn["stage"] in ("failed", "needs-sign-in") and not prompts
+
+        vpn = wait("a refusal", ended)[0]
+        # Reported at the end, so that the rest is still tested.
+        if vpn["error"]["code"] != "rejected":
+            findings.append(f"a wrong password gives {vpn['error']}, not `rejected`")
+
+    refused("wrong-fixture-password", phase == "save")
+    saved = row()
+    assert not saved["savedPassword"] and not saved["savedPins"], saved
     assert manager.starts == manager.stops == 1
     if phase == "save":
         assert not entries(session)
         manager.fail_activation = True
-        call("connectVpn", spec=spec, password="fixture-password", remember=True, **ref)
-        for host in ("127.0.0.1", "localhost"):
-            cert = wait("verify", host)["certificate"]
-            call("trust", challenge=cert["token"], remember=True, **ref)
-        row = wait("failed")
-        assert "NetworkManager" in row["detail"]
-        assert not row["savedPassword"] and not row["savedPins"] and not entries(session)
+        connect("fixture-password", remember=True)
+        trust_both()
+        failed("activation")
+        saved = row()
+        assert not saved["savedPassword"] and not saved["savedPins"] and not entries(session), saved
         manager.fail_activation = False
-        call("connectVpn", spec=spec, password="fixture-password", remember=True, **ref)
-        for host in ("127.0.0.1", "localhost"):
-            cert = wait("verify", host)["certificate"]
-            assert cert["port"] == server.server_port and not cert["changed"]
-            call("trust", challenge=cert["token"], remember=True, **ref)
-        row = wait("running")
-        assert row["savedPassword"] and row["savedPins"] == 2, row["detail"]
-        assert entries(session) == 1
-        call("stop", **ref)
-        wait("stopped")
+        connect("fixture-password", remember=True)
+        trust_both("trust")
+        stage("connected")
+        saved = row()
+        assert saved["savedPassword"] and saved["savedPins"] == 2, saved
+        assert entries(session) >= 1
+        off()
 
 
-def run(binary, root, session):
+def run(binary, root, session, findings):
     DBusGMainLoop(set_as_default=True)
     server = portal(root)
     with subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address=1"],
@@ -377,10 +526,11 @@ def run(binary, root, session):
             assert address.startswith("unix:")
             bus = dbus.bus.BusConnection(address)
             name = dbus.service.BusName(NM, bus)
-            manager = Manager(name, MANAGER)
+            manager = Manager(name, MANAGER, bus)
             manager.port = server.server_port
             manager.pin = server.pin
-            manager.add_to_connection(bus, ACTIVE)
+            for path in (ACTIVE, AGENT_MANAGER, "/org/freedesktop"):
+                manager.add_to_connection(bus, path)
             loop = GLib.MainLoop()
             threading.Thread(target=loop.run, daemon=True).start()
             env = {"HOME": str(root), "PATH": "/usr/bin:/bin", "DBUS_SYSTEM_BUS_ADDRESS": address}
@@ -390,13 +540,22 @@ def run(binary, root, session):
                 with subprocess.Popen([binary, "--db", str(root / "vpn.db"), "serve", "--enable-vpn", "--port", "0"],
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env) as proc:
                     try:
-                        exercise(proc, manager, server, phase, session)
+                        exercise(proc, manager, server, phase, session, findings)
                     finally:
                         proc.send_signal(signal.SIGINT)
-                        output = proc.communicate(timeout=8)[0]
+                        try:
+                            output = proc.communicate(timeout=20)[0]
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            output = proc.communicate()[0]
+                        if sys.exc_info()[0]:
+                            print(output.decode(errors="replace")[-3000:], file=sys.stderr)
                         assert b"fixture-password" not in output and b"fixture-cookie" not in output
+                assert not manager.failures, manager.failures
+            # The pins are encrypted in the keyring, and nothing else may hold them.
             for db in root.glob("vpn.db*"):
-                assert not any(secret in db.read_bytes() for secret in (b"fixture-password", b"fixture-cookie", server.pin.encode(), manager.pin.encode()))
+                assert not any(secret in db.read_bytes() for secret in
+                               (b"fixture-password", b"fixture-cookie", server.pin.encode(), manager.pin.encode()))
             loop.quit()
         finally:
             daemon.terminate()
@@ -405,9 +564,12 @@ def run(binary, root, session):
 
 
 if __name__ == "__main__":
+    findings = []
     with tempfile.TemporaryDirectory() as tmp:
         with (keyring(Path(tmp)) if "--keyring" in sys.argv else nullcontext({})) as env:
-            run(sys.argv[1], Path(tmp), env.get("DBUS_SESSION_BUS_ADDRESS"))
-            if env:
+            run(sys.argv[1], Path(tmp), env.get("DBUS_SESSION_BUS_ADDRESS"), findings)
+            if env and not findings:
                 print("Passed device keyring retention, unavailable keyring, restart, rotated certificate and forget.")
+    if findings:
+        sys.exit("Everything else passed, but " + "; ".join(findings))
     print("Passed GlobalProtect login, certificate cancellation, redirect, temporary tunnel request and stop on a private bus.")

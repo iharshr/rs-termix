@@ -4,7 +4,7 @@ Written 2026-12-25 on the Linux development machine. You run the steps below on 
 
 Conventions used here:
 
-- "Main tree" is the repository checkout. "Newer packaging" is the copy of `packaging/` and `.github/workflows/` that bundles OpenVPN; it is being merged into the main tree. Until the merge, the main tree lacks `packaging/windows/drivers.ps1` and the OpenVPN parts. Line numbers for packaging and workflow files refer to the newer copy and may shift.
+- "Main tree" is the repository checkout. "Newer packaging" is the copy of `packaging/` and `.github/workflows/` that bundles OpenVPN; it is now part of the main tree's working copy. Line numbers cited in this document were taken before the stage 3 VPN work and may have moved.
 - "Not verified" means the command or expectation was derived from reading code and has never been executed on that OS.
 - **EXPECTED TO FAIL** marks a step that should fail today, with the reason. A failure there is still worth recording, but it is not news.
 - Use only synthetic hosts: a local VM or container running OpenSSH with a throwaway account and throwaway keys. Never a production server, never your real SSH keys, never a personal Termix database.
@@ -16,10 +16,11 @@ Conventions used here:
 3. Cross-compile check from Linux (`cargo check`, logs in `~/.cache/rs-termix-agents/cross-check/` on the Linux machine): `x86_64-pc-windows-gnu` **passes** (`exit=0`) after the MinGW cross compiler was installed, with rustc 1.101.0. `x86_64-pc-windows-msvc` and `aarch64-apple-darwin` still end with `exit=101` in the C build scripts of `ring v0.17.14` and `libsqlite3-sys v0.30.1`, because the Linux host has no MSVC or Apple C toolchain; those failures are not product bugs. `x86_64-apple-darwin` was not attempted.
 4. What that shows: the whole `rs-termix` runtime, including its `cfg(windows)` code, type-checks for Windows (GNU flavour) with two warnings, both `unused_mut` on a `DirBuilder` that only Unix configures (`crates/runtime/src/ai/runners.rs:117`, `crates/runtime/src/projects/files.rs:316`). `clippy -D warnings` on Windows would fail on those until they are fixed. It was a type check only: nothing was linked or run, and the MSVC flavour, which the real installer uses, was not checked. For macOS only `rs-termix-sync` was type-checked; there is no compile evidence for the macOS code.
 5. Unknown: whether the MSVC build links, whether macOS compiles at all, whether `clippy -D warnings` passes on code Linux never lints, and all runtime behaviour (console, keyring, ConPTY, agent, VPN helper and service, installers). Hosted CI has Windows and macOS jobs defined (`desktop.yml`, `vpn-platforms.yml`), but there are no run results for the current working tree.
+6. Stage 3 update (2026-12-25, after items 3 to 5 were written): the VPN was rebuilt with OpenVPN and OpenConnect backends. The Windows code got a compile-and-lint for the GNU target and the macOS code a type-check and lint with stand-in C tools. Nothing was linked or run on either system. Real tunnels ran only in Linux containers ([results](VERIFICATION.md#vpn-stage-3)). Do not treat any Windows or macOS VPN behaviour as verified until the steps here pass.
 
 ## 2. Getting the code onto the other machine
 
-All of the work is uncommitted on branch `m1-foundation-hardening` on the Linux machine (about 95 modified and about 33 untracked files on top of commit `90c27c7` at the time of writing, and still changing; the branch has no copy on `origin`). The newer packaging is in a separate folder and is not in that working tree yet. Decide how to move it; the options are:
+All of the work is uncommitted on branch `m1-foundation-hardening` on the Linux machine (about 95 modified and about 33 untracked files on top of commit `90c27c7` at the time of writing, and still changing; the branch has no copy on `origin`). The newer packaging is in that working tree, partly as untracked files. Decide how to move it; the options are:
 
 - **Commit and push the branch** when you are ready, then clone on the other machine. This is also the only way to use the hosted-runner workflows in steps W30 and M30.
 - **Carry a patch.** On Linux, `git diff HEAD --binary > work.patch` covers modified tracked files only; untracked files are not included, so copy them separately or use an archive of the whole working tree instead. Apply with `git apply work.patch` on a checkout of `90c27c7`.
@@ -27,7 +28,7 @@ All of the work is uncommitted on branch `m1-foundation-hardening` on the Linux 
 
 Whichever you choose:
 
-- Make sure the newer packaging and workflows are included, or copy them over `packaging/` and `.github/workflows/` on the test machine. Steps W28 to W29 and M28 to M29 need the newer packaging. W27 and M27 use `packaging/package.py`, which already exists in the main tree.
+- Make sure untracked files are included, among them `packaging/vpn_bundle.py`, `packaging/windows/drivers.ps1` and the new runtime sources. Steps W28 to W29b and M28 to M29b need them.
 - On Windows, check out with LF line endings (see section 3). A CRLF checkout fails `format:check` on every file.
 - Do not copy `target/`, any SQLite database, recordings, or anything from your real profile.
 
@@ -250,7 +251,7 @@ Expected: the first seven use mock transports and should pass. `test:identity` r
 
 **EXPECTED TO FAIL:** `test:account-live` and the second half of `test:terminal`. `apps/web/tests/harness.mjs:30-37` starts the child with only `PATH`, `HOME`, `LANG` and `TMPDIR`; `SystemRoot`, `USERPROFILE`, `LOCALAPPDATA` and `TEMP` are removed, so the binary may not start, or may fall back to the real profile. Capture: which suite, the assertion text and the child's stderr.
 
-**W9. Do not run on Windows.** `scripts/test-ssh-engine.py` needs code changes first (`send_signal(SIGINT)` at line 259 raises on Windows; the environment filter at lines 166-177 drops required variables). Also skip `test-identity.py`, `test-loopback.py`, `test-network.py`, `test-projects.py`, `test-docker.py`, `test-compose-ssh.py`, `test-volume-ssh.py` (POSIX-only), and everything Linux- or Xvfb-only: `test-ai.py`, `test-vpn.py`, `test-native-ssh.py`, `test-desktop.py`, `docs/benchmarks/installed.py`, `test-docker-engine.py`, `test-docker-volumes.py`, `test-docker-compose.py`, `packaging/check-vpn-linux.sh`. The native window therefore has no automated check; steps W10 onwards are manual.
+**W9. Do not run on Windows.** `scripts/test-ssh-engine.py` needs code changes first (`send_signal(SIGINT)` at line 259 raises on Windows; the environment filter at lines 166-177 drops required variables). Also skip `test-identity.py`, `test-loopback.py`, `test-network.py`, `test-projects.py`, `test-docker.py`, `test-compose-ssh.py`, `test-volume-ssh.py` (POSIX-only), and everything Linux- or Xvfb-only: `test-ai.py`, `test-vpn.py`, `test-vpn-lab.py`, `test-native-ssh.py`, `test-desktop.py`, `docs/benchmarks/installed.py`, `test-docker-engine.py`, `test-docker-volumes.py`, `test-docker-compose.py`, `packaging/check-vpn-linux.sh`. The native window therefore has no automated check; steps W10 onwards are manual.
 
 ### Feature checks (manual)
 
@@ -440,16 +441,17 @@ Expected: containers and images listed with no console flashes; with Docker Desk
 
 **W24. Projects and AI runners (optional, same pass).** With `terraform.exe` and Git for Windows installed, open the Projects tool. Expected: terraform and git show a version; ansible shows as not installed (there is no native Windows build). Open a folder holding a tiny config that uses only built-in resources (`terraform_data`), run plan and apply. Note whether the displayed path carries a `\\?\` prefix. Start a long apply and press Cancel: record how long it takes and whether terraform provider processes remain in Task Manager. **Expected weakness:** cancel kills only `terraform.exe` itself, and an apply may wait the full grace period first. AI runners are detected only as native `.exe` installs; npm `.cmd` shims are not run, by design.
 
-**W25. VPN, portable build.** Needs OpenConnect-GUI, an administrator account, a local console session and your own test gateway. Run the release executable from a folder outside `Program Files`.
+**W25. VPN, portable build.** Needs OpenConnect-GUI, an administrator account, a local console session and your own test gateway. A portable copy starts a VPN only from a folder that only administrators can change, so copy the release executable into one first (from an administrator shell, for example `C:\Program Files\rst-portable\`).
 
 ```
-target\release\rs-termix.exe --check-vpn
-Then in the desktop: connect a VPN profile, check, disconnect
+copy target\release\rs-termix.exe "C:\Program Files\rst-portable\"     (administrator cmd, after mkdir)
+"C:\Program Files\rst-portable\rs-termix.exe" --check-vpn
+Then in that copy's desktop window: add an OpenConnect VPN, connect, check, disconnect
 ipconfig
 route print
 ```
 
-Expected: `--check-vpn` prints the "Approve the system VPN prompt..." note and exits 0. Connect: one UAC prompt, no lasting console window, status "connected" only after the adapter has its address (`ipconfig` shows the Wintun adapter, `route print` the VPN routes). Disconnect: back to disconnected within about 20 seconds, routes and DNS restored, no `openconnect.exe` or elevated `rs-termix.exe` left. Decline UAC: "VPN authorization cancelled or unavailable". Save the login with "remember": `cmdkey /list | findstr rs-termix:VPN` shows one entry; "forget" removes it.
+Expected (from reading the code, not verified): `--check-vpn` prints "OpenConnect is installed. OpenVPN: VPN on this system needs the rs-termix installer, which is not released yet." and exits 0. Connect: one UAC prompt, no lasting console window, "Connected" only after the adapter has its address (`ipconfig` shows the Wintun adapter, `route print` the VPN routes). Disconnect: back to "Not connected" within about 20 seconds, routes and DNS restored, no `openconnect.exe` or elevated `rs-termix.exe` left. Decline UAC: "Connection cancelled." Save the sign-in with **Remember on this device**: `cmdkey /list | findstr rs-termix:VPN` shows an entry; **Forget sign-in** removes it. Also run the same executable from a folder you can write to: connect is refused with a message to move rs-termix to a protected folder.
 
 **Likely to fail** (risks 2 to 4): the cross-integrity token check after UAC, the 5-second activation window, and a console window that stays visible under Windows Terminal. As a standard user typing another administrator's credentials at UAC, failure with "VPN peer user mismatch" is by design. Capture: exact status text, timing, `ipconfig` and `route print` before, during and after, and the log folder.
 
@@ -522,11 +524,11 @@ sc.exe delete rs-termix-vpn
 
 Expected: service runs as LocalSystem, `DEMAND_START`, image `"C:\Program Files\rs-termix\rs-termix.exe" --vpn-service`; `sdshow` prints `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCRP;;;IU)`; as a standard user `sc.exe query` works, and `sc.exe stop`, `sc.exe config` and `sc.exe delete` each fail with access denied (error 5); `--check-vpn` reports "Bundled OpenConnect and VPN service ready." with exit code 0 and the service is STOPPED afterwards. `drivers-installed.txt` differs from `drivers-before.txt` only by the drivers the setup added (Wintun, `ovpn-dco`, `tap-windows6`); record the added `oemNN.inf` names.
 
-**Likely to fail** (risk 1). On `--check-vpn` the message is the raw error from the service probe, not the generic connect text. Not verified which one appears; candidates are "Cannot inspect VPN service token." (the SYSTEM token check of risk 1), "Invalid VPN service greeting.", "VPN service timed out." and "VPN service unavailable. Repair the rs-termix installation." (service not registered as expected). Record the exact text, the exit code and the System event log entry for the service (exit code 31 means an internal check failed).
+**Likely to fail** (risk 1). On `--check-vpn` the message is the raw error from the service probe. Not verified which one appears; candidates are "Cannot inspect VPN service token." (the SYSTEM token check of risk 1), "Invalid VPN service greeting.", "VPN service timed out." and "The VPN component is damaged. Repair the rs-termix installation." (service not registered as expected). Record the exact text, the exit code and the System event log entry for the service (exit code 31 means an internal check failed).
 
-Then, with your test gateway: connect and disconnect as a standard user from the desktop. Expected: no UAC prompt, the same network results as W25, service RUNNING while connected, a second connect reports busy, STOPPED after disconnect. If the connect fails because the service cannot be reached, the desktop shows the generic text "VPN service unavailable. Use a local desktop session, disconnect any active VPN or repair the installation."
+Then, with your test gateway: connect and disconnect as a standard user from the desktop. Expected: no UAC prompt, the same network results as W25, service RUNNING while connected, turning on a second VPN offers to switch, STOPPED after disconnect. If the connect fails because the service cannot be reached, the row is expected to show "The VPN component is damaged. Repair the rs-termix installation."
 
-Over RDP (refusal is by design; the local-session test runs inside the service): run `--check-vpn` once and try one connect from the desktop. Expected, not verified: `--check-vpn` fails with one of the raw probe errors listed above (the service's own reason, "VPN requires a local interactive session.", stays inside the service), and the connect attempt shows the generic "VPN service unavailable. Use a local desktop session, ..." text. Record the exact text in both cases.
+Over RDP (refusal is by design; the local-session test runs inside the service): run `--check-vpn` once and try one connect from the desktop. Expected, not verified: `--check-vpn` fails with one of the raw probe errors listed above (the service's own reason, "VPN requires a local interactive session.", stays inside the service), and the connect attempt shows an error on the VPN row. Record the exact text in both cases.
 
 Run `rs-termix.exe --vpn-service` from a normal shell: "VPN service must be started by Windows SCM." and a non-zero exit.
 
@@ -541,6 +543,19 @@ Test-Path "$env:ProgramFiles\rs-termix"
 ```
 
 Expected after uninstall: `sc.exe query rs-termix-vpn` fails, `Test-Path` prints `False`, and `Compare-Object` shows none of the drivers the setup added (differences in unrelated drivers that Windows Update changed in between do not count). Capture: `rst-setup.log`, `rst-uninstall.log`, the three driver lists and anything left behind.
+
+**W29b. VPN app behaviour (OpenVPN and OpenConnect). Same VM as W29, installed app, standard user, your own OpenVPN and OpenConnect test servers.** None of this has run on Windows.
+
+1. **Import .ovpn**: import a synthetic profile with its certificate files, read the review, **Save & Connect**. `ipconfig`, `route print` and `Get-DnsClientServerAddress` show the tunnel, its routes and DNS.
+2. **OpenConnect sign-in**: **Add VPN** with server, type, username and password; check the certificate question, **Remember on this device**, then off and on again without typing.
+3. **Disconnect** restores routes and DNS: compare with the output from before connecting.
+4. **Tray and close**: close the window with a VPN on (it stays in the tray; the tray menu lists the VPN and **Quit and disconnect VPN** works). Try each choice of **When I close the window**.
+5. **Second launch**: start rs-termix again while it is hidden. The first window is raised and the new process exits. With `serve` running on the same database, the desktop refuses to start.
+6. **Notifications**: restart the test server while the window is hidden. Note which notifications appear and under which name.
+7. **Sleep**: connect, sleep the machine (or suspend the VM), wake. The row reconnects or says it needs sign-in; routes and DNS are sane.
+8. **Crash**: end rs-termix in Task Manager while connected. The client stops, and routes and DNS return. Check the private temporary folder under `%LOCALAPPDATA%\rs-termix` for key files left behind.
+
+Capture: exact row texts, the three command outputs before, during and after, and screenshots of the tray menu and notifications.
 
 **W30. Hosted runners (optional, needs the branch pushed and the packaging merged).** Dispatch "Desktop packages and release" (`desktop.yml`) in `build-only` mode: it compiles the Windows release and runs `package.py` without creating a release or tag. Dispatch `vpn-platforms.yml` with `platform=windows` only after the placeholders are pinned; with `setup=true` it runs `check-setup.ps1` on the runner.
 
@@ -662,7 +677,7 @@ Expected: pass. Not verified. `test:identity` skips key import on macOS (Linux-g
 python3 -B scripts/test-ssh-engine.py target/debug/rs-termix; echo "exit $?"
 ```
 
-Expected: exit 0; exit 77 means no container tool was found. Never run on macOS; forwarding cases may behave differently through the VM. Skip everything Linux- or Xvfb-only: `test-ai.py`, `test-vpn.py`, `test-native-ssh.py`, `test-desktop.py`, `docs/benchmarks/installed.py`, `test-docker-engine.py`, `test-docker-volumes.py`, `test-docker-compose.py`, `packaging/check-vpn-linux.sh`. The POSIX fixtures (`test-loopback.py`, `test-network.py` and similar) might run in a virtualenv with `scripts/requirements-test.txt` but are not verified; if you try them, use `--ssh-engine system` first.
+Expected: exit 0; exit 77 means no container tool was found. Never run on macOS; forwarding cases may behave differently through the VM. Skip everything Linux- or Xvfb-only: `test-ai.py`, `test-vpn.py`, `test-vpn-lab.py`, `test-native-ssh.py`, `test-desktop.py`, `docs/benchmarks/installed.py`, `test-docker-engine.py`, `test-docker-volumes.py`, `test-docker-compose.py`, `packaging/check-vpn-linux.sh`. The POSIX fixtures (`test-loopback.py`, `test-network.py` and similar) might run in a virtualenv with `scripts/requirements-test.txt` but are not verified; if you try them, use `--ssh-engine system` first.
 
 ### Feature checks (manual)
 
@@ -773,14 +788,16 @@ Then run a long Terraform command from the app and press Stop. Expected: tests p
 **M24. VPN, portable. Disposable Mac or VM, MacPorts OpenConnect, your own test gateway.**
 
 ```sh
-./target/debug/rs-termix --check-vpn
+sudo mkdir -p /usr/local/bin
+sudo cp target/debug/rs-termix /usr/local/bin/rs-termix-portable     # a portable VPN needs a root-owned folder
+/usr/local/bin/rs-termix-portable --check-vpn
 ifconfig | grep -A3 utun
 scutil --dns
 netstat -rn
 pgrep openconnect
 ```
 
-Expected: with MacPorts OpenConnect and a root-owned prefix, `--check-vpn` prints "Approve the system VPN prompt to change routes and DNS on this computer." Without it, or with Homebrew only (by design): "Install the rs-termix VPN package, or use MacPorts OpenConnect for portable use." Connect: one administrator prompt, status running, a `utun` address, VPN resolvers in `scutil --dns`. Disconnect: routes and DNS restored, no `openconnect` process. Capture: status text and the four command outputs before, during and after.
+Then connect from that copy and check again with the four commands. Expected (from reading the code, not verified): with MacPorts OpenConnect and root-owned folders, `--check-vpn` prints "OpenConnect is installed. OpenVPN: VPN on this system needs the rs-termix installer, which is not released yet." Without MacPorts, or with Homebrew only (by design): that "needs the rs-termix installer" text as an error. Connect: one administrator prompt, "Connected", a `utun` address, VPN resolvers in `scutil --dns`. Disconnect: routes and DNS restored, no `openconnect` process. Remove `/usr/local/bin/rs-termix-portable` afterwards. Capture: status text and the four command outputs before, during and after.
 
 **M25. Diagnostics bundle and crash handler.**
 
@@ -872,6 +889,18 @@ sudo pkgutil --forget io.github.rs-termix.vpn
 
 Expected: `launchctl print system/io.github.rs-termix.vpn` now fails and `/Library/rs-termix` is gone.
 
+**M29b. VPN app behaviour (OpenVPN and OpenConnect). Same disposable Mac or VM as M29, installed app, your own test servers.** None of this has run on macOS.
+
+1. **Import .ovpn**: import a synthetic profile with its certificate files, read the review, **Save & Connect**. `ifconfig`, `netstat -rn` and `scutil --dns` show the tunnel, its routes and DNS.
+2. **OpenConnect sign-in**: **Add VPN** with server, type, username and password; check the certificate question, **Remember on this device**, then off and on again without typing.
+3. **Disconnect** restores routes and DNS: compare with the output from before connecting.
+4. **Menu bar icon and close**: close the window with a VPN on (it stays in the menu bar; **Quit and disconnect VPN** works, and Cmd+Q asks first). Try each choice of **When I close the window**.
+5. **Second launch**: open the app again while it is hidden, and run the binary from Terminal with the same database. The first window is raised. With `serve` running on the same database, the desktop refuses to start.
+6. **Notifications**: restart the test server while the window is hidden. Note which notifications appear and any permission prompt.
+7. **Sleep**: connect, sleep, wake. The row reconnects or says it needs sign-in; routes and DNS are sane.
+
+Capture: exact row texts, the command outputs before, during and after, and screenshots of the menu and notifications.
+
 **M30. Hosted runners (optional, needs the branch pushed and the packaging merged).** Dispatch `desktop.yml` in `build-only` mode for the `macos-arm64` and `macos-x64` artefacts (the Intel binary is cross-built there and never executed, so run it on the Intel Mac). Dispatch `vpn-platforms.yml` with `platform=macos` and `setup=true` to run the guarded `check-setup.sh` on `macos-26` and `macos-15-intel`.
 
 ## 6. Known risks
@@ -885,7 +914,7 @@ Ranked by how likely the code is wrong and how much breaks if it is. Paths are r
 
 ### Windows
 
-1. **Installed VPN, SYSTEM token check** (`network/vpn/windows/service.rs:133-151`). The desktop opens the impersonated LocalSystem token with `OpenAsSelf=1`, so the access check runs as the medium-integrity user. If denied, every connect and `--check-vpn` on an installed build fails. The text differs: `--check-vpn` passes the raw probe error through (`network/vpn.rs:140-165`), expected here "Cannot inspect VPN service token." (`service.rs:148`); a connect from the desktop replaces it with the generic "VPN service unavailable. Use a local desktop session, disconnect any active VPN or repair the installation." (`network/vpn/tunnel.rs:41`). "VPN service unavailable. Repair the rs-termix installation." means something else: the service registration check failed (`network/vpn.rs:104-107`).
+1. **Installed VPN, SYSTEM token check** (`network/vpn/windows/service.rs`). The desktop opens the impersonated LocalSystem token with `OpenAsSelf=1`, so the access check runs as the medium-integrity user. If denied, every connect and `--check-vpn` on an installed build fails. `--check-vpn` passes the raw probe error through, expected here "Cannot inspect VPN service token."; a connect from the desktop shows its own error on the VPN row. "The VPN component is damaged. Repair the rs-termix installation." means the service registration or bundled file check failed.
 2. **Portable VPN, cross-integrity token read** (`network/vpn/windows.rs:141-164`, `243`). The unelevated desktop calls `OpenProcessToken` on the elevated helper, which may be denied. The same-SID rule also means a standard user using another administrator's credentials always fails.
 3. **VPN activation window** (`network/vpn/tunnel.rs:181-193`, `227-233`). Only 5 seconds between OpenConnect printing "Configured as" and the address being bindable; `vpnc-script-win.js` can be slower. Result: FAILED and a killed tunnel on a working gateway. It also depends on that line reaching a piped stdout.
 4. **VPN console and stop** (`network/vpn/windows.rs:285-326`). A console window may stay visible under Windows Terminal. If Ctrl+C does not reach OpenConnect, the tunnel is killed after 15 seconds and routes or DNS may be left behind.
@@ -923,7 +952,7 @@ Ranked by how likely the code is wrong and how much breaks if it is. Paths are r
 
 1. `vpn_windows.py` has never run end to end (the placeholder gate stops it), and the pinned artefacts carry layout assumptions that are documented only in code.
 2. Both check scripts are gated to hosted runners and destructive; there is no scripted installer check for a personal machine.
-3. The packaging bundles OpenVPN, `ovpn-dco` and `tap-windows6`, but the main tree's runtime contains no OpenVPN code path on any OS: the installers ship files the application cannot yet drive.
+3. The packaging bundles OpenVPN, `ovpn-dco` and `tap-windows6`, and the runtime now has OpenVPN code for Windows and macOS. That code has never run, so W29b and M29b are its first use.
 4. `packaging/windows/NOTICES.md:51` still shows `--version 0.1.0`; the crate is at 0.3.1.
 
 ## 7. What to bring back
@@ -979,6 +1008,7 @@ Windows table:
 | W27 Portable package | | | | |
 | W28 Installer build | | | | |
 | W29 Installer check, upgrade, uninstall | | | | |
+| W29b VPN app behaviour | | | | |
 | W30 Hosted runners | | | | |
 
 macOS table (fill it once for the Apple Silicon Mac and once for the Intel Mac):
@@ -1015,6 +1045,7 @@ macOS table (fill it once for the Apple Silicon Mac and once for the Intel Mac):
 | M27 Portable package | | | | |
 | M28 VPN pkg build | | | | |
 | M29 Installer check, upgrade, uninstall | | | | |
+| M29b VPN app behaviour | | | | |
 | M30 Hosted runners | | | | |
 
 Recorded values (the steps ask for these specifically):
@@ -1034,6 +1065,7 @@ W25  exact VPN status texts and time to connected:
 W26b icacls entries on the backup folder and files:
 W29  exact --check-vpn text and exit code (console / RDP); connect text over RDP:
 W29  oemNN.inf names added by setup; any left after uninstall:
+W29b time to connected per VPN; did routes and DNS return; notification names:
 
 macOS (per machine)
 M1   full stat output:
@@ -1047,6 +1079,7 @@ M23  tools detected from a Finder launch; survivors after Stop:
 M25b modes of the backup folder and files:
 M28  minimum_macos and architecture from the JSON line:
 M29  exact --check-vpn text; time for openconnect to exit in each teardown case:
+M29b time to connected per VPN; did routes and DNS return; prompts seen:
 ```
 
 Attach:

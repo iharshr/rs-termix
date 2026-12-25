@@ -173,14 +173,16 @@ A live session has an owner, target, dimensions, subscribers, bounded output buf
 
 The target is one engine owner per data directory. A local MCP process will attach through an authenticated Unix socket or Windows named pipe. The read-only MCP tools can query the same SQLite file independently. Use versioned migrations, transactions, backups before upgrades, short writes and a local filesystem. [SQLite WAL](https://www.sqlite.org/wal.html) requires local coordination. Never place the live database in a Git checkout or a network share.
 
-The current store applies append-only numbered migrations and records the version in `PRAGMA user_version`. An existing database is copied and the copy checked before an upgrade, and pending steps commit together. A newer version is refused without changes. The database runs in WAL mode, writers take the lock up front and wait up to five seconds, and storage failures are typed. Read-only opens never migrate. Exclusive ownership of a data directory is not implemented.
+The current store applies append-only numbered migrations and records the version in `PRAGMA user_version`. An existing database is copied and the copy checked before an upgrade, and pending steps commit together. A newer version is refused without changes. The database runs in WAL mode, writers take the lock up front and wait up to five seconds, and storage failures are typed. Read-only opens never migrate. `desktop` and `serve` take an exclusive lock per database. Exclusive ownership of a whole data directory, and attaching to the owner, are not implemented.
 
 | Data | Local storage | GitHub sync default |
 | --- | --- | --- |
 | Hosts, folders, tags, pins and remote directory bookmarks | SQLite with stable host IDs | Encrypted logical records |
 | Script definitions | Local SQLite with stable script IDs and local review revisions | Encrypted source and endpoint. Execution inputs remain transient |
-| SSH tunnel and OpenConnect definitions | SQLite | Encrypted definitions. Running jobs, credentials, certificates and device installation state are excluded |
-| Remembered VPN login | OS keyring, with a device-only lookup reference in SQLite | Excluded, including certificate trust and the reference |
+| SSH tunnel, OpenVPN and OpenConnect definitions | SQLite | Encrypted definitions. Running jobs, credentials, certificates and device installation state are excluded |
+| VPN keys and certificates | SQLite, sealed with the device key | Excluded |
+| VPN options and reviews on this device | SQLite | Excluded |
+| Remembered VPN password, passphrase and pins | OS keyring, with a device-only lookup reference in SQLite | Excluded, including certificate trust and the reference |
 | Workspace preferences | SQLite | Pinned navigation, sidebar visibility and width, split orientation |
 | Named layouts | SQLite | Tab order, pinned endpoints, visible panes, split ratios, orientation and assistant visibility |
 | Last workspace and startup preference | SQLite on desktop, origin storage in a browser | Excluded |
@@ -259,11 +261,27 @@ Start with `list_hosts`. Add typed host details, file listing, bounded reads, pr
 - **Transport** — default to recursive SFTP. Use archive streaming when both ends support it. Show the selected mode, preserve relative layout, and fall back without silently changing overwrite policy. Add SCP compatibility where needed.
 - **Extract safely** — stage under the chosen root, reject absolute paths, traversal and escaping symlinks, bound expanded size, verify contents and recheck destination changes. Rename atomically where possible. Report partial results for merges and retain rollback information when available.
 - **Tunnels** — the [Network manager](NETWORK.md) supervises each reviewed local, reverse or SOCKS forward, on a pooled engine connection with reconnect or, for system hosts, one foreground OpenSSH client. It checks the saved endpoint and revision, requests loopback binds, handles conflicts and reaps children on stop. API launches require terminal opt-in. Connections belong to the runtime independently of SSH terminal tabs.
-- **OpenConnect** — the password flow runs unprivileged OpenConnect authentication with a private stdin pipe. On Linux, NetworkManager receives the session on the system bus, manages routes and DNS, and binds a temporary connection to the worker's D-Bus lifetime. The worker monitors and disconnects only its own active path. OS sign-in remains available through a separate nmcli workflow. Browser access to VPN activation always requires an explicit runtime opt-in.
-- **Windows and macOS system VPN** — a dedicated helper runs for one authenticated session after OS consent. The runtime and helper check their local peers before exchanging the cookie on a named pipe or Unix socket. The helper has no SQLite, keyring, UI or web startup path. It validates the final destination and fingerprint again, uses fixed installation paths and passes the session to OpenConnect through stdin. It monitors activation and teardown, including loss of the parent connection. Windows uses local-only [Credential Manager storage](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentiala). macOS uses Keychain.
-- **Installed VPN services** — Windows uses a [demand-start service](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights) with start and status access for interactive users. The service checks the pipe owner, local console session, token and installed program. The client checks the service PID, image and identity. On macOS, [launchd socket activation](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) starts the helper. It accepts the protected installed executable running as the active console user. An idle Mac helper exits after 30 seconds. The service entry point runs before catalog or UI initialization. The installed clients fail closed if the broker is unavailable. Portable copies retain per-session elevation. Linux continues to use the existing NetworkManager system service. No package changes global authorization policy.
-- **Setup probe** — `--check-vpn` verifies local OpenConnect startup and installed service communication where applicable. A reserved, empty diagnostic request returns before any tunnel command, cookie exchange, profile access, keyring operation or network change. The probe is available locally and does not add a web, AI or MCP capability.
-- **VPN keyring** — the runtime can remember a password and per-server certificate fingerprints independently after activation. A reconnect accepts only a profile ID and revision. It verifies the database, local marker, destination, protocol and username before using the entry. A fresh host, port or changed fingerprint cannot reuse a trust exception. Sync cannot read or write the keyring. Replaced or removed profiles lose access immediately. Cleanup of detached entries runs during later explicit VPN keyring use. See [device storage](NETWORK.md#what-stays-on-the-device).
+- **VPN** — OpenVPN and the OpenConnect family, as below. Browser access to VPN activation always needs `--enable-vpn`.
+
+### VPN modules
+
+Paths are under `crates/runtime/src/`. Only Linux has been run with real tunnels, in containers ([results](VERIFICATION.md#vpn-stage-3)). The Windows and macOS code is compiled or type-checked only.
+
+| Module | Role |
+| --- | --- |
+| `network/vpn/supervisor.rs` | One task owns the attempt or tunnel: connect, switch, disconnect, reconnect, resume and the run's secrets in memory. Its status channel feeds both UIs, the tray and notifications |
+| `network/vpn/openconnect.rs`, `openconnect/` | Unprivileged `openconnect --authenticate`, the prompt reader and the certificate check. The browser path is dead, so a server cannot open one |
+| `network/vpn/openvpn.rs`, `openvpn/` | `.ovpn` import, option rendering, the Linux connection, and the management-interface client for the helpers |
+| `network/vpn/nm.rs` | Linux. A volatile NetworkManager connection bound to our D-Bus client, secrets through our own secret agent, route reading for the status row |
+| `network/vpn/tunnel.rs`, `tunnel/` | Broker protocol 2: typed, bounded frames to a helper that starts the bundled `openconnect` or `openvpn` |
+| `network/vpn/windows*`, `macos*` | Demand-start Windows service, launchd job, and one-time elevated helper for portable OpenConnect. The helper has no SQLite, keyring, UI or web path |
+| `network/vpn/material.rs`, `vault.rs` | Keys and certificates sealed with the device key; passwords, passphrases and pins in the OS keyring |
+| `instance.rs` | One `desktop` or `serve` runtime per database: a file lock, and a private channel whose only message raises the window |
+| `notify.rs` | Best-effort desktop notifications. No address or username in the text |
+
+Questions go through the SSH prompt broker. Automatic attempts are silent: they stop instead of asking. A profile that arrived or changed through sync needs one review before it connects. The [VPN guide](NETWORK.md#how-a-tunnel-is-brought-up) describes the behaviour.
+
+`--check-vpn` checks installed files and that OpenConnect starts, and asks an installed helper to answer. It reads no profile or keyring and changes no network setting.
 
 ## 6. Delivery and performance
 

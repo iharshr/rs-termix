@@ -485,8 +485,7 @@ impl Sent {
         self.ready || self.typed.is_some()
     }
     fn count(&mut self, lines: &[String]) {
-        let request = |l: &&String| l.starts_with("POST https://") || l.starts_with("GET https://");
-        self.requests += lines.iter().filter(request).count();
+        self.requests += lines.iter().filter(|l| requests(l)).count();
     }
     /// Whether the server can have refused something. Before that, the same words are part of
     /// a banner, which stays in view for every field of its form.
@@ -505,6 +504,10 @@ impl Sent {
         };
         after(self.typed) || after(self.code) || self.ready && used && self.requests > 1
     }
+}
+/// The client reports a request that it sends.
+fn requests(line: &str) -> bool {
+    line.starts_with("POST https://") || line.starts_with("GET https://")
 }
 #[derive(Clone, Copy, PartialEq)]
 enum At {
@@ -734,7 +737,7 @@ impl SignIn<'_> {
             let session = helper::session(&output.bytes[..output.length]);
             return session.map(End::Session).ok_or(VpnError::Internal);
         }
-        match signal(reader.lines(), reader.context()) {
+        match self.found(reader.lines(), reader.context()) {
             Some(Signal::DecryptFailed) => Err(VpnError::PassphraseWrong),
             found => match self.verdict(found, sent, At::End)? {
                 Some(end) => Ok(end),
@@ -742,6 +745,22 @@ impl SignIn<'_> {
                 None => Err(failure(reader.lines())),
             },
         }
+    }
+
+    /// [`signal`], and what only the protocol tells.
+    fn found(&self, lines: &[String], context: &[String]) -> Option<Signal> {
+        // GlobalProtect refuses a sign-in with status 512. The client only reports the
+        // status, and asks for the password again without another request. After the
+        // portal it tries the gateway by itself: if that gets the 512, it fetches the
+        // gateway's own form first, whose questions are new ones.
+        let refused = || {
+            let at = lines
+                .iter()
+                .rposition(|l| l == "Unexpected 512 result from server");
+            at.is_some_and(|at| !lines[at..].iter().any(|l| requests(l)))
+        };
+        let gp = self.spec.protocol == "gp";
+        signal(lines, context).or_else(|| (gp && refused()).then_some(Signal::Rejected))
     }
 
     /// What the lines before a prompt, or before the end, say about what was sent.
@@ -772,7 +791,7 @@ impl SignIn<'_> {
         reader: &Reader,
         sent: &mut Sent,
     ) -> Result<Reply, VpnError> {
-        let found = signal(reader.lines(), reader.context());
+        let found = self.found(reader.lines(), reader.context());
         sent.count(reader.lines());
         let send = |text: &str| Ok(Reply::Send(Zeroizing::new(text.to_owned())));
         match event {

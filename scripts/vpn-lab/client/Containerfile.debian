@@ -10,5 +10,5 @@ RUN apt-get update \
     libsecret-tools gnome-keyring libfontconfig1 libfreetype6 \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home lab
-COPY lab.py /lab/lab.py
+COPY lab.py product.py /lab/
 CMD ["sleep", "infinity"]

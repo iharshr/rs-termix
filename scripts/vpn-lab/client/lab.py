@@ -403,6 +403,8 @@ def recover():
     if managed:
         run("nmcli", "-w", "10", "connection", "delete", "lab-vpn", ok=False)
     names = ("openconnect", "openvpn", "openvpn.real", "vpnc-script")
+    # The product of a case that was cut off.
+    run("pkill", "-KILL", "-x", "rs-termix", ok=False)
     for name in names:
         run("pkill", "-KILL", "-x", name, ok=False)
     wait_for("the clients to end", lambda: not any(arguments(name) for name in names), 5)
@@ -473,7 +475,8 @@ def polkit():
     wait_for("polkitd to stop", lambda: run("pgrep", "-x", "polkitd", ok=False).returncode)
     program = next(p for p in ("/usr/lib/polkit-1/polkitd", "/usr/libexec/polkitd") if os.path.exists(p))
     with open("/tmp/polkit.log", "ab") as log:
-        subprocess.Popen([program, "--no-debug"], stdout=log, stderr=log, start_new_session=True)
+        # With its messages: what it answered belongs to the log of a failed case.
+        subprocess.Popen([program], stdout=log, stderr=log, start_new_session=True)
     wait_for("polkitd", lambda: run("dbus-send", "--system", "--print-reply", "--dest=org.freedesktop.DBus",
                                     "/", "org.freedesktop.DBus.GetNameOwner",
                                     "string:org.freedesktop.PolicyKit1", ok=False).returncode == 0)
@@ -502,7 +505,9 @@ def networkmanager():
     polkit()
     Path("/etc/NetworkManager/NetworkManager.conf").write_text(
         "[main]\nplugins=keyfile\nno-auto-default=*\ndns=default\nauth-polkit=true\n"
-        "[connectivity]\nenabled=false\n")
+        "[connectivity]\nenabled=false\n"
+        # CORE has what NetworkManager asks polkit, for the log of a failed case.
+        "[logging]\ndomains=DEFAULT,CORE:DEBUG\n")
     # NetworkManager must own eth0 and the default route. While eth0 is merely
     # "connected (externally)" it refuses every VPN: "Could not find source connection".
     profile = Path("/etc/NetworkManager/system-connections/lab-eth0.nmconnection")

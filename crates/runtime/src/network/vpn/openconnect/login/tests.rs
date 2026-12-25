@@ -407,6 +407,44 @@ async fn three_wrong_passwords_are_three_processes_and_then_it_stops() {
 }
 
 #[tokio::test]
+async fn globalprotect_refuses_a_password_with_status_512() {
+    let wrong = "POST https://vpn-server:4431/global-protect/prelogin.esp
+POST https://vpn-server:4431/global-protect/getconfig.esp
+Unexpected 512 result from server
+Password: {idle}";
+    let mut lab = Lab::new(&[wrong]).await;
+    lab.spec["protocol"] = "gp".into();
+    lab.silent = true;
+    assert_eq!(lab.run(vec![]).await.err(), Some(VpnError::Rejected));
+}
+
+#[tokio::test]
+async fn a_globalprotect_gateway_with_its_own_password_is_asked() {
+    // As 9.21 prints it: the portal accepts, the gateway refuses the automatic try.
+    let script = "POST https://vpn-server:4431/global-protect/prelogin.esp
+POST https://vpn-server:4431/global-protect/getconfig.esp
+POST https://vpn-server:4431/ssl-vpn/login.esp
+Unexpected 512 result from server
+POST https://vpn-server:4431/ssl-vpn/prelogin.esp
+Password: {idle}POST https://vpn-server:4431/ssl-vpn/login.esp
+";
+    for silent in [false, true] {
+        let mut lab = Lab::new(&[&done(script)]).await;
+        lab.spec["protocol"] = "gp".into();
+        lab.silent = silent;
+        if silent {
+            let needs = Some(VpnError::NeedsSignIn(Need::Code));
+            assert_eq!(lab.run(vec![]).await.err(), needs);
+        } else {
+            let asked = lab.run(vec![field(CODE)]).await.unwrap();
+            assert!(matches!(asked[0].kind, PromptKind::Interactive { .. }));
+            assert_eq!(lab.typed(1), [PASSWORD, CODE]);
+        }
+        assert!(!lab.answered().refused);
+    }
+}
+
+#[tokio::test]
 async fn a_typed_password_that_is_wrong_can_be_corrected() {
     let wrong = recorded("9.21/wrong-password-typed");
     let mut lab = Lab::new(&[&wrong, &done(&recorded("9.21/password"))]).await;

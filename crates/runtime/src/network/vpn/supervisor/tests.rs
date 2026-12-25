@@ -1271,6 +1271,34 @@ async fn the_session_comes_first_and_the_sign_in_after_it() {
 }
 
 #[tokio::test]
+async fn a_session_the_server_forgot_is_replaced_by_one_silent_sign_in() {
+    let lab = Lab::new().await;
+    let vpn = lab.save(openconnect("Office")).await;
+    let control = lab.up();
+    control.session.store(true, SeqCst);
+    lab.connect(&vpn, Some("planted")).await;
+    lab.reach(Stage::Connected).await;
+    lab.up();
+    control.send(TunnelEvent::Lost(VpnError::NeedsSignIn(Need::Password)));
+    lab.reach(Stage::Reconnecting).await;
+    lab.pass_until(Stage::Connected).await;
+    let again = &lab.seen()[1];
+    assert!(!again.session && again.silent && again.password.is_some());
+
+    // A refused password ends it: it is not sent a second time.
+    let lab = Lab::new().await;
+    let vpn = lab.save(openconnect("Office")).await;
+    let control = lab.up();
+    control.session.store(true, SeqCst);
+    lab.connect(&vpn, Some("planted")).await;
+    lab.reach(Stage::Connected).await;
+    lab.play(Step::Fail(VpnError::Rejected));
+    control.send(TunnelEvent::Lost(VpnError::NeedsSignIn(Need::Password)));
+    lab.pass_until(Stage::NeedsSignIn).await;
+    assert_eq!((lab.code(), lab.seen().len()), (Some("rejected"), 2));
+}
+
+#[tokio::test]
 async fn the_sign_in_waits_for_what_the_session_left_behind() {
     for clean in [true, false] {
         let lab = Lab::new().await;

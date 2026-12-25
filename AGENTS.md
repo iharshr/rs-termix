@@ -24,6 +24,10 @@ Agree on shared types and endpoints before parallel edits. Assign one owner for 
 - The built-in engine (`crates/runtime/src/ssh`) is the default for terminal, files, tunnels and Docker, with system OpenSSH as a selectable fallback. Keep russh types inside that module. Test changes to both engines.
 - Remember SSH passwords and passphrases only on opt-in, in the OS keyring. Secrets, host keys and engine preferences stay device-local and out of sync, AI, MCP, errors and logs.
 - Saved hosts connect in one click. Keep review for first use, a changed endpoint, a changed host key and destructive actions. Automatic reconnects never prompt.
+- One `desktop` or `serve` runtime owns a database (`crates/runtime/src/instance.rs`). Take the lock before opening the store.
+- VPN questions use the SSH prompt broker. Silent attempts and reconnects never ask or raise a system dialog. Never pass `--no-external-auth` to OpenConnect, and always give it a dead `--external-browser`.
+- VPN pins stay on the device, and VPN keys and certificates are sealed with the device key. Neither syncs. Secrets never go into process arguments or inline into a NetworkManager connection.
+- Tests never touch a real NetworkManager, keyring, route or DNS setting. Use fakes, a private D-Bus or the lab's containers.
 - Keep the preview on loopback and terminal access opt-in. An agent tool that adds a side effect needs a scoped operation and independent approval.
 - Keep actual configuration in its own private repository. A sync change must demonstrate no lost updates, no publication on conflict and no writes during preview.
 - Test against temporary directories and mock providers by default. Keep generated assets, databases, recordings, screenshots containing user data and private exports out of Git.
@@ -49,6 +53,7 @@ CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:terminal
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:files
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:scripts
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:network
+CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:vpn
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:docker
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:projects
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:account
@@ -60,6 +65,8 @@ python3 -B -m unittest discover -s packaging -p 'test_*.py'
 Set `CHROME_PATH` to a local Chromium-compatible browser. The terminal smoke test checks system OpenSSH against a loopback fixture that disconnects before authentication, then checks the built-in engine's routes and runs `tests/ssh.mjs`, which uses a mock API for prompts, Save & Connect and changed keys. Set `RS_TERMIX_BINARY` to a standalone copy of the release executable for the catalog and terminal tests. The file and script browser suites use mock transports. For the embedded script UI with authenticated OpenSSH, use `scripts/test-loopback.py BINARY --browser` with the isolated test environment described in verification.
 
 `scripts/verify-env/run.sh BINARY -- COMMAND` runs a test in a disposable Debian bookworm container with the checkout read-only and no network beyond loopback; build BINARY for bookworm. It needs podman or docker and exits 77 without either. The loopback scripts (`test-loopback.py`, `test-identity.py`, `test-network.py`, `test-docker.py`, `test-compose-ssh.py`, `test-volume-ssh.py`) and `test-ai.py` take `--ssh-engine builtin|system`; run both for SSH changes. [Verification](docs/VERIFICATION.md#reproduce-the-checked-in-linux-tests) has the commands.
+
+For VPN changes, run `python3 -B scripts/test-vpn.py target/debug/rs-termix` (simulated NetworkManager on a private bus) and `python3 -B scripts/test-vpn-lab.py target/debug/rs-termix --client bookworm` and `--client trixie` (real tunnels in rootless podman, needs `/dev/net/tun`; `--case NAME` runs one). Also lint platform code with `cargo clippy --locked -p rs-termix --target x86_64-pc-windows-gnu --all-targets -- -D warnings` and the same for `aarch64-apple-darwin`, which needs stand-in C tools on Linux and links nothing.
 
 `scripts/test-ssh-engine.py` drives the built-in engine against a real OpenSSH server in a container. It needs podman or docker (`RS_TERMIX_CONTAINER` chooses), builds and removes its own image, and exits 77 when neither is installed. It uses generated accounts and keys and a temporary home and database. It does not cover the SSH agent, `MaxSessions` limits or a stalled server; the Rust engine tests in `crates/runtime/src/ssh/tests.rs` cover those against an embedded server.
 

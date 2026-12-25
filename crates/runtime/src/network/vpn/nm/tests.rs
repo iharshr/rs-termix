@@ -90,6 +90,10 @@ enum Play {
     Reason(u32),
     /// Refuses the call.
     Refuse,
+    /// polkit is slow: what waits for it is answered later than an ordinary call.
+    Stall,
+    /// The permission call fails.
+    Broken,
     /// Never reports anything.
     Nothing,
 }
@@ -145,13 +149,18 @@ async fn ask(
 }
 #[zbus::interface(name = "org.freedesktop.NetworkManager")]
 impl Manager {
-    async fn get_permissions(&self) -> HashMap<String, String> {
-        ["network-control", "settings.modify.own"]
+    async fn get_permissions(&self) -> zbus::fdo::Result<HashMap<String, String>> {
+        match self.play {
+            Play::Stall => std::thread::sleep(REPLY + Duration::from_secs(1)),
+            Play::Broken => return Err(zbus::fdo::Error::Failed("no".into())),
+            _ => (),
+        }
+        Ok(["network-control", "settings.modify.own"]
             .into_iter()
             .zip(self.permissions)
             .filter(|(_, answer)| !answer.is_empty())
             .map(|(name, answer)| (format!("{NM}.{name}"), answer.to_owned()))
-            .collect()
+            .collect())
     }
     #[zbus(name = "AddAndActivateConnection2")]
     async fn activate(
@@ -221,7 +230,8 @@ impl Manager {
                     state(&bus, 5, 1).await;
                 }
                 Play::Reason(code) => state(&bus, 6, code).await,
-                Play::Slow | Play::Refuse | Play::Nothing => (),
+                Play::Stall => state(&bus, 5, 1).await,
+                Play::Slow | Play::Refuse | Play::Nothing | Play::Broken => (),
             }
         });
         let root = OwnedObjectPath::try_from("/org/freedesktop/NetworkManager/Settings/7");
@@ -252,7 +262,7 @@ async fn state(bus: &Connection, state: u32, reason: u32) {
     signal(bus, ACTIVE_PATH, state, reason).await;
 }
 
-struct Agents(Log);
+struct Agents(Log, Play);
 #[zbus::interface(name = "org.freedesktop.NetworkManager.AgentManager")]
 impl Agents {
     async fn register_with_capabilities(
@@ -263,6 +273,9 @@ impl Agents {
     ) {
         assert!((3..=255).contains(&identifier.len()) && !identifier.contains(".."));
         assert_eq!(capabilities, 1);
+        if self.1 == Play::Stall {
+            std::thread::sleep(REPLY + Duration::from_secs(1));
+        }
         lock(&self.0).agent = header.sender().map(ToString::to_string);
     }
 }
@@ -390,7 +403,7 @@ async fn fake(play: Play, permissions: [&'static str; 2]) -> Option<Fake> {
         approved: approved.clone(),
     };
     server.at(ROOT, manager).await.unwrap();
-    server.at(AGENTS, Agents(seen.clone())).await.unwrap();
+    server.at(AGENTS, Agents(seen.clone(), play)).await.unwrap();
     let slow = play == Play::Slow;
     server.at("/org/freedesktop", Tree { slow }).await.unwrap();
     nm.request_name(NM).await.unwrap();
@@ -866,6 +879,21 @@ async fn permission_is_read_before_any_call() {
     }
 }
 
+/// Seen with polkit 122: it can take 15 s, and then answers yes.
+#[tokio::test]
+async fn a_slow_or_failed_permission_check_is_not_a_refusal() {
+    for (play, expected) in [
+        (Play::Stall, None),
+        (Play::Broken, Some(VpnError::Activation)),
+    ] {
+        let Some(fake) = fake(play, ["yes", "yes"]).await else {
+            return;
+        };
+        let (result, _) = fake.start(false).await;
+        assert_eq!(result.as_ref().err(), expected.as_ref());
+    }
+}
+
 #[tokio::test]
 async fn a_stop_after_an_approval_waits_until_the_connection_is_gone() {
     for removed in [true, false] {
@@ -1253,23 +1281,25 @@ fn silence_is_an_interruption_until_a_byte_arrives() {
     for seconds in [0, 5, 100, 200] {
         assert_eq!(is(meter.sample(at(seconds), Some((10, 10)))), "");
     }
-    for (seconds, counts, expected) in [
-        (205, (10, 11), ""),
-        (220, (10, 12), ""),
-        (224, (10, 12), ""),
-        (225, (10, 12), "interrupted"),
-        (230, (10, 13), ""),
-        (300, (11, 14), "resumed"),
-        (305, (12, 14), ""),
+    for (millis, counts, expected) in [
+        // The silence counts from the last sample before something went out.
+        (205_000, (10, 11), ""),
+        (210_000, (10, 12), ""),
+        (215_000, (10, 12), ""),
+        // A tick a moment early still counts.
+        (219_999, (10, 12), "interrupted"),
+        (230_000, (10, 13), ""),
+        (300_000, (11, 14), "resumed"),
+        (305_000, (12, 14), ""),
         // A byte in between starts the time again.
-        (310, (12, 15), ""),
-        (325, (13, 16), ""),
-        (330, (13, 17), ""),
-        (349, (13, 18), ""),
-        (350, (13, 18), "interrupted"),
+        (310_000, (12, 15), ""),
+        (315_000, (13, 16), ""),
+        (320_000, (13, 17), ""),
+        (330_000, (13, 18), ""),
+        (335_000, (13, 18), "interrupted"),
     ] {
-        let event = meter.sample(at(seconds), Some(counts));
-        assert_eq!(is(event), expected, "{seconds}");
+        let now = start + Duration::from_millis(millis);
+        assert_eq!(is(meter.sample(now, Some(counts))), expected, "{millis}");
     }
     // The interface is gone: no counts, not an error.
     assert_eq!(is(meter.sample(at(400), None)), "");

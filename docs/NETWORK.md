@@ -1,24 +1,26 @@
-# Network profiles · M3.6a, M7.3a, M7.3c, M7.3d and M7.3e
+# Tunnels and VPNs · M3.6a, M7.3a to M7.3e
 
-## Implementation plan
+## What Network does
 
-1. **Saved definitions.** Keep named tunnel and VPN definitions in SQLite. Include them in encrypted workspace sync. Validate every field at save and start. Bind a tunnel to both its saved host ID and the reviewed username, address and SSH port. Require a fresh edit after a destination changes.
-2. **Tunnel supervisor.** Give one runtime ownership of each forward and listening port it requests. Use the built-in SSH engine, or system OpenSSH without a shell for hosts set to it. Confirm the direction, listening machine and destination before each start. Handle startup conflicts, failed authentication, stop during connection, lost connections and runtime exit.
-3. **OpenConnect supervisor.** Use OpenConnect for password login or delegate interactive sign-in to the OS. Use NetworkManager on Linux and an OS-authorized helper for a single tunnel on Windows or macOS.
-4. **Both workspaces.** Provide the same Network actions in Slint and the embedded browser. Keep the server on loopback, with separate opt-ins for SSH and VPN activation. Show transitional states, errors, refresh and stop. Saving alone, startup, import and sync never start a connection.
-5. **Verification.** Use throwaway keys, an isolated SSH server, a local echo service, a simulated NetworkManager and synthetic UI records. A real VPN trial needs a dedicated test device, gateway and approval to change its routes.
-6. **Follow-up.** Test Linux desktop agents, DNS and route restoration on a real VPN. Sign the macOS and Windows helpers and qualify elevation, route restoration and crash recovery on live systems. Keep the server offline from mobile clients until the authenticated remote gateway is ready.
+- **Tunnels** are SSH port forwards through a saved host. Each has its own switch.
+- **VPNs** use OpenVPN or the OpenConnect family. Each has its own switch. One VPN runs at a time.
+- Definitions live in SQLite and are part of encrypted workspace sync. Passwords, keys, certificates and saved trust stay on the device.
+- Saving, import and sync never start a connection. The only automatic start is one VPN that you mark **Connect when rs-termix starts**.
+- A tunnel or VPN belongs to the running rs-termix process. It stops when that process exits.
+
+The VPN described here is in the source tree only. It is not in a published release.
 
 ## Using Network
 
-Open **Network → New profile**. Desktop opens directly. Browser users run `rs-termix serve --enable-terminal` for SSH and can add `--enable-vpn` for system VPN activation. Both switches are optional. Without them, the corresponding profiles can still be saved and edited. The authenticated browser controls connections on the machine running the server. Closing a tab leaves those connections running. Use **Stop** or exit the runtime normally.
+Open **Network**. The **VPN** list comes first, then **Tunnels**. The buttons are **Add VPN**, **Import .ovpn** and **Add tunnel**. Desktop needs no flag. Browser users run `rs-termix serve --enable-terminal` for SSH tunnels and add `--enable-vpn` for VPNs. Without a flag the profiles can still be saved and edited. The browser controls connections on the machine that runs the server, and closing the tab leaves them running.
 
 | Type | Requested listener | Where the destination is reached | Example |
 | --- | --- | --- | --- |
 | Local | Runtime at 127.0.0.1 | From the saved SSH host | Local port 15432 to db.internal port 5432 |
 | Remote | SSH server at 127.0.0.1 | From the runtime | Server port 18080 to runtime 127.0.0.1 port 8080 |
 | Dynamic | Runtime at 127.0.0.1 | The SSH host opens destinations requested by a SOCKS client | Set the client to SOCKS5 on local port 1080 |
-| OpenConnect | OS VPN interface | Determined by VPN policy | Gateway vpn.example.org/group with the appropriate VPN protocol |
+
+A tunnel asks you to review it the first time it starts, and again after its destination changes.
 
 ### SSH requirements
 
@@ -32,57 +34,143 @@ A running listener does not guarantee that the destination service is reachable 
 
 Review every remote forward with the server administrator. The server's [GatewayPorts policy](https://man.openbsd.org/sshd_config#GatewayPorts) can force an externally reachable listener even when the client asks for loopback. Other local users on a shared machine may also reach a loopback port. Avoid forwarding sensitive services, including this preview's HTTP endpoint.
 
-### Connect a system VPN
+## Connect a system VPN
 
-[Desktop sign-in](images/vpn-desktop.png) · [Browser sign-in](images/vpn-web.png)
+A VPN changes routes and DNS for the whole computer, so other programs are affected too.
 
-Use a local desktop session. The [VPN installer preview](../packaging/README.md#vpn-setup-preview) is available in the source tree. It has not been released. Approve the installer through the operating system, then launch the installed app as a normal user. Never put an administrator password into a VPN profile.
+### Add a VPN
 
-| Desktop | What setup provides | Where the saved login lives |
+1. Choose **Add VPN**.
+2. Enter the **Server**, choose the **Type**, and enter your **Username** and **Password**. The username may stay empty. The server then asks for it. No type is preselected. It is usually the name of the app your provider tells you to install.
+3. Tick **Remember on this device** if you want to connect again without typing.
+4. Choose **Save & Connect**.
+
+Add a client certificate if your provider gave you one: a PEM file with certificate and key, two PEM files, or a PKCS#12 file. **Advanced** holds the name, the group or gateway, the reported system, reconnect and connect on start. Errors stay beside the form and typed values stay.
+
+### Import .ovpn
+
+Choose **Import .ovpn**, or drop one `.ovpn` or `.conf` file and its certificate files on the page. Before anything is saved, a review shows:
+
+- the name, the servers and how you sign in;
+- files that the profile needs and that are missing;
+- problems that stop saving, and warnings such as a profile that does not check the server's certificate;
+- unknown settings, which you can leave out with **Save without these settings**;
+- refused settings (programs, plugins, proxies) and ignored ones;
+- the routing choice: send all traffic through this VPN, or only the VPN's own networks;
+- username, password, key passphrase and **Remember on this device**.
+
+Then choose **Save** or **Save & Connect**. On Linux, "all traffic" is preselected. If websites stop loading while connected, choose "Only the VPN's own networks". TAP and static-key profiles are not supported.
+
+### The switch and what the row says
+
+One switch per VPN turns it on and off. A click while it is busy cancels.
+
+| Row text | Meaning |
+| --- | --- |
+| Not connected | The VPN is off |
+| Finding the server… | The server name is being resolved |
+| Signing in… / Waiting for your answer | Sign-in is running, or a question is open |
+| Waiting for approval from your system… | The operating system is asking for permission |
+| Setting up the connection… | The tunnel, routes and DNS are being set up. OpenVPN on Linux shows this for the whole connect |
+| Connected | Followed by address, time, traffic and, on Linux, what is routed: "All traffic", "All IPv4 traffic" or "Only the VPN's networks" |
+| No answer from the VPN server. Waiting… | The client is still trying by itself |
+| Connection lost. Trying again in … (attempt …) | rs-termix is reconnecting |
+| Disconnecting… | The tunnel is being removed |
+| Any other message | The connection failed or needs you. The row button says what to do: **Try again**, **Sign in**, **Check certificate**, **Edit**, **Add file**, **Setup help** or **Review** |
+
+The route line on a connected row is read from the system's route tables. It can lag by a few seconds, and it does not recognise routes narrower than /4 or policy routing.
+
+**Questions.** A server certificate that the system does not trust is shown with its fingerprint. Check it with your administrator. Trust it once, trust and remember it, or cancel. A changed saved certificate gets a warning, and Cancel has the focus. Groups, gateways, one-time codes and other server questions are asked in the same dialog. One-time codes are never stored.
+
+**Status chip.** When you have a VPN profile, a chip is always visible: "VPN off", "Connecting…", the VPN's name, "Reconnecting…", "Disconnecting…" or "VPN: sign in". A click opens Network.
+
+**One VPN at a time.** Turning on a second VPN offers **Switch to NAME**. The first one is disconnected before the second starts.
+
+**Review after sync.** A profile that arrived or changed through sync asks for one review before it connects. A rename does not.
+
+### Remember on this device
+
+The password, key passphrase and trusted certificate fingerprints are kept in the operating system's keyring: Secret Service through `secret-tool` on Linux, Credential Manager on Windows, Keychain on macOS. They are saved after a successful sign-in. **Forget sign-in** in the row menu removes them. A password that the server refused is not sent again until a sign-in succeeds.
+
+### Reconnect and connect on start
+
+**Reconnect automatically** is on by default. After a lost connection rs-termix waits 1, 2, 5, 10, 20, 30 and then 60 seconds, roughly, with no limit for network errors. It tries an existing OpenConnect session first. A reconnect never asks a question. If the server wants a password or code, the row says so and you choose **Sign in**. A rejected sign-in stops the retries. A first connection that fails is not retried.
+
+On Linux a silent server is noticed late. The design value is about 20 seconds. In one test run it was not shown until the server answered again (see [verification](VERIFICATION.md#vpn-stage-3)).
+
+**There is no kill switch.** Traffic can leave outside the VPN while it reconnects, and after it has dropped.
+
+**Connect when rs-termix starts** can be set for one VPN on each device. It runs after the window opens, or after `serve --enable-vpn` starts listening. It never asks. Without a saved sign-in the row says that it needs one. rs-termix does not start by itself when you log in.
+
+### Window, tray and second launch (desktop)
+
+Under **On this device** on the Network page, **When I close the window** offers:
+
+- **Keep running while a VPN or tunnel is active** (default)
+- **Always keep running**
+- **Quit**
+
+The tray icon shows the state. Its menu has the VPNs (up to eight), **Open rs-termix** and **Quit**, or **Quit and disconnect VPN** when one is active. Quit is also in the window's side menu and on Ctrl+Q (Ctrl+Shift+Q while a terminal has the focus, Cmd+Q on macOS). Without a tray, start rs-termix again to bring the window back. In the default setting and without a tray, a hidden rs-termix quits when the last connection ends.
+
+Only one `desktop` or `serve` process can use a database. A second desktop launch shows the first window. A second `serve` stops with a message.
+
+**Show notifications** covers a lost and restored connection, a VPN that stopped or needs you to sign in, and a question while the window is hidden. The browser shows messages on the page instead.
+
+Tray, notifications and window behaviour were tested without a real desktop only.
+
+### What the app never does
+
+- You never type an administrator password into it. The operating system asks in its own dialog where one is needed.
+- No kill switch.
+- No browser (SAML) sign-in. Such a VPN is refused, and the client cannot open a browser. On Linux, **Desktop sign-in** stays in the row menu when the OpenConnect sign-in dialog of NetworkManager is installed. It was not tested with a real server.
+- No WireGuard and no IKEv2.
+- No more than one VPN at once, no smart cards, no proxies, no host-check (HIP or CSD) programs, no stored one-time-code seeds.
+- No VPN control through MCP or AI.
+
+### What was tested, by protocol
+
+| Protocol | Tested how |
+| --- | --- |
+| OpenVPN | Real tunnels in containers against an OpenVPN server. No OpenVPN Access Server |
+| AnyConnect | Real tunnels in containers against ocserv. No Cisco gateway |
+| GlobalProtect, Fortinet, F5, NC | Sign-in only, against OpenConnect's simulated servers. No tunnel |
+| Pulse, Array | Not tested |
+
+The containers ran Debian 12 and 13 with NetworkManager, on x86-64. [Verification](VERIFICATION.md#vpn-stage-3) has the results and the limits.
+
+OpenVPN's dynamic challenge needs NetworkManager-openvpn 1.12 or newer. Debian 12 and Ubuntu 24.04 ship 1.10.2, which shows a message instead.
+
+### Operating systems
+
+| System | State | What it needs |
 | --- | --- | --- |
-| Windows x64 | Setup installs the CLI, the routing script, [Wintun](https://www.wintun.net/) and a demand-start Windows service. Launch rs-termix from Start. | Windows Credential Manager, local to this user and machine |
-| Mac, Intel or Apple Silicon | The matching package installs an app with the CLI, its libraries, the routing script and a system helper. Launch rs-termix from Applications. | macOS Keychain |
-| Ubuntu, Debian or Fedora x64 | The distro-matched setup includes the app, CLI and NetworkManager plugin. The package manager installs the rest in the same transaction. The regular .deb and .rpm can obtain these components from the distro as dependencies. | Desktop Secret Service |
+| Linux | Tested in containers as above. Not tried on a real desktop session | NetworkManager, its OpenConnect and OpenVPN plugins, `openconnect` 9 or newer, `openvpn`, and `secret-tool` to remember passwords. Your account must be allowed to manage NetworkManager connections |
+| Windows | Compiled only. Never run | Not available to end users until the installer is signed, reviewed and published |
+| macOS | Type-checked and linted only, with stand-in C tools. Never built or run | Not available to end users until the package is signed, notarized, reviewed and published |
 
-**Later connections.** Windows and macOS start their installed helpers automatically. The app stores no administrator credentials. Linux keeps the desktop's NetworkManager policy. A managed computer may require additional authentication. Updates, repairs and removal can require another administrator approval. A keyring unlock, a changed certificate or a VPN challenge may still need your attention.
+On Windows and macOS the [installer preview](../packaging/README.md#vpn-setup-preview) is for internal testing and must not be distributed. A portable copy can start OpenConnect only from a folder that only administrators can change, and asks for elevation for each connection. OpenVPN needs the installed app.
 
-**Browser.** Start the installed executable with `serve --enable-vpn`. The VPN affects the computer running rs-termix. The web page cannot install a helper or change OS permissions.
+**Check setup.** `rs-termix --check-vpn` checks that the VPN files are installed and that OpenConnect starts. On an installed Windows or macOS copy it also asks the local helper. It contacts no gateway and changes no route.
 
-**Check setup.** With the VPN disconnected, run the installed executable with `--check-vpn`. It checks that OpenConnect starts. On an installed Windows or Mac build it also checks the local helper. It does not contact a gateway or modify routes. If setup fails, use the installed app in a local desktop session and repair the installation if necessary.
+## What stays on the device
 
-**Portable downloads.** The raw binaries and archives keep their existing behavior. They require an administrator-installed [OpenConnect CLI](https://www.infradead.org/openconnect/building.html) and can prompt for permission per connection. Windows looks for `openconnect.exe` and [`vpnc-script-win.js`](https://www.infradead.org/openconnect/vpnc-script.html) together under Program Files in OpenConnect or OpenConnect-GUI, plus a supported driver. Portable macOS builds use the root-owned [MacPorts installation](https://ports.macports.org/port/openconnect/) from `sudo port install openconnect vpnc-scripts`. Linux needs NetworkManager, OpenConnect, its NetworkManager plugin and secret-tool for saved passwords.
+- Passwords, key passphrases and trusted fingerprints: OS keyring. SQLite holds only a reference.
+- Certificates and private keys: SQLite on this device, sealed with the device key. The synced profile only names what is needed, and a second device asks for the file once (**Add file**).
+- Reconnect, connect on start, the close setting and reviews: this device.
+- While a client needs key files, they are written to a private folder (mode 0600 on Linux, in the user's runtime folder) and removed when the tunnel or attempt ends. After `kill -9` they can stay. They are meant to be swept at the next start, which no lab case has shown. If the runtime folder is on disk, they stay there until then.
+- NetworkManager, the VPN clients and the helpers hold their own copies of secrets in memory. rs-termix passes secrets to NetworkManager through its own secret agent and never puts them in command arguments, logs or sync.
 
-1. Choose **Network → + VPN**. Enter the server address your administrator supplied. For [GlobalProtect](https://www.infradead.org/openconnect/globalprotect.html), use the portal hostname when available. An IP address can trigger a certificate name mismatch. Leave **GlobalProtect (gp)** selected unless your provider uses a different protocol.
-2. Enter your **VPN** username and password. To reconnect with one click later, select **Remember password** and choose **Save & connect**. A profile name is optional and defaults to the server address. **Save profile** alone discards the password and leaves the VPN stopped.
-3. OpenConnect handles the portal and a single advertised gateway. If you see a certificate warning, check the server, port and entire fingerprint with your administrator through a trusted channel. Choose **Trust & remember** to save that decision on this device or **Trust once** for this login. The gateway may have a separate certificate. Cancel if you cannot confirm a fingerprint.
-4. Approve the system permission dialog if one appears. Only enter VPN credentials in the app. Your operating system handles administrator credentials. The VPN's routes and DNS can affect other applications on the computer. A split tunnel may route only specified destinations.
-5. Choose **Disconnect** to end the session. Next time, choose **Connect** on the saved profile. You may need to unlock your desktop keyring. If you left **Remember password** unchecked, enter your password for each connection.
+Profile definitions, including OpenVPN options, are part of [workspace sync](GITHUB-SYNC.md). A vault that holds an OpenVPN profile or another new field cannot be opened by older builds. The legacy CLI profile sync excludes network profiles. AI, MCP and sync cannot control a connection.
 
-### Change or forget a login
+## How a tunnel is brought up
 
-- **Changed certificate.** Stop and verify the new fingerprint with your administrator. **Replace trust** updates the saved fingerprint after a successful connection. **Trust once** preserves the previous fingerprint. An unchanged public key can survive a routine certificate renewal when OpenConnect supplies a public-key fingerprint.
-- **Changed password.** Open the profile editor, enter the new password, select **Remember password** and connect again. A failed sign-in leaves the previous login intact. Leaving the option off uses the new password once.
-- **Forget login.** Disconnect, choose **Forget login** and confirm. This clears the password and trusted fingerprints on this device, keeping the VPN profile. Do this before changing the gateway, protocol or username. Removing the profile here also clears its login.
-- **Missing or locked keyring.** Check Windows Credential Manager or unlock your macOS login keychain. On Linux, install [secret-tool](https://manpages.debian.org/testing/libsecret-tools/secret-tool.1.en.html) and enable a [Secret Service](https://specifications.freedesktop.org/secret-service-spec/latest/) provider in your desktop session. If you deleted the OS entry separately, choose **Forget login** to clear the stale reference. A connection can succeed even if saving fails. Look for the saved login indicator after disconnecting.
+| System | Sign-in | Tunnel | If rs-termix dies |
+| --- | --- | --- | --- |
+| Linux | In rs-termix, without privileges | A temporary [NetworkManager](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/gdbus-org.freedesktop.NetworkManager.html) connection bound to rs-termix's D-Bus client | NetworkManager removes it |
+| Windows, macOS | The same | A helper (Windows service, launchd job, or a one-time elevated copy) starts the bundled `openconnect` or `openvpn` | The helper stops the client |
 
-**OS sign-in** is available on Linux through the desktop VPN agent. Try this option for single sign-on, MFA or multiple gateways. Support depends on the installed plugin and agent. On Windows and macOS, use your provider's client if your VPN requires browser sign-in, MFA or manual gateway selection. If cleanup fails, check the OS network panel for the temporary rs-termix connection.
-
-### What stays on the device
-
-Password and certificate storage are separate opt-ins. A new keyring entry is written only after the runtime confirms activation. Both clients use the runtime machine's keyring. Reconnect sends a profile ID and revision to that runtime. It never sends the saved password back to the browser.
-
-The OS entry is scoped to the database path, a random device marker, the profile and the exact server address, protocol and username. SQLite stores a local reference, a password-present flag and a count of trusted servers. Neither the login nor that reference is included in GitHub sync. If sync replaces or removes a profile, its saved login is detached immediately. The runtime retries cleanup of detached keyring entries on subsequent explicit VPN keyring use. To clear credentials immediately, forget the login on that device before removing the profile elsewhere or moving the database.
-
-Connections without saved trust use OpenConnect's normal certificate checks. For remembered exceptions, rs-termix checks the full SHA-256 fingerprint by server and port for each challenged peer, including redirects. The [OpenConnect client](https://manpages.debian.org/testing/openconnect/openconnect.8.en.html) supplies the fingerprint. A new peer or changed key needs review. The app never installs a system-wide trust exception. If the client does not report a usable port, only **Trust once** is available.
-
-The password travels over a private pipe to [OpenConnect's authentication phase](https://manpages.debian.org/testing/openconnect/openconnect.8.en.html). The runtime reads the final gateway, certificate fingerprint, optional DNS override and session cookie without evaluating a shell script. On Linux it passes these to the [OpenConnect plugin](https://github.com/GNOME/NetworkManager-openconnect/blob/1.2.10/src/nm-openconnect-service.c) through a dedicated system bus connection. The app never puts the password or session cookie in command arguments, environment variables, logs, profile records or sync payloads.
-
-On Windows and macOS a privileged helper receives the final session through a private named pipe or Unix socket. The helper checks the protocol, destination, optional DNS override and fingerprint, launches the installed OpenConnect client with certificate pinning and sends the cookie through stdin. The password stays in the user session. The helper reports success when the client reports configuration and its assigned address is available locally. This does not prove every route or DNS policy is correct. Disconnect requests a graceful stop. Losing the parent channel also stops the tunnel. If cleanup is unconfirmed, check routes, DNS and your VPN interface in the OS network panel. The [upstream Windows script](https://www.infradead.org/openconnect/vpnc-script.html) may leave addresses on the adapter.
-
-On Linux, the password path requests a [volatile NetworkManager connection](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/gdbus-org.freedesktop.NetworkManager.html#org-freedesktop-NetworkManager.AddAndActivateConnection2) restricted to the local account, with autoconnect off and activation bound to that D-Bus client. The worker checks activation before reporting **running**. Disconnect targets the returned active connection path. OS sign-in uses its own temporary profile and generated UUID.
+If rs-termix cannot confirm that a tunnel is gone, it says so. Restart the computer if your internet connection does not work then.
 
 ## Ownership
 
-The core owns validation, stale-write rejection and storage. The runtime serializes actions across the desktop or local API, records the reviewed snapshot and tracks workers independently from terminal tabs. A running tunnel retains its original endpoint if a different process edits the catalog. Stop it in the runtime that launched it. Manage a database from one runtime at a time. Avoid concurrent desktop and browser controllers on the same device.
-
-[Workspace sync](GITHUB-SYNC.md) includes network definitions. The legacy CLI profile sync excludes them. No network control is exposed to AI, MCP or sync. The source repository contains no operational connection definitions.
+The core owns validation, stale-write rejection and storage. The runtime serializes actions across the desktop or local API. A running tunnel keeps its original endpoint if a different process edits the catalog. [Architecture](ARCHITECTURE.md#vpn-modules) lists the modules.

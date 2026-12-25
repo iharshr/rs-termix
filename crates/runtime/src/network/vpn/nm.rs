@@ -46,6 +46,9 @@ const SESSION_KEYS: [&str; 4] = ["cookie", "gateway", "gwcert", "resolve"];
 
 /// One ordinary call.
 const REPLY: Duration = Duration::from_secs(5);
+/// A call that NetworkManager answers only after polkit did. polkit 122 (Debian 12) now and
+/// then takes 15 s for an answer, its limit for one rule.
+const CHECKED: Duration = Duration::from_secs(25);
 /// The activation call, which can wait for the system's dialog.
 const DIALOG: Duration = Duration::from_secs(300);
 const ACTIVATE: Duration = Duration::from_secs(30);
@@ -61,6 +64,9 @@ const SETTLE: Duration = Duration::from_secs(1);
 const DETAILS: Duration = Duration::from_secs(2);
 const SAMPLE: Duration = Duration::from_secs(5);
 const SILENT: Duration = Duration::from_secs(20);
+/// A tick can come a moment early, measured from a late one. Without this allowance the
+/// silence is noticed one whole sample later, at random.
+const JITTER: Duration = Duration::from_secs(1);
 
 /// One volatile VPN connection. It never contains a secret.
 pub(super) struct Request {
@@ -297,8 +303,19 @@ async fn call<B: serde::Serialize + DynamicType>(
     method: &str,
     body: &B,
 ) -> Option<zbus::Result<Message>> {
+    call_within(REPLY, bus, destination, path, interface, method, body).await
+}
+async fn call_within<B: serde::Serialize + DynamicType>(
+    limit: Duration,
+    bus: &Connection,
+    destination: &str,
+    path: &str,
+    interface: &str,
+    method: &str,
+    body: &B,
+) -> Option<zbus::Result<Message>> {
     let reply = bus.call_method(Some(destination), path, Some(interface), method, body);
-    timeout(REPLY, reply).await.ok()
+    timeout(limit, reply).await.ok()
 }
 /// The unique name of NetworkManager on this bus. Starts nothing.
 async fn owner(bus: &Connection) -> Option<String> {
@@ -343,11 +360,15 @@ enum Permission {
 /// Decided before the activation, because NetworkManager may drop the main interface after
 /// a call that is refused.
 async fn permission(bus: &Connection, silent: bool) -> Result<Permission, VpnError> {
-    let reply = call(bus, NM, ROOT, NM, "GetPermissions", &()).await;
+    // Only an answer can refuse. A call that fails or gets no reply says nothing about rights.
+    let reply = call_within(CHECKED, bus, NM, ROOT, NM, "GetPermissions", &())
+        .await
+        .ok_or(VpnError::Activation)?
+        .map_err(|error| refused(&error))?;
     let answers: HashMap<String, String> = reply
-        .and_then(Result::ok)
-        .and_then(|r| r.body().deserialize().ok())
-        .ok_or(VpnError::Permission)?;
+        .body()
+        .deserialize()
+        .map_err(|_| VpnError::Activation)?;
     let answers = ["network-control", "settings.modify.own"]
         .map(|name| answers.get(&format!("{NM}.{name}")).map(String::as_str));
     if answers == [Some("yes"); 2] {
@@ -997,7 +1018,8 @@ async fn activate_on(
     served.map_err(|_| VpnError::Internal)?;
     // The name has to differ from every other agent of this user. 1: with VPN hints.
     let register = (format!("rs-termix.{uuid}"), 1u32);
-    match call(
+    match call_within(
+        CHECKED,
         &link.bus,
         NM,
         AGENTS,
@@ -1348,7 +1370,8 @@ impl Tunnel for NmTunnel {
 /// NetworkManager has no signal for a tunnel that passes nothing, so the counters decide.
 #[derive(Default)]
 struct Meter {
-    last: Option<(u64, u64)>,
+    /// Bytes received and sent, and when they were read.
+    last: Option<(u64, u64, Instant)>,
     /// Since when something was sent without any byte coming back.
     unanswered: Option<Instant>,
     interrupted: bool,
@@ -1359,15 +1382,16 @@ impl Meter {
             (self.last, self.unanswered) = (None, None);
             return None;
         };
-        let (before_in, before_out) = self.last.replace((received, sent))?;
+        let (before_in, before_out, before) = self.last.replace((received, sent, now))?;
         if received != before_in {
             self.unanswered = None;
             return std::mem::take(&mut self.interrupted).then_some(TunnelEvent::Resumed);
         }
+        // Nothing has come in since the sample before this one, so the silence counts from it.
         if sent != before_out {
-            self.unanswered.get_or_insert(now);
+            self.unanswered.get_or_insert(before);
         }
-        if !self.interrupted && self.unanswered.is_some_and(|t| now - t >= SILENT) {
+        if !self.interrupted && self.unanswered.is_some_and(|t| now - t + JITTER >= SILENT) {
             self.interrupted = true;
             return Some(TunnelEvent::Interrupted);
         }

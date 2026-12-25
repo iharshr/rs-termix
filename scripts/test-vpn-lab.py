@@ -13,8 +13,13 @@ DNS or keyring.
 
 The "lab-" cases check the lab itself with plain clients: every server answers,
 carries HTTP through a tunnel, and leaves routes and DNS as they were. The other
-cases are for the product. They are listed but SKIPPED: they need the stage 3
-runtime, and BINARY is not started yet.
+cases are for the product: BINARY, built for the client system, is copied into the
+client container, runs there as an ordinary user with "serve --enable-vpn" and is
+driven through its HTTP API (vpn-lab/client/product.py).
+
+For a failed product case the logs of NetworkManager, polkit and the product are
+copied out of the client, without the lab's passwords and keys, to a new folder in
+the temporary directory. The failure names it.
 
 Containers and the network are removed afterwards, also after a failure or
 Ctrl+C; one that cannot be removed fails the run. Ctrl+C during an image build
@@ -24,13 +29,13 @@ podman rmi $(podman images -q --filter reference='localhost/rs-termix-vpn-lab-*'
 
 Needs /dev/net/tun. Rootless podman is the tested tool. Docker has no `--dns none`
 and was never tried. Set RS_TERMIX_CONTAINER to "podman" or "docker" to choose.
-Exit status: 0 on success, 1 on a failure, 77 when neither tool is installed or
-when every chosen case is skipped, so that a run which tested nothing is not
-mistaken for a pass. Standard library only.
+Exit status: 0 on success, 1 on a failure, 77 when neither tool is installed, so
+that a run which tested nothing is not mistaken for a pass. Standard library only.
 """
 import argparse
 import contextlib
 import hashlib
+import json
 import os
 from pathlib import Path
 import secrets
@@ -38,12 +43,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 
 FIXTURE = Path(__file__).resolve().with_name("vpn-lab")
 LABEL = "rs-termix-vpn-lab"
-NEEDS = "needs the stage 3 runtime"
 # Containers end by themselves after this, in case this script is killed with -9.
 LIFETIME = 3600
 CLIENTS = {
@@ -83,7 +88,7 @@ PRODUCT = {
     "ocserv-certificate": "a tunnel with a certificate only",
     "ocserv-certificate-password": "a tunnel with certificate and password",
     "ocserv-full-tunnel": "all traffic uses the tunnel",
-    "ocserv-banner": "the banner is shown, then a tunnel",
+    "ocserv-banner": "two banners do not disturb the sign-in, then a tunnel",
     "ocserv-non-ascii-password": "a tunnel with a non-ASCII password",
     "openvpn-certificate": "a tunnel with a certificate only",
     "openvpn-encrypted-key": "the passphrase is asked for, then a tunnel",
@@ -105,12 +110,16 @@ for backend in ("ocserv", "openvpn"):
         f"{backend}-status": "address, server and byte counters are shown",
         f"{backend}-restore": "routes and resolv.conf are identical after disconnect",
         f"{backend}-app-killed": "kill -9 of the product restores the network",
-        f"{backend}-server-paused": "server paused 15 s: Reconnecting is shown, the tunnel survives",
+        f"{backend}-server-paused": "server paused 35 s: Reconnecting is shown, the tunnel survives",
         f"{backend}-client-killed": "the client process is killed: the product reconnects"
                                     + (" without a new sign-in" if backend == "ocserv" else ""),
         f"{backend}-server-restarted": "the product reconnects after a server restart",
         f"{backend}-session-kicked": "the product handles a session the server ended",
     }
+# OpenVPN's client recovers by itself, so more can be asked only of a long outage.
+PRODUCT["openvpn-server-restarted"] = "server down 35 s: Reconnecting is shown, then a tunnel again"
+PRODUCT["openvpn-session-kicked"] = ("after the server ended the session the tunnel carries traffic again "
+                                     "(the client may recover unnoticed)")
 PRODUCT |= {
     "switch-ocserv-to-openvpn": "the first tunnel is gone before the second is up",
     "switch-openvpn-to-ocserv": "the first tunnel is gone before the second is up",
@@ -121,6 +130,15 @@ PRODUCT |= {
     "sign-in-f5": "sign-in only, against the upstream fake",
     "sign-in-nc": "sign-in only, against the upstream fake",
     "no-secrets-left": "none in logs, arguments, database, /run/NetworkManager or files",
+}
+# Seconds a product case may take in all. Every step inside has a shorter limit.
+PRODUCT_SECONDS = 300
+# What the upstream fake must have been asked for, per sign-in only case.
+FAKE_SIGN_INS = {
+    "sign-in-globalprotect": ("gp", "/ssl-vpn/login.esp"),
+    "sign-in-fortinet": ("fortinet", "/remote/logincheck"),
+    "sign-in-f5": ("f5", "/my.policy"),
+    "sign-in-nc": ("nc", "login.cgi"),
 }
 
 
@@ -151,6 +169,7 @@ class Lab:
         self.server, self.fakes, self.client = (
             f"{self.network}-{role}" for role in ("server", "fakes", "client"))
         self.prefix = ""
+        self.logs = None
 
     # --- running the tool --------------------------------------------------
 
@@ -258,7 +277,10 @@ class Lab:
         # Without --dns none, resolv.conf is a bind mount and NetworkManager cannot
         # replace it: "could not commit DNS changes ... Device or resource busy".
         # NetworkManager's profiles hold the session of a VPN.
+        # The user's runtime folder is in memory on a desktop. A killed product leaves
+        # its private key files there until its next start.
         self.start(self.client, 20, client, "--tmpfs", "/etc/NetworkManager/system-connections:mode=0700",
+                   "--tmpfs", "/run/user/lab:mode=0700",
                    *(("--dns", "none") if self.podman else ()))
         state = self.run("exec", self.server, "sh", "-c",
                          "for i in $(seq 450); do [ -e /run/lab/ready ] && break; sleep .1; done; "
@@ -290,6 +312,45 @@ class Lab:
         if code:
             raise Failure(error or f"exit status {code}")
         return out.decode(errors="replace").strip()
+
+    def install(self, binary):
+        self.run("cp", binary.resolve(), f"{self.client}:/opt/rs-termix", seconds=300)
+        self.run("exec", self.client, "chmod", "755", "/opt/rs-termix")
+        # A binary built for another system fails here, once, and not in every case.
+        self.run("exec", self.client, "/opt/rs-termix", "--version")
+
+    def product(self, case):
+        """One case of vpn-lab/client/product.py."""
+        def requests():
+            name = {"nc": "juniper"}.get(protocol, protocol)
+            return self.run("exec", self.fakes, "cat", f"/run/lab/fake-{name}.log")[1].decode(errors="replace")
+
+        protocol, path = FAKE_SIGN_INS.get(case, (None, None))
+        before = len(requests()) if protocol else 0
+        code, out, error = self.run("exec", self.client, "timeout", "-k", 5, PRODUCT_SECONDS, "python3", "-B",
+                                    "/lab/product.py", case, seconds=PRODUCT_SECONDS + 20, ok=False)
+        if code:
+            raise Failure(error or f"exit status {code}")
+        if protocol:
+            asked = [line for line in requests()[before:].splitlines() if "POST" in line and path in line]
+            if not asked:
+                raise Failure(f"the fake was never asked for {path}:\n{requests()[before:][-1500:]}")
+        return out.decode(errors="replace").strip()
+
+    def keep_logs(self, case):
+        """The logs of a failed product case: the next case goes on writing to
+        NetworkManager's, and all are gone with the containers. Returns the folder."""
+        wanted = json.loads(self.run("exec", self.server, "python3", "-c", LIST_SECRETS)[1])
+        self.logs = self.logs or Path(tempfile.mkdtemp(prefix=f"{LABEL}-logs-"))
+        folder = self.logs / f"{self.client_name}-{case}"
+        folder.mkdir()
+        for name in ("nm.log", "polkit.log", "product.log"):
+            code, text, _ = self.run("exec", self.client, "cat", f"/tmp/{name}", ok=False)
+            if not code:
+                for secret in wanted:
+                    text = text.replace(secret.encode(), b"[secret]")
+                (folder / name).write_bytes(text)
+        return folder
 
     def fake_log(self, protocol):
         name = {"nc": "juniper"}.get(protocol, protocol)
@@ -411,21 +472,29 @@ for port in sys.argv[2:]:
 
 
 def run_cases(lab, names):
-    failed = 0
+    failed = []
     for name in names:
-        if name in PRODUCT:
-            print(f"SKIP {name}: {NEEDS} ({PRODUCT[name]})", flush=True)
-            continue
         began = time.monotonic()
         try:
-            check = getattr(lab, DRIVER[name]) if name in DRIVER else lambda: lab.client_run(*LAB[name])
-            verdict, detail = "PASS", check()
+            if name in PRODUCT:
+                verdict, detail = "PASS", lab.product(name)
+            else:
+                check = getattr(lab, DRIVER[name]) if name in DRIVER else lambda: lab.client_run(*LAB[name])
+                verdict, detail = "PASS", check()
         except Failure as error:
             verdict, detail = "FAIL", str(error)
-            failed += 1
+            failed.append(name)
             # Only synthetic accounts appear in it.
             with contextlib.suppress(Failure):
-                detail += "\n" + textwrap.indent(lab.server_log(name), "  server: ")
+                if name in LAB:
+                    detail += "\n" + textwrap.indent(lab.server_log(name), "  server: ")
+                else:
+                    detail = f"({PRODUCT[name]}) {detail}"
+            if name in PRODUCT:
+                try:
+                    detail += f"\nlogs: {lab.keep_logs(name)}"
+                except (Failure, OSError) as error:
+                    detail += f"\nthe logs could not be kept: {error}"
             # The next case must not fail because of this one.
             try:
                 lab.client_run("recover")
@@ -446,7 +515,8 @@ def main():
     options = parser.parse_args()
     if not options.binary.is_file():
         parser.error(f"no binary at {options.binary}")
-    known = [*LAB, *PRODUCT]
+    # The driver's own checks come after the product cases, to see what those leave.
+    known = [*(name for name in LAB if name not in DRIVER), *PRODUCT, *DRIVER]
     for name in options.case or ():
         if name not in known:
             parser.error(f"no case {name!r}. Cases: {', '.join(known)}")
@@ -454,10 +524,6 @@ def main():
     tool = container_tool()
     if not tool:
         print("SKIP: neither podman nor docker is installed")
-        return 77
-    if not any(name in LAB for name in names):
-        run_cases(None, names)
-        print("nothing was tested")
         return 77
 
     def stop(number, frame):
@@ -467,9 +533,11 @@ def main():
         signal.signal(number, stop)
     lab = Lab(tool, options.client, options.keep)
     modules = host_modules()
-    failed, removed, interrupted, broken = 0, True, False, False
+    failed, removed, interrupted, broken = [], True, False, False
     try:
         lab.up()
+        if any(name in PRODUCT for name in names):
+            lab.install(options.binary)
         failed = run_cases(lab, names)
     except Failure as error:
         broken = True
@@ -495,10 +563,9 @@ def main():
         return 130
     if broken:
         return 1
-    tested = [name for name in names if name in LAB]
-    skipped = len(names) - len(tested)
-    print(f"{len(tested) - failed} of {len(tested)} lab cases passed, "
-          f"{skipped} product cases skipped ({NEEDS})")
+    product = sum(name in PRODUCT for name in names)
+    print(f"{len(names) - len(failed)} of {len(names)} cases passed ({len(names) - product} of the lab, "
+          f"{product} of the product)" + (f"; failed: {' '.join(failed)}" if failed else ""))
     return 1 if failed or not removed else 0
 
 
