@@ -10,6 +10,7 @@ export async function launchApp({
   projects = false,
   sync = false,
   isolatedHome = false,
+  engine,
 } = {}) {
   const scratch = await mkdtemp(join(tmpdir(), 'rs-termix-browser-'));
   const server = spawn(
@@ -18,6 +19,7 @@ export async function launchApp({
       '--db',
       join(scratch, 'test.db'),
       'serve',
+      ...(engine ? ['--ssh-engine', engine] : []),
       '--port',
       '0',
       ...(terminal ? ['--enable-terminal'] : []),

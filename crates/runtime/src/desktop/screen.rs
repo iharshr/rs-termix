@@ -36,6 +36,12 @@ impl Screen {
         let (rows, columns) = self.parser.screen().size();
         (columns.get(), rows.get())
     }
+    /// Logical pixels below the row of the cursor.
+    pub(super) fn room(&self) -> f32 {
+        let screen = self.parser.screen();
+        let used = screen.cursor_position().0 + 1;
+        (u32::from(screen.size().0.get().saturating_sub(used)) * CH) as f32
+    }
     /// Pixel bounds become cells. The cap bounds both VT state and pixel allocation.
     pub(super) fn resize(&mut self, width: u32, height: u32) -> Option<(u16, u16)> {
         let cols = (width / CW).clamp(1, u32::from(MAX_COLS)) as u16;
@@ -409,6 +415,15 @@ mod tests {
         assert_eq!(s.encode("x", false, true, false), b"\x1bx");
         assert_eq!(s.encode("é", false, false, false), "é".as_bytes());
         assert!(s.encode(&key(Key::Shift), false, false, true).is_empty());
+    }
+    #[test]
+    fn screen_room_is_what_the_cursor_left_free() {
+        let mut s = Screen::new();
+        assert_eq!(s.room(), 23.0 * 18.0);
+        s.process(b"one\r\ntwo\r\n");
+        assert_eq!(s.room(), 21.0 * 18.0);
+        s.process(&b"line\r\n".repeat(40));
+        assert_eq!(s.room(), 0.0);
     }
     #[test]
     fn screen_paste_and_bounded_scrollback() {

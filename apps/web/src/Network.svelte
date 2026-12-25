@@ -2,6 +2,8 @@
   import { untrack } from 'svelte';
   import { Network, Plus, ShieldCheck } from '@lucide/svelte';
   import type { Host } from './types';
+  import { holdPrompts } from './ssh';
+  import SshActions from './SshActions.svelte';
   type Spec = {
     name: string;
     kind: 'local' | 'remote' | 'dynamic' | 'openconnect';
@@ -22,6 +24,8 @@
     running: boolean;
     savedPassword: boolean;
     savedPins: number;
+    code?: string;
+    hostKey?: unknown;
     certificate?: {
       port: number | null;
       changed: boolean;
@@ -88,6 +92,10 @@
   let requestGeneration = 0;
   const row = $derived(listing.rows.find((r) => r.profile.id === selected));
   const cert = $derived(row?.certificate);
+  // Signing in and retrying both go through the review that starts a tunnel.
+  const startable = $derived(
+    !!row && !review && !row.running && row.canStart && listing.tunnelsEnabled,
+  );
   const passwordLogin = $derived(
     kind === 'openconnect' && listing.vpnPasswordAvailable,
   );
@@ -95,6 +103,19 @@
     row?.profile.spec.kind === 'openconnect' && listing.vpnPasswordAvailable,
   );
   const uid = $props.id();
+  const stateLabel = (state: string) =>
+    state === 'needs-login' ? 'needs sign-in' : state;
+  // A tunnel that is signing in can ask a question at any moment.
+  $effect(() => {
+    if (
+      listing.rows.some(
+        (r) =>
+          r.profile.spec.kind !== 'openconnect' &&
+          (r.state === 'starting' || r.state === 'reconnecting'),
+      )
+    )
+      return holdPrompts();
+  });
   async function api(action: string, extra = {}) {
     return request<Listing>('/api/network', {
       method: 'POST',
@@ -361,7 +382,9 @@
           >
             <strong>{r.profile.spec.name}</strong><span>
               {r.profile.spec.kind} ·
-              <span class={{ live: r.state === 'running' }}>{r.state}</span>
+              <span class={{ live: r.state === 'running' }}>
+                {stateLabel(r.state)}
+              </span>
             </span>
           </button>{:else}<p class="muted empty">
             No saved profiles
@@ -495,8 +518,9 @@
                 bind:value={targetPort}
               />{/if}
             <p class="muted">
-              SSH requires a verified known host and noninteractive key
-              authentication. {kind === 'remote'
+              Tunnels sign in like terminals and ask about an unknown host key.
+              A host set to system OpenSSH needs a trusted key and a sign-in
+              without a prompt. {kind === 'remote'
                 ? 'The remote SSH server owns the listening port. Its GatewayPorts policy may expose the port beyond loopback.'
                 : 'The runtime machine owns the listening port.'}
             </p>{/if}
@@ -526,11 +550,18 @@
           </div>
         </form>{:else if row}<h2>{row.profile.spec.name}</h2>
         <p class={{ live: row.state === 'running' }} role="status">
-          {row.state}
+          {stateLabel(row.state)}
           {row.detail && !row.review.startsWith(row.detail)
             ? '· ' + row.detail
             : ''}
         </p>
+        <SshActions
+          code={row.state === 'needs-login' ? 'auth-needed' : row.code}
+          hostKey={row.hostKey}
+          disabled={busy}
+          onsignin={startable ? prepare : undefined}
+          onretry={startable ? prepare : undefined}
+        />
         {#if !review}<p class="connection-summary">
             {savedVpn ? row.review.split('\n')[0] : row.review}
           </p>{/if}
@@ -742,8 +773,8 @@
             <pre>{review.review}</pre>
             {#if row.profile.spec.kind !== 'openconnect'}
               <p class="warning">
-                OpenSSH will verify the saved host key and use a noninteractive
-                key or agent.
+                The server’s host key is checked. A host set to system OpenSSH
+                needs a trusted key and a sign-in without a prompt.
               </p>
             {/if}
             <div class="dialog-actions">

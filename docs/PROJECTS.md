@@ -42,11 +42,11 @@ Select the trust checkbox to request a review. Inspect the exact path, scope, in
 
 ### Output, cancel and tool checks
 
-These are engine features. The desktop and browser views do not yet show tool output, a cancel button or a tool check. An authenticated client of `POST /api/projects` can use them.
+Desktop and browser show these in the Projects view.
 
-- A run's status and result carry a bounded copy of the tool output: the beginning and the end of long runs, with terminal codes removed. Known secret values and common credential forms are masked. Masking is best-effort, so treat output as sensitive. It stays in memory, is never written to disk or logs and is not sent to AI.
-- The `cancel` action stops a running job. The job stays running until the tool exits, and is then reported as cancelled. See [stopping a tool](#stopping-a-tool).
-- The `tools` action reports whether `terraform`, `ansible-playbook` and `git` were found, with their paths and versions.
+- The output panel carries a bounded copy of the tool output: the beginning and the end of long runs, with terminal codes removed. Known secret values and common credential forms are masked. Masking is best-effort, so treat output as sensitive, including before you copy it. It stays in memory, is never written to disk or logs and is not sent to AI.
+- **Cancel** on desktop or **Cancel run** in the browser stops a running job. The job stays running until the tool exits, and is then reported as cancelled. See [stopping a tool](#stopping-a-tool).
+- The installed tools list reports whether `terraform`, `ansible-playbook` and `git` were found, with their versions. Choose **Check again** after installing one.
 
 ### Stopping a tool
 

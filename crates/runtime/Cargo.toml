@@ -59,7 +59,10 @@ futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
 portable-pty = "0.9"
 rmcp = { version = "1", features = ["server", "transport-io"] }
+# The API changes between minor versions, so the pin is exact.
+russh = { version = "=0.67.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 
 [dev-dependencies]
+russh-sftp = "=4.0.0"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

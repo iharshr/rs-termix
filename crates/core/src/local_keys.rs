@@ -1,6 +1,6 @@
 //! Device-local encrypted identities. The portable Host and sync snapshots
 //! deliberately have no credential field, reference or private path.
-use super::{Endpoint, Host, NewHost, Store, db_error, insert, validate};
+use super::{Endpoint, Host, NewHost, Store, db_error, insert, local_ssh, validate};
 use anyhow::{Result, ensure};
 use sqlx::{Sqlite, Transaction};
 use std::collections::HashSet;
@@ -38,11 +38,16 @@ impl Store {
         let host = if let Some(id) = id {
             let host = Self::update_in(&mut tx, id, draft).await?;
             reconcile(&mut tx).await?;
+            local_ssh::reconcile(&mut tx).await?;
             host
         } else {
             insert(&mut tx, draft).await?
         };
-        match key(&host)? {
+        let change = key(&host)?;
+        if !matches!(change, KeyChange::Keep) {
+            local_ssh::retire_passphrase(&mut tx, &host.id).await?;
+        }
+        match change {
             KeyChange::Keep => {}
             KeyChange::Remove => {
                 sqlx::query("DELETE FROM local_ssh_keys WHERE host_id=?")

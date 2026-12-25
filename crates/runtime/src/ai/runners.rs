@@ -13,13 +13,24 @@ const OUTPUT_LIMIT: usize = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(120);
 type RunnerResult<T> = std::result::Result<T, &'static str>;
 
-pub(crate) fn installed(provider: &str) -> bool {
-    resolve(provider).is_some()
+#[derive(Debug, PartialEq)]
+pub(crate) enum Found {
+    Usable(PathBuf),
+    /// The program exists, but other users can write to it or a folder above it.
+    Exposed,
+    Missing,
 }
 
 fn resolve(provider: &str) -> Option<PathBuf> {
+    match lookup(provider) {
+        Found::Usable(path) => Some(path),
+        _ => None,
+    }
+}
+
+pub(crate) fn lookup(provider: &str) -> Found {
     if !matches!(provider, "codex" | "claude") {
-        return None;
+        return Found::Missing;
     }
     let name = if cfg!(windows) {
         format!("{provider}.exe")
@@ -29,14 +40,26 @@ fn resolve(provider: &str) -> Option<PathBuf> {
     // Desktop launchers often omit the directory used by both native installers.
     let local = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(|home| PathBuf::from(home).join(".local").join("bin"));
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .chain(local)
-        .filter(|p| p.is_absolute())
-        .filter_map(|p| std::fs::canonicalize(p.join(&name)).ok())
-        .find(|p| trusted_binary(p))
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    search(&name, std::env::split_paths(&path).chain(local))
 }
 
-fn trusted_binary(path: &Path) -> bool {
+fn search(name: &str, folders: impl Iterator<Item = PathBuf>) -> Found {
+    let mut found = Found::Missing;
+    for path in folders
+        .filter(|p| p.is_absolute())
+        .filter_map(|p| std::fs::canonicalize(p.join(name)).ok())
+        .filter(|p| native_binary(p))
+    {
+        if private(&path) {
+            return Found::Usable(path);
+        }
+        found = Found::Exposed;
+    }
+    found
+}
+
+fn native_binary(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -48,15 +71,6 @@ fn trusted_binary(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o111 == 0 {
             return false;
-        }
-        // Reject executables or containing directories writable by other users.
-        for entry in path.ancestors() {
-            let Ok(m) = std::fs::metadata(entry) else {
-                return false;
-            };
-            if m.permissions().mode() & 0o022 != 0 {
-                return false;
-            }
         }
     }
     let mut magic = [0; 4];
@@ -80,10 +94,27 @@ fn trusted_binary(path: &Path) -> bool {
         )
 }
 
+/// Rejects executables or containing directories writable by other users.
+fn private(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.ancestors().all(|entry| {
+            std::fs::metadata(entry).is_ok_and(|m| m.permissions().mode() & 0o022 == 0)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> RunnerResult<Self> {
         let path = std::env::temp_dir().join(format!("rs-termix-ai-{}", uuid::Uuid::new_v4()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -301,13 +332,31 @@ fn decode(provider: &str, output: Vec<u8>) -> RunnerResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn a_program_in_a_shared_folder_is_reported_not_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new().unwrap();
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let look = || search("codex", std::iter::once(dir.0.clone()));
+        assert_eq!(look(), Found::Missing);
+        let program = dir.0.join("codex");
+        std::fs::write(&program, b"\x7fELF").unwrap();
+        mode(&program, 0o600);
+        assert_eq!(look(), Found::Missing);
+        mode(&program, 0o700);
+        mode(&dir.0, 0o777);
+        assert_eq!(look(), Found::Exposed);
+    }
     #[test]
     fn rejects_unknown_and_wrappers() {
-        assert!(!installed("unknown"));
+        assert_eq!(lookup("unknown"), Found::Missing);
         let scratch = Scratch::new().unwrap();
         let path = scratch.0.join("codex");
         std::fs::write(&path, b"#!/bin/sh\necho secret").unwrap();
-        assert!(!trusted_binary(&path));
+        assert!(!native_binary(&path));
     }
     #[test]
     fn arguments_disable_tools() {

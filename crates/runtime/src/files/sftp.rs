@@ -1,10 +1,16 @@
+//! SFTP version 3 over any pair of byte streams: a channel of the built-in SSH
+//! engine, or the pipes of a system OpenSSH process.
 use super::*;
+use crate::ssh::{SftpStream, SshError};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::{Child, ChildStderr, Command},
+    sync::watch,
 };
 /// Only the end of SSH's diagnostics matters, and it must stay bounded.
 const STDERR_TAIL: usize = 8192;
+/// Data in one read or write request.
+const BLOCK: usize = 32768;
 struct Session {
     input: Box<dyn AsyncWrite + Send + Unpin>,
     output: Box<dyn AsyncRead + Send + Unpin>,
@@ -14,6 +20,8 @@ struct Session {
     idle: Duration,
     posix_rename: bool,
     fsync: bool,
+    /// The temporary file of a replacement, while the server may have it.
+    temporary: Option<String>,
 }
 impl Session {
     fn new(
@@ -28,10 +36,16 @@ impl Session {
             idle: IDLE,
             posix_rename: false,
             fsync: false,
+            temporary: None,
         }
     }
     fn over(child: &mut Child) -> Self {
         Self::new(child.stdin.take().unwrap(), child.stdout.take().unwrap())
+    }
+    /// Whether a request was sent, which can have changed something. Requests
+    /// are numbered only once the server has greeted us.
+    fn started(&self) -> bool {
+        self.id > 0
     }
 }
 fn u32b(b: &mut Vec<u8>, n: u32) {
@@ -95,6 +109,22 @@ impl Attrs {
     }
 }
 impl Session {
+    async fn greet(&mut self) -> anyhow::Result<()> {
+        self.send(&[1, 0, 0, 0, 3]).await?;
+        let version = self.receive().await?;
+        anyhow::ensure!(
+            version.len() >= 5 && version[0] == 2 && version[1..5] == [0, 0, 0, 3],
+            "SFTP v3 required"
+        );
+        let mut extensions = Cursor(&version[5..]);
+        while !extensions.0.is_empty() {
+            let name = extensions.string()?;
+            let data = extensions.string()?;
+            self.posix_rename |= name == b"posix-rename@openssh.com" && data == b"1";
+            self.fsync |= name == b"fsync@openssh.com" && data == b"1";
+        }
+        Ok(())
+    }
     async fn send(&mut self, b: &[u8]) -> anyhow::Result<()> {
         let input = &mut self.input;
         within(self.idle, async {
@@ -160,24 +190,56 @@ impl Session {
         success(k, &b, writing)
     }
     async fn write(&mut self, handle: &[u8], bytes: &[u8]) -> anyhow::Result<()> {
-        for (index, chunk) in bytes.chunks(32768).enumerate() {
+        self.write_from(handle, &mut &bytes[..]).await
+    }
+    async fn write_from(
+        &mut self,
+        handle: &[u8],
+        source: &mut (impl AsyncRead + Send + Unpin),
+    ) -> anyhow::Result<()> {
+        let mut block = vec![0; BLOCK];
+        let mut offset = 0;
+        loop {
+            let mut filled = 0;
+            while filled < BLOCK {
+                match source.read(&mut block[filled..]).await {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(_) => {
+                        return Err(FileFailure::other("the upload could not be read").into());
+                    }
+                }
+            }
+            if filled == 0 {
+                return Ok(());
+            }
             let mut b = vec![];
             string(&mut b, handle);
-            b.extend((index as u64 * 32768).to_be_bytes());
-            string(&mut b, chunk);
+            b.extend(u64::to_be_bytes(offset));
+            string(&mut b, &block[..filled]);
             let (k, b) = self.call(6, b).await?;
             success(k, &b, true)?;
+            offset += filled as u64;
         }
-        Ok(())
     }
     async fn download(&mut self, path: &str) -> anyhow::Result<Vec<u8>> {
+        let mut data = vec![];
+        self.read_into(path, &mut data, LIMIT as u64).await?;
+        Ok(data)
+    }
+    async fn read_into(
+        &mut self,
+        path: &str,
+        sink: &mut (impl AsyncWrite + Send + Unpin),
+        limit: u64,
+    ) -> anyhow::Result<()> {
         let handle = self.open(path, 1, None).await?;
-        let mut data: Vec<u8> = vec![];
+        let mut offset = 0;
         loop {
             let mut b = vec![];
             string(&mut b, &handle);
-            b.extend((data.len() as u64).to_be_bytes());
-            u32b(&mut b, 32768);
+            b.extend(u64::to_be_bytes(offset));
+            u32b(&mut b, BLOCK as u32);
             let (k, b) = self.call(5, b).await?;
             if k == 101 {
                 if status(k, &b)? != 1 {
@@ -188,11 +250,13 @@ impl Session {
             anyhow::ensure!(k == 103, "Invalid data");
             let chunk = Cursor(&b).string()?;
             anyhow::ensure!(!chunk.is_empty(), "Invalid data");
-            anyhow::ensure!(data.len() + chunk.len() <= LIMIT, FileFailure::TooLarge);
-            data.extend(chunk);
+            offset += chunk.len() as u64;
+            anyhow::ensure!(offset <= limit, FileFailure::TooLarge);
+            sink.write_all(chunk)
+                .await
+                .map_err(|_| FileFailure::other("the download could not be stored"))?;
         }
-        self.close(&handle, false).await?;
-        Ok(data)
+        self.close(&handle, false).await
     }
     async fn extended(
         &mut self,
@@ -343,6 +407,8 @@ async fn replace(
             &path[..split],
             uuid::Uuid::new_v4().simple()
         );
+        // From the request on: its answer may never arrive.
+        s.temporary = Some(temporary.clone());
         match s.open(&temporary, 2 | 8 | 32, Some(0o600)).await {
             Ok(handle) => {
                 let mut open = true;
@@ -350,22 +416,34 @@ async fn replace(
                     publish(s, &handle, &mut open, &temporary, path, bytes, original).await;
                 let handle = open.then_some(&handle[..]);
                 match result {
-                    Ok(true) => return Ok(()),
+                    Ok(true) => {
+                        s.temporary = None;
+                        return Ok(());
+                    }
                     Ok(false) => s.discard(handle, &temporary).await?,
                     Err(error) => {
-                        if s.answered(&error) {
-                            let _ = s.discard(handle, &temporary).await;
+                        // Forgotten only if the server answered that too.
+                        if s.answered(&error) && s.discard(handle, &temporary).await.is_ok() {
+                            s.temporary = None;
                         }
                         return Err(error);
                     }
                 }
             }
-            Err(e) if e.downcast_ref() == Some(&FileFailure::PermissionDenied) => {}
-            Err(e) if e.downcast_ref() == Some(&FileFailure::WriteFailed) => {
-                return Err(FileFailure::TemporaryFailed.into());
-            }
+            // It was not created.
+            Err(e) if s.answered(&e) => match e.downcast_ref() {
+                Some(FileFailure::PermissionDenied) => {}
+                refusal => {
+                    s.temporary = None;
+                    return Err(match refusal {
+                        Some(FileFailure::WriteFailed) => FileFailure::TemporaryFailed.into(),
+                        _ => e,
+                    });
+                }
+            },
             Err(e) => return Err(e),
         }
+        s.temporary = None;
     }
     // WRITE | TRUNC
     let handle = s.open(path, 2 | 16, None).await?;
@@ -416,6 +494,72 @@ fn permitted(s: &Session, result: anyhow::Result<()>) -> anyhow::Result<bool> {
         Err(e) => Err(e),
     }
 }
+/// Run the request on a channel of the built-in engine, whose session ends with
+/// the request.
+pub(super) async fn run_builtin(
+    stream: SftpStream,
+    req: &FileRequest,
+    bytes: &[u8],
+) -> Result<FileReply, Failed> {
+    let mut s = Session::new(stream.input, stream.output);
+    let error = match within(CEILING, operate(&mut s, req, bytes)).await {
+        Ok(reply) => return Ok(reply),
+        Err(error) => error,
+    };
+    let (started, leftover) = (s.started(), s.temporary.take());
+    drop(s);
+    if !error.is::<std::io::Error>() {
+        return Err(Failed {
+            error,
+            ended: false,
+            leftover,
+        });
+    }
+    let reason = lost(stream.closed).await;
+    if reason.is_none() {
+        log::warn!("sftp session ended early: {error}");
+    }
+    let failure = match reason {
+        reason if started && !req.reading() => FileFailure::Unfinished(reason),
+        Some(reason) => FileFailure::Ssh(reason),
+        None if started => FileFailure::other("the SFTP session ended unexpectedly"),
+        None => FileFailure::other(
+            "the server ended the SFTP session. Check that SFTP is enabled for this user",
+        ),
+    };
+    Err(Failed {
+        error: failure.into(),
+        ended: true,
+        leftover,
+    })
+}
+pub(super) struct Failed {
+    pub(super) error: anyhow::Error,
+    /// The byte streams ended before the request was answered.
+    pub(super) ended: bool,
+    /// A temporary file that may still be on the server, whatever the error is.
+    pub(super) leftover: Option<String>,
+}
+/// Why the connection of the channel is gone. None if only the channel ended.
+/// That can be known just before the connection is marked as closed.
+async fn lost(mut closed: watch::Receiver<Option<SshError>>) -> Option<SshError> {
+    tokio::time::timeout(Duration::from_secs(1), closed.wait_for(Option::is_some))
+        .await
+        .ok()?
+        .map_or(Some(SshError::Closed), |reason| reason.clone())
+}
+/// Delete one file in a session of its own.
+pub(super) async fn remove(stream: SftpStream, path: &str) -> anyhow::Result<()> {
+    let mut s = Session::new(stream.input, stream.output);
+    s.greet().await?;
+    let (k, b) = s.path(13, path).await?;
+    match success(k, &b, false) {
+        // It had been renamed or was never created.
+        Err(e) if e.downcast_ref() == Some(&FileFailure::NotFound) => Ok(()),
+        result => result,
+    }
+}
+/// The fallback engine: one system OpenSSH process for each request.
 pub(super) async fn run(
     host: &rs_termix_core::Host,
     req: &FileRequest,
@@ -500,8 +644,15 @@ async fn converse(
         Err(error) => error,
     };
     // A broken pipe means SSH is exiting; give it a moment to say why.
-    let grace = if error.is::<std::io::Error>() { 5 } else { 0 };
+    let ended = error.is::<std::io::Error>();
+    let grace = if ended { 5 } else { 0 };
     let exit = tokio::time::timeout(Duration::from_secs(grace), child.wait()).await;
+    if ended && s.started() && !req.reading() {
+        // 255 is SSH's own failure, which after the greeting is a lost
+        // connection. Any other status is the remote server's.
+        let lost = matches!(exit, Ok(Ok(exit)) if exit.code() == Some(255));
+        return Err(FileFailure::Unfinished(lost.then_some(SshError::Closed)).into());
+    }
     let Ok(Ok(exit)) = exit else {
         return Err(error);
     };
@@ -535,19 +686,7 @@ async fn tail(mut stderr: ChildStderr) -> String {
     }
 }
 async fn operate(s: &mut Session, req: &FileRequest, bytes: &[u8]) -> anyhow::Result<FileReply> {
-    s.send(&[1, 0, 0, 0, 3]).await?;
-    let version = s.receive().await?;
-    anyhow::ensure!(
-        version.len() >= 5 && version[0] == 2 && version[1..5] == [0, 0, 0, 3],
-        "SFTP v3 required"
-    );
-    let mut extensions = Cursor(&version[5..]);
-    while !extensions.0.is_empty() {
-        let name = extensions.string()?;
-        let data = extensions.string()?;
-        s.posix_rename |= name == b"posix-rename@openssh.com" && data == b"1";
-        s.fsync |= name == b"fsync@openssh.com" && data == b"1";
-    }
+    s.greet().await?;
     let mut reply = FileReply::default();
     match req.action.as_str() {
         "mkdir" => {
@@ -729,6 +868,44 @@ mod tests {
             .unwrap();
         assert_eq!(error.downcast_ref(), Some(&FileFailure::HostKeyUnknown));
     }
+    /// Greets like a server and ends as soon as the first request arrives.
+    #[cfg(unix)]
+    async fn ended_after_the_greeting(action: &str, end: &str) -> FileFailure {
+        let script = format!(
+            "head -c 9 >/dev/null; printf '\\000\\000\\000\\005\\002\\000\\000\\000\\003'; head -c 4 >/dev/null; {end}"
+        );
+        let (child, s, stderr) = fake(&script);
+        let mut req = request(action, "/d/notes".into());
+        req.replace = action == "upload";
+        let result = converse(child, s, stderr, &req, b"new").await;
+        shown(result.err().unwrap()).downcast().unwrap()
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_interrupted_change_over_system_ssh_may_be_incomplete() {
+        let lost = "echo 'Timeout, server example.test not responding.' >&2; exit 255";
+        for action in ["mkdir", "upload"] {
+            for (end, reason) in [
+                (lost, Some(SshError::Closed)),
+                // The remote SFTP server itself.
+                ("exit 1", None),
+                ("exit 0", None),
+            ] {
+                let error = ended_after_the_greeting(action, end).await;
+                assert_eq!(error, FileFailure::Unfinished(reason), "{action} {end}");
+                let shown = error.to_string();
+                assert!(
+                    shown.ends_with(
+                        "The change may be incomplete. Check the destination before retrying."
+                    ),
+                    "{shown}"
+                );
+            }
+        }
+        // Reading changes nothing, and keeps the client's explanation.
+        let error = ended_after_the_greeting("list", lost).await;
+        assert_eq!(error, FileFailure::Timeout);
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn silent_server_times_out() {
@@ -871,6 +1048,51 @@ mod tests {
         drop(s);
         let result = result.map(drop).map_err(|e| e.to_string());
         (result, server.await.unwrap())
+    }
+    #[tokio::test]
+    async fn a_temporary_file_is_handed_back_unless_the_server_settled_it() {
+        for (special, expected) in [
+            // Refused, and removed or refused again: nothing is left to try.
+            (vec![("write", Answer::Status(4))], false),
+            (
+                vec![
+                    ("write", Answer::Status(4)),
+                    ("remove part", Answer::Status(3)),
+                ],
+                false,
+            ),
+            // Never created.
+            (vec![("open part 42", Answer::Status(4))], false),
+            (vec![("open part 42", Answer::Status(14))], false),
+            // No usable answer.
+            (vec![("open part 42", Answer::WrongId)], true),
+            (vec![("write", Answer::WrongId)], true),
+            (
+                vec![
+                    ("write", Answer::Status(4)),
+                    ("remove part", Answer::WrongId),
+                ],
+                true,
+            ),
+        ] {
+            let (client, server) = tokio::io::duplex(1 << 20);
+            let server = tokio::spawn(serve(server, special.clone()));
+            let (output, input) = tokio::io::split(client);
+            let (_alive, closed) = watch::channel(None);
+            let stream = SftpStream {
+                input: Box::new(input),
+                output: Box::new(output),
+                closed,
+            };
+            let mut req = request("upload", "/d/original".into());
+            req.replace = true;
+            let failed = run_builtin(stream, &req, b"new").await.err().unwrap();
+            assert!(!failed.ended, "{special:?}");
+            let leftover = failed.leftover;
+            assert_eq!(leftover.is_some(), expected, "{special:?}");
+            assert!(leftover.is_none_or(|path| path.starts_with("/d/.rs-termix-")));
+            server.await.unwrap();
+        }
     }
     const TRUNCATE: &str = "open /d/original 18";
     #[tokio::test]

@@ -1,8 +1,9 @@
 use super::*;
+use crate::ssh::{Engine, SshError};
 use axum::{
     extract::{
         Path,
-        ws::{Message, WebSocketUpgrade},
+        ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::HeaderMap,
 };
@@ -34,14 +35,24 @@ pub struct TerminalState {
     token: String,
     enabled: bool,
     tickets: tokio::sync::Mutex<HashMap<String, (Instant, Destination)>>,
+    engine: Engine,
 }
 impl TerminalState {
-    pub fn new(enabled: bool) -> Self {
+    /// `engine` is the one that the rest of the server uses, so that its
+    /// questions reach the page.
+    pub(crate) fn new(enabled: bool, engine: Engine) -> Self {
         Self {
             token: format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()),
             enabled,
             tickets: Default::default(),
+            engine,
         }
+    }
+    /// Explain on the screen and in a control message.
+    async fn refuse(&self, mut socket: WebSocket, code: &str, text: &str) {
+        let frame = json!({"type": "state", "state": "failed", "code": code, "message": text});
+        let _ = socket.send(Message::Text(frame.to_string().into())).await;
+        let _ = socket.close().await;
     }
     async fn issue(&self, target: Destination) -> Option<String> {
         let mut tickets = self.tickets.lock().await;
@@ -233,8 +244,9 @@ pub async fn upgrade(
     {
         return error(StatusCode::FORBIDDEN, "Matching Origin required");
     }
-    ws.max_message_size(65536)
-        .max_frame_size(65536)
+    // Room for a large paste in one message. The session applies backpressure.
+    ws.max_message_size(crate::terminal::MESSAGE_LIMIT)
+        .max_frame_size(crate::terminal::MESSAGE_LIMIT)
         .on_upgrade(move |mut socket| async move {
             let first = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
             let Ok(Some(Ok(Message::Text(ticket)))) = first else {
@@ -246,15 +258,9 @@ pub async fn upgrade(
                 return;
             };
             if !target.current(&app.store).await {
-                let _ = socket
-                    .send(Message::Binary(
-                        b"\r\nHost changed. Reopen it from Hosts to review the destination.\r\n"
-                            .to_vec()
-                            .into(),
-                    ))
-                    .await;
-                let _ = socket.close().await;
-                return;
+                let text = "Host changed. Reopen it from Hosts to review the destination.";
+                let code = SshError::HostChanged.code();
+                return app.terminal.refuse(socket, code, text).await;
             }
             // A script can change between preview, ticket issuance and consumption.
             // Rebuild the command from SQLite just before dispatch, once per ticket.
@@ -262,38 +268,14 @@ pub async fn upgrade(
                 Some(run) => match app.store.prepare_script(&target.host, &run).await {
                     Ok(prepared) => Some(prepared),
                     Err(_) => {
-                        let _ = socket
-                            .send(Message::Binary(
-                                b"\r\nScript changed. Reopen Scripts to review it.\r\n"
-                                    .to_vec()
-                                    .into(),
-                            ))
-                            .await;
-                        let _ = socket.close().await;
-                        return;
+                        let text = "Script changed. Reopen Scripts to review it.";
+                        return app.terminal.refuse(socket, "script-changed", text).await;
                     }
                 },
                 None => None,
             };
-            let key = if target.saved {
-                match crate::identity::resolve(&app.store, &(&target.host).into()).await {
-                    Ok(identity) => identity,
-                    Err(_) => {
-                        let _ = socket
-                            .send(Message::Binary(
-                                b"\r\nCannot unlock SSH key. Reattach it in Edit Host.\r\n"
-                                    .to_vec()
-                                    .into(),
-                            ))
-                            .await;
-                        let _ = socket.close().await;
-                        return;
-                    }
-                }
-            } else {
-                None
-            };
-            crate::terminal::run(socket, target.host, target.directory, script, key).await;
+            let engine = app.terminal.engine.clone();
+            crate::terminal::run(socket, engine, target.host, target.directory, script).await;
         })
         .into_response()
 }
@@ -301,9 +283,11 @@ pub async fn upgrade(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::testing::{Lab, options};
     #[tokio::test]
     async fn tickets_are_single_use_host_bound_and_expire() {
-        let state = TerminalState::new(true);
+        let lab = Lab::new(options()).await;
+        let state = TerminalState::new(true, lab.engine.clone());
         let host = rs_termix_core::Host {
             id: "host-a".into(),
             name: "Test".into(),
@@ -346,12 +330,13 @@ mod tests {
         assert!(state.consume("wrong-host", "host-a").await.is_none());
         assert!(state.consume("expired", "host-a").await.is_none());
     }
-    #[test]
-    fn terminal_authorization_is_explicit() {
-        let disabled = TerminalState::new(false);
+    #[tokio::test]
+    async fn terminal_authorization_is_explicit() {
+        let lab = Lab::new(options()).await;
+        let disabled = TerminalState::new(false, lab.engine.clone());
         assert!(!disabled.authorized(&HeaderMap::new()));
         assert!(!disabled.enabled());
-        let enabled = TerminalState::new(true);
+        let enabled = TerminalState::new(true, lab.engine.clone());
         let mut headers = HeaderMap::new();
         assert!(!enabled.authorized(&headers));
         headers.insert(

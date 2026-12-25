@@ -140,7 +140,7 @@ class Engine:
             process.exit(2)
 
 
-async def verify(binary, root):
+async def verify(binary, root, ssh_engine):
     engine = Engine()
     home = root / 'home'
     home.mkdir()
@@ -166,13 +166,15 @@ async def verify(binary, root):
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(str(binary), '--db', str(root / 'fixture.sqlite'),
-            '--identity-file', str(identity), '--known-hosts', str(known), 'serve', '--port', '0',
+            *loopback.engine_flags(ssh_engine, identity, known), 'serve', '--port', '0',
             '--enable-docker', env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         address, token = await asyncio.wait_for(loopback.startup(proc), 20)
         async with aiohttp.ClientSession(headers={'Authorization': 'Bearer ' + token, 'Origin': address}, trust_env=False) as session:
-            async with session.post(address + '/api/hosts', json=dict(name='Synthetic Volume SSH', address='127.0.0.1', port=ssh.get_port(), username='synthetic', folder='', tags=[], pinned=False)) as response:
+            async with session.post(address + '/api/hosts', json=dict(name='Synthetic Volume SSH', address='127.0.0.1', port=ssh.get_port(), username='synthetic', folder='', tags=[], pinned=False,
+                                    **loopback.host_key_login(ssh_engine, client))) as response:
                 assert response.status == 201
                 host = await response.json()
+            trust = loopback.Trust(ssh_engine, session, address, token, server_key)
             endpoint = {key: host[key] for key in ('id', 'address', 'port', 'username')}
 
             async def request(op, ticket=None, allow_error=False):
@@ -197,7 +199,8 @@ async def verify(binary, root):
                 assert result['detail'].startswith('Failed.' if failure else 'Completed.'), result
                 return result
 
-            assert (await request({'action': 'volumes'}))['rows'][0]['id'] == SOURCE
+            volumes = await trust.first_use(request({'action': 'volumes'}), 'docker')
+            assert volumes['rows'][0]['id'] == SOURCE
             backup = {'action': 'volumebackup', 'name': SOURCE, 'local': False, 'remote': True, 'live': False}
             engine.live = True
             await reviewed(backup, failure=True)
@@ -230,6 +233,7 @@ async def verify(binary, root):
             assert engine.restores == 2
             assert counters['key_validations'] > 0
             assert not engine.rejected, engine.rejected
+            await trust.finish(host['id'])
     finally:
         if proc is not None and proc.returncode is None:
             proc.terminate()
@@ -240,12 +244,13 @@ async def verify(binary, root):
                 await proc.wait()
         ssh.close()
         await ssh.wait_closed()
-    print('Authenticated SSH volume backup, live guard, fresh restore and checksum rejection passed')
+    print(f'[{ssh_engine}] Authenticated SSH volume backup, live guard, fresh restore and checksum rejection passed')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
+    loopback.add_engine_option(parser)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='rs-termix-volume-ssh-') as directory:
-        asyncio.run(verify(args.binary.resolve(strict=True), Path(directory)))
+        asyncio.run(verify(args.binary.resolve(strict=True), Path(directory), args.ssh_engine))

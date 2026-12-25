@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     account::{Held, Status},
     projects::{Reply, Request, ToolStatus},
+    ssh::testing::Lab,
 };
 use slint::{
     Model, PhysicalSize,
@@ -14,7 +15,7 @@ use slint::{
 };
 use std::{sync::mpsc, time::Duration};
 
-type Event = Box<dyn FnOnce() + Send>;
+pub(super) type Event = Box<dyn FnOnce() + Send>;
 struct Proxy(mpsc::Sender<Event>);
 impl EventLoopProxy for Proxy {
     fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> {
@@ -38,31 +39,40 @@ impl Platform for Headless {
 
 /// Lay out and paint the page at the smallest and the usual window size. Returns the
 /// usual one. Set `RS_TERMIX_TEST_SHOTS` to a folder to look at the images.
-fn paint(window: &MinimalSoftwareWindow, name: &str) -> Vec<slint::Rgb8Pixel> {
+pub(super) fn paint(window: &MinimalSoftwareWindow, name: &str) -> Vec<slint::Rgb8Pixel> {
     let mut last = vec![];
     for (width, height) in [(760, 520), (1280, 800)] {
-        window.set_size(PhysicalSize::new(width, height));
-        let mut pixels = vec![slint::Rgb8Pixel::default(); (width * height) as usize];
-        for _ in 0..2 {
-            slint::platform::update_timers_and_animations();
-            window.request_redraw();
-            window.draw_if_needed(|renderer| {
-                renderer.render(&mut pixels, width as usize);
-            });
-        }
-        assert!(pixels.iter().any(|p| *p != pixels[0]), "{name} is blank");
-        if let Ok(dir) = std::env::var("RS_TERMIX_TEST_SHOTS") {
-            let mut out = format!("P6 {width} {height} 255\n").into_bytes();
-            out.extend(pixels.iter().flat_map(|p| [p.r, p.g, p.b]));
-            std::fs::write(format!("{dir}/{name}-{width}.ppm"), out).unwrap();
-        }
-        last = pixels;
+        last = paint_at(window, name, width, height);
     }
     last
 }
 
+pub(super) fn paint_at(
+    window: &MinimalSoftwareWindow,
+    name: &str,
+    width: u32,
+    height: u32,
+) -> Vec<slint::Rgb8Pixel> {
+    window.set_size(PhysicalSize::new(width, height));
+    let mut pixels = vec![slint::Rgb8Pixel::default(); (width * height) as usize];
+    for _ in 0..2 {
+        slint::platform::update_timers_and_animations();
+        window.request_redraw();
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, width as usize);
+        });
+    }
+    assert!(pixels.iter().any(|p| *p != pixels[0]), "{name} is blank");
+    if let Ok(dir) = std::env::var("RS_TERMIX_TEST_SHOTS") {
+        let mut out = format!("P6 {width} {height} 255\n").into_bytes();
+        out.extend(pixels.iter().flat_map(|p| [p.r, p.g, p.b]));
+        std::fs::write(format!("{dir}/{name}-{width}.ppm"), out).unwrap();
+    }
+    pixels
+}
+
 /// Run queued UI events until `done`.
-async fn until(events: &mpsc::Receiver<Event>, done: impl Fn() -> bool) {
+pub(super) async fn until(events: &mpsc::Receiver<Event>, done: impl Fn() -> bool) {
     for _ in 0..1000 {
         while let Ok(event) = events.try_recv() {
             event();
@@ -117,15 +127,29 @@ async fn window_follows_sync_projects_docker_and_diagnostics() {
     let (sender, events) = mpsc::channel();
     slint::platform::set_platform(Box::new(Headless(window.clone(), sender))).unwrap();
     let temp = tempfile::tempdir().unwrap();
-    let db = temp.path().join("catalog.db");
-    let store = Store::open(&db).await.unwrap();
+    // Loopback only: no home directory and no agent.
+    let lab = Lab::new(crate::ssh::testing::options()).await;
+    let db = lab.db();
     let ui = MainWindow::new().unwrap();
-    let client = Client::new(&ui, store, vec![], db.clone());
+    let client = Client::with_engine(
+        &ui,
+        lab.store.clone(),
+        vec![],
+        db.clone(),
+        lab.engine.clone(),
+    );
+    client.watch_prompts();
     let controller = client.clone();
     ui.on_navigate(move |page| {
         let ui = controller.ui.upgrade().unwrap();
         controller.workspace_action(&ui, "open-page", &page);
     });
+    let controller = client.clone();
+    ui.on_action(move |action, arg| {
+        let ui = controller.ui.upgrade().unwrap();
+        controller.action(&ui, &action, &arg);
+    });
+    client.install_terminal_input(&ui);
     client.show_hosts(&ui, "", 0);
     client.workspace_action(&ui, "open-page", "dashboard");
     ui.show().unwrap();
@@ -187,13 +211,37 @@ async fn window_follows_sync_projects_docker_and_diagnostics() {
     );
     assert!(ui.get_project_no_ansible() && !ui.get_project_no_terraform());
 
-    // A plan may be closed over, an apply asks first and can be cancelled.
-    ui.set_project_file("main.tf".into());
     let request = |action: &str| Request {
         action: action.into(),
         ticket: "ticket".into(),
         ..Default::default()
     };
+    // Opening a folder selects no file, and neither does a file that cannot be read.
+    let folder = Reply {
+        files: vec!["inventory.ini".into(), "site.yml".into()],
+        ..Default::default()
+    };
+    client.project_reply(&ui, request("connect"), folder);
+    paint(&window, "projects-opened");
+    assert_eq!(ui.get_project_index(), -1);
+    client.action(&ui, "project-read", "site.yml");
+    ui.set_project_index(1);
+    until(&events, || !ui.get_project_busy()).await;
+    paint(&window, "projects-unread");
+    assert_eq!(
+        (ui.get_project_file(), ui.get_project_index()),
+        ("".into(), -1)
+    );
+    let read = Request {
+        file: "site.yml".into(),
+        ..request("read")
+    };
+    client.project_reply(&ui, read, Reply::default());
+    paint(&window, "projects-read");
+    assert_eq!(ui.get_project_index(), 1);
+
+    // A plan may be closed over, an apply asks first and can be cancelled.
+    ui.set_project_file("main.tf".into());
     client.project_state.borrow_mut().start("plan");
     client.project_reply(&ui, request("plan"), job("plan", "", true));
     assert!(client.may_close(&ui));
@@ -206,6 +254,7 @@ async fn window_follows_sync_projects_docker_and_diagnostics() {
     assert!(ui.get_project_show_output());
     assert_eq!(ui.get_project_output(), "");
     assert_eq!(ui.get_project_running(), "apply");
+    assert_eq!(ui.get_project_running_name(), "terraform apply");
     let log: String = (0..80)
         .map(|i| format!("resource[{i}]: Creating...\n"))
         .collect();
@@ -251,6 +300,11 @@ async fn window_follows_sync_projects_docker_and_diagnostics() {
         press(slint::platform::Key::Escape);
         assert_eq!(ui.get_close_warning(), "", "after {tabs} tabs");
     }
+    // Keep open has the focus from the start.
+    assert!(!client.may_close(&ui));
+    paint(&window, "closing-focus");
+    press(slint::platform::Key::Return);
+    assert_eq!(ui.get_close_warning(), "");
     assert!(!client.may_close(&ui));
     // This engine never started the job, so cancelling reports that.
     client.action(&ui, "project-stop", "");
@@ -284,6 +338,37 @@ async fn window_follows_sync_projects_docker_and_diagnostics() {
     client.action(&ui, "docker-cancel", "");
     until(&events, || !ui.get_docker_busy()).await;
     assert!(!ui.get_docker_detail().is_empty());
+    // A new request does not show the old error while it runs.
+    client.action(&ui, "docker-refresh", "");
+    assert!(ui.get_docker_busy());
+    assert_eq!(ui.get_docker_detail(), "");
+    until(&events, || !ui.get_docker_busy()).await;
+
+    // The strip shows the open tab, and Previous tabs reaches the others.
+    client.workspace_action(&ui, "open-page", "network");
+    paint_at(&window, "tabs-settle", 760, 520);
+    let strip = |name: &str| {
+        let shown = paint_at(&window, name, 760, 520);
+        let rows = shown.chunks(760).take(38);
+        rows.flat_map(|row| row[389..570].to_vec())
+            .collect::<Vec<_>>()
+    };
+    let open = strip("tabs-open");
+    let active = slint::Rgb8Pixel::new(0x30, 0x22, 0x17);
+    assert!(open.iter().filter(|p| **p == active).count() > 500);
+    let position = slint::LogicalPosition::new(400.0, 19.0);
+    let button = slint::platform::PointerEventButton::Left;
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerPressed { position, button });
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerReleased { position, button });
+    let previous = strip("tabs-previous");
+    assert!(previous.iter().filter(|p| **p == active).count() < 500);
+    client.workspace_action(&ui, "open-page", "docker");
+    let again = strip("tabs-again");
+    assert!(again.iter().filter(|p| **p == active).count() > 500);
+
+    ssh_tests::surface(&window, &events, &ui, &client, &lab).await;
 
     // Diagnostics.
     let file = temp.path().join("report.txt");

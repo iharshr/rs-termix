@@ -8,7 +8,7 @@ Docker is available in the [v0.3.1 downloads](https://github.com/iharshr/rs-term
 | --- | --- | --- |
 | This device on desktop | The computer running Slint | Check that `docker --context default info` succeeds under the same OS account |
 | Local runtime in the browser | The computer running `rs-termix serve` | Enable Docker explicitly and check its CLI and permissions there |
-| Saved SSH profile | The selected SSH server | Confirm the host key independently, set up noninteractive OpenSSH authentication and check default-engine access in that account |
+| Saved SSH profile | The selected SSH server | Sign in as for a terminal and check default-engine access in that account. A host on system OpenSSH needs a confirmed host key and noninteractive authentication |
 
 The web preview listens on loopback. Launch it with the following command and open the private link printed in the terminal.
 
@@ -18,7 +18,7 @@ rs-termix serve --enable-docker
 
 Add `--enable-terminal` for normal terminals and SFTP. Docker has its own permission and works independently of terminal and VPN activation. Keep the link private. A Docker-enabled session can change containers on this machine and on reachable saved hosts.
 
-The remote path runs the installed CLI via OpenSSH. No Docker client is needed on the workstation for an SSH target. The remote account needs a POSIX-compatible shell with a clean, noninteractive startup. Server-side archives use standard Linux tools including `sha256sum`, `ln`, `find` and `basename`. To specify an identity or trusted host file, put `--identity-file PATH` or `--known-hosts PATH` before the subcommand. SSH config aliases and forwarded agents are disabled. Authenticate to private registries on the machine doing the pull.
+The remote path runs the server's installed CLI over SSH. No Docker or SSH client is needed on the workstation with the [built-in engine](../README.md#connect-to-a-server), which can ask for host key trust or a password when you open the engine. The released v0.3.1 downloads use system OpenSSH. A failed operation is not retried; check the result before running an action again. After a lost connection, a Compose update signs in once more without prompting to attempt its rollback. The remote account needs a POSIX-compatible shell with a clean, noninteractive startup. Server-side archives use standard Linux tools including `sha256sum`, `ln`, `find` and `basename`. To specify an identity or trusted host file, put `--identity-file PATH` or `--known-hosts PATH` before the subcommand. SSH config aliases and forwarded agents are not used. Authenticate to private registries on the machine doing the pull.
 
 On this device rs-termix looks for the `docker` CLI on `PATH`, then in the usual install locations. The integration pins the default Docker context and clears alternate endpoint settings. Named contexts such as `desktop-linux` and custom sockets are outside this preview. Docker access can grant broad control of a host. rs-termix does not run sudo, add groups, or expose a daemon port. Review [Docker access precautions](INFRASTRUCTURE.md#1--docker-on-this-computer-and-over-ssh) before enabling access.
 

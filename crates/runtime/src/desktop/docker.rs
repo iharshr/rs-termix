@@ -1,5 +1,5 @@
-use super::{Client, DockerRow, MainWindow, rows};
-use crate::docker::{Op, Request, Row};
+use super::{Client, DockerRow, MainWindow, prompts::declined, rows};
+use crate::docker::{Op, Request, Row, ssh_error};
 use rs_termix_core::Endpoint;
 
 #[derive(Default)]
@@ -266,6 +266,11 @@ impl Client {
             ui.set_docker_trusted_id("".into());
             ui.set_docker_live(false);
         }
+        let completed_job = matches!(request.op, Op::Status { .. } | Op::Cancel { .. });
+        if !completed_job {
+            // An old result next to "Loading…" looks like the new one.
+            ui.set_docker_detail("".into());
+        }
         let epoch = self.docker_state.borrow().epoch;
         let target = ui.get_docker_host_index();
         self.docker_state.borrow_mut().target = target;
@@ -274,7 +279,6 @@ impl Client {
         let original = request.clone();
         ui.set_docker_busy(true);
         let review_options = options(ui);
-        let completed_job = matches!(request.op, Op::Status { .. } | Op::Cancel { .. });
         self.task(
             async move { manager.apply(&store, request).await },
             move |this, ui, result| {
@@ -287,7 +291,14 @@ impl Client {
                 match result {
                     Err(error) => {
                         ui.set_docker_running(false);
-                        ui.set_docker_detail(error.to_string().into());
+                        let mut text = this.docker_failed(ui, &error);
+                        // The approval is used up, but the operation never began.
+                        if original.ticket.is_some()
+                            && ssh_error(&error).is_some_and(declined)
+                        {
+                            text.push_str(" The operation was not started.");
+                        }
+                        ui.set_docker_detail(text.into());
                     }
                     Ok(reply) => {
                         ui.set_docker_running(reply.running);
@@ -320,6 +331,14 @@ impl Client {
                 }
             },
         );
+    }
+
+    /// The reason in words. A changed host key also raises its warning.
+    fn docker_failed(&self, ui: &MainWindow, error: &anyhow::Error) -> String {
+        if let Some(error) = ssh_error(error) {
+            self.ssh_failed(ui, error);
+        }
+        error.to_string()
     }
 
     fn docker_show_rows(&self, ui: &MainWindow, items: Vec<Row>) {
@@ -379,9 +398,12 @@ impl Client {
                 }
                 match result {
                     Ok(reply) => this.docker_show_rows(ui, reply.rows),
-                    Err(error) => ui.set_docker_detail(
-                        format!("{}\nRefresh failed: {error}", ui.get_docker_detail()).into(),
-                    ),
+                    Err(error) => {
+                        let error = this.docker_failed(ui, &error);
+                        ui.set_docker_detail(
+                            format!("{}\nRefresh failed: {error}", ui.get_docker_detail()).into(),
+                        );
+                    }
                 }
             },
         );

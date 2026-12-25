@@ -190,7 +190,7 @@ fn read_staged(item: Item) -> anyhow::Result<String> {
 }
 
 async fn execute(
-    store: rs_termix_core::Store,
+    engine: crate::ssh::Engine,
     reviewed: rs_termix_core::Host,
     protocol: String,
     password: String,
@@ -199,7 +199,8 @@ async fn execute(
     upload: Option<(String, bool)>,
 ) -> anyhow::Result<crate::files::FileReply> {
     let (data, replace) = upload.unwrap_or_default();
-    let fresh = store
+    let fresh = engine
+        .store()
         .get_host(&reviewed.id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Host was removed; reopen Files"))?;
@@ -221,10 +222,15 @@ async fn execute(
         data,
         replace,
     };
-    crate::files::execute(&store, fresh, req).await
+    crate::files::execute_with(&engine, fresh, req).await
 }
-fn failure(ui: &MainWindow, context: &str) {
-    ui.set_status(format!("{context} failed. Check host profile, authentication, host trust, path and permissions. Reopen Files if the profile changed.").into());
+/// The user closed the question of a sign-in, so the request never began.
+fn sign_in_declined(error: &anyhow::Error) -> bool {
+    use crate::files::FileFailure;
+    matches!(
+        error.downcast_ref::<FileFailure>(),
+        Some(FileFailure::Ssh(error)) if super::prompts::declined(error)
+    )
 }
 impl Client {
     pub(super) fn dropped(&self, ui: &MainWindow, path: PathBuf, point: Option<(f32, f32)>) {
@@ -518,6 +524,8 @@ impl Client {
                     ui.set_file_busy(false);
                     if let Some(paths) = paths {
                         client.stage_files(ui, paths);
+                    } else {
+                        client.check_file_chooser();
                     }
                 },
             );
@@ -625,7 +633,7 @@ impl Client {
         } else {
             String::new()
         };
-        let store = self.store.clone();
+        let engine = self.ssh.clone();
         let filename = arg.to_owned();
         let completion = (action == "refresh-after-upload").then(|| arg.to_owned());
         let downloading = operation == "download";
@@ -652,7 +660,7 @@ impl Client {
                     None
                 };
                 let reply = execute(
-                    store,
+                    engine,
                     host,
                     protocol,
                     password,
@@ -707,14 +715,53 @@ impl Client {
                             .into(),
                         );
                     }
-                    Ok(None) => ui.set_status("Download cancelled.".into()),
-                    Err(_) if completion.is_some() => ui.set_status(
-                        "Upload finished. Could not refresh the folder. Check Files before retrying.".into(),
-                    ),
-                    Err(_) => failure(ui, "File operation"),
+                    Ok(None) => {
+                        ui.set_status("Download cancelled.".into());
+                        client.check_file_chooser();
+                    }
+                    Err(e) => {
+                        let text = client.file_failed(ui, &e);
+                        ui.set_status(
+                            if completion.is_some() {
+                                format!("Upload finished. Could not refresh the folder. {text}")
+                            } else {
+                                text
+                            }
+                            .into(),
+                        );
+                    }
                 }
             },
         );
+    }
+    /// The reason in words that are safe to show. A changed host key also raises
+    /// its warning.
+    fn file_failed(&self, ui: &MainWindow, error: &anyhow::Error) -> String {
+        use crate::files::FileFailure;
+        let failure = error.downcast_ref::<FileFailure>();
+        if let Some(FileFailure::Ssh(error) | FileFailure::Unfinished(Some(error))) = failure {
+            self.ssh_failed(ui, error);
+        }
+        match failure {
+            Some(failure) => failure.to_string(),
+            None => format!("File operation failed. {error}"),
+        }
+    }
+    /// Nothing of the current entry was sent. What is left stays selected.
+    fn unstart_upload(&self, ui: &MainWindow, reason: &str) {
+        let mut state = self.manager.borrow_mut();
+        let Some(batch) = state.batch.take() else {
+            return;
+        };
+        state.staged = batch.remaining.into();
+        ui.set_upload_locked(false);
+        ui.set_upload_paused(false);
+        ui.set_local_path(state.selection().into());
+        let done = match batch.completed {
+            0 => "Nothing was uploaded.".to_owned(),
+            count => format!("{count} entries were uploaded before."),
+        };
+        ui.set_status(format!("{reason} {done} The rest stays selected.").into());
     }
     fn directory_action(&self, ui: &MainWindow, action: &str, arg: &str) {
         let state = self.manager.borrow();
@@ -857,7 +904,7 @@ impl Client {
         let protocol = batch.protocol.clone();
         let password = batch.password.clone();
         let remote = join(&batch.destination, &item.relative);
-        let store = self.store.clone();
+        let engine = self.ssh.clone();
         state.busy = true;
         if let Some(batch) = state.batch.as_mut() {
             batch.conflict = false;
@@ -884,7 +931,7 @@ impl Client {
                     tokio::task::spawn_blocking(move || read_staged(item)).await??
                 };
                 let replace = matches!(decision, UploadDecision::Replace);
-                execute(store, host, protocol, password, action.into(), remote, Some((data, replace))).await
+                execute(engine, host, protocol, password, action.into(), remote, Some((data, replace))).await
             },
             move |client, ui, result| {
                 client.manager.borrow_mut().busy = false;
@@ -914,12 +961,17 @@ impl Client {
                         ui.set_conflict_message(format!("{}\n{conflict_path}\n{warning}", ui.get_file_target()).into());
                         ui.set_overwrite_open(true);
                     }
-                    Err(_) => {
+                    Err(e) if sign_in_declined(&e) => {
+                        let text = client.file_failed(ui, &e);
+                        client.unstart_upload(ui, &text);
+                    }
+                    Err(e) => {
+                        let text = client.file_failed(ui, &e);
                         if let Some(batch) = client.manager.borrow_mut().batch.as_mut() {
                             batch.conflict = false;
                         }
                         ui.set_upload_paused(true);
-                        ui.set_conflict_message("Review the host, authentication and destination. Cancel the queue and check for a partial write before retrying.".into());
+                        ui.set_conflict_message(format!("{text}\nCancel the queue and check for a partial write before retrying.").into());
                         ui.set_overwrite_open(true);
                         ui.set_status("Upload paused. Cancel the queue and review the destination.".into());
                     }

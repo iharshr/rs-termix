@@ -23,7 +23,9 @@ await new Promise((done) => listener.listen(0, '127.0.0.1', done));
 const port = listener.address().port;
 let app;
 try {
-  app = await launchApp({ terminal: true });
+  // This part checks the system OpenSSH fallback: the listener expects its
+  // identification. The built-in engine is checked below.
+  app = await launchApp({ terminal: true, engine: 'system' });
   const { page, api, screenshot } = app;
   const rail = page.getByRole('navigation', { name: 'Workspace navigation' }),
     sidebar = page.locator('.host-sidebar');
@@ -55,12 +57,7 @@ try {
     await sidebar
       .getByRole('button', { name: `Connect to ${username}`, exact: true })
       .click();
-    assert.equal(
-      sockets.size,
-      username === 'smokeone' ? 0 : 1,
-      'Consent precedes socket creation',
-    );
-    await consent.getByRole('button', { name: 'Connect', exact: true }).click();
+    assert.equal(await consent.count(), 0, 'One click connects a saved host');
     await page
       .locator('.terminal-pane:not(.hidden)')
       .getByText('Terminal open', { exact: true })
@@ -73,6 +70,17 @@ try {
   await page.getByRole('tab', { name: 'Dashboard', exact: true }).click();
   assert.equal(await page.locator('.terminal-pane').count(), 2);
   assert.equal(sockets.size, 2);
+  assert.equal(
+    await page.locator('.tab-state[data-state=connected]').count(),
+    2,
+  );
+  const leaving = () =>
+    page.evaluate(() => {
+      const event = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
+  assert.equal(await leaving(), true, 'Leaving with live sessions warns');
   await rail.getByRole('button', { name: 'Add host', exact: true }).click();
   await page.getByRole('form', { name: 'Host details' }).waitFor();
   assert.equal(sockets.size, 2);
@@ -247,9 +255,26 @@ try {
   await screenshot('terminal-split-mobile');
   await page.setViewportSize({ width: 1280, height: 900 });
   await assertFitted();
+  const closing = page.getByRole('dialog', {
+    name: 'Close this session?',
+    exact: true,
+  });
+  const closeLive = async (name) => {
+    await page
+      .getByRole('button', { name: `Close ${name} tab`, exact: true })
+      .click();
+    await closing
+      .getByRole('button', { name: 'Close session', exact: true })
+      .click();
+  };
   await page
     .getByRole('button', { name: 'Close smokeone tab', exact: true })
     .click();
+  await closing.waitFor();
+  await page.keyboard.press('Escape');
+  await closing.waitFor({ state: 'hidden' });
+  assert.equal(sockets.size, 2, 'Cancelling keeps the session');
+  await closeLive('smokeone');
   await until(() => sockets.size === 1, 'closed tab socket cleanup');
   assert.equal(await page.locator('.terminal-pane').count(), 1);
   await page
@@ -321,11 +346,10 @@ try {
   );
   await page.getByRole('tab', { name: 'Dashboard', exact: true }).click();
   assert.equal(sockets.size, 1);
-  await page
-    .getByRole('button', { name: 'Close 127.0.0.1 tab', exact: true })
-    .click();
+  await closeLive('127.0.0.1');
   await until(() => sockets.size === 0, 'Quick Connect cleanup');
   assert.equal((await (await api('/api/hosts')).json()).length, 2);
+  assert.equal(await leaving(), false);
   // The second host changed after the save. Only one disconnected tab
   // should come back, and its Connect button must reuse the existing tab.
   await page.reload();
@@ -353,8 +377,6 @@ try {
   assert.equal(sockets.size, 0);
   assert.equal(identifications, 3);
   await parked.getByRole('button', { name: 'Connect', exact: true }).click();
-  assert.equal(identifications, 3);
-  await consent.getByRole('button', { name: 'Connect', exact: true }).click();
   await until(
     () => sockets.size === 1 && identifications === 4,
     'explicit restored connection',
@@ -364,15 +386,69 @@ try {
     1,
   );
   await page
-    .getByRole('button', { name: 'Close smokeone tab', exact: true })
-    .click();
+    .locator('.terminal-pane:not(.hidden)')
+    .getByText('Terminal open', { exact: true })
+    .waitFor();
+  await closeLive('smokeone');
   await until(() => sockets.size === 0, 'restored terminal cleanup');
+  // A destination that changed since the last connection is reviewed again.
+  const savedOne = (await (await api('/api/hosts')).json()).find(
+    (host) => host.name === 'smokeone',
+  );
+  assert.equal(
+    (
+      await api(`/api/hosts/${savedOne.id}`, 'PUT', {
+        ...savedOne,
+        address: '127.0.0.3',
+      })
+    ).status(),
+    200,
+  );
+  await page.reload();
+  await page
+    .getByRole('button', { name: 'Connect to smokeone', exact: true })
+    .last()
+    .click();
+  await consent.getByText(/destination changed/).waitFor();
+  await consent.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert.equal(await page.locator('.terminal-pane').count(), 0);
   app.assertClean();
   console.log(
     'Terminal smoke passed: local OpenSSH, consent, retained tabs, split/mobile fitting, close/disconnect cleanup, ephemeral Quick Connect, no external requests.',
   );
+  await app.close();
+  app = undefined;
+
+  // The built-in engine through the real routes: a port with no listener.
+  app = await launchApp({ terminal: true, isolatedHome: true });
+  const closed = createServer();
+  await new Promise((done) => closed.listen(0, '127.0.0.1', done));
+  const unused = closed.address().port;
+  await new Promise((done) => closed.close(done));
+  await app.page.goto(app.url);
+  await app.page
+    .getByRole('navigation', { name: 'Workspace navigation' })
+    .getByRole('button', { name: 'Add host', exact: true })
+    .click();
+  const form = app.page.getByRole('form', { name: 'Host details' });
+  await form.locator('#host-address').fill('127.0.0.1');
+  await form.locator('#host-port').fill(String(unused));
+  await form.locator('#host-username').fill('nobody');
+  await form
+    .getByRole('button', { name: 'Test connection', exact: true })
+    .click();
+  await form.getByRole('alert').filter({ hasText: 'refused' }).waitFor();
+  assert.equal((await (await app.api('/api/hosts')).json()).length, 1);
+  await form.locator('#host-username').press('Enter');
+  const built = app.page.locator('.terminal-pane:not(.hidden)');
+  await built.getByRole('alert').filter({ hasText: 'refused' }).waitFor();
+  await built.getByRole('status', { name: 'Disconnected' }).waitFor();
+  assert.equal(await app.page.getByRole('dialog').count(), 0);
+  app.assertClean();
 } finally {
   await app?.close();
   for (const socket of sockets) socket.destroy();
   await new Promise((done) => listener.close(done));
 }
+// Sign-in questions, saving and reconnecting, against mocked routes.
+await import('./ssh.mjs');

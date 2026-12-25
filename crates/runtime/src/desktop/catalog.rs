@@ -1,5 +1,7 @@
 use super::{Client, Host, HostRow, MainWindow, rows};
+use crate::ssh::{AuthChange, AuthPreference, Engine, EngineChoice, HostSsh, SecretKind, SshError};
 use rs_termix_core::NewHost;
+use zeroize::Zeroizing;
 
 const PER_PAGE: usize = 32;
 
@@ -15,7 +17,82 @@ fn draft(host: &Host) -> NewHost {
     }
 }
 
+// Positions of the authentication choices in the editor.
+const KEY: i32 = 0;
+const PASSWORD: i32 = 1;
+const ASK: i32 = 2;
+
+/// The stored preferences and the choices that stand for them in the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SshChoice {
+    auth: AuthPreference,
+    engine: EngineChoice,
+    index: i32,
+}
+impl SshChoice {
+    const NEW: Self = Self {
+        auth: AuthPreference::Auto,
+        engine: EngineChoice::Builtin,
+        index: ASK,
+    };
+    fn of(ssh: &HostSsh) -> Self {
+        Self {
+            auth: ssh.auth,
+            engine: ssh.ssh_engine,
+            index: match ssh.auth {
+                AuthPreference::Key => KEY,
+                AuthPreference::Password => PASSWORD,
+                AuthPreference::Auto if ssh.has_private_key => KEY,
+                AuthPreference::Auto if ssh.saved_password => PASSWORD,
+                AuthPreference::Auto | AuthPreference::Agent => ASK,
+            },
+        }
+    }
+    /// The stored preference stays unless the user picked another choice.
+    fn auth(self, index: i32, key: bool) -> AuthPreference {
+        match index {
+            _ if index == self.index => self.auth,
+            // Servers can ask for a password or a code after the key, which the
+            // preference for keys alone would refuse.
+            KEY if key => AuthPreference::Auto,
+            KEY => AuthPreference::Key,
+            PASSWORD => AuthPreference::Password,
+            _ => AuthPreference::Auto,
+        }
+    }
+    pub(super) fn unchanged(self, ui: &MainWindow) -> bool {
+        self.index == ui.get_edit_auth() && self.engine == engine_choice(ui)
+    }
+}
+fn engine_choice(ui: &MainWindow) -> EngineChoice {
+    match ui.get_edit_engine() {
+        1 => EngineChoice::System,
+        _ => EngineChoice::Builtin,
+    }
+}
+
+/// True if all of them are gone.
+async fn forget_all(engine: &Engine, id: &str, kinds: &[SecretKind]) -> bool {
+    let mut done = true;
+    for kind in kinds {
+        done &= engine.forget_secret(id, *kind).await.is_ok();
+    }
+    done
+}
+
+fn clear_secrets(ui: &MainWindow) {
+    ui.set_edit_password("".into());
+    ui.set_edit_passphrase("".into());
+}
+
 fn form(ui: &MainWindow, host: Option<&Host>) {
+    clear_secrets(ui);
+    ui.set_edit_remember(false);
+    ui.set_edit_saved_password(false);
+    ui.set_edit_saved_passphrase(false);
+    ui.set_edit_auth(ASK);
+    ui.set_edit_engine(0);
+    ui.set_edit_loading(host.is_some());
     ui.set_edit_id(host.map_or("", |h| h.id.as_str()).into());
     ui.set_edit_name(host.map_or("", |h| h.name.as_str()).into());
     ui.set_edit_address(host.map_or("", |h| h.address.as_str()).into());
@@ -100,6 +177,8 @@ impl Client {
         }
         if action == "editor-cancel" {
             self.edit_private_key.borrow_mut().take();
+            self.cancel_test(ui);
+            clear_secrets(ui);
             ui.set_edit_key_new(false);
             ui.set_edit_key_remove(false);
             ui.set_editor_open(false);
@@ -178,7 +257,7 @@ impl Client {
                                 ui.set_edit_key_remove(false);
                                 ui.set_status("".into());
                             }
-                            Ok(None) => {}
+                            Ok(None) => this.check_chooser(|ui, text| ui.set_status(text.into())),
                             Err(_) => ui.set_status(
                                 "Could not read key. Choose a UTF-8 file up to 64 KiB.".into(),
                             ),
@@ -189,22 +268,22 @@ impl Client {
             }
             "new-host" => {
                 self.edit_private_key.borrow_mut().take();
-                return form(ui, None);
+                self.edit_ssh.set(Some(SshChoice::NEW));
+                form(ui, None);
+                return self.check_keyring();
             }
             "edit" => {
                 if let Some(h) = self.host(arg) {
                     self.edit_private_key.borrow_mut().take();
+                    self.edit_ssh.set(None);
                     form(ui, Some(&h));
-                    let store = self.store.clone();
+                    let engine = self.ssh.clone();
                     let id = h.id.clone();
                     self.task(
-                        async move { store.has_private_key(&id).await.map(|has| (id, has)) },
-                        |_, ui, result| {
-                            if let Ok((id, has)) = result
-                                && ui.get_editor_open()
-                                && ui.get_edit_id().as_str() == id
-                            {
-                                ui.set_edit_key_attached(has);
+                        async move { (engine.status(&id).await, id) },
+                        |this, ui, (result, id)| {
+                            if ui.get_editor_open() && ui.get_edit_id().as_str() == id {
+                                this.show_ssh(ui, result.ok());
                             }
                         },
                     );
@@ -213,12 +292,13 @@ impl Client {
             }
             "quick-save" => {
                 self.edit_private_key.borrow_mut().take();
+                self.edit_ssh.set(Some(SshChoice::NEW));
                 form(ui, None);
                 ui.set_edit_name(ui.get_quick_address());
                 ui.set_edit_address(ui.get_quick_address());
                 ui.set_edit_user(ui.get_quick_user());
                 ui.set_edit_port(ui.get_quick_port());
-                return;
+                return self.check_keyring();
             }
             "pin" => {
                 let Some(h) = self.host(arg) else {
@@ -237,7 +317,7 @@ impl Client {
             {
                 (arg.to_owned(), None)
             }
-            "save" => {
+            "save" | "save-connect" => {
                 let next = NewHost {
                     name: if ui.get_edit_name().trim().is_empty() {
                         ui.get_edit_address().trim().into()
@@ -267,48 +347,90 @@ impl Client {
                     );
                     return;
                 }
+                if ui.get_edit_password().len() > 1024 || ui.get_edit_passphrase().len() > 1024 {
+                    ui.set_status("Passwords can have at most 1024 bytes.".into());
+                    return;
+                }
                 (ui.get_edit_id().to_string(), Some(next))
             }
             _ => return,
         };
         let store = self.store.clone();
+        let engine = self.ssh.clone();
         self.saving.set(true);
         let pin = action == "pin";
+        let connect = action == "save-connect";
         let deleting = change.is_none();
-        let key = if action == "save" {
-            // Retain the staged key until the edit commits or the user cancels.
-            // A failed edit must never silently fall back to the agent on retry.
-            self.edit_private_key.borrow().clone()
+        // Retain staged credentials until the edit commits or the user cancels.
+        // A failed edit must never silently fall back to the agent on retry.
+        let auth = if pin || deleting {
+            AuthChange::default()
         } else {
-            None
+            self.auth_change(ui)
         };
-        let remove = action == "save" && ui.get_edit_key_remove();
+        let forget = if pin || deleting {
+            vec![]
+        } else {
+            self.unwanted_secrets(ui)
+        };
+        let removed = deleting.then(|| id.clone());
+        self.cancel_test(ui);
         self.task(
             async move {
+                let mut notice = None;
+                let mut accepted = None;
                 let selected = match change {
                     Some(host) if pin => store.update_host(&id, host).await?.id,
-                    Some(host) => crate::identity::save(&store, &id, host, key, remove).await?.id,
+                    Some(host) => {
+                        // Forgetting also clears the memory, where a value that
+                        // was typed now has to stay.
+                        let typed = auth.password.is_some() || auth.passphrase.is_some();
+                        let mut done = !typed || forget_all(&engine, &id, &forget).await;
+                        let saved = engine.save_host(Some(&id), host, auth).await?;
+                        if !typed {
+                            done = forget_all(&engine, &saved.host.id, &forget).await;
+                        }
+                        notice = if done {
+                            saved.notice
+                        } else {
+                            Some("Saved. Could not forget the saved password or passphrase. Reopen the host and try again.")
+                        };
+                        let id = saved.host.id.clone();
+                        accepted = Some(saved.host);
+                        id
+                    }
                     None => {
                         anyhow::ensure!(store.delete_host(&id).await?, "Missing host");
+                        engine.host_removed(&id).await;
                         String::new()
                     }
                 };
-                Ok::<_, anyhow::Error>((store.list_hosts().await?, selected))
+                Ok::<_, anyhow::Error>((store.list_hosts().await?, selected, notice, accepted))
             },
             move |this, ui, result| {
                 this.saving.set(false);
                 ui.set_delete_open(false);
                 match result {
-                    Ok((hosts, selected)) => {
+                    Ok((hosts, selected, notice, accepted)) => {
                         *this.hosts.borrow_mut() = hosts;
+                        // The user has just seen this destination in the editor.
+                        if let Some(host) = accepted {
+                            this.destinations.accept(&host);
+                        }
+                        if let Some(id) = removed {
+                            this.destinations.remove(&id);
+                        }
+                        // Closing the editor meanwhile withdraws the connect.
+                        let connect = connect && ui.get_editor_open();
                         if !pin {
                             this.edit_private_key.borrow_mut().take();
+                            clear_secrets(ui);
                             ui.set_edit_key_new(false);
                             ui.set_edit_key_remove(false);
                             ui.set_editor_open(false);
                             ui.set_sidebar("hosts".into());
                             ui.set_search("".into());
-                            ui.set_selected_host(selected.into());
+                            ui.set_selected_host(selected.as_str().into());
                         }
                         this.show_hosts(ui, &ui.get_search(), 0);
                         let message = if deleting {
@@ -318,17 +440,107 @@ impl Client {
                         };
                         ui.set_status(message.into());
                         ui.set_activity(message.into());
+                        if connect {
+                            this.session_action(ui, "connect", &selected);
+                        }
+                        if let Some(notice) = notice {
+                            ui.set_status(notice.into());
+                        }
                     }
-                    Err(_) => ui.set_status(if deleting {
-                        "Could not delete this host."
-                    } else if ui.get_edit_key_new() {
-                        "Check the private key, OpenSSH installation and duplicate hosts. The key is still staged."
-                    } else {
-                        "Could not save. Check for an existing host with the same address, user and port."
-                    }.into()),
+                    Err(error) => ui.set_status(
+                        if let Some(error) = error.downcast_ref::<SshError>() {
+                            error.message()
+                        } else if deleting {
+                            "Could not delete this host."
+                        } else if ui.get_edit_key_new() {
+                            "Check the private key and look for a duplicate host. The key is still staged."
+                        } else {
+                            "Could not save. Check for an existing host with the same address, user and port."
+                        }
+                        .into(),
+                    ),
                 }
             },
         );
+    }
+
+    /// What the editor shows about a saved host's sign-in. None: unreadable.
+    /// "Remember on this device" needs somewhere to keep it.
+    pub(super) fn check_keyring(&self) {
+        self.task(crate::credentials::available(), |_, ui, available| {
+            ui.set_keyring_available(available);
+        });
+    }
+
+    fn show_ssh(&self, ui: &MainWindow, ssh: Option<HostSsh>) {
+        let Some(ssh) = ssh else {
+            // The choices stay disabled and are left alone when saving.
+            ui.set_status("Could not read this host's SSH settings. Reopen the editor.".into());
+            return;
+        };
+        let choice = SshChoice::of(&ssh);
+        self.edit_ssh.set(Some(choice));
+        ui.set_edit_auth(choice.index);
+        ui.set_edit_engine((ssh.ssh_engine == EngineChoice::System).into());
+        ui.set_keyring_available(ssh.keyring_available);
+        ui.set_edit_key_attached(ssh.has_private_key);
+        ui.set_edit_saved_password(ssh.saved_password);
+        ui.set_edit_saved_passphrase(ssh.saved_passphrase);
+        // Keep the user's earlier choice when a remembered secret is replaced.
+        ui.set_edit_remember(ssh.saved_password || ssh.saved_passphrase);
+        ui.set_edit_loading(false);
+    }
+
+    /// Saved secrets that the user's choices no longer allow. Nothing if the
+    /// choices could not be read.
+    fn unwanted_secrets(&self, ui: &MainWindow) -> Vec<SecretKind> {
+        let Some(loaded) = self.edit_ssh.get() else {
+            return vec![];
+        };
+        if ui.get_edit_id().is_empty() {
+            return vec![];
+        }
+        let index = ui.get_edit_auth();
+        if index == ASK {
+            // Also one that is only in memory until the app quits.
+            return if loaded.index == ASK {
+                vec![]
+            } else {
+                vec![SecretKind::Password, SecretKind::Passphrase]
+            };
+        }
+        // "Remember on this device" was ticked for a saved secret.
+        let unticked = ui.get_keyring_available() && !ui.get_edit_remember();
+        match index {
+            KEY if unticked && ui.get_edit_saved_passphrase() => vec![SecretKind::Passphrase],
+            PASSWORD if unticked && ui.get_edit_saved_password() => vec![SecretKind::Password],
+            _ => vec![],
+        }
+    }
+
+    /// Only the credentials that belong to the visible choice take effect.
+    fn auth_change(&self, ui: &MainWindow) -> AuthChange {
+        let typed = |value: slint::SharedString| {
+            (!value.is_empty()).then(|| Zeroizing::new(value.to_string()))
+        };
+        let index = ui.get_edit_auth();
+        let mut change = AuthChange {
+            remember: ui.get_keyring_available() && ui.get_edit_remember(),
+            ..AuthChange::default()
+        };
+        if index == KEY {
+            change.key = self.edit_private_key.borrow().clone();
+            change.remove_key = ui.get_edit_key_remove();
+            change.passphrase = typed(ui.get_edit_passphrase());
+        } else if index == PASSWORD {
+            change.password = typed(ui.get_edit_password());
+        }
+        let key = change.key.is_some() || (ui.get_edit_key_attached() && !change.remove_key);
+        change.preferences = self
+            .edit_ssh
+            .get()
+            .map(|stored| (stored.auth(index, key), engine_choice(ui)));
+        change
     }
     fn import_profiles(&self, ui: &MainWindow) {
         self.saving.set(true);
@@ -382,7 +594,10 @@ impl Client {
                         ui.set_status(message);
                         ui.set_activity(ui.get_status());
                     }
-                    Ok(None) => ui.set_status("Import cancelled".into()),
+                    Ok(None) => {
+                        ui.set_status("Import cancelled".into());
+                        this.check_chooser(|ui, text| ui.set_status(text.into()));
+                    }
                     Err(_) => ui.set_status(
                         "Could not import. Choose a supported Termix JSON export up to 16 MiB."
                             .into(),
@@ -396,6 +611,41 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authentication_choices_keep_stored_preferences() {
+        use AuthPreference::*;
+        let ssh = |auth, has_private_key, saved_password| HostSsh {
+            has_private_key,
+            saved_password,
+            saved_passphrase: false,
+            auth,
+            ssh_engine: EngineChoice::Builtin,
+            keyring_available: true,
+            host_keys: vec![],
+        };
+        for (auth, key, password, index) in [
+            (Auto, true, true, KEY),
+            (Auto, false, true, PASSWORD),
+            (Auto, false, false, ASK),
+            (Key, false, false, KEY),
+            (Password, true, false, PASSWORD),
+            (Agent, true, false, ASK),
+        ] {
+            let choice = SshChoice::of(&ssh(auth, key, password));
+            assert_eq!(choice.index, index, "{auth:?}");
+            // Saving without touching the choice changes nothing.
+            assert_eq!(choice.auth(index, key), auth);
+        }
+        let new = SshChoice::NEW;
+        assert_eq!(new.auth(KEY, true), Auto);
+        assert_eq!(new.auth(KEY, false), Key);
+        assert_eq!(new.auth(PASSWORD, false), Password);
+        assert_eq!(new.auth(ASK, false), Auto);
+        let stored = SshChoice::of(&ssh(Password, false, true));
+        assert_eq!(stored.auth(ASK, false), Auto);
+    }
+
     #[test]
     fn search_includes_folder_and_tags() {
         let h = Host {

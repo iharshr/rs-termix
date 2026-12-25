@@ -6,13 +6,17 @@ from "std-widgets.slint";
 export struct ProjectField { label:string, value:string, block:bool }
 export struct HeldRow { review:string, title:string, theirs:string, mine:string, accept-loss:string, keep-loss:string }
 export struct DockerRow { kind:string, id:string, name:string, image:string, status:string, file:string, recovery:bool, can-update:bool }
-export struct NetworkRow { id:string, name:string, state:string, detail:string, active:bool, can-start:bool, vpn:bool, saved-password:bool, saved-pins:int }
+export struct NetworkRow { id:string, name:string, state:string, detail:string, active:bool, can-start:bool, vpn:bool, saved-password:bool, saved-pins:int, key-changed:bool,
+    label:string, traffic:string }
 export struct HostRow {
     id:string, name:string, address:string, username:string, port:string, folder:string, tags:string, pinned:bool, group:string
 }
 export struct PaneInfo {
-    id:string, page:string, host-id:string, frame:image, title:string, status:string, key-error:bool
+    id:string, page:string, host-id:string, frame:image, title:string, status:string, live:bool, notice:string, notice-action:string, notice-fix:string,
+    // Empty space below the cursor.
+    room:length
 }
+export struct SshField { label:string, echo:bool, value:string }
 export struct WorkspaceTab { id:string, title:string }
 export struct SessionRow {
     id:string, title:string, state:string
@@ -33,7 +37,7 @@ component NetworkSummary inherits VerticalLayout {
     in property <NetworkRow> entry;
     in property <string> credential-label;
     horizontal-stretch:1;
-    Label { text:entry.name+"  ·  "+entry.state+(entry.saved-password ? "  ·  " + credential-label : "")+(entry.saved-pins>0 ? "  ·  Trusted servers "+entry.saved-pins : ""); font-weight:700; overflow:elide; color:entry.state=="failed" ? #ff977b : entry.state=="running" ? #94d9ab : entry.active ? #ffab66 : #e4e5df; }
+    Label { text:entry.name+"  ·  "+entry.label+(entry.saved-password ? "  ·  " + credential-label : "")+(entry.saved-pins>0 ? "  ·  Trusted servers "+entry.saved-pins : ""); font-weight:700; overflow:elide; color:entry.label=="failed" || entry.state=="needs-login" ? #ff977b : entry.state=="running" ? #94d9ab : entry.active ? #ffab66 : #e4e5df; }
     Muted { text:entry.detail; overflow:elide; }
 }
 
@@ -62,8 +66,8 @@ component Btn inherits Rectangle {
     height:30px;
     horizontal-stretch:0;
     border-radius:5px;
-    border-width:root.flat && !button-focus.has-focus ? 0px : 1px;
-    border-color:button-focus.has-focus ? #ffb478 : root.primary ? #f59145 : root.danger ? #97412e : accent ? #784b29 : #383a35;
+    border-width:root.primary && button-focus.has-focus ? 2px : root.flat && !button-focus.has-focus ? 0px : 1px;
+    border-color:button-focus.has-focus ? (root.primary ? #fff1e2 : #ffb478) : root.primary ? #f59145 : root.danger ? #97412e : accent ? #784b29 : #383a35;
     background:root.primary ? (touch.pressed ? #da7932 : touch.has-hover ? #ffac6d : #f59145) :
         root.danger ? (touch.pressed ? #59261c : touch.has-hover ? #4a2119 : #341a15) :
         touch.pressed ? #3a342d : touch.has-hover ? #2c2e29 : accent ? #302217 : root.flat ? transparent : #20211e;
@@ -74,8 +78,56 @@ component Btn inherits Rectangle {
             color:root.primary ? #19130e : root.danger ? #ff977b : root.accent ? #ffab66 : #d8dad2;
             overflow:elide; horizontal-alignment:root.text-alignment; }
     }
+    // The ring of the other buttons would not show on this background.
+    if root.primary && button-focus.has-focus: Rectangle { x:2px; y:2px; width:parent.width - 4px; height:parent.height - 4px; border-radius:3px; border-width:1px; border-color:#19130e; }
     Image { source:root.icon; width:16px; height:16px; x:root.icon-left; y:(parent.height - self.height)/2; }
     touch := TouchArea { enabled:root.enabled; mouse-cursor:pointer; pointer-event(event)=>{if event.kind==PointerEventKind.down && event.button==PointerEventButton.left { root.selected(event.modifiers.shift); }} clicked=>{button-focus.focus();root.clicked();} }
+}
+// Takes the focus at the edge of a dialog and hands it on. The hand-over runs after
+// the key, so this also keeps a second Tab that arrives before it.
+component FocusEdge inherits FocusScope {
+    callback reached();
+    width:0px; height:1px;
+    focus-on-click:false;
+    changed has-focus => { if self.has-focus {root.reached();} }
+    key-pressed(event)=>{return event.text==Key.Tab || event.text==Key.Backtab ? accept : reject;}
+}
+// The backdrop of a modal dialog. Tab and Shift+Tab stay inside, Escape dismisses it.
+component Modal inherits Rectangle {
+    // Above 0 while this is the topmost dialog. A new value takes the focus again.
+    in property <int> trap;
+    // Focus something for the user. Without it, the first Tab goes to the first control.
+    callback enter();
+    callback first();
+    callback last();
+    callback dismissed();
+    callback backdrop();
+    // True if the key came too soon to be meant for this dialog.
+    callback typed()->bool;
+    function take() { if root.trap>0 {scope.focus();root.enter();} }
+    changed trap => { root.take(); }
+    init => { root.take(); }
+    background:#040503bb;
+    TouchArea { clicked=>{root.backdrop();} }
+    // The dialog is inside the scope, so Escape also reaches it from a field.
+    scope := FocusScope {
+        focus-on-click:false;
+        focus-on-tab-navigation:false;
+        capture-key-pressed(event)=>{return root.typed() ? accept : reject;}
+        key-pressed(event)=>{
+            if event.text==Key.Escape {
+                // One long press must not close the dialog below as well.
+                if !event.repeat {root.dismissed();}
+                return accept;
+            }
+            if self.has-focus && (event.text==Key.Backtab || (event.text==Key.Tab && event.modifiers.shift)) {root.last();return accept;}
+            if self.has-focus && event.text==Key.Tab {root.first();return accept;}
+            return reject;
+        }
+        FocusEdge { reached=>{root.last();} }
+        @children
+        FocusEdge { reached=>{root.first();} }
+    }
 }
 component RailButton inherits Btn {
     flat:true;
@@ -110,13 +162,19 @@ component Field inherits VerticalLayout {
     in property <string> label;
     in-out property <string> value;
     in property <bool> secret:false;
+    in property <string> placeholder;
+    callback focused();
+    forward-focus:input;
     spacing:3px;
     Muted {
         text:root.label;
         height:16px;
     }
-    LineEdit {
+    input := LineEdit {
+        changed has-focus => { if self.has-focus {root.focused();} }
         text<=>root.value;
+        placeholder-text:root.placeholder;
+        accessible-label:root.label;
         input-type:root.secret ? InputType.password : InputType.text;
         min-width:0px;
         height:30px;
@@ -202,11 +260,15 @@ component TerminalPane inherits Rectangle {
     private property <bool> offline:root.status=="Ready to connect";
     callback key(KeyEvent)->EventResult;
     in property <int> focus-ticket;
-    in property <bool> key-error;
-    in property <bool> saved;
+    in property <string> notice;
+    in property <string> notice-action;
+    in property <string> notice-fix;
+    in property <length> room;
     callback activated();
     callback reconnect();
-    callback edit-key();
+    callback resume();
+    callback edit();
+    callback host-key();
     changed focus-ticket => { if self.focus-ticket>0 {focus.focus();} }
     init => { if self.focus-ticket>0 {focus.focus();} }
     clip:true;
@@ -231,31 +293,50 @@ component TerminalPane inherits Rectangle {
                 }
                 Muted{
                     text:root.offline ? "Offline" : root.status;
+                    overflow:elide;
                     horizontal-alignment:right;
                 }
             }
         }
-        if root.key-error: Rectangle {
-            height:38px; background:#261f18;
-            HorizontalLayout {
-                padding:4px; spacing:4px;
-                Muted { text:"Key rejected · attach the matching private key"; overflow:elide; horizontal-stretch:1; }
-                if root.saved: Btn {text:"Edit SSH key"; accent:true; clicked=>{root.edit-key();}}
-                Btn {text:"Retry"; primary:true; clicked=>{root.reconnect();}}
-            }
-        }
         display := Rectangle {
-            background:#0f121a;
+            background:#0f131c;
             if !root.offline: Image {
+                // One frame pixel for each logical pixel. The rest stays background:
+                // stretching a whole number of columns to the pane smears the text.
+                x:0px; y:min(banner.height,root.room);
+                width:root.frame.width * 1px; height:root.frame.height * 1px;
                 source:root.frame;
                 image-fit:fill;
             }
+            // Lies over the screen, so that the remote program sees no resize. A short
+            // screen moves down below it. A full one keeps its last lines visible.
+            // It comes before the terminal, which keeps Tab for the shell.
+            banner := Rectangle {
+                visible:root.notice!="";
+                x:0px; y:0px; width:100%;
+                height:self.visible ? min(parent.height,max(38px,words.preferred-height + 12px)) : 0px;
+                clip:true;
+                background:#261f18;
+                accessible-role:text;
+                accessible-label:root.notice;
+                Rectangle { y:parent.height - 1px; height:1px; background:#4a3522; }
+                HorizontalLayout {
+                    padding-left:12px; padding-right:4px; spacing:4px;
+                    words := Muted { text:root.notice; wrap:word-wrap; horizontal-stretch:1; color:#ffb276; }
+                    if root.notice-fix=="host-key": VerticalLayout { alignment:center; Btn { text:"Host key…"; danger:true; clicked=>{root.host-key();} } }
+                    if root.notice-fix=="edit": VerticalLayout { alignment:center; Btn { text:"Edit host"; accent:true; clicked=>{root.edit();} } }
+                    if root.notice-action=="retry": VerticalLayout { alignment:center; Btn { text:"Retry"; primary:true; clicked=>{root.activated();root.reconnect();} } }
+                    if root.notice-action=="resume": VerticalLayout { alignment:center; Btn { text:"Reconnect"; primary:true; clicked=>{root.activated();focus.focus();root.resume();} } }
+                }
+            }
             focus := FocusScope {
+                y:banner.height; height:parent.height - self.y;
                 key-pressed(event)=>{
                     return root.key(event);
                 }
             }
             TouchArea {
+                y:banner.height; height:parent.height - self.y;
                 clicked=>{
                     root.activated(); focus.focus();
                 }
@@ -273,6 +354,201 @@ component TerminalPane inherits Rectangle {
             }
         }
     }
+}
+// A question of the SSH engine. The caller sends the answer and shows the next one.
+component SshPromptDialog inherits Modal {
+    in property <string> prompt-id;
+    in property <string> kind;
+    in property <string> target;
+    in property <string> title;
+    in property <string> detail;
+    in property <string> fingerprint;
+    in property <string> notice;
+    in property <bool> conflict;
+    in property <bool> warn;
+    in property <bool> can-remember;
+    in-out property <bool> remember;
+    in property <[SshField]> fields;
+    in property <int> count;
+    callback trust();
+    callback submit();
+    private property <int> focused;
+    private property <int> field-ticket;
+    function focus-field(index:int) { root.focused=index; root.field-ticket+=1; }
+    // Trusting a key is never the default. It takes a click or Tab.
+    enter=>{ if root.fields.length>0 {root.focus-field(0);} else {cancel-button.focus();} }
+    first=>{ root.enter(); }
+    last=>{ confirm-button.focus(); }
+    // While the dialog closes, the focus already belongs to something else.
+    changed prompt-id => { if root.prompt-id!="" && root.trap>0 { root.enter(); } }
+    Rectangle {
+        width:min(528px,parent.width - 40px);
+        height:min(parent.height - 24px,body.preferred-height + 62px);
+        x:(parent.width - self.width)/2;
+        y:(parent.height - self.height)/2;
+        background:#191a17; border-radius:5px; border-width:1px;
+        border-color:root.conflict ? #97412e : #946431;
+        accessible-role:groupbox;
+        accessible-label:root.title;
+        VerticalLayout {
+            ScrollView {
+                vertical-stretch:1;
+                body := VerticalLayout {
+                    width:parent.visible-width;
+                    padding:16px; spacing:10px; alignment:start;
+                    HorizontalLayout {
+                        Label { text:root.title; font-size:18px; overflow:elide; horizontal-stretch:1; }
+                        if root.count>1: Muted { text:"1 of "+root.count; horizontal-alignment:right; }
+                    }
+                    Label { text:root.target; wrap:word-wrap; color:#ffab66; }
+                    if root.detail!="": Muted { text:root.detail; wrap:word-wrap; color:root.conflict || root.warn ? #ff977b : #a5a79e; }
+                    if root.fingerprint!="": Rectangle {
+                        background:#10110f; border-width:1px; border-color:#30312c; border-radius:4px;
+                        VerticalLayout { padding:9px; Label { text:root.fingerprint; wrap:char-wrap; } }
+                    }
+                    for field[index] in root.fields: VerticalLayout {
+                        spacing:3px;
+                        private property <int> ticket:root.field-ticket;
+                        changed ticket => { if root.focused==index && root.prompt-id!="" { input.focus(); } }
+                        Muted { text:field.label; wrap:word-wrap; }
+                        input := LineEdit {
+                            height:32px;
+                            text<=>field.value;
+                            input-type:field.echo ? InputType.text : InputType.password;
+                            accessible-label:field.label;
+                            init=>{if index==0 && root.trap>0 {self.focus();}}
+                            // An input method does not send its text as keys.
+                            edited=>{if root.typed() {field.value="";}}
+                            changed has-focus => { if self.has-focus { root.focused=index; } }
+                            accepted=>{
+                                if index<root.fields.length - 1 { root.focus-field(index+1); }
+                                else { root.submit(); }
+                            }
+                        }
+                    }
+                    if root.can-remember: CheckBox { text:"Remember on this device"; checked<=>root.remember; }
+                }
+            }
+            HorizontalLayout {
+                height:46px; padding:16px; padding-top:0px; spacing:10px;
+                // Always has its place, so that no button moves when it appears.
+                Muted { text:root.notice; wrap:word-wrap; overflow:elide; horizontal-stretch:1; color:#e8a858; }
+                cancel-button := Btn { text:"Cancel"; clicked=>{root.dismissed();} }
+                confirm-button := Btn {
+                    private property <bool> trusting:root.kind=="host-key";
+                    text:self.trusting ? (root.conflict ? "Trust anyway" : "Trust & connect") : root.kind=="passphrase" ? "Unlock" : "Continue";
+                    primary:!self.danger; danger:self.trusting && root.conflict;
+                    clicked=>{if self.trusting {root.trust();} else {root.submit();}}
+                }
+            }
+        }
+    }
+}
+// A changed host key is never a question. Forgetting the old one takes two steps,
+// and neither is the default. The button of the second step is somewhere else, so that
+// a double click cannot reach it.
+component ChangedKeyDialog inherits Modal {
+    in property <string> server;
+    in property <string> offered;
+    in property <string> stored;
+    in property <bool> confirm;
+    callback forget();
+    callback forget-confirmed();
+    callback keep();
+    enter=>{ close-button.focus(); }
+    first=>{ close-button.focus(); }
+    last=>{ forget-button.focus(); }
+    changed confirm => { if root.confirm && root.trap>0 { close-button.focus(); } }
+    Rectangle {
+        width:min(560px,parent.width - 40px);
+        height:min(parent.height - 24px,body.preferred-height + 62px);
+        x:(parent.width - self.width)/2;
+        y:(parent.height - self.height)/2;
+        background:#191a17; border-radius:5px; border-width:1px; border-color:#97412e;
+        accessible-role:groupbox;
+        accessible-label:"Host key changed";
+        VerticalLayout {
+            ScrollView {
+                vertical-stretch:1;
+                body := VerticalLayout {
+                    width:parent.visible-width;
+                    padding:16px; spacing:10px; alignment:start;
+                    Label { text:root.confirm ? "Forget the old key?" : "WARNING: host key changed"; font-size:18px; color:#ff977b; overflow:elide; }
+                    Label { text:root.server; wrap:word-wrap; color:#ffab66; }
+                    Muted {
+                        text:root.confirm ? "Only continue if the server's administrator confirmed the new fingerprint. This closes open connections to the server. The next connection asks you to check its key like a new server." :
+                            "This server presented a different key than before, so the connection was refused. Someone may be intercepting it, or the server was reinstalled. Ask the server's administrator for the new fingerprint.";
+                        wrap:word-wrap;
+                    }
+                    Muted { text:"Trusted until now"; }
+                    Label { text:root.stored; wrap:char-wrap; }
+                    Muted { text:"Presented now"; }
+                    Label { text:root.offered; wrap:char-wrap; color:#ff977b; }
+                }
+            }
+            Rectangle {
+                height:46px;
+                close-button := Btn {
+                    x:root.confirm ? parent.width - self.width - 16px : forget-button.x - self.width - 10px; y:0px;
+                    width:self.preferred-width;
+                    text:root.confirm ? "Keep the old key" : "Close"; accent:true;
+                    clicked=>{if root.confirm {root.keep();} else {root.dismissed();}}
+                }
+                forget-button := Btn {
+                    x:root.confirm ? 16px : parent.width - self.width - 16px; y:0px;
+                    width:self.preferred-width;
+                    text:root.confirm ? "Forget old key" : "Forget old key…"; danger:true;
+                    clicked=>{if root.confirm {root.forget-confirmed();} else {root.forget();}}
+                }
+            }
+        }
+    }
+}
+// A saved host that points somewhere else than when it was last used.
+component MovedHostDialog inherits Modal {
+    in property <string> name;
+    in property <string> from;
+    in property <string> to;
+    callback confirm();
+    enter=>{ cancel-button.focus(); }
+    first=>{ cancel-button.focus(); }
+    last=>{ connect-button.focus(); }
+    Rectangle {
+        width:min(528px,parent.width - 40px);
+        height:min(parent.height - 24px,body.preferred-height + 62px);
+        x:(parent.width - self.width)/2;
+        y:(parent.height - self.height)/2;
+        background:#191a17; border-radius:5px; border-width:1px; border-color:#946431;
+        accessible-role:groupbox;
+        accessible-label:"Destination changed";
+        VerticalLayout {
+            ScrollView {
+                vertical-stretch:1;
+                body := VerticalLayout {
+                    width:parent.visible-width;
+                    padding:16px; spacing:10px; alignment:start;
+                    Label { text:"Connect to the new destination?"; font-size:18px; overflow:elide; }
+                    Label { text:root.name; wrap:word-wrap; color:#ffab66; }
+                    Muted { text:"This saved host changed since you last used it here, for example through sync. Check the destination before you connect."; wrap:word-wrap; }
+                    Muted { text:"Until now"; }
+                    Label { text:root.from; wrap:char-wrap; }
+                    Muted { text:"New destination"; }
+                    Label { text:root.to; wrap:char-wrap; color:#ffab66; }
+                }
+            }
+            HorizontalLayout {
+                height:46px; padding:16px; padding-top:0px; spacing:10px;
+                Rectangle {}
+                cancel-button := Btn { text:"Cancel"; clicked=>{root.dismissed();} }
+                connect-button := Btn { text:"Connect"; primary:true; clicked=>{root.confirm();} }
+            }
+        }
+    }
+}
+// Offers values for the field next to it. It has no selection of its own.
+component PickList inherits ComboBox {
+    current-index:-1;
+    changed current-index => { if self.current-index!=-1 {self.current-index=-1;} }
 }
 component BusyBar inherits Rectangle {
     clip:true;
@@ -354,6 +630,8 @@ export component MainWindow inherits Window {
     in-out property <[string]> project-files;
     in-out property <[string]> project-recent;
     in-out property <int> project-index:-1;
+    // A new list makes its ComboBox select the first file, although none is open.
+    changed project-index => { if root.project-index!=-1 && root.project-file=="" && !root.project-busy {root.project-index=-1;} }
     in-out property <string> project-file;
     in-out property <string> project-text;
     in-out property <string> project-before;
@@ -371,6 +649,7 @@ export component MainWindow inherits Window {
     in-out property <string> project-output;
     in-out property <bool> project-show-output;
     in property <string> project-running;
+    in property <string> project-running-name;
     in-out property <bool> project-stopping;
     in property <string> project-tool-status;
     in property <bool> project-checking-tools;
@@ -507,7 +786,7 @@ export component MainWindow inherits Window {
     private property <length> divider-y:round(workspace-body.height * (root.stacked ? root.split-ratio : root.cross-ratio) / 1px) * 1px;
     in-out property <int> terminal-index;
     private property <int> focus-ticket;
-    private property <PaneInfo> current-terminal:root.terminal-index<panes.length ? panes[root.terminal-index] : {id:"",page:"",host-id:"",frame:@image-url("quick.svg"),title:"",status:"",key-error:false};
+    private property <PaneInfo> current-terminal:root.terminal-index<panes.length ? panes[root.terminal-index] : {id:"",page:"",host-id:"",frame:@image-url("quick.svg"),title:"",status:"",live:false,notice:"",notice-action:"",notice-fix:"",room:0px};
     callback terminal-key(int,KeyEvent)->bool;
     callback focus-terminal(int);
     focus-terminal(index)=>{root.terminal-index=index;root.focus-ticket+=1;}
@@ -555,6 +834,52 @@ export component MainWindow inherits Window {
     in-out property <bool> edit-key-new;
     in-out property <bool> edit-key-remove;
     in-out property <bool> delete-open;
+    in-out property <string> edit-password;
+    in-out property <string> edit-passphrase;
+    in-out property <bool> edit-remember;
+    in-out property <bool> edit-saved-password;
+    in-out property <bool> edit-saved-passphrase;
+    // 0 private key, 1 password, 2 ask every time or agent.
+    in-out property <int> edit-auth:2;
+    // 0 built-in, 1 system OpenSSH.
+    in-out property <int> edit-engine:0;
+    in property <bool> edit-loading;
+    in-out property <bool> edit-testing;
+    // The status text that reports a successful test.
+    in property <string> edit-test-passed;
+    // Checked again whenever the editor opens.
+    in property <bool> keyring-available:true;
+    // The oldest question of the SSH engine. An empty ID means there is none.
+    in-out property <string> ssh-prompt-id;
+    in-out property <string> ssh-prompt-kind;
+    in property <string> ssh-prompt-target;
+    in property <string> ssh-prompt-title;
+    in property <string> ssh-prompt-detail;
+    in property <string> ssh-prompt-fingerprint;
+    in property <string> ssh-prompt-notice;
+    in property <bool> ssh-prompt-conflict;
+    in property <bool> ssh-prompt-retry;
+    in-out property <bool> ssh-prompt-can-remember;
+    in-out property <bool> ssh-prompt-remember;
+    in-out property <[SshField]> ssh-prompt-fields;
+    in property <int> ssh-prompt-count;
+    // A refused host key. An empty server means there is none.
+    in-out property <string> ssh-changed-server;
+    in property <string> ssh-changed-offered;
+    in property <string> ssh-changed-stored;
+    in-out property <bool> ssh-changed-confirm;
+    // A saved host that moved. An empty destination means there is none.
+    in property <string> connect-review-name;
+    in property <string> connect-review-from;
+    in-out property <string> connect-review-to;
+    // A key over one of these dialogs. True if it must be dropped.
+    callback dialog-key()->bool;
+    // Only the topmost dialog holds the focus. The order is the one they are drawn in.
+    private property <string> top-dialog:root.close-warning!="" ? "close" : root.ssh-prompt-id!="" ? "prompt" :
+        root.connect-review-to!="" ? "moved" : root.ssh-changed-server!="" ? "changed" : root.delete-open ? "delete" :
+        root.editor-open ? "editor" : root.layout-open ? "layout" : "";
+    private property <int> dialog-ticket:1;
+    pure function trap(dialog:string)->int { return root.top-dialog==dialog ? root.dialog-ticket : 0; }
     in-out property <string> quick-address;
     in-out property <string> quick-user;
     in-out property <string> quick-port:"22";
@@ -637,6 +962,8 @@ export component MainWindow inherits Window {
         running:root.page-shown("network") && root.network-active;
         triggered=>{root.action("network-refresh","");}
     }
+    // Tab starts here when the focused control of a dialog disappeared.
+    FocusEdge { x:0px; y:0px; enabled:root.top-dialog!=""; reached=>{root.dialog-ticket+=1;} }
     Rectangle {
         x:0px; y:0px; width:root.width; height:root.height;
         // Hover floats above the workspace. Only docking changes terminal geometry.
@@ -941,7 +1268,7 @@ export component MainWindow inherits Window {
                             }
                         }
                         Muted{
-                            text:"SSH authenticates with your local agent or configured identity.";
+                            text:"You are asked for a password or passphrase only if the server needs one. Nothing is saved.";
                             wrap:word-wrap;
                         }
                         Rectangle{
@@ -1000,9 +1327,11 @@ export component MainWindow inherits Window {
                         property <int> count:max(1,floor(self.area/104px));
                         property <length> stride:min(174px,self.area/max(1,min(self.count,root.workspace-tabs.length)));
                         property <int> last:max(0,root.workspace-tabs.length - self.count);
-                        changed last => { self.first=self.last; }
+                        // Fewer tabs or more room must not leave empty places at the end.
+                        changed last => { self.first=min(self.first,self.last); }
+                        function reveal(index:int) { self.first=clamp(self.first,max(0,index - self.count+1),min(index,self.last)); }
                         if self.overflow: Btn {
-                            width:24px; text:"‹"; flat:true; label:"Previous tabs"; enabled:tab-strip.first>0;
+                            x:0px; width:24px; text:"‹"; flat:true; label:"Previous tabs"; enabled:tab-strip.first>0;
                             clicked=>{tab-strip.first=max(0,tab-strip.first - 1);}
                         }
                         for tab[index] in root.workspace-tabs: TabChip {
@@ -1012,6 +1341,10 @@ export component MainWindow inherits Window {
                             title:tab.title; active:root.tab-shown(tab.id);
                             tool:tab.id.starts-with("files:") ? "Files" : tab.id.starts-with("scripts:") ? "Scripts" : "";
                             index:index; last-index:root.workspace-tabs.length - 1;
+                            // The strip follows the open tab, also when it gets narrower.
+                            private property <int> shown-in:self.active ? tab-strip.count : 0;
+                            changed shown-in => { if self.active {tab-strip.reveal(index);} }
+                            init => { if self.active {tab-strip.reveal(index);} }
                             stride:tab-strip.stride; target:tab-strip.target==index;
                             select(shift)=>{root.action(shift ? "workspace-split" : "workspace-select",tab.id);}
                             close=>{root.action("workspace-close",tab.id);}
@@ -1225,7 +1558,7 @@ export component MainWindow inherits Window {
                 }
                 if root.project-review=="" && root.project-recent.length>0 && root.project-files.length==0: HorizontalLayout { height:30px; spacing:8px;
                     Muted { text:"Recent"; }
-                    ComboBox { model:root.project-recent; current-index:-1; enabled:!root.project-busy; selected(i)=>{root.project-source=i;root.project-branch="";} }
+                    PickList { model:root.project-recent; enabled:!root.project-busy; selected(i)=>{root.project-source=i;root.project-branch="";} }
                 }
                 if root.project-review=="": HorizontalLayout { height:32px; spacing:8px;
                     Muted { text:"Branch"; }
@@ -1273,7 +1606,7 @@ export component MainWindow inherits Window {
                     HorizontalLayout { height:30px; spacing:6px;
                         Muted { text:"Inventory"; width:85px; }
                         LineEdit { text<=>root.project-inventory; placeholder-text:"Relative inventory path (required)"; enabled:!root.project-busy; }
-                        ComboBox { model:root.project-inventories; current-index:-1; enabled:!root.project-busy; selected(value)=>{root.project-inventory=value;} }
+                        PickList { model:root.project-inventories; enabled:!root.project-busy; selected(value)=>{root.project-inventory=value;} }
                     }
                     HorizontalLayout { height:30px; spacing:6px;
                         Muted { text:"Limit"; width:85px; }
@@ -1294,7 +1627,7 @@ export component MainWindow inherits Window {
                 }
                 if root.project-review=="": HorizontalLayout { height:30px; spacing:6px;
                     Label { horizontal-stretch:1; overflow:elide; color:root.project-running!="" ? #ff9633 : #a5a79e;
-                        text:root.project-stopping ? "Stopping " + root.project-running + "…" : root.project-running!="" ? "Running " + root.project-running + "…" : root.project-busy ? "Working…" : "No command running"; }
+                        text:root.project-stopping ? "Stopping " + root.project-running-name + "…" : root.project-running!="" ? "Running " + root.project-running-name + "…" : root.project-busy ? "Working…" : "No command running"; }
                     if root.project-show-output: Btn { text:"Copy output"; enabled:root.project-output!=""; clicked=>{root.action("project-copy-output","");} }
                     Btn { width:106px; text:root.project-show-output ? "Show editor" : "Show output"; clicked=>{root.project-show-output=!root.project-show-output;} }
                     Btn { width:78px; text:"Cancel"; label:"Cancel the running command"; danger:root.project-running!=""; enabled:root.project-running!="" && !root.project-stopping; clicked=>{root.action("project-stop","");} }
@@ -1308,7 +1641,7 @@ export component MainWindow inherits Window {
             } }
             }
             if root.page-shown("docker"): ToolPane {
-                usable-width:560px; usable-height:480px;
+                usable-height:root.docker-review!="" ? 520px : 440px;
                 x:root.page-x("docker"); y:root.page-y("docker");
                 width:root.page-width("docker"); height:root.page-height("docker");
                  VerticalLayout {
@@ -1346,7 +1679,7 @@ export component MainWindow inherits Window {
                 }
                 if root.docker-tab=="compose": Muted {
                     text:"Only trust files you know. An update recreates one service, checks Docker health and attempts image rollback on failure. Volume data stays separate.";
-                    wrap:word-wrap; height:36px;
+                    wrap:word-wrap; height:root.page-width("docker")<560px ? 48px : 36px;
                 }
                 if root.docker-tab=="volumes": VerticalLayout { spacing:4px;
                     CheckBox { text:"Allow live volume backup"; enabled:!root.docker-working; checked<=>root.docker-live; toggled=>{root.action("docker-options","");} }
@@ -1408,7 +1741,7 @@ export component MainWindow inherits Window {
                     Btn { text:"+ VPN"; primary:true; clicked=>{root.action("network-vpn","");} }
                     Btn { text:root.page-width("network")<620px ? "+ Tunnel" : "+ New profile"; accent:true; clicked=>{root.action("network-new","");} }
                 }
-                Muted { text:root.network-editing && root.network-kind==3 ? "Enter your VPN server address. GlobalProtect selects a single gateway automatically." : "Connections stay active between tabs. SSH tunnels need a trusted host key and a key or agent."; wrap:word-wrap; height:30px; }
+                Muted { text:root.network-editing && root.network-kind==3 ? "Enter your VPN server address. GlobalProtect selects a single gateway automatically." : "Connections stay active between tabs. An SSH tunnel may ask you to sign in when it starts."; wrap:word-wrap; height:30px; }
                 if root.network-notice!="": Label { text:root.network-notice; wrap:word-wrap; height:32px; }
                 if root.network-challenge!="": Rectangle {
                     height:184px; background:#251d14; border-width:1px; border-color:#784b29; border-radius:6px;
@@ -1485,15 +1818,20 @@ export component MainWindow inherits Window {
                 ScrollView { VerticalLayout { spacing:7px;
                     if root.network-rows.length==0: Muted { text:"No network profiles. Add an SSH tunnel or VPN above."; height:48px; }
                     for n in root.network-rows: Rectangle {
-                        private property <bool> stacked:root.page-width("network")<770px && n.vpn && !n.active;
+                        private property <bool> counted:n.active && n.traffic!="" && root.page-width("network")>=460px;
+                        private property <bool> stacked:root.page-width("network")<770px && (counted || ((n.vpn || n.key-changed) && !n.active));
                         height:stacked ? 92px : 64px; background:#1b1c18; border-color:#34352e; border-width:1px;
                         VerticalLayout { padding-left:8px; padding-right:8px; padding-top:stacked ? 10px : 16px; padding-bottom:stacked ? 10px : 16px; spacing:8px;
                             if stacked: NetworkSummary { entry:n; credential-label:root.network-keyring-label; }
                             HorizontalLayout { height:32px; spacing:stacked ? 4px : 8px;
                                 if !stacked: NetworkSummary { entry:n; credential-label:root.network-keyring-label; }
+                                // Never elided: the last counter would be the one to go.
+                                if counted: Muted { text:n.traffic; horizontal-alignment:stacked ? left : right; min-width:self.preferred-width; horizontal-stretch:0; }
                                 if stacked: Rectangle {}
+                                if n.key-changed: Btn { text:"Host key…"; danger:true; label:"Review the changed host key of "+n.name; clicked=>{root.action("network-host-key",n.id);} }
                                 if n.active && n.state!="verify": Btn { text:n.vpn ? (n.state=="running" ? "Disconnect" : "Cancel") : "Stop / cancel"; clicked=>{root.action("network-stop",n.id);} }
-                                if !n.active && n.can-start && (!n.vpn || root.network-os-login): Btn { text:n.vpn ? "OS sign-in" : "Review start"; accent:!n.vpn || !root.network-password-available; clicked=>{root.action("network-start",n.id);} }
+                                if n.can-start && n.state=="needs-login": Btn { text:"Sign in"; primary:true; label:"Sign in to "+n.name; clicked=>{root.action("network-sign-in",n.id);} }
+                                if !n.active && n.can-start && n.state!="needs-login" && (!n.vpn || root.network-os-login): Btn { text:n.vpn ? "OS sign-in" : "Review start"; accent:!n.vpn || !root.network-password-available; clicked=>{root.action("network-start",n.id);} }
                                 if !n.active && n.saved-password && root.network-password-available: Btn { text:"Connect"; primary:true; clicked=>{root.action("network-reconnect",n.id);} }
                                 if !n.active: Btn { text:n.vpn && root.network-password-available && !n.saved-password ? "Connect…" : "Edit"; accent:n.vpn && root.network-password-available && !n.saved-password; clicked=>{root.action("network-edit",n.id);} }
                                 if !n.active && (n.saved-password || n.saved-pins>0): Btn { text:"Forget login"; clicked=>{root.action("network-forget",n.id);} }
@@ -1727,12 +2065,15 @@ export component MainWindow inherits Window {
                 visible:pane.page=="terminal";
                 x:root.page-x(pane.id); y:root.page-y(pane.id);
                 width:root.page-width(pane.id); height:root.page-height(pane.id);
-                frame:pane.frame; title:pane.title; status:pane.status; saved:pane.host-id!=""; key-error:pane.key-error;
-                focus-ticket:root.terminal-index==index && pane.page=="terminal" ? root.focus-ticket : 0;
+                frame:pane.frame; title:pane.title; status:pane.status; notice:pane.notice; notice-action:pane.notice-action; notice-fix:pane.notice-fix; room:pane.room;
+                // A terminal waits for the focus until no dialog is open.
+                focus-ticket:root.top-dialog=="" && root.terminal-index==index && pane.page=="terminal" ? root.focus-ticket : 0;
                 key(e)=>{return root.terminal-key(index,e) ? accept : reject;}
                 activated=>{root.terminal-index=index;root.selected-host=pane.host-id;}
                 reconnect=>{root.action("reconnect",pane.id);}
-                edit-key=>{root.action("edit",pane.host-id);}
+                resume=>{root.action("resume",pane.id);}
+                edit=>{root.action("edit",pane.host-id);}
+                host-key=>{root.action("terminal-host-key",pane.id);}
                 scroll(d)=>{root.terminal-scroll(index,d);}
             }
             if root.page-shown("destinations"): ToolPane {
@@ -1811,6 +2152,7 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                Rectangle { height:3px; if panel.file-busy: BusyBar { width:parent.width; height:parent.height; } }
                 if panel.file-protocol=="FTP": VerticalLayout{
                     spacing:6px;
                     Label{
@@ -1879,7 +2221,7 @@ export component MainWindow inherits Window {
                 ScrollView{
                     VerticalLayout{
                         spacing:0px;
-                        if panel.files.length==0: Muted { text:"No files listed. Refresh to browse this folder."; height:36px; }
+                        if panel.files.length==0: Muted { text:panel.file-busy ? "Working…" : "No files listed. Refresh to browse this folder."; height:36px; }
                         for f in panel.files: Rectangle{
                             height:40px;
                             border-width:1px;
@@ -2173,10 +2515,10 @@ export component MainWindow inherits Window {
                     text:root.current-terminal.title; overflow:elide; horizontal-alignment:root.current-terminal.status=="Ready to connect" ? left : center; horizontal-stretch:1;
                 }
                 if root.workspace-width<740px: Rectangle {}
-                if root.current-terminal.host-id!="": Btn {text:"SSH key"; label:"Edit host and SSH key"; clicked=>{root.action("edit",root.current-terminal.host-id);} }
+                if root.current-terminal.host-id!="": Btn {text:"Edit host"; label:"Edit host and sign-in"; clicked=>{root.action("edit",root.current-terminal.host-id);} }
                 if root.current-terminal.host-id!="": Btn {text:"Files"; clicked=>{root.action("files",root.current-terminal.host-id);} }
                 if root.current-terminal.status!="Ready to connect": Btn {
-                    text:root.current-terminal.status=="SSH" || root.current-terminal.status=="Starting SSH…" ? "Disconnect" : "Connect";
+                    text:root.current-terminal.live ? "Disconnect" : "Connect";
                     clicked=>{root.action(self.text=="Connect" ? "reconnect" : "disconnect",root.current-terminal.id);}
                 }
             }
@@ -2201,9 +2543,13 @@ export component MainWindow inherits Window {
             }
         }
     }
-    if root.layout-open: Rectangle {
+    if root.layout-open: Modal {
         background:#05060477;
-        TouchArea {clicked=>{root.layout-open=false;}}
+        trap:root.trap("layout");
+        first=>{close-layouts.focus();}
+        last=>{startup-choice.focus();}
+        backdrop=>{root.layout-open=false;}
+        dismissed=>{root.layout-open=false;}
         Rectangle {
             x:parent.width - self.width - 10px; y:40px;
             width:min(480px,parent.width - 24px);
@@ -2216,7 +2562,7 @@ export component MainWindow inherits Window {
                     height:30px; spacing:8px;
                     Rectangle { width:18px; Image { source:@image-url("layouts.svg"); width:18px; height:18px; y:6px; } }
                     Label { text:"Workspace layouts"; font-size:16px; font-weight:700; horizontal-stretch:1; }
-                    Btn { text:"×"; label:"Close layouts"; flat:true; width:28px; clicked=>{root.layout-open=false;} }
+                    close-layouts := Btn { text:"×"; label:"Close layouts"; flat:true; width:28px; clicked=>{root.layout-open=false;} }
                 }
                 Muted { height:32px; text:"Save tabs, pane sizes and the assistant. Named layouts sync when you enable GitHub sync."; wrap:word-wrap; }
                 HorizontalLayout {
@@ -2249,7 +2595,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 Rectangle { height:1px; background:#383a35; }
-                CheckBox {
+                startup-choice := CheckBox {
                     text:"Restore last workspace on startup";
                     checked:root.restore-startup;
                     enabled:!root.startup-busy;
@@ -2267,29 +2613,38 @@ export component MainWindow inherits Window {
             }
         }
     }
-    if root.editor-open: Rectangle{
-        background:#040503bb;
-        TouchArea {}
+    if root.editor-open: Modal {
+        trap:root.trap("editor");
+        enter=>{address-field.focus();}
+        first=>{close-editor.focus();}
+        last=>{connect-host.focus();}
+        dismissed=>{root.action("editor-cancel","");}
         Rectangle{
             width:min(528px,parent.width - 40px);
-            height:min(parent.height - 20px, root.status=="" ? 520px : 568px);
+            height:min(parent.height - 20px, 660px);
             x:(parent.width - self.width)/2;
             y:(parent.height - self.height)/2;
             background:#191a17;
             border-radius:5px;
             border-width:1px;
             border-color:#46473f;
-            ScrollView {
+            VerticalLayout {
+            Rectangle {
+            vertical-stretch:1;
+            editor-scroll := ScrollView {
+            width:100%; height:100%;
+            function show-end() { self.content-y=min(0px,self.visible-height - self.content-height); }
             VerticalLayout{
                 padding:16px;
                 spacing:9px;
+                alignment:start;
                 HorizontalLayout{
                     Label{
                         text:root.edit-id=="" ? "Add Host" : "Edit Host";
                         font-size:17px;
                         horizontal-stretch:1;
                     }
-                    Btn{
+                    close-editor := Btn{
                         text:"×";
                         label:"Close editor";
                         flat:true;
@@ -2299,41 +2654,36 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                Field{
-                    label:"Name · optional";
-                    value<=>root.edit-name;
-                }
-                Field{
+                address-field := Field{
+                    focused=>{editor-scroll.content-y=0px;}
                     label:"Hostname / IP address";
                     value<=>root.edit-address;
                 }
                 HorizontalLayout{
                     spacing:12px;
                     Field{
-                        label:"Username";
+                        label:"Username"; focused=>{editor-scroll.content-y=0px;}
                         value<=>root.edit-user;
                     }
                     Field{
-                        label:"Port";
+                        label:"Port"; focused=>{editor-scroll.content-y=0px;}
                         value<=>root.edit-port;
                         width:105px;
                     }
                 }
+                Label { text:"Authentication"; font-weight:700; }
                 HorizontalLayout {
-                    spacing:12px;
-                    Field { label:"Folder"; value<=>root.edit-folder; }
-                    Field { label:"Tags · comma separated"; value<=>root.edit-tags; }
+                    height:30px; spacing:6px;
+                    for name[index] in ["Private key", "Password", "Ask every time or agent"]: Btn {
+                        text:name; horizontal-stretch:1; accent:root.edit-auth==index; enabled:!root.edit-loading;
+                        clicked=>{root.edit-auth=index;}
+                    }
                 }
-                if root.status!="": Label { text:root.status; color:#e8a858; wrap:word-wrap; height:39px; }
-                CheckBox{
-                    text:"Pin to top";
-                    checked<=>root.edit-pinned;
-                }
-                Muted {
-                    text: root.edit-key-new ? "Private key ready · save to attach" : root.edit-key-remove ? "Private key will be removed" : root.edit-key-attached ? "Private key attached · stored only on this device" : "SSH authentication · agent or default keys";
+                if root.edit-auth==0: Muted {
+                    text: root.edit-key-new ? "Private key ready · save to attach" : root.edit-key-remove ? "Private key will be removed" : root.edit-key-attached ? "Private key attached · stored only on this device" : "PEM or OpenSSH, up to 64 KiB. Without a key here, the keys in ~/.ssh are tried.";
                     wrap:word-wrap;
                 }
-                HorizontalLayout {
+                if root.edit-auth==0: HorizontalLayout {
                     spacing:6px;
                     Btn { text:"Paste key"; clicked => { root.action("key-paste", ""); } }
                     Btn { text:"Choose key file…"; clicked => { root.action("key-file", ""); } }
@@ -2341,18 +2691,80 @@ export component MainWindow inherits Window {
                     if root.edit-key-new || root.edit-key-remove: Btn { text:root.edit-key-attached ? "Keep existing" : "Clear"; clicked => { root.action("key-keep", ""); } }
                     Rectangle { horizontal-stretch:1; }
                 }
-                Muted{
-                    text:root.edit-id=="" ? "PEM or OpenSSH · up to 64 KiB. Private keys stay on this device and are excluded from sync." : "Changing the server, user or port removes the existing key, saved folders and scripts.";
-                    wrap:word-wrap;
-                    height:40px;
+                if root.edit-auth==0: Field {
+                    label:"Key passphrase · only for an encrypted key"; value<=>root.edit-passphrase; secret:true;
+                    placeholder:root.edit-saved-passphrase ? (root.keyring-available && !root.edit-remember ? "Saved · forgotten when you save" : "Saved · leave empty to keep it") : "Optional · asked when needed";
                 }
+                if root.edit-auth==1: Field {
+                    label:"Password"; value<=>root.edit-password; secret:true;
+                    placeholder:root.edit-saved-password ? (root.keyring-available && !root.edit-remember ? "Saved · forgotten when you save" : "Saved · leave empty to keep it") : "Leave empty to be asked when connecting";
+                }
+                if root.edit-auth==2: Muted {
+                    text:root.edit-key-attached ? "The attached private key is still tried first. Remove it under Private key to be asked instead." : "Tries your SSH agent, then id_ed25519, id_ecdsa and id_rsa in ~/.ssh, then asks for what the server needs. A passphrase for those keys is asked for only if the server offers no password sign-in.";
+                    wrap:word-wrap;
+                }
+                if root.edit-auth==2 && (root.edit-saved-password || root.edit-saved-passphrase): Muted {
+                    text:"Switching to this choice forgets the saved password and passphrase when you save.";
+                    wrap:word-wrap;
+                }
+                if root.edit-auth!=2: HorizontalLayout {
+                    height:30px; spacing:8px;
+                    if root.keyring-available: CheckBox { text:"Remember on this device"; checked<=>root.edit-remember; }
+                    if !root.keyring-available: Muted { text:"No system keyring found. Kept in memory until you quit."; overflow:elide; }
+                    Rectangle { horizontal-stretch:1; }
+                    if root.edit-auth==0 && root.edit-saved-passphrase: Btn { text:"Forget passphrase"; clicked=>{root.action("ssh-forget-passphrase",root.edit-id);} }
+                    if root.edit-auth==1 && root.edit-saved-password: Btn { text:"Forget password"; clicked=>{root.action("ssh-forget-password",root.edit-id);} }
+                }
+                // What a connection needs comes first. It fits the smallest window.
+                Field{
+                    label:"Name · optional"; focused=>{editor-scroll.show-end();}
+                    value<=>root.edit-name;
+                }
+                HorizontalLayout {
+                    spacing:12px;
+                    Field { label:"Folder"; focused=>{editor-scroll.show-end();} value<=>root.edit-folder; }
+                    Field { label:"Tags · comma separated"; focused=>{editor-scroll.show-end();} value<=>root.edit-tags; }
+                }
+                CheckBox{
+                    text:"Pin to top";
+                    checked<=>root.edit-pinned;
+                }
+                HorizontalLayout {
+                    height:30px; spacing:8px;
+                    Muted { text:"SSH engine"; }
+                    ComboBox { width:230px; model:["Built-in (recommended)", "System OpenSSH"]; current-index<=>root.edit-engine; enabled:!root.edit-loading; accessible-label:"SSH engine"; }
+                    Rectangle { horizontal-stretch:1; }
+                }
+                Muted{
+                    text:root.edit-engine==1 ? "System OpenSSH asks its questions inside the terminal and does not use a saved password. Files, tunnels and Docker need a key or agent." : root.edit-id=="" ? "Keys and passwords stay on this device and are excluded from sync." : "Changing the server, user or port removes the existing key, saved password, folders and scripts.";
+                    wrap:word-wrap;
+                }
+            }
+            }
+            // The scrollbar alone is easy to miss.
+            if editor-scroll.content-height + editor-scroll.content-y > editor-scroll.visible-height + 24px: Rectangle {
+                x:1px; width:parent.width - 2px; y:parent.height - self.height; height:28px;
+                background:@linear-gradient(0deg,#191a17 70%,#191a1700 100%);
+                Btn {
+                    x:(parent.width - self.width)/2; y:4px; height:24px; width:self.preferred-width;
+                    flat:true; text:"More settings ↓"; clicked=>{editor-scroll.show-end();}
+                }
+            }
+            }
+            VerticalLayout {
+                padding:16px; padding-top:8px; spacing:8px; vertical-stretch:0;
+                if root.status!="": Label { text:root.status; color:root.status==root.edit-test-passed ? #94d9ab : #e8a858; wrap:word-wrap; }
                 HorizontalLayout{
-                    spacing:8px;
+                    height:30px; spacing:8px;
                     if root.edit-id!="": Btn{
                         text:"Delete";
                         clicked=>{
                             root.action("delete",root.edit-id);
                         }
+                    }
+                    if root.edit-id!="": Btn {
+                        text:root.edit-testing ? "Cancel test" : "Test connection"; enabled:!root.edit-loading;
+                        clicked=>{root.action("ssh-test","");}
                     }
                     Rectangle{
                     }
@@ -2363,10 +2775,16 @@ export component MainWindow inherits Window {
                         }
                     }
                     Btn{
-                        text:"Save Host";
-                        primary:true;
+                        text:"Save";
                         clicked=>{
                             root.action("save","");
+                        }
+                    }
+                    connect-host := Btn{
+                        text:"Save & Connect";
+                        primary:true;
+                        clicked=>{
+                            root.action("save-connect","");
                         }
                     }
                 }
@@ -2374,9 +2792,12 @@ export component MainWindow inherits Window {
             }
         }
     }
-    if root.delete-open: Rectangle{
-        background:#040503bb;
-        TouchArea {}
+    if root.delete-open: Modal {
+        trap:root.trap("delete");
+        enter=>{keep-host.focus();}
+        first=>{keep-host.focus();}
+        last=>{delete-host.focus();}
+        dismissed=>{root.delete-open=false;}
         Rectangle{
             width:472px;
             height:156px;
@@ -2400,8 +2821,8 @@ export component MainWindow inherits Window {
                 HorizontalLayout{
                     spacing:10px;
                     Rectangle{}
-                    Btn{ text:"Cancel"; clicked=>{root.delete-open=false;} }
-                    Btn{
+                    keep-host := Btn{ text:"Cancel"; clicked=>{root.delete-open=false;} }
+                    delete-host := Btn{
                         text:"Delete Host";
                         accent:true;
                         clicked=>{root.action("confirm-delete",root.edit-id);}
@@ -2410,41 +2831,67 @@ export component MainWindow inherits Window {
             }
         }
     }
-    if root.close-warning!="": Rectangle{
-        background:#040503bb;
-        TouchArea {}
-        // The dialog is inside the scope, so Escape also reaches it from the buttons.
-        FocusScope {
-            init=>{self.focus();}
-            key-pressed(event)=>{if event.text==Key.Escape {root.close-warning="";return accept;} return reject;}
-            Rectangle{
-                width:min(496px,parent.width - 40px);
-                height:204px;
-                x:(parent.width - self.width)/2;
-                y:(parent.height - self.height)/2;
-                background:#191a17;
-                border-radius:5px;
-                border-width:1px;
-                border-color:#946431;
-                VerticalLayout{
-                    padding:16px;
-                    spacing:12px;
-                    Label{
-                        text:root.close-warning=="apply" ? "Terraform is still applying changes" : "A playbook is still running";
-                        font-size:18px;
-                        overflow:elide;
-                    }
-                    Muted{
-                        text:root.close-warning-text;
-                        wrap:word-wrap;
-                    }
-                    HorizontalLayout{
-                        height:30px;
-                        spacing:10px;
-                        Rectangle{}
-                        Btn{ text:"Keep open"; accent:true; clicked=>{root.close-warning="";} }
-                        Btn{ text:root.close-warning-button; danger:true; clicked=>{root.action("window-close","");} }
-                    }
+    if root.ssh-changed-server!="": ChangedKeyDialog {
+        server:root.ssh-changed-server; offered:root.ssh-changed-offered; stored:root.ssh-changed-stored; confirm:root.ssh-changed-confirm;
+        forget=>{root.action("ssh-forget-key","");}
+        forget-confirmed=>{root.action("ssh-forget-key-confirm","");}
+        keep=>{root.action("ssh-keep-key","");}
+        dismissed=>{root.action("ssh-changed-close","");}
+        trap:root.trap("changed");
+        typed=>{return root.dialog-key();}
+    }
+    if root.connect-review-to!="": MovedHostDialog {
+        name:root.connect-review-name; from:root.connect-review-from; to:root.connect-review-to;
+        confirm=>{root.action("connect-confirm","");}
+        dismissed=>{root.action("connect-cancel","");}
+        trap:root.trap("moved");
+        typed=>{return root.dialog-key();}
+    }
+    if root.ssh-prompt-id!="": SshPromptDialog {
+        prompt-id:root.ssh-prompt-id; kind:root.ssh-prompt-kind; target:root.ssh-prompt-target;
+        title:root.ssh-prompt-title; detail:root.ssh-prompt-detail; fingerprint:root.ssh-prompt-fingerprint;
+        notice:root.ssh-prompt-notice; conflict:root.ssh-prompt-conflict; warn:root.ssh-prompt-retry;
+        can-remember:root.ssh-prompt-can-remember; remember<=>root.ssh-prompt-remember;
+        fields:root.ssh-prompt-fields; count:root.ssh-prompt-count;
+        trust=>{root.action("ssh-trust",root.ssh-prompt-id);}
+        submit=>{root.action("ssh-answer",root.ssh-prompt-id);}
+        dismissed=>{root.action("ssh-cancel",root.ssh-prompt-id);}
+        trap:root.trap("prompt");
+        typed=>{return root.dialog-key();}
+    }
+    if root.close-warning!="": Modal {
+        trap:root.trap("close");
+        enter=>{keep-open.focus();}
+        first=>{keep-open.focus();}
+        last=>{close-anyway.focus();}
+        dismissed=>{root.close-warning="";}
+        Rectangle{
+            width:min(496px,parent.width - 40px);
+            height:204px;
+            x:(parent.width - self.width)/2;
+            y:(parent.height - self.height)/2;
+            background:#191a17;
+            border-radius:5px;
+            border-width:1px;
+            border-color:#946431;
+            VerticalLayout{
+                padding:16px;
+                spacing:12px;
+                Label{
+                    text:root.close-warning=="apply" ? "Terraform is still applying changes" : "A playbook is still running";
+                    font-size:18px;
+                    overflow:elide;
+                }
+                Muted{
+                    text:root.close-warning-text;
+                    wrap:word-wrap;
+                }
+                HorizontalLayout{
+                    height:30px;
+                    spacing:10px;
+                    Rectangle{}
+                    keep-open := Btn{ text:"Keep open"; accent:true; clicked=>{root.close-warning="";} }
+                    close-anyway := Btn{ text:root.close-warning-button; danger:true; clicked=>{root.action("window-close","");} }
                 }
             }
         }

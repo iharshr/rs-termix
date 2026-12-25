@@ -1,0 +1,44 @@
+# The isolated Linux test environment of docs/VERIFICATION.md, used through run.sh.
+# It holds no accounts, keys or application code. Build context: scripts/.
+# Debian bookworm matches the release the tested binary is built on.
+
+# playwright-core needs Node 20 or later; bookworm only packages Node 18.
+FROM docker.io/library/node:22-bookworm-slim AS node
+
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates git openssl procps tini \
+        python3 python3-venv python3-tk python3-dbus python3-gi \
+        openssh-client openssh-server openssh-sftp-server \
+        xvfb xauth xdotool xkb-data x11-xkb-utils \
+        libx11-6 libx11-xcb1 libxcb1 libxcursor1 libxi6 libxtst6 \
+        libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libfontconfig1 fonts-dejavu-core \
+        libdbus-1-3 dbus gnome-keyring libsecret-tools \
+        openconnect gir1.2-nm-1.0 network-manager network-manager-openconnect \
+        ansible-core chromium \
+    && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* \
+    && useradd --uid 1000 --create-home --shell /bin/sh tester
+
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+
+# System site packages expose Debian's dbus and gi modules to test-vpn.py.
+COPY requirements-test.txt /opt/requirements-test.txt
+RUN python3 -m venv --system-site-packages /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir -r /opt/requirements-test.txt
+
+COPY --chmod=755 verify-env/entrypoint.sh /usr/local/bin/entrypoint
+COPY --chmod=755 verify-env/screenshot.py /usr/local/bin/screenshot
+
+ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin \
+    HOME=/home/tester \
+    LANG=C.UTF-8 \
+    CHROME_PATH=/usr/bin/chromium \
+    BINARY=/work/rs-termix \
+    RS_TERMIX_BINARY=/work/rs-termix \
+    XDG_RUNTIME_DIR=/work/runtime \
+    WINIT_X11_SCALE_FACTOR=1 \
+    SLINT_SCALE_FACTOR=1 \
+    PYTHONDONTWRITEBYTECODE=1
+USER tester
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint"]

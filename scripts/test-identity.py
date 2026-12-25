@@ -19,7 +19,7 @@ fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 
 
-async def verify(binary, root):
+async def verify(binary, root, engine):
     home, remote = root / 'home', root / 'remote'
     home.mkdir()
     remote.mkdir()
@@ -42,8 +42,8 @@ async def verify(binary, root):
     database = root / 'synthetic.sqlite3'
     proc = None
     try:
-        proc = await asyncio.create_subprocess_exec(str(binary), '--db', str(database), '--known-hosts', str(known),
-            'serve', '--port', '0', '--enable-terminal', env=env,
+        proc = await asyncio.create_subprocess_exec(str(binary), '--db', str(database),
+            *fixture.engine_flags(engine, known_hosts=known), 'serve', '--port', '0', '--enable-terminal', env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=True)
         base, token = await asyncio.wait_for(fixture.startup(proc), 15)
         auth = {'Authorization': f'Bearer {token}', 'Origin': base, 'X-Rs-Termix-Request': '1'}
@@ -56,14 +56,17 @@ async def verify(binary, root):
                     assert response.status == expected, f'Unexpected HTTP status for {method} {path}: {response.status}'
                     return json.loads(raw)
 
+            trust = fixture.Trust(engine, session, base, token, server_key)
+
             def profile(index):
                 return dict(name=f'Synthetic identity {index}', address='127.0.0.1', port=listeners[index].get_port(),
                             username='synthetic', folder='', tags=['synthetic'], pinned=False)
 
-            async def login(host):
+            async def login(host, first=False):
                 fields = dict(host_id=host['id'], address=host['address'], port=host['port'], username=host['username'],
                               protocol='sftp', password='', data='', replace=False, action='list', path='/')
-                await request('POST', '/api/files', fields)
+                listing = request('POST', '/api/files', fields)
+                await (trust.first_use(listing, 'files') if first else listing)
                 ticket = await request('POST', '/api/terminal-ticket', {'hostId': host['id'], 'expected': {
                     key: host[key] for key in ('address', 'port', 'username')}})
                 async with session.ws_connect(base.replace('http:', 'ws:') + '/api/terminal/' + host['id'], headers={'Origin': base}) as ws:
@@ -97,7 +100,7 @@ async def verify(binary, root):
             hosts = sorted(await request('GET', '/api/hosts'), key=lambda h: h['port'] != listeners[0].get_port())
             for host in hosts:
                 assert host['hasPrivateKey']
-                await login(host)
+                await login(host, first=True)  # Trust belongs to an address and port.
             repeat = await migrate(apply=True, include_keys=True)
             assert repeat['keys_existing'] == 2 and repeat['keys_matching'] == 0
             listed = await request('GET', '/api/hosts')
@@ -119,7 +122,8 @@ async def verify(binary, root):
                           protocol='sftp', password='', data='', replace=False, action='list', path='/')
             async with session.post(base + '/api/files', json=fields, headers=auth) as response:
                 assert response.status >= 400, 'Wrong identity authenticated'
-                await response.read()
+                reply = await response.json()
+                assert engine == 'system' or reply['code'] == 'auth-failed', reply
             assert counters[1]['key_validations'] == before, 'Wrong key accepted'
             restored = await request('PUT', '/api/hosts/' + wrong['id'], {**profile(1), 'privateKey': secrets[1]})
             await login(restored)
@@ -128,7 +132,9 @@ async def verify(binary, root):
             cleared = await request('PUT', '/api/hosts/' + restored['id'], {**profile(1), 'username': 'other-synthetic'})
             assert not cleared['hasPrivateKey'], 'Endpoint edit retained identity'
             await request('GET', '/api/hosts')
-        print('Synthetic Ed25519/RSA identities: terminal, SFTP, retention, replacement, isolation, removal and endpoint clearing passed')
+            for host in hosts:
+                await trust.finish(host['id'])
+        print(f'[{engine}] Synthetic Ed25519/RSA identities: terminal, SFTP, retention, replacement, isolation, removal and endpoint clearing passed')
     finally:
         if proc and proc.returncode is None:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -145,6 +151,7 @@ async def verify(binary, root):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
+    fixture.add_engine_option(parser)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='rs-termix-identity-') as directory:
-        asyncio.run(asyncio.wait_for(verify(args.binary.resolve(strict=True), Path(directory)), 90))
+        asyncio.run(asyncio.wait_for(verify(args.binary.resolve(strict=True), Path(directory), args.ssh_engine), 90))

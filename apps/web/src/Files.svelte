@@ -20,6 +20,8 @@
     X,
   } from '@lucide/svelte';
   import type { Host } from './types';
+  import { sshCause, type SshCause } from './ssh';
+  import SshActions from './SshActions.svelte';
   let {
     host,
     hosts,
@@ -41,6 +43,10 @@
   } = $props();
   type Entry = { name: string; directory: boolean; size: number };
   type Item = { path: string; file?: File };
+  // What can be done about the message in `error`.
+  let cause = $state<
+    (SshCause & { message: string; again?: () => void }) | null
+  >(null);
   let protocol = $state<'sftp' | 'ftp'>('sftp'),
     password = $state(''),
     reviewed = $state(false),
@@ -171,8 +177,10 @@
   function join(a: string, b: string) {
     return a.replace(/\/$/, '') + '/' + b;
   }
-  function fail(e: unknown) {
+  // `again` must only read: a change may already have reached the server.
+  function fail(e: unknown, again?: () => void) {
     error = e instanceof Error ? e.message : 'File operation failed';
+    cause = { ...sshCause(e), message: error, again };
   }
   function status(e: unknown) {
     return (e as { status?: number }).status;
@@ -229,7 +237,7 @@
     } catch (e) {
       if (live(g)) {
         if (browsed) location = path;
-        fail(e);
+        fail(e, () => void browse(target));
       }
     } finally {
       if (live(g)) busy = false;
@@ -429,7 +437,7 @@
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) {
-      if (live(g)) fail(e);
+      if (live(g)) fail(e, () => void download(entry));
     } finally {
       if (live(g)) busy = false;
     }
@@ -508,8 +516,9 @@
       <h2>Review file connection</h2>
       {#if protocol === 'sftp'}
         <p class="muted">
-          SFTP uses your system SSH identity and a previously trusted server
-          key.
+          SFTP signs in like the terminal, with this host’s saved sign-in, and
+          shows an unknown server key for you to decide. A host set to system
+          OpenSSH needs a trusted key and a sign-in without a prompt.
         </p>
       {:else}
         <p role="alert">
@@ -637,6 +646,18 @@
       {/if}
     </div>
     {#if error}<p role="alert">{error}</p>{/if}
+    {#if error && cause?.message === error}
+      <!-- Signing in by listing is safe; a paused upload keeps its own button. -->
+      <SshActions
+        code={cause.code}
+        hostKey={cause.hostKey}
+        disabled={busy}
+        onsignin={uploadTarget === null
+          ? (cause.again ?? (() => void browse(browsed ? path : location)))
+          : undefined}
+        onretry={cause.again}
+      />
+    {/if}
     <div
       class="file-drop"
       role="region"

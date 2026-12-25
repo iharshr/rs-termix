@@ -2,7 +2,7 @@
 
 A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix workflows to a fast desktop and browser app while keeping control of profiles, credentials and server access.
 
-**Desktop and web preview** · Launch the Slint desktop with no arguments, or run `rs-termix serve --enable-terminal` for the embedded browser workspace. Both use the same SQLite profiles and OpenSSH client. Keep your current Termix installation for account management, plugins and scripts you have yet to migrate.
+**Desktop and web preview** · Launch the Slint desktop with no arguments, or run `rs-termix serve --enable-terminal` for the embedded browser workspace. Both use the same SQLite profiles and a built-in SSH engine, with system OpenSSH as a per-host fallback. The engine is in source builds and not yet in the v0.3.1 downloads. Keep your current Termix installation for account management, plugins and scripts you have yet to migrate.
 
 [Architecture](docs/ARCHITECTURE.md) · [Roadmap and Codex tasks](docs/ROADMAP.md) · [Termix migration](docs/TERMIX-IMPORT.md) · [GitHub sync](docs/GITHUB-SYNC.md) · [Contributor checks](AGENTS.md)
 
@@ -16,12 +16,13 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | --- | --- |
 | Dashboard | Connect, browse files, open saved scripts or edit a profile from its row. On narrow desktop windows, select a host in the sidebar to reach Scripts. Opening Scripts leaves commands waiting for review |
 | [Workspace tabs](#switch-and-split-tabs) | Arrange up to four panes, drag tabs, sync named layouts and optionally reopen your last workspace. Keep AI open while switching tools |
+| [SSH connections](#connect-to-a-server) | Enter an address, user and password or private key, then **Save & Connect**. Terminals, files, tunnels and Docker share the built-in engine, with first-use host key trust and automatic reconnect |
 | [SSH private keys](#attach-an-ssh-key-to-a-host) | Paste a private key or select a PEM or OpenSSH file when adding or editing a host. Attachments are encrypted on the runtime machine and excluded from GitHub sync |
 | Browser workspace | Switch between Dashboard and Homepage. Keep the host tree, Quick Connect or Connections beside the current tab. Search hosts and actions from the command palette |
 | Sidebar | Hover over the left icons to reveal labels. Collapse the host list for more terminal space and preview it by hovering. Pin the navigation labels on wide windows |
 | Profiles | Create, edit, delete, search, pin and organize SSH destinations in SQLite. Filter by tag, expand nested folders and copy a shell-quoted SSH command |
 | Termix migration | Preview a host JSON export or plaintext user export. Optionally attach SSH keys to new hosts and repair matching profiles without duplicates. Skip passwords and unsupported routes |
-| Native workspace | Slint software rendering, profile editing and search, Quick Connect, OpenSSH tabs, adjustable horizontal and vertical splits, scrollback, clipboard, AI chat and MCP setup |
+| Native workspace | Slint software rendering, profile editing and search, Quick Connect, SSH tabs, adjustable horizontal and vertical splits, scrollback, clipboard, AI chat and MCP setup |
 | Folder shortcuts | Save SFTP directories per host in SQLite. Reopen them in Files or start a terminal there on desktop and web |
 | One-click scripts | Review a saved command, optionally fill in inputs and run once in a separate SSH tab. Start a new script from an SFTP folder |
 | SSH tunnels | Save, review, start and stop local, reverse and dynamic SOCKS forwarding in Network. The listening address requested is always 127.0.0.1 |
@@ -29,7 +30,7 @@ A local-first SSH workspace in Rust and SQLite. The goal is to move daily Termix
 | [Docker](docs/DOCKER.md) | Manage containers, deploy one Compose service with health checks and image rollback, and back up images or named volumes locally, on an SSH server or both |
 | [Projects](docs/PROJECTS.md) | Browse a folder or GitHub checkout, edit Terraform and Ansible in forms or source, review changes and execute installed tools on the runtime machine |
 | File manager | Browse folders, create directories, download files and stage uploads. Keep both copies of an SFTP file when names collide. Filter and page through large listings in the browser. Transfers allow up to 8 MiB per file |
-| Browser terminals | Opt in to system OpenSSH through xterm.js and a PTY. Launch a saved host or a temporary Quick Connect destination, split up to four tabs and disconnect individually |
+| Browser terminals | Opt in to SSH through xterm.js. Open a saved host in one click or a temporary Quick Connect destination, split up to four tabs and disconnect individually |
 | [MCP on main](docs/AI-MCP.md#connect-an-mcp-client) | Copy a local Codex or Claude Code configuration for workspace counts, with optional read-only host listing and search |
 | [AI on main](docs/AI-MCP.md) | Choose Codex, Claude Code, DeepSeek or a compatible API. Review an editable Docker or infrastructure draft, preview workspace counts or stop a request. |
 | [Account & sync](docs/GITHUB-SYNC.md) | Restricted GitHub App or automatic OAuth setup, encrypted workspace sync and optional OS credential storage on desktop and web |
@@ -40,7 +41,7 @@ A remotely accessible gateway, archive transfers, integrated provider sign-in, m
 
 ## Run the local preview
 
-Use a recent stable Rust toolchain with the 2024 edition, a C compiler for bundled SQLite, Node.js LTS and npm. Install the system OpenSSH client on the machine running the app for interactive terminals. The example commands use a Unix shell.
+Use a recent stable Rust toolchain with the 2024 edition, a C compiler for bundled SQLite, Node.js LTS and npm. The built-in engine needs no SSH client. Hosts set to system OpenSSH need it on the machine running the app. The example commands use a Unix shell.
 
 ```sh
 npm --prefix apps/web ci
@@ -59,11 +60,35 @@ Open the **complete URL printed by the process**, including its temporary token 
 
 The release executable embeds the web assets at compile time. It can run outside the checkout without Node or a separate web server. A Rust-only development build without `apps/web/dist` shows a minimal fallback page. Rebuild the web assets and then the Rust binary after UI changes.
 
-The HTTP server binds to `127.0.0.1`. Use the exact printed address. Never forward or publicly expose this preview. Terminal access can use the privileges and default identity files of the account running rs-termix. The SSH adapter bypasses SSH config files, disables agent forwarding and local commands, and keeps host-key checking enabled. Verify fingerprints independently. Closing the socket ends that session. See [OpenSSH client options](https://man.openbsd.org/ssh).
+The HTTP server binds to `127.0.0.1`. Use the exact printed address. Never forward or publicly expose this preview. Terminal access can use the SSH agent and default identity files of the account running rs-termix. Neither engine reads SSH config files or forwards your agent, and both check host keys. Verify fingerprints independently. Closing the socket ends that session.
 
 The CLI stores the database at `$XDG_DATA_HOME/rs-termix/hosts.sqlite3`, then under `%LOCALAPPDATA%` if defined, otherwise under `~/.local/share/rs-termix/`. Use `--db PATH` before the subcommand to select a different database. Protect this file and its backups. Profile metadata is plaintext locally.
 
 On Windows the release desktop build opens no console window. Commands started from a terminal write to that terminal, but the shell may not wait for them. Use `start /wait` in `cmd` or `Start-Process -Wait` in PowerShell when the order matters. This behavior has not been verified on Windows.
+
+## Connect to a server
+
+1. Choose **+** in Hosts, or **Add Host** on desktop. Enter the address, username and port. The name is optional.
+2. Under **Authentication** choose one:
+   - **Private key** — paste a key or choose a file, with its passphrase if it has one.
+   - **Password** — type it now, or leave it empty to be asked when connecting.
+   - **Ask every time / agent** — your SSH agent and default keys are tried, then you are asked for what the server needs, including one-time codes.
+3. Choose **Save & Connect**. It saves the host and opens a terminal.
+4. On first contact rs-termix shows the server's key type and fingerprint. Compare it with one from a source you trust, then choose to trust it or cancel. The prompt says when your `~/.ssh/known_hosts` has the same key, and warns when it has a different one.
+
+**Test connection** signs in without opening a terminal. In the browser it saves pending changes first.
+
+**One click.** After that, **Connect** on a saved host opens it directly. rs-termix still stops to ask for an unknown host key, a changed key, a saved destination that differs from the one last used on this device (for example after sync), a browser Quick Connect, and before destructive actions.
+
+**Remembered passwords.** Tick **Remember on this device** to store a password or key passphrase in the OS keyring: Secret Service through `secret-tool` on Linux, Credential Manager on Windows, Keychain on macOS. It is saved only after a successful sign-in, stays on this machine and is never synced. Without it, or without a keyring, the secret is held in memory until rs-termix stops. Remove it with **Forget saved password** or **Forget saved passphrase** in the host editor. Changing the server, port or username, or deleting the host, detaches it.
+
+**Host keys.** Accepted keys are kept in the rs-termix database on this device, shared by saved hosts with the same address and port, and never synced. `~/.ssh/known_hosts` is only read. A changed key is refused. If the server's administrator confirms the change, choose **Forget old key…**, check both fingerprints and confirm. The next connection asks again. With `--known-hosts FILE`, only that file is trusted: unknown and changed keys are refused without a prompt.
+
+**Reconnect.** When a connection drops, a terminal retries after 1, 2, 5, 10, 20 and 30 seconds, then waits for Enter. The new shell starts in the same starting folder, below the old output. Nothing typed while disconnected is sent. A shell that exits normally stays ended, and saved scripts are never run again. Tunnels retry until you stop them. Files retry a listing or download once and never repeat a change that may have started. Docker does not retry. A reconnect never asks a question by itself, so a server that needs a one-time code waits for you.
+
+**Engine.** Each host uses the built-in engine unless **SSH engine** is set to system OpenSSH. `--ssh-engine builtin` or `system` before the subcommand overrides every host. rs-termix never switches engines on its own. With system OpenSSH, questions appear inside the terminal, saved passwords are not used, files, tunnels and Docker need a key or agent, trust lives in `~/.ssh/known_hosts`, and there is no automatic reconnect.
+
+**Not supported yet:** jump hosts and ProxyJump, SSH config files, FIDO and smart-card keys, OpenSSH user and host certificates, agent and X11 forwarding, GSSAPI, SHA-1 `ssh-rsa` and other legacy algorithms, PEM keys encrypted with AES-256, encrypted `EC PRIVATE KEY` files and PuTTY `.ppk` files. System OpenSSH can still use some older key encryption formats. It does not add jump hosts or SSH config. RSA client keys rely on a library with a known timing advisory (RUSTSEC-2023-0071), so prefer Ed25519. The [transport decision](docs/ARCHITECTURE.md#transport-decision-m07) records what has been tested.
 
 ## Upgrades and database backups
 
@@ -82,7 +107,7 @@ rs-termix writes a log to `logs/` beside the database, rotating at 1 MiB with tw
 ./target/release/rs-termix diagnostics --output report.txt
 ```
 
-An authenticated browser runtime returns the same text from `GET /api/diagnostics`. Neither UI has a button for it yet.
+**Account & sync** offers **Export diagnostics** on desktop and **Download diagnostics** in the browser. An authenticated browser runtime returns the same text from `GET /api/diagnostics`.
 
 `diagnostics` collects the version, system, installed tool versions, database size and header details, the latest crash report and the end of the log. It works when the database is locked or damaged and writes only to a new file. Nothing is sent anywhere. The report can include local paths, your account name and host details from error messages, so read it before sharing.
 
@@ -91,12 +116,12 @@ An authenticated browser runtime returns the same text from `GET /api/diagnostic
 Use [v0.3.1](https://github.com/iharshr/rs-termix/releases/tag/v0.3.1) or later for per-host keys and saved workspaces.
 
 1. Open **Hosts → +** or **Edit**. Enter the hostname or IP, username and SSH port. Leave the display name blank to use the address.
-2. In **SSH authentication** on desktop, copy the whole private key including both delimiter lines and click **Paste key**, or use **Choose key file**. In the browser, use **SSH private key** and paste into the password field or select a file. A status message confirms the selection without displaying the key.
-3. Save the host, then open its terminal. Check the server fingerprint independently. If prompted for a key passphrase, enter it in the terminal.
+2. Under **Private key** on desktop, copy the whole private key including both delimiter lines and click **Paste key**, or use **Choose key file…**. In the browser, paste into **Paste private key** or choose a file. A status message confirms the selection without displaying the key.
+3. For an encrypted key, enter the passphrase now or when asked. Choose **Save & Connect**.
 
-Use one UTF-8 PEM or OpenSSH private key up to 64 KiB. The runtime uses the system OpenSSH `ssh-keygen` to check the key. Keep the original in a safe place. Each device needs its own attachment. Only the machine running rs-termix stores it. The browser sends pasted or chosen key material to that local runtime when you save. Clear your clipboard after pasting.
+Use one UTF-8 PEM or OpenSSH private key up to 64 KiB. Attaching a key the built-in engine can read needs no OpenSSH tools. Other formats are checked with the system `ssh-keygen`. Keep the original in a safe place. Each device needs its own attachment. Only the machine running rs-termix stores it. The browser sends pasted or chosen key material to that local runtime when you save. Clear your clipboard after pasting.
 
-Renaming, pinning and moving a host preserve the attachment. Editing the username, address or port clears it unless you attach a new key in the same edit. To switch back to the agent or default identities, choose **Remove** in the host editor and save. An explicit launch option `--identity-file` overrides per-host keys for that process. Background SFTP, forwarding and remote Docker need noninteractive authentication. For a passphrase-protected key, load it into your SSH agent and leave the profile attachment empty for those operations.
+Renaming, pinning and moving a host preserve the attachment. Editing the username, address or port clears it unless you attach a new key in the same edit. To stop using it, choose **Remove** and save. An explicit launch option `--identity-file` overrides per-host keys for that process. Terminals, files, tunnels and Docker use the same key. With the built-in engine a passphrase can be typed once or remembered. With system OpenSSH, background operations need a key in your agent.
 
 ## Switch and split tabs
 
@@ -128,7 +153,7 @@ To keep the panel open, use the **›** chevron inside the preview or the sideba
 
 Click **+ Add Host**, **Import Termix** or **Quick Connect**. Search by host, user, address, folder or tag. Click the terminal icon on a dashboard row to start SSH. Click the host name in the sidebar for edit and pin actions. A temporary Quick Connect destination is saved only if you choose **Save as Host**.
 
-With a terminal active, the split button in the top right reuses another open terminal, or opens a second SSH connection when there is only one terminal. Use Shift-click to pair specific tabs without connecting again. Click a pane to focus it. Use `Ctrl+Shift+C` for the visible screen and `Ctrl+Shift+V` to paste. A disconnected session leaves a readable tab. The native preview supports twelve terminal tabs and four visible panes.
+With a terminal active, the split button in the top right reuses another open terminal, or opens a second SSH connection when there is only one terminal. Use Shift-click to pair specific tabs without connecting again. Click a pane to focus it. Use `Ctrl+Shift+C` for the visible screen and `Ctrl+Shift+V` to paste. A lost connection shows a banner and reconnects as described above. A disconnected session leaves a readable tab. The native preview supports twelve terminal tabs and four visible panes.
 
 Use **AI assistant** for a typed message and **MCP integration** to copy the stdio client configuration for this executable and database.
 
@@ -136,7 +161,7 @@ Use **AI assistant** for a typed message and **MCP integration** to copy the std
 
 Choose **Projects** on desktop or start the browser workspace with `rs-termix serve --enable-projects`. Enter an absolute folder on the runtime machine or a GitHub `owner/repo` and optional branch. A GitHub connection creates a local copy. Browse files without running code. Edit individual fields or switch to source, then compare the before and after versions before approving the save.
 
-The Projects engine also keeps redacted tool output in memory, can cancel a run and can report which tools are installed. The desktop and browser views have no controls or output panel for these yet.
+Both views show redacted tool output, can cancel a run and report which tools are installed.
 
 Only run projects you trust. Terraform applies the reviewed saved plan. Ansible runs require a successful check with the selected inventory, limit and tags. Even a check may execute code. The AI button prepares an editable summary for chat. See the [Projects guide](docs/PROJECTS.md) for prerequisites, credentials, examples and limits.
 
@@ -150,7 +175,7 @@ In **Compose**, choose a trusted service and select **Back up & update**. Review
 
 ## Manage tunnels and VPNs
 
-Choose **Network → New profile**. For SSH, select a saved host, choose the forwarding direction and fill in the ports. Local forwarding listens on this device. Remote forwarding listens on the SSH server. A dynamic tunnel provides a SOCKS proxy on this device. Review the listener, destination and server policy before starting. A trusted SSH host key and noninteractive key or agent are required.
+Choose **Network → New profile**. For SSH, select a saved host, choose the forwarding direction and fill in the ports. Local forwarding listens on this device. Remote forwarding listens on the SSH server. A dynamic tunnel provides a SOCKS proxy on this device. Review the listener, destination and server policy before starting. With the built-in engine you can accept a new host key and sign in when the tunnel starts, and a lost tunnel reconnects. A tunnel on system OpenSSH needs a trusted key and a noninteractive key or agent.
 
 For a system VPN, open **Network → + VPN**, enter the server, VPN username and VPN password, then choose **Save & connect**. GlobalProtect (`gp`) is the default. Use **Disconnect** to stop the VPN.
 
@@ -164,7 +189,7 @@ Closing a browser tab leaves connections active. Stop them from **Network** or e
 
 ## Save a working directory
 
-Open **Files** for a saved SSH host, browse over SFTP and choose **Save folder**. Each host can have up to 64 folders. In **Saved folders**, choose **Files** to browse or **Terminal** to start SSH in that folder. The browser shows the destination for review first. The **×** beside a bookmark removes the shortcut and leaves the remote directory intact.
+Open **Files** for a saved SSH host, browse over SFTP and choose **Save folder**. Each host can have up to 64 folders. In **Saved folders**, choose **Files** to browse or **Terminal** to start SSH in that folder. The **×** beside a bookmark removes the shortcut and leaves the remote directory intact.
 
 Use **Terminal here** on desktop or **Open terminal here** in the browser to work in a folder without saving it. In a browser terminal, the folder icon returns to the host's Files tab. If you closed that tab, the starting directory is prefilled for review. The path describes where the session started. The app does not track subsequent shell commands.
 
@@ -201,11 +226,11 @@ On desktop, drop files or a folder into the workspace and choose the target. To 
 
 You can switch folders while staging files. Once you confirm an upload, the destination stays fixed for the batch. On an SFTP file conflict, choose **Keep both** to create a numbered sibling such as `notes (2).txt`, **Replace** to overwrite that file, **Skip file** to move on, or cancel the remaining queue. Completed entries stay on the server. Keep both tries up to 100 names and stops if it cannot create the new file exclusively. It applies to individual files within a folder.
 
-- **SFTP** uses the saved host port, a trusted server key and a noninteractive identity. Connect in the terminal first and independently verify the fingerprint. Encrypted keys generally need a loaded agent. To set an isolated identity and trust file, put `--identity-file PATH --known-hosts PATH` before `desktop` or `serve`. These options apply to all sessions in that process.
+- **SFTP** uses the saved host port and the same sign-in, host keys and prompts as terminals. A host on system OpenSSH needs a previously trusted key and a noninteractive identity; encrypted keys then need a loaded agent. To set an isolated identity and trust file, put `--identity-file PATH --known-hosts PATH` before `desktop` or `serve`. These options apply to all sessions in that process.
 - **FTP** uses the port of the selected profile. Create a separate profile for an FTP service on a different port. FTP is unencrypted, requires passive mode and uses MLSD for listings. Every FTP upload needs permission to create or replace a file. Use SFTP for sensitive data.
 - Each file is limited to **8 MiB**. The native queue permits 512 entries and 64 MiB total. A folder is sent entry by entry. Archive streaming, resume and automatic extraction remain on the roadmap.
 - Errors name the cause where it is known, such as an untrusted or changed host key, failed authentication, a refused connection, denied permission or a full disk. A server that stays silent for 60 seconds times out, and any one operation stops after 15 minutes.
-- **Replace** over SFTP writes a temporary `.rs-termix-*.part` file beside the target and renames it into place when the server supports that. It writes in place when the server cannot rename that way, or refuses a step needed for the replacement, such as keeping the original's owner or permissions. A replacement made by rename is a new file: it keeps the owner and mode, but not hard links, ACLs, extended attributes or single-file bind mounts. FTP writes in place. An interruption can leave a partial file, so check the destination before retrying.
+- **Replace** over SFTP writes a temporary `.rs-termix-*.part` file beside the target and renames it into place when the server supports that. It writes in place when the server cannot rename that way, or refuses a step needed for the replacement, such as keeping the original's owner or permissions. A replacement made by rename is a new file: it keeps the owner and mode, but not hard links, ACLs, extended attributes or single-file bind mounts. FTP writes in place. An interrupted SFTP replace gets one attempt to remove its temporary file. An interruption can still leave a partial file, so check the destination before retrying.
 
 ## Use the browser workspace
 
@@ -215,12 +240,12 @@ The browser workspace follows the [Termix Classic layout](https://demo.termix.si
 | --- | --- |
 | Find a saved host | Press `/` to search by name, address, username, folder or tag. A search reveals matching hosts inside folders |
 | Add or change a host | Choose **+** in Hosts or expand the actions beside a host and choose **Edit**. Use a folder path like `Lab/Build` for nested groups |
-| Start a one-off session | Choose **Quick Connect**, enter the destination and username, then review the connection. **Save as Host** opens an editor if you want to keep the profile |
+| Start a one-off session | Choose **Quick Connect**, enter the destination and username, then confirm the connection. **Save as Host** opens an editor if you want to keep the profile |
 | Switch tasks | Open another tab. Return to a terminal using its tab or **Connections**. Switching tabs keeps the session running |
 | Compare two sessions | Open two terminals and choose the split control in the tab bar. Drag the divider or focus it and press an arrow key. Switch between rows and columns on desktop. Narrow screens stack the panes |
 | Reach a command from the keyboard | Press `Ctrl+K` or tap `Shift` twice outside a terminal. Press `Esc` to dismiss the palette |
 
-Dashboard activity lasts for the current page. Saved profiles and open tabs describe local state. The dashboard does not connect to hosts to test reachability. Closing a terminal tab ends that session. Reloading the page ends all the page's terminal sessions. If a saved destination changes, reopen the updated profile and review it before reconnecting.
+Dashboard activity lasts for the current page. Saved profiles and open tabs describe local state. The dashboard does not connect to hosts to test reachability. Closing a terminal tab ends that session. Reloading the page ends all the page's terminal sessions. If a saved destination changes, reopen the updated profile. rs-termix asks you to confirm the new destination.
 
 ## Migrate from Termix
 
@@ -232,7 +257,7 @@ For profile-only migration use a credential-free host export. On desktop, **Impo
 ./target/release/rs-termix hosts
 ```
 
-If an imported host reports `Permission denied (publickey)` and your working SSH command uses `-i`, attach that same private key in **Edit Host**. On the desktop, the disconnected pane offers **Edit SSH key** and **Retry**. Save first, then retry.
+If an imported host fails to sign in (`The server rejected the sign-in` or `Permission denied (publickey)`) and your working SSH command uses `-i`, attach that same private key in **Edit Host**. On the desktop, the disconnected pane offers **Edit SSH key** and **Retry**. Save first, then retry.
 
 To repair several profiles, reimport the original Termix JSON with key attachment enabled. On desktop, answer **Yes** to **Import private SSH keys?** In the browser, check **Include supported SSH private keys** before choosing the file. From the CLI, add `--include-keys` to both preview and apply. Check the counts before confirming. The importer can attach keys to existing hosts that match the address, port and username. It preserves existing keys and skips duplicate profiles. An export without private keys requires a separate key attachment. Store any credential-bearing export securely, outside your repositories.
 
@@ -273,13 +298,13 @@ The app copies a one-time code and opens GitHub. Paste that code and approve the
 
 Enter your sync passphrase, preview and approve. Automatic sync includes navigation and split settings, named layouts, SSH profiles, bookmarks, saved script text, tunnels and VPN definitions. It never starts a connection or runs a command. **Remember on this device** uses the runtime machine's credential store.
 
-If another device deletes or retargets a host that has edits, a private key, scripts or saved folders here, sync [holds that host change](docs/GITHUB-SYNC.md#held-changes) on this device and reports it.
+If another device deletes or retargets a host that has edits, a private key, scripts or saved folders here, sync [holds that host change](docs/GITHUB-SYNC.md#held-changes) on this device and reports it. Choose **Keep mine** or **Accept theirs** on desktop or web.
 
 Back up your local data and update all devices before migrating. The manual CLI remains available. Use `sync OWNER/rs-termix-config --workspace` for a full preview. Add `--apply` to commit it. The [sync guide](docs/GITHUB-SYNC.md) covers GitHub setup, second devices, legacy CLI behavior, encryption and recovery.
 
 ## Verification scope
 
-The Linux checks use synthetic profiles, temporary SQLite databases, mock GitHub and AI responses, an MCP subprocess, headless Chrome and a temporary authenticated SSH/SFTP server. Native tests type into both panes and read the rendered output through the clipboard on a private X display. The adapter expects `/usr/bin/ssh` on Unix and `C:\Windows\System32\OpenSSH\ssh.exe` on Windows. Two independently authorized processes on one Linux computer also exchanged encrypted test records through real GitHub. Separate physical machines, interactive Windows and macOS checks and production deployment require further verification. Database upgrades, logging and crash reports, the Windows console behavior, held sync changes and the newer error handling have not been verified on Windows or macOS. See [AGENTS.md](AGENTS.md) and the [verification report](docs/VERIFICATION.md).
+The Linux checks use synthetic profiles, temporary SQLite databases, mock GitHub and AI responses, an MCP subprocess, headless Chrome and temporary SSH/SFTP servers. The built-in engine is tested against an embedded server and a disposable OpenSSH container. Native tests type into both panes and read the rendered output through the clipboard on a private X display. The system OpenSSH adapter expects `/usr/bin/ssh` on Unix and `C:\Windows\System32\OpenSSH\ssh.exe` on Windows. Two independently authorized processes on one Linux computer also exchanged encrypted test records through real GitHub. Separate physical machines, interactive Windows and macOS checks and production deployment require further verification. The built-in SSH engine, its keyring storage, database upgrades, logging and crash reports, the Windows console behavior, held sync changes and the newer error handling have not been verified on Windows or macOS. See [AGENTS.md](AGENTS.md) and the [verification report](docs/VERIFICATION.md).
 
 ## Licence
 

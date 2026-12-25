@@ -3,13 +3,21 @@
 Run from the repository root with a built binary. The fixture compiles a small
 native stub because rs-termix refuses script wrappers. The only executables on
 the server's PATH are these stubs and HOME points at a disposable directory.
+
+The stub needs rustc. Where the test machine has none, build it elsewhere:
+  python3 -B scripts/test-ai.py --print-stub | rustc --edition=2024 -o STUB -
+and pass --stub STUB. rs-termix refuses executables below a directory that other
+users can write to, such as /tmp, so --work must name a private one (default: target).
+No SSH is used; --ssh-engine only checks that the option does not affect the runners.
 """
 import argparse
 import http.client
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -56,16 +64,20 @@ def wait_for(predicate):
     raise AssertionError("Fixture did not reach expected state")
 
 
-def verify(binary, root):
+def verify(binary, root, engine, prebuilt):
     home, bin_dir = root / "home", root / "bin"
     home.mkdir()
     bin_dir.mkdir()
     stub = bin_dir / "codex"
-    subprocess.run(["rustc", "--edition=2024", "-o", stub, "-"], input=STUB, text=True, check=True)
+    if prebuilt:
+        shutil.copy(prebuilt, stub)
+        stub.chmod(0o700)
+    else:
+        subprocess.run(["rustc", "--edition=2024", "-o", stub, "-"], input=STUB, text=True, check=True)
     (bin_dir / "claude").hardlink_to(stub)
     env = dict(PATH=str(bin_dir), HOME=str(home), OPENAI_API_KEY="private-fixture", ANTHROPIC_API_KEY="private-fixture",
                RS_TERMIX_GITHUB_TOKEN="private-fixture", RS_TERMIX_DEEPSEEK_API_KEY="private-fixture")
-    with subprocess.Popen([binary, "--db", root / "fixture.sqlite", "serve", "--port", "0", "--enable-ai-runners"],
+    with subprocess.Popen([binary, "--db", root / "fixture.sqlite", "--ssh-engine", engine, "serve", "--port", "0", "--enable-ai-runners"],
                           cwd=home, env=env, stderr=subprocess.PIPE, text=True) as proc:
         try:
             match = re.search(r'127\.0\.0\.1:(\d+)#token=(\S+)', proc.stderr.readline())
@@ -87,6 +99,8 @@ def verify(binary, root):
             info = json.loads(conn.getresponse().read())
             conn.close()
             assert "private-fixture" not in str(info)
+            # secret-tool may be installed, but without a session bus nothing can be kept.
+            assert info["keyringAvailable"] is False
             assert {item["id"] for item in info["aiProviders"] if item["enabled"]} == {"codex", "claude", "deepseek"}
             assert not (home / "request").exists()
             prompt = "Review only this text\n--help $HOME €"
@@ -104,14 +118,23 @@ def verify(binary, root):
             running.close()
             wait_for(lambda: not Path(f"/proc/{pid}").exists())
             assert post("codex", "new request") == (200, {"reply": "Codex fixture"})
-            print("CLI routing, isolated environment, prompt-only stdin, error privacy, concurrency, cancellation and reuse passed")
+            print(f"[{engine}] CLI routing, isolated environment, prompt-only stdin, error privacy, concurrency, cancellation and reuse passed")
         finally:
             proc.terminate()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path)
+    parser.add_argument("binary", type=Path, nargs="?")
+    parser.add_argument("--ssh-engine", choices=("builtin", "system"), default="builtin")
+    parser.add_argument("--stub", type=Path, help="Prebuilt stub, instead of running rustc")
+    parser.add_argument("--print-stub", action="store_true", help="Print the stub's source and exit")
+    parser.add_argument("--work", type=Path, default=Path("target"), help="Existing private directory for temporary files")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(dir=Path("target").resolve(), prefix="test-ai-") as temp:
-        verify(args.binary.resolve(strict=True), Path(temp))
+    if args.print_stub:
+        print(STUB)
+        sys.exit()
+    if not args.binary:
+        parser.error("Name the binary to test")
+    with tempfile.TemporaryDirectory(dir=args.work.resolve(strict=True), prefix="test-ai-") as temp:
+        verify(args.binary.resolve(strict=True), Path(temp), args.ssh_engine, args.stub)

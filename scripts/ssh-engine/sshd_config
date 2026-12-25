@@ -1,0 +1,22 @@
+Port 22
+UsePAM yes
+PermitRootLogin no
+PubkeyAuthentication yes
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+# The test fails sign-in on purpose several times.
+MaxAuthTries 10
+AllowTcpForwarding yes
+GatewayPorts no
+PrintMotd no
+Subsystem sftp internal-sftp
+
+# Only PAM keyboard-interactive, as many hardened servers are configured.
+Match User kbd
+    PasswordAuthentication no
+    PubkeyAuthentication no
+    KbdInteractiveAuthentication yes
+
+# Appliances and hardened servers that allow one session on each connection.
+Match User single
+    MaxSessions 1

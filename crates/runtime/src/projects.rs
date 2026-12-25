@@ -176,6 +176,20 @@ pub(super) async fn handle(State(app): State<crate::App>, body: Bytes) -> Respon
     }
 }
 
+/// What a job runs, for "Running …".
+pub(crate) fn command(action: &str) -> &'static str {
+    match action {
+        "syntax" => "the playbook syntax check",
+        "check" => "the playbook in check mode",
+        "run" => "the playbook",
+        "init" => "terraform init",
+        "validate" => "terraform validate",
+        "plan" => "terraform plan",
+        "apply" => "terraform apply",
+        _ => "the command",
+    }
+}
+
 impl Manager {
     pub fn new(db: &Path, store: Store, enabled: bool) -> Self {
         let base = db.parent().unwrap_or(Path::new(".")).join("projects");
@@ -418,7 +432,7 @@ impl Manager {
                 result = Reply {
                     job: job.clone(),
                     running: true,
-                    detail: format!("Running {} on this machine…", req.action),
+                    detail: format!("Running {} on this machine…", command(&req.action)),
                     ..Default::default()
                 };
                 let (sender, mut control) = Control::new(TOOL_TIMEOUT, Log::new(runner::secrets()));

@@ -394,8 +394,9 @@
         />
       </label>
       <p class="auth-hint">
-        Authentication is handled by system OpenSSH. Your default identity files
-        and interactive prompts are available in the terminal.
+        By default the built-in SSH engine tries your SSH agent and default
+        keys. The terminal asks about an unknown host key, and for a password or
+        passphrase if one is needed.
       </p>
       <button class="outline connect-quick" type="submit" disabled={busy}>
         <Terminal size={15} />Connect to Terminal
@@ -427,6 +428,7 @@
                   open: session.status === 'Terminal open',
                   failed:
                     session.status === 'Disconnected' ||
+                    session.status === 'Connection lost' ||
                     session.status === 'Unavailable',
                 },
               ]}
@@ -448,6 +450,7 @@
                     open: session.status === 'Terminal open',
                     failed:
                       session.status === 'Disconnected' ||
+                      session.status === 'Connection lost' ||
                       session.status === 'Unavailable',
                   },
                 ]}

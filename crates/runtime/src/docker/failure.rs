@@ -1,6 +1,6 @@
 //! Typed, user-facing Docker failures. Child stderr is bounded, classified into
 //! fixed messages and only ever quoted as a short, redacted excerpt.
-use crate::diagnostics::redact;
+use crate::{diagnostics::redact, ssh::SshError};
 use std::{
     fmt,
     sync::{Arc, Mutex},
@@ -33,6 +33,8 @@ pub(super) enum Kind {
 #[derive(Debug)]
 pub(super) struct Failure {
     pub(super) kind: Kind,
+    /// Set when the built-in engine failed, for its code and host key details.
+    pub(super) ssh: Option<SshError>,
     message: String,
 }
 
@@ -89,7 +91,49 @@ impl Failure {
         if !message.ends_with('.') {
             message.push('.');
         }
-        Self { kind, message }
+        Self {
+            kind,
+            ssh: None,
+            message,
+        }
+    }
+
+    /// A failure of the built-in engine. Its fixed message holds nothing that a
+    /// server sent.
+    pub(super) fn from_ssh(error: SshError, action: Option<&str>) -> Self {
+        use SshError as E;
+        let kind = match &error {
+            E::HostKeyUnknown(_) | E::HostKeyChanged { .. } => Kind::SshHostKey,
+            E::AuthFailed
+            | E::BadPassphrase
+            | E::KeyUnsupported
+            | E::KeyLocked
+            | E::AuthNeeded(_)
+            | E::Cancelled
+            | E::PromptTimeout => Kind::SshAuth,
+            _ => Kind::SshConnection,
+        };
+        let message = match action {
+            Some(action) => format!("{}. {}", action.trim_end_matches('.'), error.message()),
+            None => error.message().into(),
+        };
+        Self {
+            kind,
+            ssh: Some(error),
+            message,
+        }
+    }
+
+    /// Name the step around a failure and keep its type and code. Any other
+    /// error becomes text behind the step.
+    pub(super) fn in_step(error: anyhow::Error, step: &str) -> anyhow::Error {
+        match error.downcast::<Self>() {
+            Ok(mut failure) => {
+                failure.message = format!("{step} {}", failure.message);
+                failure.into()
+            }
+            Err(error) => anyhow::anyhow!("{step} {error}"),
+        }
     }
 
     pub(super) fn append(&mut self, hint: &str) {

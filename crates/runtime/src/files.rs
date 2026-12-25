@@ -1,4 +1,5 @@
 use super::*;
+use crate::ssh::{Engine as Ssh, EngineChoice, Interaction, Purpose, SftpStream, SshError, Target};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -11,6 +12,8 @@ const LIMIT: usize = 8 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(60);
 /// Backstop against a server that trickles data forever.
 const CEILING: Duration = Duration::from_secs(15 * 60);
+/// For removing the temporary file of an interrupted replacement.
+const CLEANUP: Duration = Duration::from_secs(20);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FileRequest {
@@ -151,29 +154,44 @@ pub(super) async fn handle(State(app): State<App>, Json(req): Json<FileRequest>)
             );
         }
     };
-    match execute(&app.store, host, req).await {
+    match execute_with(&app.ssh, host, req).await {
         Ok(reply) => Json(reply).into_response(),
-        Err(e) if is_conflict(&e) => error(StatusCode::CONFLICT, "Destination already exists"),
-        // `execute` only returns conflicts and `FileFailure`s, which are safe to show.
-        Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => refusal(&e),
     }
 }
-/// Every error is either a conflict or a [`FileFailure`].
-pub(super) async fn execute(
-    store: &rs_termix_core::Store,
+/// `execute_with` only returns conflicts and `FileFailure`s, which are safe to
+/// show. A failure of the SSH engine also carries its code and, for a changed
+/// host key, both fingerprints.
+fn refusal(failure: &anyhow::Error) -> Response {
+    if is_conflict(failure) {
+        return error(StatusCode::CONFLICT, "Destination already exists");
+    }
+    let mut body = json!({ "error": failure.to_string() });
+    if let Some(cause) = failure.downcast_ref().and_then(FileFailure::ssh) {
+        body["code"] = cause.code().into();
+        if let Some(keys) = crate::ssh::http::host_key(cause) {
+            body["hostKey"] = keys;
+        }
+    }
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+/// Every error is either a conflict or a [`FileFailure`]. SFTP uses the engine
+/// that is selected for the host, and may ask the user through its broker.
+pub(super) async fn execute_with(
+    engine: &Ssh,
     host: rs_termix_core::Host,
     req: FileRequest,
 ) -> anyhow::Result<FileReply> {
-    attempt(store, host, req).await.map_err(|e| {
-        if is_conflict(&e) || e.is::<FileFailure>() {
-            e
-        } else {
-            FileFailure::other(&e.to_string()).into()
-        }
-    })
+    attempt(engine, host, req).await.map_err(shown)
+}
+fn shown(e: anyhow::Error) -> anyhow::Error {
+    if is_conflict(&e) || e.is::<FileFailure>() {
+        return e;
+    }
+    FileFailure::other(&e.to_string()).into()
 }
 async fn attempt(
-    store: &rs_termix_core::Store,
+    engine: &Ssh,
     host: rs_termix_core::Host,
     req: FileRequest,
 ) -> anyhow::Result<FileReply> {
@@ -209,84 +227,98 @@ async fn attempt(
     );
     let bytes = STANDARD.decode(&req.data)?;
     anyhow::ensure!(bytes.len() <= LIMIT, FileFailure::TooLarge);
-    within(CEILING, async {
-        match req.protocol.as_str() {
-            "sftp" => {
-                anyhow::ensure!(
-                    req.password.is_empty(),
-                    "SFTP requires key or agent authentication"
-                );
-                let key = within(IDLE, crate::identity::resolve(store, &(&host).into())).await?;
-                sftp::run(&host, &req, &bytes, key.as_ref()).await
+    match req.protocol.as_str() {
+        "sftp" => {
+            anyhow::ensure!(
+                req.password.is_empty(),
+                "SFTP does not take a password with the request"
+            );
+            let target = Target::new(&host).map_err(FileFailure::Ssh)?;
+            let choice = engine.route(&target).await.map_err(FileFailure::Ssh)?;
+            if choice == EngineChoice::Builtin {
+                return over_engine(engine, &target, &req, &bytes).await;
             }
-            "ftp" => ftp::run(&host, &req, &bytes).await,
-            _ => anyhow::bail!("Select SFTP or explicit plain FTP"),
+            within(CEILING, async {
+                let key = within(
+                    IDLE,
+                    crate::identity::resolve(engine.store(), &(&host).into()),
+                )
+                .await?;
+                sftp::run(&host, &req, &bytes, key.as_ref()).await
+            })
+            .await
         }
-    })
-    .await
+        "ftp" => within(CEILING, ftp::run(&host, &req, &bytes)).await,
+        _ => anyhow::bail!("Select SFTP or explicit plain FTP"),
+    }
+}
+impl FileRequest {
+    /// Whether it changes nothing on the server.
+    fn reading(&self) -> bool {
+        matches!(self.action.as_str(), "list" | "download")
+    }
+}
+/// One SFTP session on the shared connection. A lost connection is replaced once,
+/// but only if the server cannot have changed anything yet.
+async fn over_engine(
+    engine: &Ssh,
+    target: &Target,
+    req: &FileRequest,
+    bytes: &[u8],
+) -> anyhow::Result<FileReply> {
+    let mut retried = false;
+    loop {
+        // Both steps can wait for the user, so neither is under our time limit.
+        // The engine has limits of its own.
+        let lease = engine
+            .connect(target, Interaction::Ask(Purpose::Files))
+            .await
+            .map_err(FileFailure::Ssh)?;
+        let error = match lease.sftp().await {
+            Ok(stream) => match on_stream(engine, target, stream, req, bytes).await {
+                Err(failed) if failed.ended && req.reading() => failed.error,
+                result => return result.map_err(|failed| failed.error),
+            },
+            // The connection that was asked is gone, before anything began. A
+            // timeout means that it is still there and would not answer again.
+            Err(SshError::Closed) => FileFailure::Ssh(SshError::Closed).into(),
+            Err(e) => return Err(FileFailure::Ssh(e).into()),
+        };
+        if retried {
+            return Err(error);
+        }
+        retried = true;
+    }
+}
+/// Run the request once. A temporary file that it could not remove is removed in
+/// the background.
+async fn on_stream(
+    engine: &Ssh,
+    target: &Target,
+    stream: SftpStream,
+    req: &FileRequest,
+    bytes: &[u8],
+) -> Result<FileReply, sftp::Failed> {
+    let mut result = sftp::run_builtin(stream, req, bytes).await;
+    if let Err(failed) = &mut result
+        && let Some(path) = failed.leftover.take()
+    {
+        tokio::spawn(remove_leftover(engine.clone(), target.clone(), path));
+    }
+    result
+}
+/// One attempt to delete the temporary file of a replacement that could not. `path` has a random name that only that replacement used. Asks
+/// nothing, touches nothing else and reports nothing: the user already has the
+/// error, and an outage usually prevents this too.
+async fn remove_leftover(engine: Ssh, target: Target, path: String) {
+    let removal = async {
+        let lease = engine.connect(&target, Interaction::Silent).await?;
+        sftp::remove(lease.sftp().await?, &path).await
+    };
+    if !matches!(tokio::time::timeout(CLEANUP, removal).await, Ok(Ok(()))) {
+        log::warn!("sftp temporary file may remain after a failed replacement");
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn files_reject_changed_profile_before_connecting() {
-        let host = rs_termix_core::Host {
-            id: "test".into(),
-            name: "test".into(),
-            address: "127.0.0.1".into(),
-            username: "test".into(),
-            port: 1,
-            folder: String::new(),
-            tags: vec![],
-            pinned: false,
-        };
-        let req = FileRequest {
-            host_id: host.id.clone(),
-            address: "192.0.2.1".into(),
-            username: host.username.clone(),
-            port: 1,
-            protocol: "ftp".into(),
-            password: String::new(),
-            action: "list".into(),
-            path: ".".into(),
-            data: String::new(),
-            replace: false,
-        };
-        let store = rs_termix_core::Store::open(std::path::Path::new(":memory:"))
-            .await
-            .unwrap();
-        let error = execute(&store, host, req).await.err().unwrap();
-        assert_eq!(error.to_string(), "File operation failed: Profile changed");
-    }
-    #[tokio::test]
-    async fn oversized_upload_states_the_limit() {
-        let host = rs_termix_core::Host {
-            id: "test".into(),
-            name: "test".into(),
-            address: "127.0.0.1".into(),
-            username: "test".into(),
-            port: 1,
-            folder: String::new(),
-            tags: vec![],
-            pinned: false,
-        };
-        let req = FileRequest {
-            host_id: host.id.clone(),
-            address: host.address.clone(),
-            username: host.username.clone(),
-            port: 1,
-            protocol: "ftp".into(),
-            password: String::new(),
-            action: "upload".into(),
-            path: "large".into(),
-            data: STANDARD.encode(vec![0; LIMIT + 1]),
-            replace: false,
-        };
-        let store = rs_termix_core::Store::open(std::path::Path::new(":memory:"))
-            .await
-            .unwrap();
-        let error = execute(&store, host, req).await.err().unwrap();
-        assert_eq!(error.downcast_ref(), Some(&FileFailure::TooLarge));
-    }
-}
+mod tests;

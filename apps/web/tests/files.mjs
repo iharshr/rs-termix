@@ -81,6 +81,8 @@ try {
       if (data.action === 'remove')
         bookmarks = bookmarks.filter((p) => p !== data.path);
       body = { paths: bookmarks };
+    } else if (url.pathname === '/api/ssh') {
+      body = { generation: 0, prompts: [] };
     } else if (url.pathname === '/api/scripts') {
       const input = route.request().postDataJSON();
       assert.equal(input.action, 'list');
@@ -278,11 +280,7 @@ try {
   await page
     .getByRole('button', { name: 'Open terminal here', exact: true })
     .click();
-  const dialog = page.getByRole('dialog');
-  await dialog
-    .getByText("./deploy space/'雪/documents", { exact: true })
-    .waitFor();
-  await dialog.getByRole('button', { name: 'Connect', exact: true }).click();
+  // A saved host opens without a second confirmation.
   await page.getByText('Synthetic terminal stopped', { exact: true }).waitFor();
   assert.equal(tickets[0].directory, "./deploy space/'雪/documents");
   assert.equal(tickets[0].hostId, host.id);

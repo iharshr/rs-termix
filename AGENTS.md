@@ -20,7 +20,11 @@ Agree on shared types and endpoints before parallel edits. Assign one owner for 
 - Keep the engine usable independently of Slint, browser APIs and credentials. Keep network listeners in the runtime. The default desktop entry point starts no web server.
 - Use synthetic hosts and throwaway SQLite files for tests. Do not read real SSH keys, import a personal Termix database or target a real host in CI.
 - Treat exports and remote content as untrusted. Use explicit allowed fields, strict validation and bounded input. Never echo unrecognized JSON, authorization headers, keys or terminal input into errors.
-- Preserve host-key verification. Keep the preview on loopback and terminal access opt-in. An agent tool that adds a side effect needs a scoped operation and independent approval.
+- Preserve host-key verification. An unknown key needs an explicit user decision. A changed key is refused until the user removes the old one deliberately. Never trust a key or switch SSH engines automatically.
+- The built-in engine (`crates/runtime/src/ssh`) is the default for terminal, files, tunnels and Docker, with system OpenSSH as a selectable fallback. Keep russh types inside that module. Test changes to both engines.
+- Remember SSH passwords and passphrases only on opt-in, in the OS keyring. Secrets, host keys and engine preferences stay device-local and out of sync, AI, MCP, errors and logs.
+- Saved hosts connect in one click. Keep review for first use, a changed endpoint, a changed host key and destructive actions. Automatic reconnects never prompt.
+- Keep the preview on loopback and terminal access opt-in. An agent tool that adds a side effect needs a scoped operation and independent approval.
 - Keep actual configuration in its own private repository. A sync change must demonstrate no lost updates, no publication on conflict and no writes during preview.
 - Test against temporary directories and mock providers by default. Keep generated assets, databases, recordings, screenshots containing user data and private exports out of Git.
 
@@ -37,6 +41,7 @@ cargo fmt --all --check
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo build --locked -p rs-termix
+python3 -B scripts/test-ssh-engine.py target/debug/rs-termix
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:smoke
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:workspace
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:identity
@@ -52,7 +57,11 @@ CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:ai
 python3 -B -m unittest discover -s packaging -p 'test_*.py'
 ```
 
-Set `CHROME_PATH` to a local Chromium-compatible browser. The terminal smoke test uses a system OpenSSH client and a loopback fixture that disconnects before authentication. Set `RS_TERMIX_BINARY` to a standalone copy of the release executable for the catalog and terminal tests. The file and script browser suites use mock transports. For the embedded script UI with authenticated OpenSSH, use `scripts/test-loopback.py BINARY --browser` with the isolated test environment described in verification.
+Set `CHROME_PATH` to a local Chromium-compatible browser. The terminal smoke test checks system OpenSSH against a loopback fixture that disconnects before authentication, then checks the built-in engine's routes and runs `tests/ssh.mjs`, which uses a mock API for prompts, Save & Connect and changed keys. Set `RS_TERMIX_BINARY` to a standalone copy of the release executable for the catalog and terminal tests. The file and script browser suites use mock transports. For the embedded script UI with authenticated OpenSSH, use `scripts/test-loopback.py BINARY --browser` with the isolated test environment described in verification.
+
+`scripts/verify-env/run.sh BINARY -- COMMAND` runs a test in a disposable Debian bookworm container with the checkout read-only and no network beyond loopback; build BINARY for bookworm. It needs podman or docker and exits 77 without either. The loopback scripts (`test-loopback.py`, `test-identity.py`, `test-network.py`, `test-docker.py`, `test-compose-ssh.py`, `test-volume-ssh.py`) and `test-ai.py` take `--ssh-engine builtin|system`; run both for SSH changes. [Verification](docs/VERIFICATION.md#reproduce-the-checked-in-linux-tests) has the commands.
+
+`scripts/test-ssh-engine.py` drives the built-in engine against a real OpenSSH server in a container. It needs podman or docker (`RS_TERMIX_CONTAINER` chooses), builds and removes its own image, and exits 77 when neither is installed. It uses generated accounts and keys and a temporary home and database. It does not cover the SSH agent, `MaxSessions` limits or a stalled server; the Rust engine tests in `crates/runtime/src/ssh/tests.rs` cover those against an embedded server.
 
 Use `python -B scripts/test-identity.py BINARY` on Linux for synthetic per-host Ed25519 and RSA PEM checks. Run `scripts/test-native-ssh.py BINARY OUTPUT --paste-key` with tkinter on a private Xvfb display to add a host, paste a synthetic key and reopen the saved profile. Use separate output directories for `--workspace` (four authenticated PTYs, tab drag, startup opt-in and opt-out, offline restore, one explicit reconnect and two-host drafts) and `--repair` (import a rejected test identity, replace it and retry). The default mode verifies the launch-time identity override.
 

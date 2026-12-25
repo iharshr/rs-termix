@@ -88,8 +88,11 @@ The packages are unsigned and the Mac apps have no notarization.
 
 If you chose an archive, extract it first. Start `rs-termix` without arguments to open
 the native desktop. For the browser workspace use `rs-termix serve
---enable-terminal` and open the full startup URL locally. SSH transfers and
-terminals need the system OpenSSH tools. FTP is plaintext. Profiles are stored
+--enable-terminal` and open the full startup URL locally. SSH uses the built-in
+engine and needs no SSH client. The system OpenSSH tools are needed only for
+hosts set to that fallback engine and to check private key formats the built-in
+engine cannot read. The v0.3.1 downloads predate the built-in engine and need
+OpenSSH for terminals and transfers. FTP is plaintext. Profiles are stored
 in the normal per-user application data directory, outside the extracted app.
 Logs and crash reports go to `logs/` in the same directory. `rs-termix
 diagnostics` prints a report for bug reports. Read it before sharing.

@@ -80,6 +80,8 @@ try {
         status: 403,
         json: { error: 'Synthetic ticket failure' },
       });
+    } else if (path === '/api/ssh') {
+      body = { generation: 0, prompts: [] };
     } else throw new Error(`Unexpected endpoint ${path}`);
     await route.fulfill({ json: body });
   });

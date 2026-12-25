@@ -1,0 +1,13 @@
+# Throwaway OpenSSH server for scripts/test-ssh-engine.py. It holds no accounts
+# secrets or keys: the test creates them in the running container.
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssh-server python3 \
+    && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* \
+    && mkdir -p /run/sshd /srv/www \
+    && sed -i 's/^\(session[[:space:]]*\)required\([[:space:]]*pam_loginuid.so\)/\1optional\2/' /etc/pam.d/sshd
+COPY sshd_config /etc/ssh/sshd_config
+COPY --chmod=755 entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY --chmod=755 fake-docker.sh /usr/local/bin/docker
+EXPOSE 22
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

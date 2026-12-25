@@ -1,5 +1,103 @@
 # Desktop and browser verification
 
+## Built-in SSH engine
+
+Run on 2026-12-25 on Linux x86-64 (Fedora host, debug builds from the working tree on `m1-foundation-hardening`), with synthetic accounts, keys and databases.
+
+| Command | Result |
+| --- | --- |
+| `cargo test --locked --workspace` in a build container | 454 passed, 0 failed, 4 ignored |
+| `python3 -B scripts/test-ssh-engine.py BINARY` on the host (podman, Debian bookworm OpenSSH) | 18 of 18 cases passed |
+| `npm --prefix apps/web run test:SUITE` for `smoke`, `workspace`, `identity`, `terminal`, `files`, `scripts`, `network`, `docker`, `projects`, `account`, `account-live` and `ai`, on the host in Google Chrome | All 12 passed |
+| `test-identity.py`, `test-loopback.py --browser`, `test-network.py --browser`, `test-docker.py`, `test-compose-ssh.py` and `test-volume-ssh.py` in the [verification container](#reproduce-the-checked-in-linux-tests), each with `--ssh-engine builtin` and `system` | All passed with both engines |
+| `test-ai.py` in the container with `--ssh-engine builtin` and `system` | Passed from a private `--work` directory. The first attempts used a world-writable one, where the app refuses CLI executables |
+| `test-native-ssh.py` in the container (default, `--paste-key`, `--workspace` and `--repair`) on a private Xvfb display | All 4 passed |
+| `test-desktop.py --smoke` in the container, one launch with two hosts | Passed as a smoke check, not a benchmark |
+
+- **Engine.** [Tests](../crates/runtime/src/ssh/tests.rs) run the engine against an embedded russh server: password, key, agent and keyboard-interactive sign-in, the accepted key formats, cancelled and timed-out prompts, first-use and changed host keys, `--known-hosts`, connection sharing and limits, channels, keepalive, forwarding and remembered secrets in an in-memory keyring. Terminal, Files, tunnel and Docker consumers have their own tests.
+- **Interop.** [The script](../scripts/test-ssh-engine.py) signs in to OpenSSH with a password, PAM keyboard-interactive, Ed25519, RSA PEM and passphrase keys, then checks a remote command, terminal echo, resize and exit status, SFTP replace, local, dynamic and remote forwarding, sharing under `MaxSessions 1`, terminal and tunnel recovery after the server is paused, refusal of a changed host key and that no secret reaches output or logs.
+- **Interfaces.** [The browser dialog suite](../apps/web/tests/ssh.mjs) runs as part of `test:terminal` with a mock API. [Desktop tests](../crates/runtime/src/desktop/ssh_tests.rs) answer the prompts.
+
+Two minor defects seen during the container run are not fixed:
+
+- The Docker status line adds containers and images together, so one listed container can read as `2 entries` ([engine.rs](../crates/runtime/src/docker/engine.rs)).
+- An AI runner refused because its directory is writable by other users is probably shown as not installed. The message comes from reading [ai.rs](../crates/runtime/src/ai.rs), not from the running app.
+
+Not verified: Windows and macOS in any form, a real Secret Service or OS keyring for SSH secrets, Dropbear, appliances and older servers, the SSH agent against a real server, a manual pass of the native window on a real desktop, and `test-projects.py`, `test-vpn.py` and the startup and idle benchmarks against this build.
+
+**Size.** The 30,000,000-byte budget is exceeded. A release build in the build container measured 30,690,256 bytes before russh and 32,778,608 bytes with a russh client linked in. The finished tree was not measured, and neither were startup time, idle memory or CPU with SSH sessions.
+
+## Reproduce the checked-in Linux tests
+
+[`scripts/verify-env/run.sh`](../scripts/verify-env/run.sh) runs a command in a fresh container built from the [Containerfile](../scripts/verify-env/Containerfile): Debian bookworm with OpenSSH, Xvfb, Chromium, Node 22 and the Python test packages. It needs podman or docker (`RS_TERMIX_CONTAINER` chooses), builds the image on first use and exits 77 when neither is installed. The checkout is mounted read-only. There is no network beyond loopback unless `--net` is given, and `--out DIR` adds one writable directory at `/out`. Your home directory, SSH agent, display and D-Bus stay outside.
+
+Build the web assets and then the binary as in the [README](../README.md), against Debian bookworm's C library or an older one so that it starts in the container. The image holds no Rust toolchain.
+
+```sh
+npm --prefix apps/web ci
+npm --prefix apps/web run build
+# In a bookworm build environment:
+cargo build --locked -p rs-termix
+bin=target/debug/rs-termix
+
+for engine in builtin system; do
+    for script in test-identity "test-loopback --browser" "test-network --browser" \
+        test-docker test-compose-ssh test-volume-ssh; do
+        set -- $script
+        name=$1; shift
+        scripts/verify-env/run.sh "$bin" -- sh -c \
+            "python -B scripts/$name.py $* --ssh-engine $engine \"\$BINARY\""
+    done
+done
+```
+
+`test-ai.py` needs a small native stub. Build it where `rustc` is available, again for bookworm, and give the test a private work directory. The container's home is world-writable, where the app refuses executables, so the example uses one under `/out`. Add `--ssh-engine system` for the second run.
+
+```sh
+stub="$(mktemp -d)"
+python3 -B scripts/test-ai.py --print-stub | rustc --edition=2024 -o "$stub/stub" -
+scripts/verify-env/run.sh "$bin" --out "$stub" -- sh -c \
+    'mkdir -m 700 /out/w && python -B scripts/test-ai.py "$BINARY" --stub /out/stub --work /out/w'
+```
+
+The native tests need a private X display. Run `test-native-ssh.py` once without a mode and once each with `--paste-key`, `--workspace` and `--repair`.
+
+```sh
+private() {
+    scripts/verify-env/run.sh "$bin" -- xvfb-run -a -s '-screen 0 1280x800x24 -dpi 96 -noreset' \
+        sh -c "export RS_TERMIX_TEST_DISPLAY=\"\$DISPLAY\"; $1"
+}
+private 'python -B scripts/test-native-ssh.py "$BINARY" /work/o'
+private 'python -B scripts/test-desktop.py "$BINARY" /work/o --runs 1 --hosts 2 --idle 1 --smoke --smoke-plan scripts/desktop-smoke.json'
+```
+
+`screenshot FILE.png` inside `xvfb-run` saves the whole display. The interop script starts its own OpenSSH container, so run it on the host: `python3 -B scripts/test-ssh-engine.py "$bin"`.
+
+### Startup and idle measurements on the host
+
+Measure an optimized build outside the container. These commands need Python 3.11+, Xvfb, Xauth, libX11 and libXtst. The helper guard accepts only an explicitly designated private display numbered at least 90. The extra Qt and FTP drag tests described further down were separate local exercises.
+
+```sh
+work="$(mktemp -d)"
+python3 -m venv "$work/venv"
+. "$work/venv/bin/activate"
+python -m pip install -r scripts/requirements-test.txt
+export BINARY="$PWD/target/release/rs-termix"
+export WINIT_X11_SCALE_FACTOR=1 SLINT_SCALE_FACTOR=1
+run_on_private_display() {
+    xvfb-run -a -s '-screen 0 1280x800x24 -dpi 96 -noreset' \
+        sh -c 'export RS_TERMIX_TEST_DISPLAY="$DISPLAY"; exec python -B "$@"' sh "$@"
+}
+run_on_private_display docs/benchmarks/installed.py "$BINARY" "$work/installed" \
+    --cold-exe --interact --runs 60 --idle .25 --settle .3
+run_on_private_display scripts/test-desktop.py "$BINARY" "$work/cold" \
+    --cold-exe --interact --runs 60 --idle .25 --settle .3
+run_on_private_display scripts/test-desktop.py "$BINARY" "$work/warm" \
+    --interact --runs 10 --idle .25 --settle .35
+run_on_private_display scripts/test-desktop.py "$BINARY" "$work/idle" \
+    --cold-exe --interact --runs 1 --idle 65
+```
+
 ## Storage, diagnostics, sync holds and errors
 
 These changes are covered by Rust tests with temporary directories, synthetic databases, mock GitHub, SFTP and FTP servers and stand-in tool processes, on Linux x86-64 only. Run `cargo test --locked --workspace`.
@@ -9,7 +107,7 @@ These changes are covered by Rust tests with temporary directories, synthetic da
 - **Sync holds.** [Merge](../crates/sync/src/reconcile.rs) and [runtime](../crates/runtime/src/github_sync.rs) tests use two databases and a mock remote. No live GitHub vault was used.
 - **Errors and Projects.** Docker, Files and Projects failures, output masking and cancellation use stand-in processes. No real Docker engine or Terraform run was repeated for these changes.
 
-Windows and macOS behavior is unverified, including the console handling of the Windows GUI-subsystem executable, the startup error dialog and process cancellation. The newer controls in Projects and for held changes have no desktop or web UI, so no interface test covers them. Startup time, idle memory and executable size were not measured again.
+Windows and macOS behavior is unverified, including the console handling of the Windows GUI-subsystem executable, the startup error dialog and process cancellation. Desktop and web controls for held changes, Projects output and diagnostics were added afterwards and are covered by the Rust desktop tests and browser suites listed above. Startup time, idle memory and executable size were not measured again.
 
 ## VPN installer preview
 
@@ -520,34 +618,6 @@ Memory uses decimal MB and excludes the external X server. Open SSH sessions, ac
 | Packaging | [Desktop workflow](https://github.com/iharshr/rs-termix/actions/runs/51032036224). Verified SHA-256 manifests. The DEB, RPM and portable Linux payloads matched byte for byte. The Linux Actions binary passed the native authenticated and browser checks again on Fedora. macOS archives contained executable app bundles for Intel and Apple Silicon |
 
 The SSH fixture echoes bytes without executing commands. Tests used no personal SSH keys, live infrastructure, paid AI provider or GitHub configuration repository. Checks against AI and GitHub sync use controlled responses. Interactive Windows and macOS usage, actual package installation, Wayland drag-and-drop, signed distribution and off-device gateway access remain unverified.
-
-### Reproduce the checked-in Linux tests
-
-Build the release as in the [README](../README.md). Use Python 3.11+, OpenSSH, Xvfb, Xauth, libX11 and libXtst. All commands below run from the checkout. The helper guard accepts only an explicitly designated private display numbered at least 90. The extra Qt and FTP drag tests above were separate local exercises.
-
-```sh
-work="$(mktemp -d)"
-python3 -m venv "$work/venv"
-. "$work/venv/bin/activate"
-python -m pip install -r scripts/requirements-test.txt
-export BINARY="$PWD/target/release/rs-termix"
-export WINIT_X11_SCALE_FACTOR=1 SLINT_SCALE_FACTOR=1
-python -B scripts/test-loopback.py "$BINARY" --browser
-python -B scripts/test-network.py "$BINARY" --browser
-run_on_private_display() {
-    xvfb-run -a -s '-screen 0 1280x800x24 -dpi 96 -noreset' \
-        sh -c 'export RS_TERMIX_TEST_DISPLAY="$DISPLAY"; exec python -B "$@"' sh "$@"
-}
-run_on_private_display scripts/test-native-ssh.py "$BINARY" "$work/auth"
-run_on_private_display docs/benchmarks/installed.py "$BINARY" "$work/installed" \
-    --cold-exe --interact --runs 60 --idle .25 --settle .3
-run_on_private_display scripts/test-desktop.py "$BINARY" "$work/cold" \
-    --cold-exe --interact --runs 60 --idle .25 --settle .3
-run_on_private_display scripts/test-desktop.py "$BINARY" "$work/warm" \
-    --interact --runs 10 --idle .25 --settle .35
-run_on_private_display scripts/test-desktop.py "$BINARY" "$work/idle" \
-    --cold-exe --interact --runs 1 --idle 65
-```
 
 ## Historical browser checks
 

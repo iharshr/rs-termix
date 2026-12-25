@@ -1,6 +1,7 @@
-use super::{Client, MainWindow, NetworkRow, rows};
+use super::{Client, MainWindow, NetworkRow, prompts::ChangedKey, rows};
 use crate::network::{Action, Password, Row};
 use rs_termix_core::{Endpoint, NetworkKind, NetworkSpec};
+use std::collections::VecDeque;
 
 const PROTOCOLS: [&str; 7] = ["anyconnect", "gp", "nc", "pulse", "fortinet", "f5", "array"];
 #[derive(Default)]
@@ -9,11 +10,107 @@ pub(super) struct State {
     edit: Option<(String, String)>,
     pending: Option<Row>,
     hosts: Vec<rs_termix_core::Host>,
-    busy: bool,
+    /// Counts the opened forms, so that a finished save closes only its own.
+    form: u64,
+    /// The name and key of the request that is on its way.
+    running: Option<(String, String)>,
+    /// Clicked meanwhile. The page lists again every two seconds, and that must not
+    /// swallow a click.
+    queue: VecDeque<Job>,
+    /// Why a request was refused, while the ones after it still run.
+    refused: Option<String>,
+}
+/// What the user approved, exactly as it was shown at the click.
+struct Job {
+    name: String,
+    /// The profile, or the form for a save.
+    key: String,
+    action: Action,
+}
+impl State {
+    fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+    /// The last request for this key is the same one, such as a double click.
+    fn repeated(&self, name: &str, key: &str) -> bool {
+        self.queue
+            .iter()
+            .rev()
+            .map(|job| (&job.name, &job.key))
+            .chain(self.running.iter().map(|(name, key)| (name, key)))
+            .find(|(_, k)| *k == key)
+            .is_some_and(|(n, _)| n == name)
+    }
+}
+const FORM: &str = "network-form";
+/// The state in words. Closing a question is not a failure.
+fn label(row: &Row) -> &str {
+    match (row.state.as_str(), row.code) {
+        ("needs-login", _) => "needs sign-in",
+        ("failed", Some("cancelled")) => "cancelled",
+        (state, _) => state,
+    }
+}
+fn size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for next in ["KiB", "MiB", "GiB", "TiB"] {
+        // Not "1024.0 KiB".
+        if value < 1023.95 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next;
+    }
+    if unit == "B" {
+        return format!("{bytes} B");
+    }
+    format!("{value:.1} {unit}")
+}
+fn traffic(row: &Row) -> String {
+    row.traffic.as_ref().map_or(String::new(), |t| {
+        format!(
+            "{} open  ·  ↑ {}  ↓ {}",
+            t.connections,
+            size(t.sent),
+            size(t.received)
+        )
+    })
+}
+fn changed_key(rows: &[Row], id: &str) -> Option<ChangedKey> {
+    let row = rows.iter().find(|r| r.profile.id == id)?;
+    ChangedKey::from_json(row.host_key.as_ref()?)
 }
 impl Client {
+    #[cfg(test)]
+    pub(super) fn network_busy(&self) -> bool {
+        self.network_state.borrow().busy()
+    }
+
+    /// Raise the warning once, when a tunnel is first refused. Its row offers it
+    /// again.
+    fn warn_new_changed_key(&self, ui: &MainWindow, old: &[Row]) {
+        let key = {
+            let state = self.network_state.borrow();
+            state.items.iter().find_map(|row| {
+                let key = changed_key(&state.items, &row.profile.id)?;
+                (changed_key(old, &row.profile.id).as_ref() != Some(&key)).then_some(key)
+            })
+        };
+        if let Some(key) = key {
+            self.show_changed_key(ui, key);
+        }
+    }
     pub(super) fn network_action(&self, ui: &MainWindow, action: &str, id: &str) {
-        if self.network_state.borrow().busy {
+        if action == "network-host-key" {
+            let key = changed_key(&self.network_state.borrow().items, id);
+            if let Some(key) = key {
+                self.show_changed_key(ui, key);
+            }
+            return;
+        }
+        // The next listing is due soon anyway.
+        if action == "network-refresh" && self.network_state.borrow().busy() {
             return;
         }
         let selected = self
@@ -23,6 +120,10 @@ impl Client {
             .iter()
             .find(|r| r.profile.id == id)
             .cloned();
+        let mut name = action;
+        let mut key = selected
+            .as_ref()
+            .map_or(String::new(), |r| r.profile.id.clone());
         let request = match action {
             "network-open" => {
                 ui.invoke_navigate("network".into());
@@ -45,9 +146,13 @@ impl Client {
                 ui.set_network_password("".into());
                 ui.set_network_remember(false);
                 ui.set_network_confirm("".into());
-                self.network_state.borrow_mut().edit = selected
-                    .as_ref()
-                    .map(|r| (r.profile.id.clone(), r.profile.revision.clone()));
+                {
+                    let mut state = self.network_state.borrow_mut();
+                    state.form += 1;
+                    state.edit = selected
+                        .as_ref()
+                        .map(|r| (r.profile.id.clone(), r.profile.revision.clone()));
+                }
                 let spec = selected.map(|r| r.profile.spec);
                 ui.set_network_name(spec.as_ref().map_or("", |s| s.name.as_str()).into());
                 let default_kind =
@@ -97,6 +202,12 @@ impl Client {
                 return;
             }
             "network-save" | "network-connect" => {
+                // Save and Save & connect send the same form, once.
+                name = FORM;
+                key = self.network_state.borrow().form.to_string();
+                if self.network_state.borrow().repeated(name, &key) {
+                    return;
+                }
                 let kind = match ui.get_network_kind() {
                     1 => NetworkKind::Remote,
                     2 => NetworkKind::Dynamic,
@@ -209,11 +320,25 @@ impl Client {
                 else {
                     return;
                 };
+                key = row.profile.id.clone();
                 Action::Trust {
                     id: row.profile.id.clone(),
                     revision: row.profile.revision.clone(),
                     challenge: id.to_owned(),
                     remember: action == "network-remember-pin",
+                }
+            }
+            // The same reviewed tunnel, as long as its profile did not change.
+            "network-sign-in" => {
+                let Some(row) = selected.filter(|r| r.state == "needs-login" && r.can_start) else {
+                    return;
+                };
+                ui.set_network_confirm("".into());
+                self.network_state.borrow_mut().pending = None;
+                Action::Start {
+                    id: row.profile.id,
+                    revision: row.profile.revision,
+                    review: row.review,
                 }
             }
             "network-start" | "network-remove" | "network-forget" => {
@@ -260,19 +385,23 @@ impl Client {
                 let Some(row) = self.network_state.borrow_mut().pending.take() else {
                     return;
                 };
+                key = row.profile.id.clone();
                 let confirmation = ui.get_network_confirm();
                 ui.set_network_confirm("".into());
                 if confirmation == "forget" {
+                    name = "network-forget";
                     Action::ForgetVpn {
                         id: row.profile.id,
                         revision: row.profile.revision,
                     }
                 } else if confirmation == "remove" {
+                    name = "network-remove";
                     Action::Remove {
                         id: row.profile.id,
                         revision: row.profile.revision,
                     }
                 } else if confirmation == "start" {
+                    name = "network-start";
                     Action::Start {
                         id: row.profile.id,
                         revision: row.profile.revision,
@@ -293,14 +422,45 @@ impl Client {
             }
             _ => return,
         };
-        self.network_state.borrow_mut().busy = true;
+        {
+            let mut state = self.network_state.borrow_mut();
+            if state.repeated(name, &key) {
+                return;
+            }
+            state.queue.push_back(Job {
+                name: name.into(),
+                key,
+                action: request,
+            });
+        }
+        self.network_next();
+    }
+
+    /// Send the oldest request, unless one is on its way.
+    fn network_next(&self) {
+        let (request, form) = {
+            let mut state = self.network_state.borrow_mut();
+            if state.busy() {
+                return;
+            }
+            let Some(job) = state.queue.pop_front() else {
+                return;
+            };
+            let form = (job.name == FORM).then(|| job.key.clone());
+            state.running = Some((job.name, job.key));
+            (job.action, form)
+        };
         let manager = self.network.clone();
         let store = self.store.clone();
-        let saved = matches!(action, "network-save" | "network-connect");
         self.task(
             async move { manager.apply(&store, request).await },
             move |this, ui, result| {
-                this.network_state.borrow_mut().busy = false;
+                let (last, refused) = {
+                    let mut state = this.network_state.borrow_mut();
+                    state.running = None;
+                    let last = state.queue.is_empty();
+                    (last, last.then(|| state.refused.take()).flatten())
+                };
                 match result {
                     Ok(list) => {
                         ui.set_network_rows(rows(
@@ -316,6 +476,9 @@ impl Client {
                                     vpn: r.profile.spec.kind == NetworkKind::Openconnect,
                                     saved_password: r.saved_password,
                                     saved_pins: r.saved_pins.into(),
+                                    key_changed: r.host_key.is_some(),
+                                    label: label(r).into(),
+                                    traffic: traffic(r).into(),
                                 })
                                 .collect(),
                         ));
@@ -355,16 +518,49 @@ impl Client {
                                     || row.detail.starts_with("Connected. Could not save"))
                         });
                         ui.set_network_notice(
-                            notice.map_or(list.vpn_note.as_str(), |r| &r.detail).into(),
+                            refused
+                                .as_deref()
+                                .unwrap_or(notice.map_or(list.vpn_note.as_str(), |r| &r.detail))
+                                .into(),
                         );
-                        this.network_state.borrow_mut().items = list.rows;
-                        if saved {
+                        let old = std::mem::replace(
+                            &mut this.network_state.borrow_mut().items,
+                            list.rows,
+                        );
+                        this.warn_new_changed_key(ui, &old);
+                        let open = this.network_state.borrow().form.to_string();
+                        if form.is_some_and(|form| form == open) {
                             ui.set_network_editing(false);
                         }
                     }
-                    Err(e) => ui.set_network_notice(e.to_string().into()),
+                    Err(e) => {
+                        let text = e.to_string();
+                        ui.set_network_notice(text.as_str().into());
+                        this.network_state.borrow_mut().refused = (!last).then_some(text);
+                    }
                 }
+                this.network_next();
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::size;
+
+    #[test]
+    fn sizes_are_short() {
+        for (bytes, text) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1.0 KiB"),
+            (1536, "1.5 KiB"),
+            (1024 * 1024 - 1, "1.0 MiB"),
+            (5 << 30, "5.0 GiB"),
+            (u64::MAX, "16777216.0 TiB"),
+        ] {
+            assert_eq!(size(bytes), text);
+        }
     }
 }

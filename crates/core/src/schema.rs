@@ -12,7 +12,10 @@ use std::{
 };
 
 /// Append only. The position of an entry is the version it upgrades from.
-pub(super) const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
+pub(super) const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_initial.sql"),
+    include_str!("../migrations/0002_ssh_engine.sql"),
+];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_BACKUPS: usize = 3;
 /// A copy takes seconds, so an older unfinished one was abandoned.
@@ -585,6 +588,45 @@ mod tests {
         assert_eq!(store.settings().await.unwrap().sidebar_width, 300);
         assert_eq!(store.sync_tick().await.unwrap(), 2);
         assert_eq!(backups(&path).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn version_one_gains_the_ssh_tables_and_keeps_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one.db");
+        raw(&path, MIGRATIONS[0]).await;
+        raw(
+            &path,
+            &format!(
+                "{ROWS}
+                INSERT INTO local_ssh_keys VALUES ('synthetic-id','old.invalid',2222,'tester',x'0A');
+                PRAGMA user_version=1;"
+            ),
+        )
+        .await;
+        // Read-only tools accept the older version as it is.
+        let reader = Store::open_read_only(&path).await.unwrap();
+        assert_eq!(reader.list_hosts().await.unwrap().len(), 1);
+        reader.pool.close().await;
+        assert!(backups(&path).is_empty());
+
+        let store = Store::open(&path).await.unwrap();
+        assert_eq!(number(&store, "PRAGMA user_version").await, 2);
+        assert_eq!(store.list_hosts().await.unwrap()[0].id, "synthetic-id");
+        assert!(store.has_private_key("synthetic-id").await.unwrap());
+        assert!(store.has_sync_base("repo").await.unwrap());
+        assert!(
+            store
+                .host_keys("old.invalid", 2222)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.all_ssh_preferences().await.unwrap().is_empty());
+        assert!(store.ssh_secret_hosts().await.unwrap().is_empty());
+        let saved = backups(&path);
+        assert_eq!(saved.len(), 1);
+        assert!(file_name(&saved[0]).unwrap().starts_with("one.db.v1-"));
     }
 
     #[tokio::test]

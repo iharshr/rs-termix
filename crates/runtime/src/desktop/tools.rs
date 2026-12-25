@@ -231,6 +231,14 @@ impl Client {
             client.tool_scope(ui, &id, || done(client, ui, result))
         });
     }
+    /// Like `check_chooser`, for the tool that asked.
+    pub(super) fn check_file_chooser(&self) {
+        self.tool_task(super::chooser_missing(), |_, ui, missing| {
+            if missing {
+                ui.set_status(super::NO_CHOOSER.into());
+            }
+        });
+    }
     pub(super) fn close_tool(&self, ui: &MainWindow, id: &str) -> bool {
         let blocked = self
             .tools

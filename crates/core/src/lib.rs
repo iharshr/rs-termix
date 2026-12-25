@@ -9,9 +9,11 @@ use error::db_error;
 mod inventory;
 mod layouts;
 mod local_keys;
+mod local_ssh;
 pub use inventory::WorkspaceCounts;
 pub use layouts::{Layout, LayoutTab};
 pub use local_keys::KeyChange;
+pub use local_ssh::{HostKey, SshPreferences, SshSecretRef};
 mod schema;
 mod scripts;
 mod workspace;
@@ -227,6 +229,7 @@ impl Store {
             != 0;
         scripts::reconcile(&mut tx).await?;
         local_keys::reconcile(&mut tx).await?;
+        local_ssh::reconcile(&mut tx).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(deleted)
     }
@@ -358,6 +361,7 @@ impl Store {
         if hosts_changed {
             scripts::reconcile(&mut tx).await?;
             local_keys::reconcile(&mut tx).await?;
+            local_ssh::reconcile(&mut tx).await?;
         }
         if hosts_changed || local.bookmarks() != merged.bookmarks() {
             sqlx::query("DELETE FROM directory_bookmarks")

@@ -67,6 +67,7 @@ try {
     .getByLabel('Address / IP', { exact: true })
     .fill('synthetic.invalid');
   await form.getByLabel('Username', { exact: true }).fill('tester');
+  await form.getByRole('radio', { name: 'Private key', exact: true }).check();
   const key = 'SYNTHETIC PRIVATE KEY INPUT';
   const file = form.getByLabel('Choose private key file');
   await file.setInputFiles({
@@ -111,7 +112,7 @@ try {
     '',
   );
   assert.equal(await page.getByText(key, { exact: true }).count(), 0);
-  await form.getByRole('button', { name: 'Add Host', exact: true }).click();
+  await form.getByRole('button', { name: 'Save', exact: true }).click();
   await page
     .getByText('Synthetic key validation failed', { exact: true })
     .waitFor();
@@ -119,7 +120,7 @@ try {
     .getByRole('status')
     .filter({ hasText: 'New private key attached' })
     .waitFor();
-  await form.getByRole('button', { name: 'Add Host', exact: true }).click();
+  await form.getByRole('button', { name: 'Save', exact: true }).click();
   await page
     .getByRole('button', { name: 'Edit synthetic.invalid', exact: true })
     .click();
@@ -152,7 +153,7 @@ try {
     .filter({ hasText: 'Private key attached' })
     .waitFor();
   await form.getByRole('button', { name: 'Remove key', exact: true }).click();
-  await form.getByRole('button', { name: 'Save Changes', exact: true }).click();
+  await form.getByRole('button', { name: 'Save', exact: true }).click();
   await page.waitForFunction(
     () => !document.querySelector('form[aria-label="Host details"]'),
   );
@@ -191,13 +192,14 @@ if (process.platform === 'linux') {
     const form = page.getByRole('form', { name: 'Host details' });
     await form.locator('#host-address').fill('example.invalid');
     await form.locator('#host-username').fill('fixture');
+    await form.getByRole('radio', { name: 'Private key', exact: true }).check();
     await form.getByLabel('Choose private key file').setInputFiles({
       name: 'synthetic.pem',
       mimeType: 'application/x-pem-file',
       buffer: Buffer.from(privateKey),
     });
     await form.getByText('New private key attached', { exact: true }).waitFor();
-    await form.getByRole('button', { name: 'Add Host', exact: true }).click();
+    await form.getByRole('button', { name: 'Save', exact: true }).click();
     await form.waitFor({ state: 'detached' });
     const [host] = await (await api('/api/hosts')).json();
     assert.equal(host.name, 'example.invalid');
@@ -214,9 +216,7 @@ if (process.platform === 'linux') {
       .click();
     await form.getByText('Private key attached', { exact: true }).waitFor();
     await form.getByRole('button', { name: 'Remove key', exact: true }).click();
-    await form
-      .getByRole('button', { name: 'Save Changes', exact: true })
-      .click();
+    await form.getByRole('button', { name: 'Save', exact: true }).click();
     await form.waitFor({ state: 'detached' });
     assert.equal(
       (await (await api('/api/hosts')).json())[0].hasPrivateKey,

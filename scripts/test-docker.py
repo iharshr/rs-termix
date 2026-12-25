@@ -2,7 +2,7 @@
 """Isolated Docker HTTP + authenticated SSH integration, using no Docker daemon.
 
 Run with scripts/requirements-test.txt in a throwaway venv:
-  python -B scripts/test-docker.py BINARY
+  python -B scripts/test-docker.py BINARY [--ssh-engine system]
 Add --stream-probe on Linux to record runtime peak RSS across a 128 MiB save.
 SSH requests are interpreted by a closed fixture grammar, never by a shell.
 Only loopback listeners, ephemeral keys and temporary files are used.
@@ -60,7 +60,7 @@ def docker_result(args):
     raise ValueError('Unexpected synthetic Docker command')
 
 
-async def verify(binary, root, stream_probe):
+async def verify(binary, root, engine, stream_probe):
     home, remote_home, bindir = (root / name for name in ('home', 'remote-home', 'bin'))
     for directory in (home, remote_home, bindir):
         directory.mkdir()
@@ -181,7 +181,7 @@ async def verify(binary, root, stream_probe):
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(str(binary), '--db', str(root / 'synthetic.sqlite3'),
-                    '--identity-file', str(identity), '--known-hosts', str(known_hosts),
+                    *loopback.engine_flags(engine, identity, known_hosts),
                     'serve', '--port', '0', '--enable-docker', env=env,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         base, token = await asyncio.wait_for(loopback.startup(proc), 20)
@@ -261,10 +261,17 @@ async def verify(binary, root, stream_probe):
             await post('/api/docker/download', {'file': local['id']}, reject=True)
             await post('/api/docker/download', {'file': '../synthetic.sqlite3'}, reject=True)
             host = await post('/api/hosts', dict(name='Synthetic Docker SSH', address='127.0.0.1',
-                    port=ssh.get_port(), username='synthetic', folder='', tags=[], pinned=False))
+                    port=ssh.get_port(), username='synthetic', folder='', tags=[], pinned=False,
+                    **loopback.host_key_login(engine, client)))
+            trust = loopback.Trust(engine, session, base, token, server_key)
             endpoint = {key: host[key] for key in ('id', 'address', 'port', 'username')}
             await post('/api/docker', {'host': {**endpoint, 'username': 'other'}, 'op': {'action': 'list'}}, reject=True)
-            assert any(r['id'] == CONTAINER for r in (await docker('list', host=endpoint))['rows'])
+            if engine == 'builtin':
+                listing = post('/api/docker', {'host': endpoint, 'op': {'action': 'list'}}, reject=True)
+                declined = await trust.first_use(listing, 'docker', 'cancel')
+                assert declined['code'] == 'cancelled' and counters['key_validations'] == 0, declined
+            listing = await trust.first_use(docker('list', host=endpoint), 'docker')
+            assert any(r['id'] == CONTAINER for r in listing['rows'])
             before_local_only = len(list((root / 'docker-backups').glob('*.tar')))
             await run('backup', host=endpoint, id=IMAGE, local=True, remote=False)
             assert len(list((root / 'docker-backups').glob('*.tar'))) == before_local_only + 1
@@ -301,6 +308,7 @@ async def verify(binary, root, stream_probe):
             await run('restore', host=endpoint, file=remote_row['id'], remote=True, failure=True)
             assert counters['remote_loads'] == 2
             assert counters['key_validations'] > 0 and counters['rejected'] == 0, counters
+            await trust.finish(host['id'])
             if stream_probe:
                 def peak_rss():
                     status = Path(f'/proc/{proc.pid}/status').read_text()
@@ -327,11 +335,12 @@ async def verify(binary, root, stream_probe):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
+    loopback.add_engine_option(parser)
     parser.add_argument('--stream-probe', action='store_true')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='rs-termix-docker-') as directory:
-        asyncio.run(verify(args.binary.resolve(strict=True), Path(directory), args.stream_probe))
-    print('Synthetic Docker local/SSH listing, logs, diagnostics, reviewed jobs, large backup, checksum refusal and download passed')
+        asyncio.run(verify(args.binary.resolve(strict=True), Path(directory), args.ssh_engine, args.stream_probe))
+    print(f'[{args.ssh_engine}] Synthetic Docker local/SSH listing, logs, diagnostics, reviewed jobs, large backup, checksum refusal and download passed')
 
 
 if __name__ == '__main__':

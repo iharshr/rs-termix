@@ -12,10 +12,12 @@ Use --ready-region x,y,w,h twice to calibrate them after the initial screenshot.
 
 --smoke additionally needs a JSON --smoke-plan. Each step supports:
   {"click": [x,y], "wait": 0.15, "expect_ssh": 1, "screenshot": "first"}
-Clicks are root-window coordinates on the private display. expect_ssh is cumulative.
+Clicks are root-window coordinates on the private display. expect_ssh is the exact
+number of connections so far, so an unwanted automatic retry fails the plan.
 Provision a plan after reviewing the benchmark screenshot; coordinates are never guessed.
 Two saved smoke hosts use different synthetic usernames on ONE loopback fake SSH server.
 It reads client identification then disconnects, without authentication or real keys.
+The identification must come from the built-in engine, the default for saved hosts.
 """
 import argparse
 import ctypes as C
@@ -261,8 +263,8 @@ class FakeSSH:
                         if not part:
                             break
                         banner.extend(part)
-                    if banner.startswith(b"SSH-2.0-OpenSSH_"):
-                        self.identifications.append(banner.decode("ascii", "replace").strip())
+                    # The checks below decide which client this has to be.
+                    self.identifications.append(banner.decode("ascii", "replace").strip())
                     # Deliberately close BEFORE key exchange or authentication.
                 except OSError:
                     pass
@@ -373,15 +375,20 @@ def measure(args, x, run_id, root, executable, smoke_plan):
                             while len(fake.identifications) < int(step["expect_ssh"]):
                                 if proc.poll() is not None or NOW() > deadline:
                                     x.read().save(root / f"smoke-failed-{i}.png")
-                                    raise RuntimeError(f"Smoke step {i} did not produce expected OpenSSH identification")
+                                    raise RuntimeError(f"Smoke step {i} did not produce the expected SSH identification")
                                 time.sleep(.02)
+                            if len(fake.identifications) != int(step["expect_ssh"]):
+                                raise RuntimeError(f"Smoke step {i} opened more SSH connections than expected")
                         if "screenshot" in step:
                             name = str(step["screenshot"])
                             if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", name):
                                 raise ValueError("Invalid smoke screenshot name")
                             x.read().save(root / f"smoke-{name}.png")
-                    if len(fake.identifications) < 2:
-                        raise RuntimeError("Smoke must prove two separate OpenSSH connections")
+                    # A failed first connection must not have been retried during later steps.
+                    if len(fake.identifications) != 2:
+                        raise RuntimeError("Smoke must prove exactly two separate SSH connections")
+                    if not all(name.startswith("SSH-2.0-russh_") for name in fake.identifications):
+                        raise RuntimeError(f"Expected the built-in SSH engine, got {fake.identifications}")
                     result["smoke"] = dict(identifications=fake.identifications, authenticated=False)
                 return result
             finally:

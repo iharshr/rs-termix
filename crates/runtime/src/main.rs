@@ -17,6 +17,7 @@ mod identity;
 mod network;
 mod projects;
 mod scripts;
+mod ssh;
 mod terminal;
 mod terminal_gateway;
 mod assets {
@@ -59,6 +60,10 @@ struct Cli {
     /// Require a matching host key in this dedicated OpenSSH known_hosts file.
     #[arg(long)]
     known_hosts: Option<PathBuf>,
+    /// Use this SSH engine for every host: the built-in one, or system OpenSSH.
+    /// Without it, each saved host has its own setting.
+    #[arg(long, global = true, value_parser = ["builtin", "system"])]
+    ssh_engine: Option<String>,
     /// Write more detail to the log file. RS_TERMIX_LOG=error|warn|info|debug|trace|off sets the level.
     #[arg(long, global = true)]
     verbose: bool,
@@ -162,6 +167,8 @@ impl Command {
 }
 #[derive(Clone)]
 struct App {
+    /// Host keys come from --known-hosts, so the page cannot forget them.
+    known_hosts_file: bool,
     account: account::Manager,
     store: Store,
     authority: String,
@@ -172,6 +179,7 @@ struct App {
     network: network::Manager,
     docker: docker::Manager,
     projects: projects::Manager,
+    ssh: ssh::Engine,
 }
 struct Ai {
     key: String,
@@ -363,6 +371,12 @@ async fn execute(cli: Cli, path: PathBuf) -> Result<()> {
         }
         return Ok(());
     }
+    let engine = cli.ssh_engine.as_deref().map(|name| match name {
+        "system" => ssh::EngineChoice::System,
+        _ => ssh::EngineChoice::Builtin,
+    });
+    let known_hosts_file = cli.known_hosts.is_some();
+    ssh::configure(cli.identity_file.clone(), cli.known_hosts.clone(), engine)?;
     terminal::configure(cli.identity_file, cli.known_hosts)?;
     let store = if matches!(command, Command::Mcp { .. }) && path.try_exists()? {
         Store::open_read_only(&path).await?
@@ -388,8 +402,11 @@ async fn execute(cli: Cli, path: PathBuf) -> Result<()> {
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
             let port = listener.local_addr()?.port();
-            let network = network::Manager::new(&path, enable_terminal, enable_vpn);
+            let engine = ssh::Engine::new(store.clone(), &path);
+            let network = network::Manager::new(&path, enable_terminal, enable_vpn)
+                .with_engine(engine.clone());
             let app = App {
+                known_hosts_file,
                 account: account::Manager::new(store.clone(), &path, enable_sync),
                 projects: projects::Manager::new(&path, store.clone(), enable_projects),
                 store,
@@ -397,9 +414,13 @@ async fn execute(cli: Cli, path: PathBuf) -> Result<()> {
                 started: std::time::Instant::now(),
                 db: path.clone(),
                 ai: Arc::new(ai::Manager::new(&path, enable_ai_runners)?),
-                terminal: Arc::new(terminal_gateway::TerminalState::new(enable_terminal)),
+                terminal: Arc::new(terminal_gateway::TerminalState::new(
+                    enable_terminal,
+                    engine.clone(),
+                )),
                 network: network.clone(),
-                docker: docker::Manager::new(&path, enable_docker),
+                docker: docker::Manager::new(&path, enable_docker).with_engine(engine.clone()),
+                ssh: engine.clone(),
             };
             // The printed URL carries the access token. Log only the address.
             log::info!(
@@ -411,15 +432,19 @@ async fn execute(cli: Cli, path: PathBuf) -> Result<()> {
                 app.terminal.fragment()
             );
             let sessions = network.clone();
+            let connections = engine.clone();
             let result = axum::serve(listener, router(app))
                 .with_graceful_shutdown(async move {
                     shutdown_signal().await;
                     log::info!("shutdown requested");
                     // Stop forwarding even if an HTTP request is still draining.
                     sessions.shutdown().await;
+                    // Also cancels open questions, which would hold requests.
+                    connections.shutdown().await;
                 })
                 .await;
             network.shutdown().await;
+            engine.shutdown().await;
             result?;
         }
         Command::Hosts => println!(
@@ -524,6 +549,10 @@ fn router(app: App) -> Router {
             post(docker::download).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/api/files", post(files::handle))
+        .route(
+            "/api/ssh",
+            post(ssh_request).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/bookmarks", post(files::bookmarks))
         .fallback(static_asset);
     router
@@ -633,6 +662,8 @@ async fn runtime_info(State(app): State<App>) -> Response {
         "dockerEnabled": app.docker.enabled,
         "projectsEnabled": app.projects.enabled,
         "syncEnabled": app.account.enabled,
+        "keyringAvailable": credentials::available().await,
+        "knownHostsFile": app.known_hosts_file,
         "aiConfigured": providers.iter().any(|p|p.enabled),
         "aiProviders": providers,
     }))
@@ -642,37 +673,89 @@ async fn runtime_info(State(app): State<App>) -> Response {
 async fn diagnostics_bundle(State(app): State<App>) -> String {
     diagnostics::report(&app.db).await
 }
+async fn ssh_request(State(app): State<App>, body: Bytes) -> Response {
+    let access = ssh::http::Access {
+        terminals: app.terminal.enabled(),
+        docker: app.docker.enabled,
+    };
+    ssh::http::handle(&app.ssh, access, &body).await
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HostView {
     #[serde(flatten)]
     host: rs_termix_core::Host,
     has_private_key: bool,
+    saved_password: bool,
+    saved_passphrase: bool,
+    auth: ssh::AuthPreference,
+    ssh_engine: ssh::EngineChoice,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<&'static str>,
 }
 
-// The write-only key is never part of the domain object, ticket or clipboard export.
+// Credentials are write-only: never part of the domain object, ticket or
+// clipboard export.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HostInput {
     private_key: Option<String>,
     #[serde(default)]
     remove_private_key: bool,
+    password: Option<String>,
+    passphrase: Option<String>,
+    #[serde(default)]
+    remember: bool,
+    /// Drop the password and passphrase held for this host, saved or not.
+    #[serde(default)]
+    forget_saved: bool,
+    auth: Option<ssh::AuthPreference>,
+    ssh_engine: Option<ssh::EngineChoice>,
     #[serde(flatten)]
     profile: NewHost,
 }
 
+/// A stored setting, as the engine reads it: unknown text is the default.
+fn setting<T: serde::de::DeserializeOwned>(name: &str, default: T) -> T {
+    serde_json::from_value(Value::String(name.into())).unwrap_or(default)
+}
+fn preference(value: &rs_termix_core::SshPreferences) -> (ssh::AuthPreference, ssh::EngineChoice) {
+    (
+        setting(&value.auth, ssh::AuthPreference::Auto),
+        setting(&value.engine, ssh::EngineChoice::Builtin),
+    )
+}
+
+async fn host_views(store: &Store) -> Result<Vec<HostView>> {
+    let (hosts, keys, preferences, secrets) = tokio::try_join!(
+        store.list_hosts(),
+        store.private_key_hosts(),
+        store.all_ssh_preferences(),
+        store.ssh_secret_hosts(),
+    )?;
+    let saved = |id: &str, kind: &str| secrets.iter().any(|(h, k)| h == id && k == kind);
+    Ok(hosts
+        .into_iter()
+        .map(|host| {
+            let (auth, ssh_engine) =
+                preference(&preferences.get(&host.id).cloned().unwrap_or_default());
+            HostView {
+                has_private_key: keys.contains(&host.id),
+                saved_password: saved(&host.id, "password"),
+                saved_passphrase: saved(&host.id, "passphrase"),
+                auth,
+                ssh_engine,
+                notice: None,
+                host,
+            }
+        })
+        .collect())
+}
+
 async fn hosts(State(app): State<App>) -> Response {
-    match tokio::try_join!(app.store.list_hosts(), app.store.private_key_hosts()) {
-        Ok((hosts, keys)) => Json(
-            hosts
-                .into_iter()
-                .map(|host| HostView {
-                    has_private_key: keys.contains(&host.id),
-                    host,
-                })
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
+    match host_views(&app.store).await {
+        Ok(views) => Json(views).into_response(),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Could not load hosts"),
     }
 }
@@ -731,33 +814,75 @@ async fn change_layout(State(app): State<App>, bytes: Bytes) -> Response {
 async fn save_host(app: App, id: &str, bytes: Bytes) -> Response {
     let input: HostInput = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
+        // The parser's message can quote the body, which can hold a password.
         Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid host JSON"),
     };
-    let key = input.private_key.map(zeroize::Zeroizing::new);
     drop(bytes);
-    let host =
-        match identity::save(&app.store, id, input.profile, key, input.remove_private_key).await {
-            Ok(v) => v,
-            Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
+    let secret = |value: Option<String>| value.map(zeroize::Zeroizing::new);
+    let mut change = ssh::AuthChange {
+        key: secret(input.private_key),
+        remove_key: input.remove_private_key,
+        passphrase: secret(input.passphrase),
+        password: secret(input.password),
+        remember: input.remember,
+        preferences: None,
+    };
+    if input.auth.is_some() || input.ssh_engine.is_some() {
+        let stored = if id.is_empty() {
+            Default::default()
+        } else {
+            match app.store.ssh_preferences(id).await {
+                Ok(value) => value,
+                Err(_) => {
+                    return error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not read the SSH settings of this host",
+                    );
+                }
+            }
         };
-    match app.store.has_private_key(&host.id).await {
-        Ok(has_private_key) => (
-            if id.is_empty() {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            },
-            Json(HostView {
-                host,
-                has_private_key,
-            }),
-        )
-            .into_response(),
-        Err(_) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Host saved. Reload to verify the attached key.",
-        ),
+        let (auth, engine) = preference(&stored);
+        change.preferences = Some((
+            input.auth.unwrap_or(auth),
+            input.ssh_engine.unwrap_or(engine),
+        ));
     }
+    let forget_saved = input.forget_saved;
+    let mut saved = match app.ssh.save_host(Some(id), input.profile, change).await {
+        Ok(v) => v,
+        Err(e) => {
+            return match e.downcast_ref::<ssh::SshError>() {
+                Some(e) => ssh::http::failure(StatusCode::BAD_REQUEST, e),
+                None => error(StatusCode::BAD_REQUEST, e.to_string()),
+            };
+        }
+    };
+    let status = if id.is_empty() {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    if forget_saved {
+        for kind in [ssh::SecretKind::Password, ssh::SecretKind::Passphrase] {
+            if app.ssh.forget_secret(&saved.host.id, kind).await.is_err() {
+                saved.notice = Some("Saved. Could not remove the saved password or passphrase.");
+            } else if kind == ssh::SecretKind::Password {
+                saved.ssh.saved_password = false;
+            } else {
+                saved.ssh.saved_passphrase = false;
+            }
+        }
+    }
+    let view = HostView {
+        host: saved.host,
+        has_private_key: saved.ssh.has_private_key,
+        saved_password: saved.ssh.saved_password,
+        saved_passphrase: saved.ssh.saved_passphrase,
+        auth: saved.ssh.auth,
+        ssh_engine: saved.ssh.ssh_engine,
+        notice: saved.notice,
+    };
+    (status, Json(view)).into_response()
 }
 #[derive(Deserialize)]
 struct ImportQuery {
@@ -841,7 +966,10 @@ async fn delete_host(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
     match app.store.delete_host(&id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            app.ssh.host_removed(&id).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => error(StatusCode::NOT_FOUND, "Host not found"),
         Err(_) => error(StatusCode::BAD_REQUEST, "Could not delete host"),
     }
@@ -860,11 +988,13 @@ mod tests {
         app_at(path, enabled).await
     }
     async fn app_at(path: PathBuf, enabled: bool) -> (Router, String, PathBuf) {
-        let terminal = Arc::new(terminal_gateway::TerminalState::new(enabled));
-        let token = terminal.fragment().trim_start_matches("#token=").to_owned();
         let store = Store::open(&path).await.unwrap();
+        let ssh = ssh::Engine::with_options(store.clone(), &path, ssh::testing::options());
+        let terminal = Arc::new(terminal_gateway::TerminalState::new(enabled, ssh.clone()));
+        let token = terminal.fragment().trim_start_matches("#token=").to_owned();
         (
             router(App {
+                known_hosts_file: false,
                 account: account::Manager::new(store.clone(), &path, false),
                 projects: projects::Manager::new(&path, store.clone(), false),
                 store,
@@ -872,9 +1002,10 @@ mod tests {
                 started: std::time::Instant::now(),
                 db: path.clone(),
                 ai: Arc::new(ai::Manager::disabled(&path)),
-                network: network::Manager::new(&path, enabled, false),
-                docker: docker::Manager::new(&path, false),
+                network: network::Manager::new(&path, enabled, false).with_engine(ssh.clone()),
+                docker: docker::Manager::new(&path, false).with_engine(ssh.clone()),
                 terminal,
+                ssh,
             }),
             token,
             path,
@@ -1133,10 +1264,12 @@ mod tests {
         }
         drop(app);
 
-        let terminal = Arc::new(terminal_gateway::TerminalState::new(false));
-        let token = terminal.fragment().trim_start_matches("#token=").to_owned();
         let store = Store::open(&path).await.unwrap();
+        let ssh = ssh::Engine::with_options(store.clone(), &path, ssh::testing::options());
+        let terminal = Arc::new(terminal_gateway::TerminalState::new(false, ssh.clone()));
+        let token = terminal.fragment().trim_start_matches("#token=").to_owned();
         let app = router(App {
+            known_hosts_file: false,
             account: account::Manager::new(store.clone(), &path, false),
             projects: projects::Manager::new(&path, store.clone(), true),
             store,
@@ -1147,6 +1280,7 @@ mod tests {
             network: network::Manager::new(&path, false, false),
             docker: docker::Manager::new(&path, false),
             terminal,
+            ssh,
         });
         let [tools, unknown @ ..] = actions;
         let (status, reply) = call(&app, &token, "POST", url, tools).await;
@@ -1311,7 +1445,9 @@ mod tests {
         assert_eq!(info["aiConfigured"], false);
         assert!(info["uptimeSeconds"].is_u64());
         assert_eq!(info["aiProviders"].as_array().unwrap().len(), 4);
-        assert_eq!(info.as_object().unwrap().len(), 8);
+        assert!(info["keyringAvailable"].is_boolean());
+        assert_eq!(info["knownHostsFile"], false);
+        assert_eq!(info.as_object().unwrap().len(), 10);
         let _ = tokio::fs::remove_file(path).await;
     }
     #[tokio::test]
@@ -1843,5 +1979,345 @@ mod tests {
             StatusCode::UNSUPPORTED_MEDIA_TYPE
         );
         let _ = tokio::fs::remove_file(path).await;
+    }
+
+    fn cleanup(app: Router, path: PathBuf) {
+        drop(app);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn ssh_route_is_guarded_bounded_and_needs_an_ssh_tool() {
+        let (app, token, path) = app().await;
+        let list = json!({"action":"prompts"});
+        assert_eq!(
+            call(&app, "wrong", "POST", "/api/ssh", list.clone())
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, reply) = call(&app, &token, "POST", "/api/ssh", list.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("--enable-terminal")
+        );
+        cleanup(app, path);
+
+        let (app, token, path) = app_enabled(true).await;
+        let (status, reply) = call(&app, &token, "POST", "/api/ssh", list).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["prompts"], json!([]));
+        assert!(reply["generation"].is_u64());
+        let gone = json!({"action":"answer","id":"gone","answer":{"type":"secret","value":"private-fixture"}});
+        let (status, reply) = call(&app, &token, "POST", "/api/ssh", gone).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(!reply.to_string().contains("private-fixture"));
+        for bad in [
+            json!({"action":"answer","id":"x","answer":{"type":"secret","value":"private-fixture","extra":1}}),
+            json!({"action":"forgetSecret","hostId":"h","kind":"private-fixture"}),
+            json!({"action":"exec","command":"private-fixture"}),
+        ] {
+            let (status, reply) = call(&app, &token, "POST", "/api/ssh", bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!reply.to_string().contains("private-fixture"));
+        }
+        let large = json!({"action":"rememberPassword","hostId":"h","password":"x".repeat(20_000)});
+        assert_eq!(
+            call(&app, &token, "POST", "/api/ssh", large).await.0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        cleanup(app, path);
+    }
+
+    #[tokio::test]
+    async fn hosts_keep_credentials_write_only_and_report_their_ssh_settings() {
+        let (app, token, path) = app_enabled(true).await;
+        let runtime = call(&app, &token, "GET", "/api/runtime", Value::Null)
+            .await
+            .1;
+        assert!(runtime["keyringAvailable"].is_boolean());
+        let profile = json!({"name":"Box","address":"box.invalid","port":22,"username":"demo"});
+        let mut add = profile.clone();
+        add["password"] = json!("private-fixture");
+        add["remember"] = json!(false);
+        add["auth"] = json!("password");
+        let (status, host) = call(&app, &token, "POST", "/api/hosts", add).await;
+        assert_eq!(status, StatusCode::CREATED, "{host}");
+        assert_eq!(host["auth"], "password");
+        assert_eq!(host["sshEngine"], "builtin");
+        assert_eq!(host["savedPassword"], false);
+        assert!(!host.to_string().contains("private-fixture"));
+        let url = format!("/api/hosts/{}", host["id"].as_str().unwrap());
+
+        // One setting alone keeps the other.
+        let mut change = profile.clone();
+        change["sshEngine"] = json!("system");
+        let (status, saved) = call(&app, &token, "PUT", &url, change).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["auth"], "password");
+        assert_eq!(saved["sshEngine"], "system");
+        let (status, saved) = call(&app, &token, "PUT", &url, profile.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["sshEngine"], "system");
+
+        // Remembered in the test keyring, then forgotten.
+        let mut remember = profile.clone();
+        remember["password"] = json!("private-fixture");
+        remember["remember"] = json!(true);
+        let (status, saved) = call(&app, &token, "PUT", &url, remember).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["savedPassword"], true);
+        let listed = call(&app, &token, "GET", "/api/hosts", Value::Null).await.1;
+        assert_eq!(listed[0]["savedPassword"], true);
+        assert_eq!(listed[0]["auth"], "password");
+        assert!(!listed.to_string().contains("private-fixture"));
+        let forget = json!({"action":"forgetSecret","hostId":host["id"],"kind":"password"});
+        let (status, state) = call(&app, &token, "POST", "/api/ssh", forget).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(state["savedPassword"], false);
+
+        for (field, value) in [("auth", "private-fixture"), ("sshEngine", "other")] {
+            let mut bad = profile.clone();
+            bad[field] = json!(value);
+            let (status, reply) = call(&app, &token, "PUT", &url, bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(reply["error"], "Invalid host JSON");
+        }
+        assert_eq!(
+            call(&app, &token, "DELETE", &url, Value::Null).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let status = json!({"action":"status","hostId":host["id"]});
+        assert_eq!(
+            call(&app, &token, "POST", "/api/ssh", status).await.0,
+            StatusCode::NOT_FOUND
+        );
+        cleanup(app, path);
+    }
+
+    /// The routes a page uses, against a server inside this process: save,
+    /// test, trust the key, then refuse a changed one until it is forgotten.
+    #[tokio::test]
+    async fn saved_host_is_tested_trusted_and_protected_against_a_changed_key() {
+        use ssh::testing::{Account, Server, USER};
+        let server = Server::start(Account::password("right")).await;
+        let (app, token, path) = app_enabled(true).await;
+        let profile =
+            json!({"name":"Lab","address":"127.0.0.1","port":server.port(),"username":USER});
+        let mut add = profile;
+        add["password"] = json!("right");
+        add["auth"] = json!("password");
+        let (status, host) = call(&app, &token, "POST", "/api/hosts", add).await;
+        assert_eq!(status, StatusCode::CREATED, "{host}");
+        let test = json!({"action":"test","hostId":host["id"],
+            "expected":{"address":"127.0.0.1","port":server.port(),"username":USER}});
+
+        let running = {
+            let (app, token, test) = (app.clone(), token.clone(), test.clone());
+            tokio::spawn(async move { call(&app, &token, "POST", "/api/ssh", test).await })
+        };
+        let prompt = loop {
+            let reply = call(
+                &app,
+                &token,
+                "POST",
+                "/api/ssh",
+                json!({"action":"prompts"}),
+            )
+            .await
+            .1;
+            if let Some(prompt) = reply["prompts"].get(0) {
+                break prompt.clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(prompt["kind"], "host-key");
+        assert_eq!(prompt["purpose"], "test");
+        assert_eq!(prompt["fingerprint"], server.fingerprint());
+        let trust = json!({"action":"answer","id":prompt["id"],"answer":{"type":"trust"}});
+        assert_eq!(
+            call(&app, &token, "POST", "/api/ssh", trust.clone())
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (status, report) = running.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(report["method"], "password");
+        assert_eq!(
+            call(&app, &token, "POST", "/api/ssh", trust).await.0,
+            StatusCode::CONFLICT,
+            "a question is answered once"
+        );
+
+        server.rotate_host_key();
+        server.drop_connections();
+        let (status, reply) = call(&app, &token, "POST", "/api/ssh", test.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert_eq!(reply["code"], "host-key-changed");
+        assert_eq!(
+            reply["hostKey"]["offered"]["fingerprint"],
+            server.fingerprint()
+        );
+        let old = reply["hostKey"]["stored"][0]["fingerprint"].clone();
+        let forget = |fingerprint: &Value| {
+            json!({"action":"forgetHostKey","address":"127.0.0.1","port":server.port(),
+                "fingerprint":fingerprint})
+        };
+        let offered = reply["hostKey"]["offered"]["fingerprint"].clone();
+        assert_eq!(
+            call(&app, &token, "POST", "/api/ssh", forget(&offered))
+                .await
+                .0,
+            StatusCode::CONFLICT,
+            "only a key that was shown as stored can be forgotten"
+        );
+        let (status, removed) = call(&app, &token, "POST", "/api/ssh", forget(&old)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(removed["removed"], 1);
+        cleanup(app, path);
+    }
+
+    #[tokio::test]
+    async fn files_sign_in_over_the_built_in_engine_and_may_ask() {
+        use ssh::testing::{Account, Server, USER};
+        let server = Server::start(Account::password("right")).await;
+        std::fs::write(server.root().join("listed.txt"), b"synthetic").unwrap();
+        let (app, token, path) = app_enabled(true).await;
+        let profile =
+            json!({"name":"Lab","address":"127.0.0.1","port":server.port(),"username":USER});
+        let (status, host) = call(&app, &token, "POST", "/api/hosts", profile).await;
+        assert_eq!(status, StatusCode::CREATED, "{host}");
+        let list = json!({"host_id":host["id"],"address":"127.0.0.1","port":server.port(),
+            "username":USER,"protocol":"sftp","action":"list","path":"/"});
+        assert_eq!(
+            call(&app, "wrong", "POST", "/api/files", list.clone())
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let running = {
+            let (app, token) = (app.clone(), token.clone());
+            tokio::spawn(async move { call(&app, &token, "POST", "/api/files", list).await })
+        };
+        let mut asked = vec![];
+        while !running.is_finished() {
+            let request = json!({"action":"prompts"});
+            let reply = call(&app, &token, "POST", "/api/ssh", request).await.1;
+            if let Some(prompt) = reply["prompts"].get(0) {
+                assert_eq!(prompt["purpose"], "files");
+                let answer = match prompt["kind"].as_str().unwrap() {
+                    "host-key" => json!({"type":"trust"}),
+                    _ => json!({"type":"secret","value":"right","remember":false}),
+                };
+                asked.push(prompt["kind"].clone());
+                let answer = json!({"action":"answer","id":prompt["id"],"answer":answer});
+                call(&app, &token, "POST", "/api/ssh", answer).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (status, reply) = running.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert!(
+            reply["entries"].to_string().contains("listed.txt"),
+            "{reply}"
+        );
+        assert_eq!(asked, [json!("host-key"), json!("password")]);
+        cleanup(app, path);
+    }
+
+    /// A key, then a one-time code: the web form leaves such a host on `auto`.
+    #[tokio::test]
+    async fn an_attached_key_can_be_followed_by_the_servers_question() {
+        use ssh::testing::{Account, Server, USER, ed25519};
+        let key = ed25519();
+        let server = Server::start(Account {
+            keys: vec![key.public_key().clone()],
+            question: Some(("Code:".into(), "123456".into())),
+            both: true,
+            ..Account::default()
+        })
+        .await;
+        let (app, token, path) = app_enabled(true).await;
+        let mut add =
+            json!({"name":"Lab","address":"127.0.0.1","port":server.port(),"username":USER});
+        add["privateKey"] = json!(&*key.to_openssh(Default::default()).unwrap());
+        let (status, host) = call(&app, &token, "POST", "/api/hosts", add).await;
+        assert_eq!(status, StatusCode::CREATED, "{host}");
+        assert_eq!(host["auth"], "auto");
+        let test = json!({"action":"test","hostId":host["id"],
+            "expected":{"address":"127.0.0.1","port":server.port(),"username":USER}});
+        let running = {
+            let (app, token) = (app.clone(), token.clone());
+            tokio::spawn(async move { call(&app, &token, "POST", "/api/ssh", test).await })
+        };
+        while !running.is_finished() {
+            let request = json!({"action":"prompts"});
+            let reply = call(&app, &token, "POST", "/api/ssh", request).await.1;
+            if let Some(prompt) = reply["prompts"].get(0) {
+                let answer = match prompt["kind"].as_str().unwrap() {
+                    "host-key" => json!({"type":"trust"}),
+                    "interactive" => json!({"type":"fields","values":["123456"]}),
+                    other => panic!("unexpected question: {other}"),
+                };
+                let answer = json!({"action":"answer","id":prompt["id"],"answer":answer});
+                call(&app, &token, "POST", "/api/ssh", answer).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (status, report) = running.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{report}");
+        cleanup(app, path);
+    }
+
+    #[tokio::test]
+    async fn saving_can_drop_the_passwords_held_for_a_host() {
+        let (app, token, path) = app().await;
+        let profile = json!({"name":"Box","address":"box.invalid","port":22,"username":"demo"});
+        let mut add = profile.clone();
+        add["password"] = json!("private-fixture");
+        add["remember"] = json!(true);
+        let (status, host) = call(&app, &token, "POST", "/api/hosts", add).await;
+        assert_eq!(status, StatusCode::CREATED, "{host}");
+        assert_eq!(host["savedPassword"], true);
+        let url = format!("/api/hosts/{}", host["id"].as_str().unwrap());
+        let mut ask = profile;
+        ask["auth"] = json!("auto");
+        ask["forgetSaved"] = json!(true);
+        let (status, saved) = call(&app, &token, "PUT", &url, ask).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["savedPassword"], false);
+        let listed = call(&app, &token, "GET", "/api/hosts", Value::Null).await.1;
+        assert_eq!(listed[0]["savedPassword"], false);
+        cleanup(app, path);
+    }
+
+    /// The production key store itself. Without a key it never touches the
+    /// device key of the person running the tests.
+    #[tokio::test]
+    async fn key_store_saves_a_host_and_refuses_to_replace_and_remove_at_once() {
+        let (app, _, path) = app().await;
+        let store = Store::open(&path).await.unwrap();
+        let draft: NewHost = serde_json::from_value(
+            json!({"name":"Box","address":"box.invalid","port":22,"username":"demo"}),
+        )
+        .unwrap();
+        let both = Some(zeroize::Zeroizing::new("synthetic".into()));
+        assert!(
+            identity::save(&store, "", draft.clone(), both, true)
+                .await
+                .is_err()
+        );
+        let host = identity::save(&store, "", draft.clone(), None, false)
+            .await
+            .unwrap();
+        identity::save(&store, &host.id, draft, None, true)
+            .await
+            .unwrap();
+        assert!(store.private_key_hosts().await.unwrap().is_empty());
+        cleanup(app, path);
     }
 }

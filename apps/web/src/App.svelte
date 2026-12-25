@@ -39,6 +39,8 @@
   import Files from './Files.svelte';
   import Scripts from './Scripts.svelte';
   import Network from './Network.svelte';
+  import SshPrompt from './SshPrompt.svelte';
+  import { holdPrompts, reportChangedKey, setFileTrust } from './ssh';
   const projectsComponent = () => import('./Projects.svelte');
   let projectsBlocked = $state(false);
   const dockerComponent = () => import('./Docker.svelte');
@@ -46,6 +48,7 @@
   import type {
     Host,
     HostWrite,
+    SaveResult,
     NewHost,
     Session,
     Activity,
@@ -140,7 +143,7 @@
     notice = $state('');
   const sidebarPreview = $derived(!sidebarOpen && railHover);
   const sidebarVisible = $derived(sidebarOpen || sidebarPreview);
-  let draft = $state<NewHost>(emptyHost()),
+  let draft = $state<NewHost & Partial<Host>>(emptyHost()),
     editing = $state<string | null>(null),
     draftVersion = $state(0);
   let splitStacked = $state(false),
@@ -696,6 +699,26 @@
     url: string,
     options: RequestInit = {},
   ): Promise<T> {
+    // These can be waiting for an answer to an SSH question.
+    const action =
+      typeof options.body === 'string' &&
+      (url === '/api/network' || url === '/api/ssh')
+        ? (JSON.parse(options.body) as { action?: string }).action
+        : undefined;
+    const release =
+      url === '/api/files' ||
+      url === '/api/docker' ||
+      (url === '/api/network' && action !== 'list') ||
+      action === 'test'
+        ? holdPrompts()
+        : undefined;
+    try {
+      return await send<T>(url, options);
+    } finally {
+      release?.();
+    }
+  }
+  async function send<T>(url: string, options: RequestInit): Promise<T> {
     const response = await fetch(url, {
       ...options,
       headers: {
@@ -706,11 +729,25 @@
       },
     });
     if (!response.ok) {
-      let message = 'Request failed';
+      let message = 'Request failed',
+        output: string | undefined,
+        code: string | undefined,
+        hostKey: unknown;
       try {
-        message = (await response.json()).error || message;
+        const body = await response.json();
+        message = body.error || message;
+        output = body.output;
+        code = body.code;
+        hostKey = body.hostKey;
       } catch {}
-      throw Object.assign(new Error(message), { status: response.status });
+      // One warning for every tool that can meet a changed key.
+      if (code === 'host-key-changed') reportChangedKey(hostKey);
+      throw Object.assign(new Error(message), {
+        status: response.status,
+        output,
+        code,
+        hostKey,
+      });
     }
     return response.status === 204 ? (undefined as T) : response.json();
   }
@@ -812,6 +849,7 @@
         request<Host[]>('/api/hosts'),
         request<RuntimeInfo>('/api/runtime'),
       ]);
+      setFileTrust(!!runtime.knownHostsFile);
       if (!startupApplied) {
         if (restoreStartup) {
           try {
@@ -954,30 +992,61 @@
     draftVersion++;
     open('manage', 'Edit host');
   }
-  async function save(host: HostWrite) {
+  // Saves and keeps the editor open; the form decides what happens next.
+  async function save(host: HostWrite): Promise<SaveResult> {
     busy = true;
     error = '';
+    const id = editing,
+      version = draftVersion;
     try {
-      const result = await request<Host>(
-        editing ? `/api/hosts/${encodeURIComponent(editing)}` : '/api/hosts',
-        { method: editing ? 'PUT' : 'POST', body: JSON.stringify(host) },
+      const { notice: warning, ...result } = await request<Host>(
+        id ? `/api/hosts/${encodeURIComponent(id)}` : '/api/hosts',
+        { method: id ? 'PUT' : 'POST', body: JSON.stringify(host) },
       );
-      hosts = editing
-        ? hosts.map((h) => (h.id === editing ? result : h))
+      hosts = id
+        ? hosts.map((h) => (h.id === id ? result : h))
         : [...hosts, result];
       record(
         result.name,
-        editing ? 'Profile updated' : 'Profile created',
+        id ? 'Profile updated' : 'Profile created',
         result.id,
       );
-      notice = editing ? 'Host updated' : 'Host added';
-      close('manage');
-      mode = 'hosts';
+      notice = warning || (id ? 'Host updated' : 'Host added');
+      if (version === draftVersion) {
+        editing = result.id;
+        draft = { ...result, tags: [...result.tags] };
+        tabs = tabs.map((t) =>
+          t.id === 'manage' ? { ...t, title: 'Edit host' } : t,
+        );
+      }
+      return { host: result };
     } catch (e) {
-      error = message(e);
+      const code = (e as { code?: string }).code;
+      // The form shows a wrong passphrase beside its field.
+      if (code !== 'bad-passphrase') error = message(e);
+      return { error: message(e), code };
     } finally {
       busy = false;
     }
+  }
+  function saved(host: Host, connectNow: boolean) {
+    close('manage');
+    mode = 'hosts';
+    if (!connectNow) return;
+    // The destination was typed just now, so it needs no review.
+    closeDrawer();
+    openTerminal(host, false);
+  }
+  async function forgetSecret(kind: 'password' | 'passphrase') {
+    const id = editing;
+    if (!id) return;
+    await request('/api/ssh', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'forgetSecret', hostId: id, kind }),
+    });
+    const key = kind === 'password' ? 'savedPassword' : 'savedPassphrase';
+    hosts = hosts.map((h) => (h.id === id ? { ...h, [key]: false } : h));
+    if (editing === id) draft = { ...draft, [key]: false };
   }
   async function pin(host: Host) {
     try {
@@ -1011,9 +1080,40 @@
       busy = false;
     }
   }
-  function connect(host: Host, quick = false, directory?: string) {
+  // The destination each saved host last connected to from this browser.
+  const trustedKey = 'termix-connected-destinations';
+  const destination = (h: Host) =>
+    JSON.stringify([h.username, h.address, h.port]);
+  function connected(): Record<string, string> {
+    try {
+      return JSON.parse(localStorage.getItem(trustedKey) || '{}') ?? {};
+    } catch {
+      return {};
+    }
+  }
+  function remember(host: Host) {
+    try {
+      localStorage.setItem(
+        trustedKey,
+        JSON.stringify({ ...connected(), [host.id]: destination(host) }),
+      );
+    } catch {}
+  }
+  const moved = (host: Host) => {
+    const last = connected()[host.id];
+    return !!last && last !== destination(host);
+  };
+  function connect(
+    host: Host,
+    quick = false,
+    directory?: string,
+    restoredId?: string,
+  ) {
     closeDrawer();
-    confirmation = { host, quick, directory };
+    // First use and changed keys are asked about by the SSH engine itself.
+    if (quick || moved(host))
+      confirmation = { host, quick, directory, restoredId };
+    else openTerminal(host, quick, directory, restoredId);
   }
   function quick(host: NewHost) {
     connect({ ...host, id: `quick-${crypto.randomUUID()}` }, true);
@@ -1021,12 +1121,20 @@
   function confirmConnect() {
     if (!confirmation) return;
     const { host, quick, directory, restoredId } = confirmation;
+    confirmation = null;
+    openTerminal(host, quick, directory, restoredId);
+  }
+  function openTerminal(
+    host: Host,
+    quick: boolean,
+    directory?: string,
+    restoredId?: string,
+  ) {
     if (
       restoredId &&
       (!hosts.some((h) => sameEndpoint(h, host)) ||
         !tabs.some((t) => t.id === restoredId))
     ) {
-      confirmation = null;
       error = 'Host changed. Reopen the terminal from the current profile.';
       return;
     }
@@ -1049,12 +1157,39 @@
       ];
     activateTab(id);
     closeDrawer();
-    confirmation = null;
     record(
       host.name || host.address,
       'Terminal requested',
       quick ? undefined : host.id,
     );
+  }
+  // A session with a remote shell that would be lost.
+  const isLive = (s: Session) =>
+    s.status === 'Terminal open' || s.status === 'Reconnecting…';
+  let closing = $state<Session | null>(null);
+  function requestClose(id: string) {
+    const session = sessions.find((s) => s.id === id);
+    if (session && isLive(session)) closing = session;
+    else close(id);
+  }
+  function confirmClose() {
+    if (closing) close(closing.id);
+    closing = null;
+  }
+  function beforeUnload(event: BeforeUnloadEvent) {
+    if (!sessions.some(isLive)) return;
+    event.preventDefault();
+    event.returnValue = '';
+  }
+  const tabStates: Record<string, string> = {
+    'Requesting session…': 'connecting',
+    'Opening terminal…': 'connecting',
+    'Terminal open': 'connected',
+    'Reconnecting…': 'reconnecting',
+  };
+  function tabState(id: string) {
+    const session = sessions.find((s) => s.id === id);
+    return session ? (tabStates[session.status ?? ''] ?? 'closed') : undefined;
   }
   function clearImport() {
     importGeneration++;
@@ -1181,7 +1316,10 @@
   function focusDialog(node: HTMLElement) {
     const previous = document.activeElement as HTMLElement;
     queueMicrotask(() =>
-      node.querySelector<HTMLElement>('input,button,textarea')?.focus(),
+      (
+        node.querySelector<HTMLElement>('[data-autofocus]') ??
+        node.querySelector<HTMLElement>('input,button,textarea')
+      )?.focus(),
     );
     const trap = (e: KeyboardEvent) => {
       if (e.key !== 'Tab') return;
@@ -1309,7 +1447,7 @@
       const typing = target?.closest(
         'input,textarea,[contenteditable="true"],.xterm',
       );
-      const dialog = confirmation || deleting || help;
+      const dialog = confirmation || deleting || closing || help;
       if (e.key === 'Escape') {
         railHover = false;
         if (palette) {
@@ -1320,6 +1458,7 @@
         help = false;
         confirmation = null;
         deleting = null;
+        closing = null;
         allTabs = false;
         selecting = false;
         selectedTabs = [];
@@ -1610,7 +1749,7 @@
           >
             <button
               role="tab"
-              title={`${tab.title} · Shift+click to split · Alt+arrows to reorder`}
+              title={`${tab.title}${tabState(tab.id) ? ` · ${tabState(tab.id)}` : ''} · Shift+click to split · Alt+arrows to reorder`}
               aria-label={tab.title}
               onkeydown={(event) => {
                 if (
@@ -1634,12 +1773,16 @@
                 />{:else if tab.kind === 'projects'}<FolderGit2
                 />{:else if tab.kind === 'account'}<ShieldCheck
                 />{:else if tab.kind === 'files'}<FolderOpen />{:else}<Bot
-                />{/if}<span>{tab.title}</span>
+                />{/if}<span>{tab.title}</span>{#if tabState(tab.id)}<i
+                  class="tab-state"
+                  data-state={tabState(tab.id)}
+                  aria-hidden="true"
+                ></i>{/if}
             </button>{#if tab.id !== 'dashboard'}<button
                 class="close-tab"
                 title={`Close ${tab.title}`}
                 aria-label={`Close ${tab.title} tab`}
-                onclick={() => close(tab.id)}
+                onclick={() => requestClose(tab.id)}
               >
                 <X />
               </button>{/if}
@@ -2029,7 +2172,11 @@
               {draft}
               editing={!!editing}
               {busy}
+              keyring={runtime?.keyringAvailable ?? false}
+              {request}
               onsave={save}
+              onsaved={saved}
+              onforget={forgetSecret}
               oncancel={() => close('manage')}
             />{/key}
         </div>{/if}
@@ -2149,12 +2296,7 @@
           <button
             class="primary"
             onclick={() => {
-              if (tab.host)
-                confirmation = {
-                  host: tab.host,
-                  quick: false,
-                  restoredId: tab.id,
-                };
+              if (tab.host) connect(tab.host, false, undefined, tab.id);
             }}
           >
             Connect
@@ -2244,12 +2386,15 @@
               focused={active === session.id}
               {token}
               visible={selectedSessions.some((s) => s.id === session.id)}
+              onclose={() => close(session.id)}
               onstatus={(status) => {
                 const current = sessions.find((s) => s.id === session.id);
                 if (!current || current.status === status) return;
                 sessions = sessions.map((s) =>
                   s.id === session.id ? { ...s, status } : s,
                 );
+                if (status === 'Terminal open' && !session.quick)
+                  remember(session.host);
                 if (status === 'Disconnected')
                   record(
                     session.host.name,
@@ -2304,7 +2449,11 @@
           <X />
         </button>
       </div>
-      <p>Open a terminal to this destination. This device runs OpenSSH.</p>
+      <p>
+        {confirmation.quick
+          ? 'Open a terminal to this destination.'
+          : 'This host’s destination changed since you last connected. Check it before continuing.'}
+      </p>
       <dl class="destination">
         <div>
           <dt>Host</dt>
@@ -2342,6 +2491,38 @@
       </div>
     </div>
   </div>{/if}
+{#if closing}<div class="overlay">
+    <div
+      class="dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="close-title"
+      tabindex="-1"
+      {@attach focusDialog}
+    >
+      <h2 id="close-title">Close this session?</h2>
+      <p>
+        The terminal to {closing.host.username}@{closing.host.address} is still connected.
+        Closing it ends what runs there.
+      </p>
+      <div class="dialog-actions">
+        <button
+          class="secondary"
+          data-autofocus
+          onclick={() => (closing = null)}
+        >
+          Keep open
+        </button><button class="danger" onclick={confirmClose}>
+          Close session
+        </button>
+      </div>
+    </div>
+  </div>{/if}
+<svelte:window onbeforeunload={beforeUnload} />
+<SshPrompt
+  {request}
+  enabled={!!(runtime?.terminalEnabled || runtime?.dockerEnabled)}
+/>
 {#if deleting}<div class="overlay">
     <div
       class="dialog"

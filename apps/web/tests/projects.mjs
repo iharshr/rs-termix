@@ -25,6 +25,7 @@ try {
     cancelRequested = false,
     stopped = false,
     dropStatus = 0,
+    failClone = false,
     runOutput = '';
   const lines = (from, to) =>
     Array.from({ length: to - from }, (_, i) => `line ${from + i}\n`).join('');
@@ -83,6 +84,14 @@ try {
             version: found ? `${name} v1.2.3` : '',
           })),
         };
+      else if (op.action === 'connect' && failClone)
+        return route.fulfill({
+          status: 400,
+          json: {
+            error: 'Git clone failed',
+            output: 'fatal: synthetic branch not found\n',
+          },
+        });
       else if (op.action === 'cancel') {
         cancelRequested = true;
         body = { running: true, detail: stoppingNote };
@@ -159,6 +168,17 @@ try {
   assert.equal(await connectButton.isDisabled(), true);
   await page.getByLabel('Project location').fill('/tmp/fixture-infrastructure');
   assert.equal(await connectButton.isDisabled(), false);
+  failClone = true;
+  await connectButton.click();
+  await page
+    .getByRole('alert')
+    .filter({ hasText: 'Git clone failed' })
+    .waitFor();
+  await page
+    .getByRole('region', { name: 'Tool output' })
+    .getByText('fatal: synthetic branch not found')
+    .waitFor();
+  failClone = false;
   await page.getByRole('button', { name: 'Connect project' }).click();
   await page.getByRole('button', { name: 'main.tf', exact: true }).click();
   await page

@@ -3,7 +3,7 @@
 ## Implementation plan
 
 1. **Saved definitions.** Keep named tunnel and VPN definitions in SQLite. Include them in encrypted workspace sync. Validate every field at save and start. Bind a tunnel to both its saved host ID and the reviewed username, address and SSH port. Require a fresh edit after a destination changes.
-2. **Tunnel supervisor.** Give one runtime ownership of each child and listening port it requests. Launch the system OpenSSH client without a shell. Confirm the direction, listening machine and destination before each start. Handle startup conflicts, failed authentication, stop during connection and runtime exit.
+2. **Tunnel supervisor.** Give one runtime ownership of each forward and listening port it requests. Use the built-in SSH engine, or system OpenSSH without a shell for hosts set to it. Confirm the direction, listening machine and destination before each start. Handle startup conflicts, failed authentication, stop during connection, lost connections and runtime exit.
 3. **OpenConnect supervisor.** Use OpenConnect for password login or delegate interactive sign-in to the OS. Use NetworkManager on Linux and an OS-authorized helper for a single tunnel on Windows or macOS.
 4. **Both workspaces.** Provide the same Network actions in Slint and the embedded browser. Keep the server on loopback, with separate opt-ins for SSH and VPN activation. Show transitional states, errors, refresh and stop. Saving alone, startup, import and sync never start a connection.
 5. **Verification.** Use throwaway keys, an isolated SSH server, a local echo service, a simulated NetworkManager and synthetic UI records. A real VPN trial needs a dedicated test device, gateway and approval to change its routes.
@@ -22,7 +22,13 @@ Open **Network → New profile**. Desktop opens directly. Browser users run `rs-
 
 ### SSH requirements
 
-Connect through a trusted SSH host with forwarding allowed. Verify its fingerprint independently first and configure an agent or a key that works without a prompt. The same launch-time `--identity-file` and `--known-hosts` options apply to terminals and tunnels. A tunnel runs an independent [OpenSSH forwarding process](https://man.openbsd.org/ssh), with no login shell, no agent forwarding and strict host-key checks. A running listener does not guarantee that the destination service is reachable or that each forwarded connection will be allowed.
+The SSH host must allow forwarding. A tunnel uses the host's [engine](../README.md#connect-to-a-server), and the launch-time `--identity-file` and `--known-hosts` options apply to it as to terminals.
+
+**Built-in engine (default).** Starting a tunnel can ask you to accept a new host key, enter a password or passphrase, or answer a server question. It shares a signed-in connection with your terminals. A lost connection is retried after 1, 2, 4, 8, 15 and then every 30 seconds, with some random variation, until you stop the tunnel. Local listeners stay open meanwhile and close each new connection at once. Retries never ask: a tunnel that needs a password or code shows that it needs sign-in, and a changed key or rejected sign-in stops it. A first start that fails is not retried. The list also shows connection and byte counts. One tunnel carries up to 256 connections at a time. The dynamic proxy is SOCKS5 without authentication, CONNECT only, and the SSH server resolves names.
+
+**System OpenSSH.** Verify the fingerprint independently first and configure an agent or a key that works without a prompt. The tunnel runs an independent [OpenSSH forwarding process](https://man.openbsd.org/ssh) with no login shell, no agent forwarding and strict host-key checks. It is not reconnected automatically.
+
+A running listener does not guarantee that the destination service is reachable or that each forwarded connection will be allowed. A forward that fails shows a warning while the tunnel keeps running.
 
 Review every remote forward with the server administrator. The server's [GatewayPorts policy](https://man.openbsd.org/sshd_config#GatewayPorts) can force an externally reachable listener even when the client asks for loopback. Other local users on a shared machine may also reach a loopback port. Avoid forwarding sensitive services, including this preview's HTTP endpoint.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Isolated authenticated OpenSSH forwarding integration test.
+"""Isolated authenticated SSH forwarding integration test, once per SSH engine.
 
-Run: /tmp/rs-termix-native/loopback-venv/bin/python -B scripts/test-network.py BINARY
+Run: /tmp/rs-termix-native/loopback-venv/bin/python -B scripts/test-network.py BINARY [--ssh-engine system]
 Uses ephemeral keys, a temporary HOME/database, and loopback listeners only.
 No VPN helper or external service is contacted.
 """
@@ -27,6 +27,12 @@ class ForwardFixture(loopback.Fixture):
     def __init__(self, key, counters, echo_port):
         super().__init__(key, counters)
         self.echo_port = echo_port
+
+    def connection_made(self, conn):
+        self.counters["connections"].append(conn)
+
+    def auth_completed(self):
+        self.counters["logins"] += 1
 
     def connection_requested(self, dest_host, dest_port, orig_host, orig_port):
         # Local and SOCKS requests can reach only this test's echo listener.
@@ -100,7 +106,7 @@ async def released(port):
                 await asyncio.sleep(0.05)
 
 
-async def verify(binary, root, browser, screenshots):
+async def verify(binary, root, engine, browser, screenshots):
     home = root / "home"
     home.mkdir()
     client = asyncssh.generate_private_key("ssh-ed25519")
@@ -108,20 +114,35 @@ async def verify(binary, root, browser, screenshots):
     identity = root / "identity"
     identity.write_bytes(client.export_private_key("openssh"))
     identity.chmod(0o600)
-    counters = {"key_validations": 0, "shells": 0, "commands": []}
+    counters = {"key_validations": 0, "shells": 0, "commands": [], "logins": 0, "connections": []}
     echo_server = await asyncio.start_server(echo, "127.0.0.1", 0)
     echo_port = echo_server.sockets[0].getsockname()[1]
-    ssh = await asyncssh.create_server(
-        lambda: ForwardFixture(client.convert_to_public(), counters, echo_port),
-        "127.0.0.1", 0, server_host_keys=[server_key], login_timeout=10)
+    async def serve(key, port=0):
+        return await asyncssh.create_server(
+            lambda: ForwardFixture(client.convert_to_public(), counters, echo_port),
+            "127.0.0.1", port, server_host_keys=[key], login_timeout=10)
+
+    ssh = await serve(server_key)
+    ssh_port = ssh.get_port()
+
+    async def restart_ssh(key):
+        """The same address with another host key. Every connection is dropped."""
+        nonlocal ssh
+        ssh.close()
+        for conn in counters["connections"]:
+            conn.abort()
+        counters["connections"].clear()
+        await ssh.wait_closed()
+        ssh = await serve(key, ssh_port)
+
     known_hosts = root / "known_hosts"
-    known_hosts.write_bytes(f"[127.0.0.1]:{ssh.get_port()} ".encode() + server_key.export_public_key("openssh"))
+    known_hosts.write_bytes(f"[127.0.0.1]:{ssh_port} ".encode() + server_key.export_public_key("openssh"))
     known_hosts.chmod(0o600)
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             str(binary), "--db", str(root / "synthetic.sqlite3"),
-            "--identity-file", str(identity), "--known-hosts", str(known_hosts),
+            *loopback.engine_flags(engine, identity, known_hosts),
             "serve", "--port", "0", "--enable-terminal",
             env=loopback.environment(home), stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT, start_new_session=True)
@@ -154,7 +175,9 @@ async def verify(binary, root, browser, screenshots):
                         await asyncio.sleep(0.05)
 
             host = await post("/api/hosts", dict(name="Synthetic forwarding SSH", address="127.0.0.1",
-                              port=ssh.get_port(), username="synthetic", folder="", tags=[], pinned=False))
+                              port=ssh_port, username="synthetic", folder="", tags=[], pinned=False,
+                              **loopback.host_key_login(engine, client)))
+            trust = loopback.Trust(engine, session, base, token, server_key)
             endpoint = {k: host[k] for k in ("id", "address", "port", "username")}
             status = await network("list")
             assert status["tunnelsEnabled"] and status["rows"] == []
@@ -181,7 +204,7 @@ async def verify(binary, root, browser, screenshots):
             def unique_port():
                 while True:
                     port = free_port()
-                    if port not in ports and port not in (echo_port, ssh.get_port()):
+                    if port not in ports and port not in (echo_port, ssh_port):
                         ports.add(port)
                         return port
 
@@ -189,8 +212,11 @@ async def verify(binary, root, browser, screenshots):
                 port = unique_port()
                 row = await save(kind, port)
                 await start(row)
-                running = await settled(row["profile"]["id"], "running")
+                running = settled(row["profile"]["id"], "running")
+                running = await (trust.first_use(running, "tunnel") if kind == "local" else running)
                 assert running["running"]
+                # Only the built-in engine counts traffic.
+                assert (running.get("traffic") is not None) == (engine == "builtin")
                 await roundtrip(port, echo_port if kind == "dynamic" else None)
                 await start(running, rejected=True)
                 # Active definitions cannot be replaced, removed or stopped by
@@ -231,20 +257,51 @@ async def verify(binary, root, browser, screenshots):
                 await roundtrip(occupied_port)
 
             # A different server key must fail without learning the new key or
-            # opening a listener. Change only the throwaway fixture trust file.
-            original = known_hosts.read_bytes()
-            mismatch = f"[127.0.0.1]:{ssh.get_port()} ".encode() + client.export_public_key("openssh")
-            known_hosts.write_bytes(mismatch)
-            try:
-                port = unique_port()
-                row = await save("local", port, "Changed host key")
+            # opening a listener.
+            if engine == "system":
+                # Change only the throwaway fixture trust file.
+                original = known_hosts.read_bytes()
+                mismatch = f"[127.0.0.1]:{ssh_port} ".encode() + client.export_public_key("openssh")
+                known_hosts.write_bytes(mismatch)
+                try:
+                    port = unique_port()
+                    row = await save("local", port, "Changed host key")
+                    await start(row)
+                    failed = await settled(row["profile"]["id"], "failed")
+                    assert not failed["running"] and known_hosts.read_bytes() == mismatch
+                    assert str(known_hosts) not in failed["detail"]
+                    await released(port)
+                finally:
+                    known_hosts.write_bytes(original)
+            else:
+                # Trust lives in the catalog and a verified connection is shared,
+                # so change the server itself, under a running tunnel. Neither its
+                # automatic reconnect nor a new start may accept or ask about the key.
+                async def changed(row):
+                    failed = await settled(row["profile"]["id"], "failed")
+                    assert not failed["running"] and failed["code"] == "host-key-changed", failed
+                    key = failed["hostKey"]
+                    assert key["offered"]["fingerprint"] == client.get_fingerprint(), key
+                    assert [k["fingerprint"] for k in key["stored"]] == [server_key.get_fingerprint()], key
+                    await trust.finish(host["id"])
+                    await released(row["profile"]["spec"]["listenPort"])
+
+                live = await save("local", unique_port(), "Running when the key changes")
+                await start(live)
+                await settled(live["profile"]["id"], "running")
+                await roundtrip(live["profile"]["spec"]["listenPort"])
+                await restart_ssh(client)
+                await changed(live)
+                row = await save("local", unique_port(), "Changed host key")
                 await start(row)
-                failed = await settled(row["profile"]["id"], "failed")
-                assert not failed["running"] and known_hosts.read_bytes() == mismatch
-                assert str(known_hosts) not in failed["detail"]
-                await released(port)
-            finally:
-                known_hosts.write_bytes(original)
+                await changed(row)
+                assert counters["logins"] == 1, "All tunnels share one connection"
+                # The original key is still trusted, without a new question.
+                await restart_ssh(server_key)
+                await start(await row_for(row["profile"]["id"]))
+                await settled(row["profile"]["id"], "running")
+                await roundtrip(row["profile"]["spec"]["listenPort"])
+                await stop(await row_for(row["profile"]["id"]))
 
             if browser:
                 script = Path(__file__).resolve().parents[1] / "apps/web/tests/network-live.mjs"
@@ -267,7 +324,11 @@ async def verify(binary, root, browser, screenshots):
                 await settled(row["profile"]["id"], "running")
                 await roundtrip(port, echo_port if kind == "dynamic" else None)
                 shutdown_ports.append(port)
-            assert counters["key_validations"] >= 6
+            if engine == "system":
+                assert counters["key_validations"] >= 6
+            else:
+                assert counters["logins"] == 2, counters["logins"]
+            await trust.finish(host["id"])
             assert counters["shells"] == 0 and counters["commands"] == []
             # Signal the gateway alone; killing its process group would hide leaks.
             proc.send_signal(signal.SIGTERM)
@@ -291,13 +352,14 @@ async def verify(binary, root, browser, screenshots):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    loopback.add_engine_option(parser)
     parser.add_argument("--browser", action="store_true", help="Use Chrome to verify the embedded Network UI")
     parser.add_argument("--screenshots", type=Path, help="Existing directory for synthetic browser captures")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="rs-termix-network-") as directory:
-        asyncio.run(verify(binary, Path(directory), args.browser, args.screenshots))
-    print("Authenticated local, reverse and SOCKS forwarding, changed keys, port conflicts, stop and SIGTERM cleanup passed")
+        asyncio.run(verify(binary, Path(directory), args.ssh_engine, args.browser, args.screenshots))
+    print(f"[{args.ssh_engine}] Authenticated local, reverse and SOCKS forwarding, changed keys, port conflicts, stop and SIGTERM cleanup passed")
 
 
 if __name__ == "__main__":

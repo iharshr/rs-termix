@@ -1,5 +1,7 @@
 //! Explicitly reviewed connections owned by the local runtime, independent of
 //! terminal panes. SQLite stores the definitions only, never the active state.
+mod forward;
+mod socks;
 mod ssh;
 mod vpn;
 pub(crate) use vpn::check_installation;
@@ -7,6 +9,7 @@ pub(crate) use vpn::check_installation;
 pub(crate) use vpn::{service_main, tunnel_helper};
 
 use super::{App, Bytes, IntoResponse, Json, Response, State, StatusCode, error};
+use crate::ssh::{Engine, EngineChoice, SshError, Target};
 use anyhow::{Result, anyhow, ensure};
 use rs_termix_core::{Endpoint, NetworkKind, NetworkProfile, NetworkSpec, Store};
 use serde::{Deserialize, Serialize};
@@ -90,6 +93,15 @@ pub struct Row {
     pub saved_pins: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub certificate: Option<Certificate>,
+    /// Only for tunnels of the built-in SSH engine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic: Option<forward::TrafficView>,
+    /// The stable code of the SSH error that ended the tunnel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+    /// Both fingerprints after a changed host key, as in other SSH errors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Serialize)]
@@ -108,6 +120,7 @@ pub struct Manager {
     tunnels_enabled: bool,
     vpn_enabled: bool,
     registry: Arc<Mutex<Registry>>,
+    engine: Option<Engine>,
 }
 
 #[derive(Default)]
@@ -122,8 +135,25 @@ enum Status {
     Verify(Certificate),
     Running,
     RunningWarning(&'static str),
+    /// The connection was lost. The number of attempts so far.
+    Reconnecting(u32),
     Stopped,
+    /// An automatic reconnect would have had to ask the user.
+    NeedsLogin,
     Failed(&'static str),
+    Refused(SshError),
+}
+impl Status {
+    fn active(&self) -> bool {
+        matches!(
+            self,
+            Self::Starting
+                | Self::Verify(_)
+                | Self::Running
+                | Self::RunningWarning(_)
+                | Self::Reconnecting(_)
+        )
+    }
 }
 
 struct Job {
@@ -132,26 +162,56 @@ struct Job {
     stop: Option<oneshot::Sender<()>>,
     trust: mpsc::Sender<(String, bool)>,
     task: tokio::task::JoinHandle<()>,
+    traffic: Arc<forward::Traffic>,
 }
 
 type Outcome = Result<(), &'static str>;
 
+/// The built-in engine with the destination, or None for system OpenSSH.
+async fn builtin(
+    engine: Option<Engine>,
+    spec: &NetworkSpec,
+) -> Result<Option<(Engine, Target)>, SshError> {
+    let Some(engine) = engine else {
+        return Ok(None);
+    };
+    let target = Target::saved(spec.host.as_ref().ok_or(SshError::HostInvalid)?)?;
+    Ok(match engine.route(&target).await? {
+        EngineChoice::Builtin => Some((engine, target)),
+        EngineChoice::System => None,
+    })
+}
+
 impl Job {
-    fn launch(profile: NetworkProfile, store: Store, login: Option<vpn::Login>) -> Self {
+    fn launch(
+        profile: NetworkProfile,
+        store: Store,
+        login: Option<vpn::Login>,
+        engine: Option<Engine>,
+    ) -> Self {
         let spec = profile.spec.clone();
         let (stop, cancel) = oneshot::channel();
         let (trust, approvals) = mpsc::channel(1);
         let (tx, status) = watch::channel(Status::Starting);
+        let traffic = Arc::<forward::Traffic>::default();
+        let counters = traffic.clone();
         let task = tokio::spawn(async move {
-            let result = if spec.kind == NetworkKind::Openconnect {
-                vpn::run(&spec, &tx, cancel, login, approvals).await
-            } else {
-                ssh::run(&spec, &tx, cancel, &store).await
-            };
-            tx.send_replace(match result {
+            let ended = |result: Outcome| match result {
                 Ok(()) => Status::Stopped,
                 Err(message) => Status::Failed(message),
-            });
+            };
+            let end = if spec.kind == NetworkKind::Openconnect {
+                ended(vpn::run(&spec, &tx, cancel, login, approvals).await)
+            } else {
+                match builtin(engine, &spec).await {
+                    Ok(Some((engine, target))) => {
+                        forward::run(&spec, &tx, cancel, &engine, target, counters).await
+                    }
+                    Ok(None) => ended(ssh::run(&spec, &tx, cancel, &store).await),
+                    Err(error) => Status::Refused(error),
+                }
+            };
+            tx.send_replace(end);
         });
         Self {
             profile,
@@ -159,25 +219,27 @@ impl Job {
             stop: Some(stop),
             trust,
             task,
+            traffic,
         }
     }
 
     fn status(&self) -> Status {
-        match self.status.borrow().clone() {
-            Status::Starting | Status::Verify(_) | Status::Running | Status::RunningWarning(_)
-                if self.task.is_finished() =>
-            {
-                Status::Failed("Worker exited. Check the OS network panel before reconnecting.")
+        let state = self.status.borrow().clone();
+        if state.active() && self.task.is_finished() {
+            // It may have ended between the two.
+            let last = self.status.borrow().clone();
+            if last.active() {
+                return Status::Failed(
+                    "Worker exited. Check the OS network panel before reconnecting.",
+                );
             }
-            state => state,
+            return last;
         }
+        state
     }
 
     fn active(&self) -> bool {
-        matches!(
-            self.status(),
-            Status::Starting | Status::Verify(_) | Status::Running | Status::RunningWarning(_)
-        )
+        self.status().active()
     }
 
     fn stop(&mut self) {
@@ -271,7 +333,14 @@ impl Manager {
             tunnels_enabled,
             vpn_enabled,
             registry: Arc::default(),
+            engine: None,
         }
+    }
+
+    /// Tunnels use this engine unless their host prefers system OpenSSH.
+    pub(crate) fn with_engine(mut self, engine: Engine) -> Self {
+        self.engine = Some(engine);
+        self
     }
 
     pub async fn shutdown(&self) {
@@ -288,15 +357,16 @@ impl Manager {
     }
 
     pub async fn apply(&self, store: &Store, action: Action) -> Result<Listing> {
+        let (vpn_available, vpn_note) = vpn::capability(self.vpn_enabled);
+        let vpn_password_available = vpn_available && vpn::executable().is_some();
+        let vpn_os_login = vpn_available && cfg!(target_os = "linux");
+        // Before the lock, because this asks the session bus.
+        let keyring_available = vpn_password_available && crate::credentials::available().await;
         // Serialize check + launch with edits and other starts. Workers never
         // take this lock, so a pending connection cannot block cancellation.
         let mut registry = self.registry.lock().await;
         ensure!(!registry.closing, "Runtime is shutting down");
         let jobs = &mut registry.jobs;
-        let (vpn_available, vpn_note) = vpn::capability(self.vpn_enabled);
-        let vpn_password_available = vpn_available && vpn::executable().is_some();
-        let vpn_os_login = vpn_available && cfg!(target_os = "linux");
-        let keyring_available = vpn_password_available && vpn::keyring_available();
         match action {
             Action::List => {}
             Action::Save {
@@ -370,11 +440,12 @@ impl Manager {
                 );
                 if matches!(spec.kind, NetworkKind::Local | NetworkKind::Dynamic) {
                     std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, spec.listen_port))
-                        .map_err(|_| {
-                            anyhow!("Local port unavailable. Choose a different listen port.")
-                        })?;
+                        .map_err(|e| anyhow!(forward::bind_failure(&e, spec.listen_port)))?;
                 }
-                jobs.insert(id, Job::launch(profile, store.clone(), None));
+                jobs.insert(
+                    id,
+                    Job::launch(profile, store.clone(), None, self.engine.clone()),
+                );
             }
             Action::ConnectVpn {
                 id,
@@ -423,7 +494,7 @@ impl Manager {
                 };
                 jobs.insert(
                     profile.id.clone(),
-                    Job::launch(profile, store.clone(), Some(login)),
+                    Job::launch(profile, store.clone(), Some(login), None),
                 );
             }
             Action::ConnectSavedVpn { id, revision } => {
@@ -451,7 +522,7 @@ impl Manager {
                     password: None,
                     remember: false,
                 };
-                jobs.insert(id, Job::launch(profile, store.clone(), Some(login)));
+                jobs.insert(id, Job::launch(profile, store.clone(), Some(login), None));
             }
             Action::ForgetVpn { id, revision } => {
                 ensure!(self.vpn_enabled, "{vpn_note}");
@@ -516,11 +587,9 @@ impl Manager {
                 .get(&profile.id)
                 .filter(|j| j.profile.revision == profile.revision);
             let state = job.map_or(Status::Stopped, Job::status);
-            let running = matches!(
-                state,
-                Status::Running | Status::RunningWarning(_) | Status::Starting | Status::Verify(_)
-            );
+            let running = state.active();
             let mut certificate = None;
+            let (mut code, mut host_key) = (None, None);
             let blocked = if spec.kind == NetworkKind::Openconnect {
                 (!vpn_available).then_some(vpn_note)
             } else if !self.tunnels_enabled {
@@ -547,7 +616,32 @@ impl Manager {
                 }
                 Status::Running => ("running", description(spec)),
                 Status::RunningWarning(warning) => ("running", warning.to_owned()),
+                Status::Reconnecting(attempt) => {
+                    let last = job.and_then(|j| j.traffic.last_error());
+                    let reason = last.unwrap_or("The SSH connection was lost.");
+                    let detail = format!("{reason} Reconnecting automatically, attempt {attempt}.");
+                    ("reconnecting", detail)
+                }
+                Status::NeedsLogin => {
+                    let error = SshError::AuthNeeded(vec![]);
+                    code = Some(error.code());
+                    ("needs-login", error.message().to_owned())
+                }
                 Status::Failed(reason) => ("failed", reason.to_owned()),
+                Status::Refused(error)
+                    if match &self.engine {
+                        Some(engine) => !engine.still_refused(&error).await,
+                        None => false,
+                    } =>
+                {
+                    let detail = "The stored host key was removed or changed. Start again to check the server's key.";
+                    ("failed", detail.to_owned())
+                }
+                Status::Refused(error) => {
+                    code = Some(error.code());
+                    host_key = crate::ssh::http::host_key(&error);
+                    ("failed", error.message().to_owned())
+                }
             };
             rows.push(Row {
                 saved_password: logins.get(&profile.id).is_some_and(|m| m.has_password),
@@ -559,6 +653,9 @@ impl Manager {
                 can_start: !running && blocked.is_none(),
                 running,
                 certificate,
+                traffic: job.and_then(|j| j.traffic.view()),
+                code,
+                host_key,
             });
         }
         Ok(Listing {

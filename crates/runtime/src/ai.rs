@@ -72,10 +72,13 @@ impl Manager {
 
     pub(super) fn providers(&self) -> [Provider; 4] {
         let runner = |id, name, login| {
-            let enabled = self.runners && runners::installed(id);
+            let found = self.runners.then(|| runners::lookup(id));
+            let enabled = matches!(found, Some(runners::Found::Usable(_)));
             let detail = if !self.runners {
                 "Start the runtime with serve --enable-ai-runners to allow its local CLI login."
                     .into()
+            } else if found == Some(runners::Found::Exposed) {
+                "The CLI was found but is not used, because other users can write to it or to a folder that holds it.".into()
             } else if !enabled {
                 format!("Install the native CLI on the runtime machine and run {login}.")
             } else {

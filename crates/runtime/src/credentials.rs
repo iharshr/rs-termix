@@ -45,6 +45,20 @@ pub(super) async fn delete_vpn(key: &str) -> Result<()> {
     #[cfg(any(test, not(windows)))]
     platform::delete(key).await
 }
+/// SSH passwords and key passphrases, each remembered at the user's request.
+/// Read and removed with `get` and `delete`.
+pub(super) async fn set_ssh(key: &str, secret: &str) -> Result<()> {
+    store(key, secret, "rs-termix SSH login").await
+}
+/// Whether this device has a credential store at all. It can still be locked.
+pub(super) async fn available() -> bool {
+    #[cfg(test)]
+    return true;
+    #[cfg(all(not(test), target_os = "linux"))]
+    return service::available().await;
+    #[cfg(all(not(test), not(target_os = "linux")))]
+    return cfg!(any(target_os = "windows", target_os = "macos"));
+}
 pub(super) async fn get(key: &str) -> Result<Zeroizing<String>> {
     validate(key)?;
     platform::get(key).await
@@ -52,6 +66,58 @@ pub(super) async fn get(key: &str) -> Result<Zeroizing<String>> {
 pub(super) async fn delete(key: &str) -> Result<()> {
     validate(key)?;
     platform::delete(key).await
+}
+
+/// The tool alone is not enough: something has to provide the Secret Service.
+#[cfg(all(not(test), target_os = "linux"))]
+mod service {
+    use std::time::{Duration, Instant};
+
+    const NAME: &str = "org.freedesktop.secrets";
+    /// The network page asks every two seconds.
+    const FRESH: Duration = Duration::from_secs(10);
+
+    pub(super) async fn available() -> bool {
+        static LAST: tokio::sync::Mutex<Option<(Instant, bool)>> =
+            tokio::sync::Mutex::const_new(None);
+        if !std::path::Path::new("/usr/bin/secret-tool").is_file() {
+            return false;
+        }
+        let mut last = LAST.lock().await;
+        if let Some((at, found)) = *last
+            && at.elapsed() < FRESH
+        {
+            return found;
+        }
+        let probe = async { provided(&zbus::Connection::session().await.ok()?).await };
+        let found = matches!(
+            tokio::time::timeout(Duration::from_secs(3), probe).await,
+            Ok(Some(true))
+        );
+        *last = Some((Instant::now(), found));
+        found
+    }
+
+    /// Running, or started by the bus on first use. This starts and unlocks nothing.
+    async fn provided(bus: &zbus::Connection) -> Option<bool> {
+        for method in ["ListNames", "ListActivatableNames"] {
+            let reply = bus
+                .call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    method,
+                    &(),
+                )
+                .await
+                .ok()?;
+            let names: Vec<String> = reply.body().deserialize().ok()?;
+            if names.iter().any(|name| name == NAME) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
 }
 
 #[cfg(all(not(test), target_os = "linux"))]
@@ -246,9 +312,14 @@ mod platform {
         collections::BTreeMap,
         sync::{LazyLock, Mutex},
     };
+    /// Storing this value fails, like a locked or full credential store.
+    pub(in super::super) const REFUSED: &str = "fixture-refused-by-the-keyring";
     static ENTRIES: LazyLock<Mutex<BTreeMap<String, Zeroizing<String>>>> =
         LazyLock::new(Default::default);
     pub(super) async fn set(key: &str, value: &str, _: &str) -> Result<()> {
+        if value == REFUSED {
+            bail!("Test credential store refused the entry");
+        }
         ENTRIES
             .lock()
             .unwrap()
@@ -270,7 +341,22 @@ mod platform {
 }
 
 #[cfg(test)]
+pub(super) use platform::REFUSED;
+
+#[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn ssh_entries_round_trip_and_failures_store_nothing() {
+        let key = uuid::Uuid::new_v4().simple().to_string();
+        super::set_ssh(&key, "synthetic").await.unwrap();
+        assert_eq!(super::get(&key).await.unwrap().as_str(), "synthetic");
+        super::delete(&key).await.unwrap();
+        for value in ["", "two\nlines", super::REFUSED] {
+            assert!(super::set_ssh(&key, value).await.is_err());
+        }
+        assert!(super::get(&key).await.is_err());
+        assert!(super::available().await);
+    }
     #[test]
     fn identifiers_are_bounded_hex() {
         assert!(super::validate("0123abcd").is_ok());

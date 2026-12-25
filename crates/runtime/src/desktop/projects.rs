@@ -69,6 +69,13 @@ pub(super) fn closing(action: &str, can_interrupt: bool) -> (&'static str, &'sta
     }
 }
 
+/// Select the open file in the list, also after another one could not be opened.
+fn show_open_file(ui: &MainWindow) {
+    let (files, open) = (ui.get_project_files(), ui.get_project_file());
+    let index = files.iter().position(|file| file == open);
+    ui.set_project_index(index.map_or(-1, |i| i as i32));
+}
+
 /// The engine clones every source that is not an absolute path.
 pub(super) fn clones(source: &str) -> bool {
     let source = source.trim();
@@ -157,6 +164,9 @@ impl Client {
                 client.project_state.borrow_mut().busy = false;
                 if let Some(ui) = client.ui.upgrade() {
                     ui.set_project_busy(false);
+                }
+                if choice.is_none() {
+                    client.check_chooser(|ui, text| ui.set_project_detail(text.into()));
                 }
                 if let (Some(choice), Some(ui)) = (choice, client.ui.upgrade()) {
                     client.project_state.borrow_mut().picked_file = if folder {
@@ -252,11 +262,7 @@ impl Client {
             "project-connect" | "project-read" => {
                 if dirty {
                     if action == "project-read" {
-                        let files = ui.get_project_files();
-                        let current = ui.get_project_file();
-                        let index = (0..files.row_count())
-                            .find(|i| files.row_data(*i).is_some_and(|f| f == current));
-                        ui.set_project_index(index.map_or(-1, |i| i as i32));
+                        show_open_file(ui);
                     }
                     ui.set_project_detail(
                         "Save this draft before opening another file or project.".into(),
@@ -408,6 +414,8 @@ impl Client {
                             ui.set_project_show_output(!failed.output.is_empty());
                         }
                         this.project_state.borrow_mut().pending = None;
+                        // A file that could not be read is not open.
+                        show_open_file(ui);
                         ui.set_project_review("".into());
                         ui.set_project_detail(error.to_string().into());
                     }
@@ -419,6 +427,7 @@ impl Client {
         let started = reply.running && request.action != "status";
         if started {
             ui.set_project_running(request.action.as_str().into());
+            ui.set_project_running_name(crate::projects::command(&request.action).into());
             ui.set_project_stopping(false);
         } else if !reply.running {
             self.project_stopped(ui);
@@ -482,12 +491,6 @@ impl Client {
             if request.action == "read" {
                 state.job.clear();
                 let files = ui.get_project_files();
-                let selected = (0..files.row_count()).find(|i| {
-                    files
-                        .row_data(*i)
-                        .is_some_and(|f| f.as_str() == request.file)
-                });
-                ui.set_project_index(selected.map_or(-1, |i| i as i32));
                 ui.set_project_inventories(rows(
                     (0..files.row_count())
                         .filter_map(|i| files.row_data(i))
@@ -504,6 +507,7 @@ impl Client {
             state.revision = reply.revision;
             state.pending = None;
             ui.set_project_file(request.file.clone().into());
+            show_open_file(ui);
             ui.set_project_text(reply.text.clone().into());
             ui.set_project_before(reply.text.into());
             ui.set_project_review("".into());

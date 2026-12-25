@@ -3,11 +3,14 @@ use super::{
     Op, Reply, Row, Target, backup, discovery,
     failure::{self, Failure, Kind, Stderr},
 };
-use crate::terminal;
+use crate::{
+    ssh::{Exec, ExecOptions, Exit, SshError, StderrMode},
+    terminal,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     process::{Child, Command},
     time::timeout,
 };
@@ -32,13 +35,103 @@ fn clean_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
+type Input = Box<dyn AsyncWrite + Send + Unpin>;
+type Output = Box<dyn AsyncRead + Send + Unpin>;
+
+/// One command that has not started. Both pipes are off until asked for.
+pub(super) enum Invocation {
+    /// The local Docker CLI, or system OpenSSH.
+    Local(Command),
+    /// A command for the built-in engine's exec channel.
+    Remote {
+        script: String,
+        stdin: bool,
+        stdout: bool,
+    },
+}
+
+impl Invocation {
+    pub(super) fn stdin_piped(&mut self) {
+        match self {
+            Self::Local(command) => {
+                command.stdin(Stdio::piped());
+            }
+            Self::Remote { stdin, .. } => *stdin = true,
+        }
+    }
+
+    pub(super) fn stdout_piped(&mut self) {
+        match self {
+            Self::Local(command) => {
+                command.stdout(Stdio::piped());
+            }
+            Self::Remote { stdout, .. } => *stdout = true,
+        }
+    }
+}
+
+/// A started command. Dropping it kills the process or closes the channel.
+pub(super) struct Running {
+    pub(super) stdin: Option<Input>,
+    pub(super) stdout: Option<Output>,
+    stderr: Option<Output>,
+    process: Process,
+}
+
+enum Process {
+    Child(Child),
+    Exec(Exec),
+}
+
+/// Why a command could not start or finish.
+enum Broken {
+    Io(std::io::Error),
+    Ssh(SshError),
+}
+
+impl Running {
+    /// Whether it succeeded, and its exit code.
+    async fn wait(&mut self) -> Result<(bool, Option<i32>), Broken> {
+        match &mut self.process {
+            Process::Child(child) => {
+                let status = child.wait().await.map_err(Broken::Io)?;
+                Ok((status.success(), status.code()))
+            }
+            Process::Exec(exec) => Ok(match exec.wait().await.map_err(Broken::Ssh)? {
+                Exit::Code(0) => (true, Some(0)),
+                // 255 means an SSH failure only for the OpenSSH client. Here it
+                // is the remote command's own status.
+                Exit::Code(255) => (false, Some(1)),
+                Exit::Code(code) => (false, i32::try_from(code).ok()),
+                Exit::Signal(_) | Exit::Unknown => (false, None),
+            }),
+        }
+    }
+}
+
+fn boxed_input(stream: impl AsyncWrite + Send + Unpin + 'static) -> Input {
+    Box::new(stream)
+}
+
+fn boxed_output(stream: impl AsyncRead + Send + Unpin + 'static) -> Output {
+    Box::new(stream)
+}
+
 impl Target {
     pub(super) fn remote(&self) -> bool {
         self.host.is_some()
     }
 
-    pub(super) fn ssh(&self, script: &str) -> Result<Command> {
+    /// Run a fixed script, built from quoted or validated parts, on the server.
+    pub(super) fn ssh(&self, script: &str) -> Result<Invocation> {
         let host = self.host.as_ref().context("Select a saved SSH host")?;
+        if self.lease.is_some() {
+            return Ok(Invocation::Remote {
+                script: script.into(),
+                stdin: false,
+                stdout: false,
+            });
+        }
         let mut cmd = clean_command(terminal::ssh_binary());
         for key in ["SSH_AUTH_SOCK", "SystemRoot", "WINDIR"] {
             if let Some(value) = std::env::var_os(key) {
@@ -72,7 +165,7 @@ impl Target {
                 &host.address,
                 script,
             ]);
-        Ok(cmd)
+        Ok(Invocation::Local(cmd))
     }
 
     pub(super) fn remote_command(&self, args: &[&str]) -> Result<String> {
@@ -93,7 +186,7 @@ impl Target {
         Ok(script)
     }
 
-    pub(super) fn docker(&self, args: &[&str]) -> Result<Command> {
+    pub(super) fn docker(&self, args: &[&str]) -> Result<Invocation> {
         if self.remote() {
             return self.ssh(&self.remote_command(args)?);
         }
@@ -145,7 +238,7 @@ impl Target {
             }
         }
         cmd.args(["--context", "default"]).args(args);
-        Ok(cmd)
+        Ok(Invocation::Local(cmd))
     }
 
     fn unavailable(&self) -> &'static str {
@@ -156,42 +249,106 @@ impl Target {
         Failure::new(kind, self.remote(), action, self.unavailable(), stderr)
     }
 
-    /// Spawns with stderr captured, so a failure can be explained.
-    pub(super) fn spawn(&self, command: &mut Command, action: &str) -> Result<(Child, Stderr)> {
-        let mut child = command.stderr(Stdio::piped()).spawn().map_err(|error| {
-            let kind = match error.kind() {
-                std::io::ErrorKind::NotFound if self.remote() => Kind::SshConnection,
-                std::io::ErrorKind::NotFound => Kind::NotInstalled,
-                _ => Kind::Other,
-            };
-            self.failure(kind, Some(action), "")
-        })?;
-        let errors = Stderr::drain(child.stderr.take());
-        Ok((child, errors))
+    /// `action` is None for a plain read, which has no step to name.
+    fn broken(&self, broken: Broken, action: Option<&str>) -> anyhow::Error {
+        match broken {
+            Broken::Io(error) => {
+                let context = action.unwrap_or_else(|| self.unavailable());
+                anyhow::Error::new(error).context(context.to_owned())
+            }
+            Broken::Ssh(error) => Failure::from_ssh(error, action).into(),
+        }
     }
 
-    /// Waits for the child and turns an unsuccessful exit into a typed failure.
+    /// Starts a command. Its stderr is always a pipe.
+    async fn start(&self, invocation: &mut Invocation) -> Result<Running, Broken> {
+        match invocation {
+            Invocation::Local(command) => {
+                let mut child = command.stderr(Stdio::piped()).spawn().map_err(Broken::Io)?;
+                Ok(Running {
+                    stdin: child.stdin.take().map(boxed_input),
+                    stdout: child.stdout.take().map(boxed_output),
+                    stderr: child.stderr.take().map(boxed_output),
+                    process: Process::Child(child),
+                })
+            }
+            Invocation::Remote {
+                script,
+                stdin,
+                stdout,
+            } => {
+                let lease = self.lease.as_ref();
+                let lease = lease.ok_or(Broken::Ssh(SshError::Internal))?;
+                let options = ExecOptions {
+                    stdin: *stdin,
+                    stderr: StderrMode::Pipe,
+                };
+                let mut exec = lease.exec(script, options).await.map_err(Broken::Ssh)?;
+                // Output nobody asked for is dropped here, so it is discarded.
+                let output = exec.stdout.take().filter(|_| *stdout);
+                Ok(Running {
+                    stdin: exec.stdin.take(),
+                    stdout: output,
+                    stderr: exec.stderr.take(),
+                    process: Process::Exec(exec),
+                })
+            }
+        }
+    }
+
+    /// Spawns with stderr captured, so a failure can be explained.
+    pub(super) async fn spawn(
+        &self,
+        invocation: &mut Invocation,
+        action: &str,
+    ) -> Result<(Running, Stderr)> {
+        let mut running = self.start(invocation).await.map_err(|broken| {
+            let failure = match broken {
+                Broken::Ssh(error) => Failure::from_ssh(error, Some(action)),
+                Broken::Io(error) => {
+                    let kind = match error.kind() {
+                        std::io::ErrorKind::NotFound if self.remote() => Kind::SshConnection,
+                        std::io::ErrorKind::NotFound => Kind::NotInstalled,
+                        _ => Kind::Other,
+                    };
+                    self.failure(kind, Some(action), "")
+                }
+            };
+            anyhow::Error::new(failure)
+        })?;
+        let errors = Stderr::drain(running.stderr.take());
+        Ok((running, errors))
+    }
+
+    /// Waits for the command and turns an unsuccessful exit into a typed
+    /// failure.
     pub(super) async fn finish(
         &self,
-        mut child: Child,
+        mut running: Running,
         errors: Stderr,
         action: &str,
     ) -> Result<()> {
-        let status = child.wait().await.context(action.to_owned())?;
-        if status.success() {
+        // The command may be waiting for the end of its input.
+        running.stdin = None;
+        running.stdout = None;
+        let (success, code) = running
+            .wait()
+            .await
+            .map_err(|broken| self.broken(broken, Some(action)))?;
+        if success {
             return Ok(());
         }
         let text = errors.text().await;
-        let kind = failure::classify(self.remote(), status.code(), &text);
+        let kind = failure::classify(self.remote(), code, &text);
         Err(self
             .explain(self.failure(kind, Some(action), &text))
             .await
             .into())
     }
 
-    pub(super) async fn run(&self, command: &mut Command, action: &str) -> Result<()> {
-        let (child, errors) = self.spawn(command, action)?;
-        self.finish(child, errors, action).await
+    pub(super) async fn run(&self, invocation: &mut Invocation, action: &str) -> Result<()> {
+        let (running, errors) = self.spawn(invocation, action).await?;
+        self.finish(running, errors, action).await
     }
 
     /// The app stays on the default context. When that engine is unreachable,
@@ -215,9 +372,10 @@ impl Target {
         } else {
             self.docker(&args).ok()?
         };
-        let mut child = command.stdout(Stdio::piped()).spawn().ok()?;
+        command.stdout_piped();
+        let (mut running, _errors) = self.spawn(&mut command, "Cannot list engines").await.ok()?;
         let mut out = Vec::new();
-        child
+        running
             .stdout
             .take()?
             .take(4096)
@@ -239,19 +397,19 @@ impl Target {
     pub(super) async fn read(&self, args: &[&str], logs: bool) -> Result<String> {
         const FAILED: &str = "Cannot read Docker output";
         let mut command = self.docker(args)?;
-        command.stdout(Stdio::piped());
-        let (mut child, errors) = if logs {
+        command.stdout_piped();
+        let (mut running, errors) = if logs {
             // Log output arrives on both streams and is collected below.
-            command.stderr(Stdio::piped());
-            let child = command.spawn().context(self.unavailable())?;
-            (child, None)
+            let running = self.start(&mut command).await;
+            let running = running.map_err(|broken| self.broken(broken, None))?;
+            (running, None)
         } else {
-            let (child, errors) = self.spawn(&mut command, FAILED)?;
-            (child, Some(errors))
+            let (running, errors) = self.spawn(&mut command, FAILED).await?;
+            (running, Some(errors))
         };
         let limit = if logs { LOG_LIMIT } else { INVENTORY_LIMIT };
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take();
+        let stdout = running.stdout.take().context(FAILED)?;
+        let stderr = running.stderr.take();
         let mut out = Vec::new();
         let mut err = Vec::new();
         let read = async {
@@ -268,10 +426,16 @@ impl Target {
         let truncated = out.len() > limit as usize || err.len() > LOG_LIMIT as usize;
         if truncated {
             ensure!(logs, "Docker inventory exceeds the display limit");
-            let _ = child.kill().await;
+            // Dropping a remote command closes its channel.
+            if let Process::Child(child) = &mut running.process {
+                let _ = child.kill().await;
+            }
         } else {
-            let status = child.wait().await.context(self.unavailable())?;
-            if !status.success() {
+            let (success, code) = running
+                .wait()
+                .await
+                .map_err(|broken| self.broken(broken, None))?;
+            if !success {
                 let text = match errors {
                     Some(errors) => errors.text().await,
                     None => failure::tail(&err, false),
@@ -281,7 +445,7 @@ impl Target {
                 } else {
                     failure::classify
                 };
-                let kind = classify(self.remote(), status.code(), &text);
+                let kind = classify(self.remote(), code, &text);
                 // Never quote container output in an error.
                 let quoted = if logs { "" } else { &text };
                 return Err(self.explain(self.failure(kind, None, quoted)).await.into());
@@ -337,8 +501,7 @@ impl Target {
                     )
                     .await?;
                 response.rows = inventory(&containers, &images)?;
-                response.detail =
-                    format!("Default Docker engine · {} entries", response.rows.len());
+                response.detail = format!("Default Docker engine · {}", counts(&response.rows));
             }
             Op::Backups => {
                 response.rows = backup::list(self).await?;
@@ -492,6 +655,18 @@ fn inventory(containers: &str, images: &str) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
+/// The two kinds in an inventory, which the pages list separately.
+fn counts(rows: &[Row]) -> String {
+    let containers = rows.iter().filter(|r| r.kind == "container").count();
+    let images = rows.len() - containers;
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    format!(
+        "{} · {}",
+        count(containers, "container"),
+        count(images, "image")
+    )
+}
+
 // Only a small allowlist of structured state crosses into the editable AI
 // composer. Arbitrary daemon output, logs, names and environment stay local.
 fn diagnosis(text: &str) -> Result<String> {
@@ -520,6 +695,18 @@ mod tests {
     use super::*;
     use rs_termix_core::Endpoint;
 
+    #[test]
+    fn the_status_counts_containers_and_images_apart() {
+        let id = "a".repeat(64);
+        let image = format!("sha256:{}", "b".repeat(64));
+        let rows = inventory(
+            &format!("{id}\tweb\talpine\tUp"),
+            &format!("{image}\talpine:latest\t8MB"),
+        )
+        .unwrap();
+        assert_eq!(counts(&rows), "1 container · 1 image");
+        assert_eq!(counts(&[]), "0 containers · 0 images");
+    }
     #[test]
     fn docker_ai_only_accepts_allowlisted_state_and_counts() {
         let text = diagnosis("exited\t137\t3\ttrue\tunhealthy\n").unwrap();
@@ -553,6 +740,8 @@ mod tests {
     fn ssh_is_noninteractive_and_cannot_inherit_a_remote_docker_context() {
         let target = Target {
             identity: None,
+            lease: None,
+            route: None,
             host: Some(Endpoint {
                 id: "fixture".into(),
                 address: "127.0.0.1".into(),
@@ -561,7 +750,10 @@ mod tests {
             }),
             dir: Default::default(),
         };
-        let cmd = target.docker(&["image", "pull", "demo:stable"]).unwrap();
+        let command = target.docker(&["image", "pull", "demo:stable"]).unwrap();
+        let Invocation::Local(cmd) = command else {
+            panic!("system OpenSSH is a local process");
+        };
         let args = cmd
             .as_std()
             .get_args()
@@ -586,13 +778,15 @@ mod tests {
     async fn child_failures_are_captured_classified_and_redacted() {
         let target = Target {
             identity: None,
+            lease: None,
+            route: None,
             host: None,
             dir: Default::default(),
         };
         let fail = |script: &str| {
             let mut command = clean_command("/bin/sh");
             command.args(["-c", script]);
-            command
+            Invocation::Local(command)
         };
         let error = target
             .run(

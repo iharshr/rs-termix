@@ -4,10 +4,13 @@ mod backup;
 mod compose;
 mod discovery;
 mod engine;
+#[cfg(all(test, unix))]
+mod engine_tests;
 mod failure;
 mod volume;
 
 use super::{App, Bytes, IntoResponse, Json, Response, State, StatusCode, error, header};
+use crate::ssh::{self, Engine, EngineChoice, Interaction, Lease, Purpose, SshError};
 use anyhow::{Context, Result, bail, ensure};
 use rs_termix_core::{Endpoint, Store};
 use serde::{Deserialize, Serialize};
@@ -119,15 +122,38 @@ pub struct Reply {
     pub ticket: Option<String>,
     pub job: Option<String>,
     pub running: bool,
+    /// Of the SSH engine, if it is why a finished job failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
 }
 
 struct Target {
     host: Option<Endpoint>,
     identity: Option<crate::identity::Identity>,
+    /// Set when the built-in engine serves this host. Without it, a remote
+    /// command is a system OpenSSH process. Its channels never ask the user:
+    /// they open inside operation timeouts.
+    lease: Option<Lease>,
+    /// What `lease` is signed in to, to sign in again after a lost connection.
+    route: Option<(Engine, ssh::Target)>,
     dir: PathBuf,
 }
 
 impl Target {
+    /// This target on a new connection, if its own is gone. Never asks.
+    async fn reconnected(&self) -> Option<Self> {
+        self.lease.as_ref()?.closed().borrow().as_ref()?;
+        let (engine, destination) = self.route.as_ref()?;
+        let lease = engine.connect(destination, Interaction::Silent).await;
+        Some(Self {
+            host: self.host.clone(),
+            identity: None,
+            lease: Some(lease.ok()?),
+            route: self.route.clone(),
+            dir: self.dir.clone(),
+        })
+    }
+
     fn review(&self, op: &Op) -> Result<String> {
         let actor = match &self.host {
             None => "this machine".to_string(),
@@ -239,10 +265,30 @@ struct Pending {
     op: Op,
     plan: Option<compose::Plan>,
 }
+/// The final message of a job.
+#[derive(Clone)]
+struct Ended {
+    detail: String,
+    code: Option<&'static str>,
+}
+impl Ended {
+    /// `cause` is the error that the message is about.
+    fn failed(detail: String, cause: &anyhow::Error) -> Self {
+        Self {
+            detail,
+            code: ssh_error(cause).map(SshError::code),
+        }
+    }
+}
+impl From<String> for Ended {
+    fn from(detail: String) -> Self {
+        Self { detail, code: None }
+    }
+}
 struct Job {
     host: Option<Endpoint>,
     stop: Option<oneshot::Sender<()>>,
-    result: watch::Receiver<Option<String>>,
+    result: watch::Receiver<Option<Ended>>,
     phase: watch::Receiver<&'static str>,
 }
 #[derive(Default)]
@@ -257,6 +303,7 @@ pub struct Manager {
     dir: PathBuf,
     registry: Arc<Mutex<Registry>>,
     readers: Arc<Semaphore>,
+    engine: Option<Engine>,
 }
 
 const TTL: Duration = Duration::from_secs(90);
@@ -270,7 +317,61 @@ impl Manager {
             dir: db_path.with_file_name("docker-backups"),
             registry: Arc::default(),
             readers: Arc::new(Semaphore::new(4)),
+            engine: None,
         }
+    }
+
+    /// Use the built-in engine for the hosts routed to it. Without this every
+    /// remote operation runs through system OpenSSH.
+    pub(crate) fn with_engine(mut self, engine: Engine) -> Self {
+        self.engine = Some(engine);
+        self
+    }
+
+    /// Sign in, or prepare the key for system OpenSSH. A sign-in can ask the
+    /// user, so call this before starting an operation timeout.
+    async fn target(&self, store: &Store, host: Option<Endpoint>) -> Result<Target> {
+        let (mut identity, mut lease, mut route) = (None, None, None);
+        if let Some(remote) = &host {
+            let builtin = match &self.engine {
+                Some(engine) => {
+                    let destination = ssh::Target::saved(remote)?;
+                    (engine.route(&destination).await? == EngineChoice::Builtin)
+                        .then_some((engine, destination))
+                }
+                None => None,
+            };
+            match builtin {
+                Some((engine, destination)) => {
+                    let connected = engine
+                        .connect(&destination, Interaction::Ask(Purpose::Docker))
+                        .await
+                        .map_err(|e| failure::Failure::from_ssh(e, None))?;
+                    // A second lease on the same connection that cannot ask.
+                    // An extra connection, when this one has no free session,
+                    // would otherwise prompt inside an operation timeout.
+                    let silent = engine
+                        .connect(&destination, Interaction::Silent)
+                        .await
+                        .map_err(|e| failure::Failure::from_ssh(e, None))?;
+                    drop(connected);
+                    lease = Some(silent);
+                    route = Some((engine.clone(), destination));
+                }
+                None => {
+                    identity = crate::identity::resolve(store, remote)
+                        .await
+                        .context("Check the SSH profile and its private key.")?;
+                }
+            }
+        }
+        Ok(Target {
+            host,
+            identity,
+            lease,
+            route,
+            dir: self.dir.clone(),
+        })
     }
 
     fn job(&self, host: Option<Endpoint>, id: &str, cancel: bool) -> Result<Reply> {
@@ -284,56 +385,65 @@ impl Manager {
             let _ = stop.send(());
         }
         let result = job.result.borrow().clone();
+        let running = result.is_none();
+        let shown = result.unwrap_or_else(|| (*job.phase.borrow()).to_owned().into());
         Ok(Reply {
-            running: result.is_none(),
+            running,
             job: Some(id.to_string()),
-            detail: result.unwrap_or_else(|| (*job.phase.borrow()).to_owned()),
+            detail: shown.detail,
+            code: shown.code,
             ..Reply::default()
         })
     }
 
-    fn modify(
-        &self,
-        target: Target,
-        op: Op,
-        ticket: Option<String>,
-        plan: Option<compose::Plan>,
-    ) -> Result<Reply> {
+    /// Keep an action until the user confirms it with the returned ticket.
+    fn review(&self, target: Target, op: Op, plan: Option<compose::Plan>) -> Result<Reply> {
+        let detail = match &plan {
+            Some(plan) => plan.review(&target),
+            None => target.review(&op)?,
+        };
         let mut registry = self.registry.lock().unwrap();
         registry.pending.retain(|_, p| p.created.elapsed() < TTL);
-        let Some(key) = ticket else {
-            let detail = match &plan {
-                Some(plan) => plan.review(&target),
-                None => target.review(&op)?,
-            };
-            ensure!(
-                registry.pending.len() < 64,
-                "Too many pending reviews. Try again in 90 seconds."
-            );
-            let key = Uuid::new_v4().to_string();
-            registry.pending.insert(
-                key.clone(),
-                Pending {
-                    created: Instant::now(),
-                    host: target.host,
-                    op,
-                    plan,
-                },
-            );
-            return Ok(Reply {
-                detail,
-                ticket: Some(key),
-                ..Reply::default()
-            });
-        };
+        ensure!(
+            registry.pending.len() < 64,
+            "Too many pending reviews. Try again in 90 seconds."
+        );
+        let key = Uuid::new_v4().to_string();
+        registry.pending.insert(
+            key.clone(),
+            Pending {
+                created: Instant::now(),
+                host: target.host,
+                op,
+                plan,
+            },
+        );
+        Ok(Reply {
+            detail,
+            ticket: Some(key),
+            ..Reply::default()
+        })
+    }
+
+    /// Use up a ticket. Call this when the confirmation arrives and before
+    /// signing in: a question may stay open for longer than the ticket lasts.
+    fn approve(&self, host: &Option<Endpoint>, op: &Op, ticket: &str) -> Result<Pending> {
+        let mut registry = self.registry.lock().unwrap();
+        registry.pending.retain(|_, p| p.created.elapsed() < TTL);
         let review = registry
             .pending
-            .remove(&key)
+            .remove(ticket)
             .context("Review expired or already used. Review the action again.")?;
         ensure!(
-            review.host == target.host && review.op == op,
+            review.host == *host && review.op == *op,
             "Target or action changed. Review it again."
         );
+        Ok(review)
+    }
+
+    /// Start an approved action on the target it was approved for.
+    fn launch(&self, target: Target, review: Pending) -> Result<Reply> {
+        let mut registry = self.registry.lock().unwrap();
         if registry.jobs.len() >= 64 {
             registry.jobs.retain(|_, j| j.result.borrow().is_none());
         }
@@ -363,13 +473,14 @@ impl Manager {
             let message = if let Some(plan) = review.plan {
                 plan.run(&target, cancel, progress).await
             } else {
+                let work = timeout(Duration::from_secs(7200), target.execute(review.op));
                 tokio::select! {
-                    _=cancel=>format!("Cancelled. {UNKNOWN}"),
-                    result=timeout(Duration::from_secs(7200),target.execute(op))=>match result{
-                        Ok(Ok(detail))=>format!("Completed. {detail}"),
-                        Ok(Err(e))=>format!("Failed. {e} {UNKNOWN}"),
-                        Err(_)=>format!("Timed out. {UNKNOWN}"),
-                    }
+                    _ = cancel => format!("Cancelled. {UNKNOWN}").into(),
+                    result = work => match result {
+                        Ok(Ok(detail)) => format!("Completed. {detail}").into(),
+                        Ok(Err(e)) => Ended::failed(format!("Failed. {e} {UNKNOWN}"), &e),
+                        Err(_) => format!("Timed out. {UNKNOWN}").into(),
+                    },
                 }
             };
             let _ = done.send(Some(message));
@@ -402,17 +513,7 @@ impl Manager {
                 "SSH profile changed. Select the host again."
             );
         }
-        let target = Target {
-            identity: match &host {
-                Some(remote) => crate::identity::resolve(store, remote)
-                    .await
-                    .context("Check the SSH profile and its private key.")?,
-                None => None,
-            },
-            host,
-            dir: self.dir.clone(),
-        };
-        if matches!(
+        let reading = matches!(
             op,
             Op::List
                 | Op::Backups
@@ -420,8 +521,15 @@ impl Manager {
                 | Op::Diagnose { .. }
                 | Op::Volumes
                 | Op::Compose
-        ) {
-            ensure!(ticket.is_none(), "Unexpected review ticket");
+        );
+        if let Some(ticket) = ticket {
+            ensure!(!reading, "Unexpected review ticket");
+            let approved = self.approve(&host, &op, &ticket)?;
+            let target = self.target(store, host).await?;
+            return self.launch(target, approved);
+        }
+        let target = self.target(store, host).await?;
+        if reading {
             let _permit = self
                 .readers
                 .try_acquire()
@@ -430,7 +538,7 @@ impl Manager {
                 .await
                 .context("Docker inspection timed out. Check that the engine or SSH server is responding.")?;
         }
-        let plan = if ticket.is_none() && matches!(op, Op::Deploy { .. } | Op::Rollback { .. }) {
+        let plan = if matches!(op, Op::Deploy { .. } | Op::Rollback { .. }) {
             let _permit = self
                 .readers
                 .try_acquire()
@@ -443,7 +551,7 @@ impl Manager {
         } else {
             None
         };
-        self.modify(target, op, ticket, plan)
+        self.review(target, op, plan)
     }
 }
 
@@ -457,7 +565,25 @@ pub async fn handle(State(app): State<App>, bytes: Bytes) -> Response {
     };
     match app.docker.apply(&app.store, request).await {
         Ok(result) => Json(result).into_response(),
-        Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => refusal(&e),
+    }
+}
+
+/// The failure of the built-in SSH engine behind an error of [`Manager::apply`]
+/// or of a job, if that is the reason.
+pub(crate) fn ssh_error(failed: &anyhow::Error) -> Option<&SshError> {
+    failed.downcast_ref::<SshError>().or_else(|| {
+        let failure = failed.downcast_ref::<failure::Failure>()?;
+        failure.ssh.as_ref()
+    })
+}
+
+/// An engine failure also carries its code and, for a changed host key, both
+/// fingerprints.
+fn refusal(failed: &anyhow::Error) -> Response {
+    match ssh_error(failed) {
+        Some(cause) => ssh::http::failure(StatusCode::BAD_REQUEST, cause),
+        None => error(StatusCode::BAD_REQUEST, failed.to_string()),
     }
 }
 
@@ -508,6 +634,8 @@ mod tests {
         Target {
             identity: None,
             host: None,
+            lease: None,
+            route: None,
             dir: PathBuf::from("docker-backups"),
         }
     }
@@ -568,40 +696,24 @@ mod tests {
         let op = Op::Pull {
             image: "synthetic:stable".into(),
         };
-        let ticket = manager
-            .modify(target(), op.clone(), None, None)
-            .unwrap()
-            .ticket;
-        assert!(
-            manager
-                .modify(
-                    target(),
-                    Op::Pull {
-                        image: "changed:tag".into()
-                    },
-                    ticket.clone(),
-                    None
-                )
-                .is_err()
-        );
-        assert!(manager.modify(target(), op.clone(), ticket, None).is_err());
-        let ticket = manager
-            .modify(target(), op.clone(), None, None)
-            .unwrap()
-            .ticket;
-        let mut other = target();
-        other.host = Some(Endpoint {
+        let review = || {
+            let reply = manager.review(target(), op.clone(), None).unwrap();
+            reply.ticket.unwrap()
+        };
+        let ticket = review();
+        let changed = Op::Pull {
+            image: "changed:tag".into(),
+        };
+        assert!(manager.approve(&None, &changed, &ticket).is_err());
+        assert!(manager.approve(&None, &op, &ticket).is_err());
+        let other = Some(Endpoint {
             id: "fixture".into(),
             address: "127.0.0.1".into(),
             username: "demo".into(),
             port: 22,
         });
-        assert!(manager.modify(other, op.clone(), ticket, None).is_err());
-        let ticket = manager
-            .modify(target(), op.clone(), None, None)
-            .unwrap()
-            .ticket
-            .unwrap();
+        assert!(manager.approve(&other, &op, &review()).is_err());
+        let ticket = review();
         manager
             .registry
             .lock()
@@ -610,6 +722,9 @@ mod tests {
             .get_mut(&ticket)
             .unwrap()
             .created -= TTL;
-        assert!(manager.modify(target(), op, Some(ticket), None).is_err());
+        assert!(manager.approve(&None, &op, &ticket).is_err());
+        let ticket = review();
+        assert!(manager.approve(&None, &op, &ticket).is_ok());
+        assert!(manager.approve(&None, &op, &ticket).is_err());
     }
 }

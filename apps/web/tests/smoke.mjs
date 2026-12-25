@@ -87,13 +87,16 @@ try {
   await testSidebar();
   await rail.getByRole('button', { name: 'Add host', exact: true }).click();
   const form = page.getByRole('form', { name: 'Host details' });
+  // Optional fields are collapsed for a new host.
+  assert(!(await form.locator('#host-name').isVisible()));
+  await form.getByText('Advanced · name, folder, tags, pin').click();
   await form.locator('#host-name').fill('Smoke host');
   await form.locator('#host-address').fill('smoke.example');
   await form.locator('#host-username').fill('tester');
   await form.locator('#host-folder').fill('Testing');
   await form.locator('#host-tags').fill('smoke, test');
   await screenshot('manage-host');
-  await form.getByRole('button', { name: 'Add Host', exact: true }).click();
+  await form.getByRole('button', { name: 'Save', exact: true }).click();
   await sidebar
     .getByRole('button', { name: 'Expand folder Testing', exact: true })
     .click();
@@ -102,7 +105,7 @@ try {
     .getByRole('button', { name: 'Edit Smoke host', exact: true })
     .click();
   await form.locator('#host-name').fill('Edited host');
-  await form.getByRole('button', { name: 'Save Changes', exact: true }).click();
+  await form.getByRole('button', { name: 'Save', exact: true }).click();
   await actions('Edited host');
   await sidebar
     .getByRole('button', { name: 'Pin Edited host', exact: true })
@@ -212,51 +215,50 @@ try {
   await page
     .getByRole('button', { name: 'Close Docker tab', exact: true })
     .click();
-  // Opening the consent dialog does not allocate a ticket or a session.
+  // A saved host connects with one click, from the sidebar and the palette.
+  // Only a Quick Connect destination is reviewed first.
   let tickets = 0;
   page.on('request', (request) => {
     if (request.url().endsWith('/api/terminal-ticket')) tickets++;
   });
-  await sidebar
-    .getByRole('button', { name: 'Connect to Edited host', exact: true })
-    .click();
   const consent = page.getByRole('dialog', {
     name: 'Confirm connection',
     exact: true,
   });
-  await consent.getByText(/Terminal access is disabled/).waitFor();
-  await consent.getByRole('button', { name: 'Cancel', exact: true }).click();
-  assert.equal(tickets, 0);
-  assert.equal(await page.locator('.terminal-pane').count(), 0);
-  await page.keyboard.press('Control+k');
-  await page.locator('#palette-query').fill('Edited host');
-  await page.locator('#palette-query').press('Enter');
-  await consent.waitFor();
-  await page.keyboard.press('Escape');
-  await consent.waitFor({ state: 'hidden' });
-  assert.equal(
-    tickets,
-    0,
-    'Palette Enter must still require connection consent',
-  );
-  assert.equal(await page.locator('.terminal-pane').count(), 0);
-
+  const pane = page.locator('.terminal-pane:not(.hidden)');
+  async function assertRefused(count) {
+    await pane.getByRole('alert').waitFor();
+    assert((await pane.innerText()).includes('--enable-terminal'));
+    assert.equal(tickets, count);
+    assert.equal(await consent.count(), 0);
+    // A session that never opened closes without a question.
+    await page
+      .getByRole('button', { name: 'Close Edited host tab', exact: true })
+      .click();
+    assert.equal(await page.locator('.terminal-pane').count(), 0);
+  }
   await sidebar
     .getByRole('button', { name: 'Connect to Edited host', exact: true })
     .click();
-  await consent.getByRole('button', { name: 'Connect', exact: true }).click();
-  await page
-    .locator('.terminal-pane:not(.hidden)')
-    .getByRole('alert')
-    .waitFor();
-  assert(
-    (await page.locator('.terminal-pane:not(.hidden)').innerText()).includes(
-      '--enable-terminal',
-    ),
-  );
-  await page
-    .getByRole('button', { name: 'Close Edited host tab', exact: true })
+  await assertRefused(1);
+  await page.keyboard.press('Control+k');
+  await page.locator('#palette-query').fill('Edited host');
+  await page.locator('#palette-query').press('Enter');
+  await assertRefused(2);
+  await rail
+    .getByRole('button', { name: 'Quick Connect', exact: true })
     .click();
+  await sidebar.locator('#quick-address').fill('quick.example');
+  await sidebar.locator('#quick-username').fill('guest');
+  await sidebar
+    .getByRole('button', { name: 'Connect to Terminal', exact: true })
+    .click();
+  await consent.waitFor();
+  await page.keyboard.press('Escape');
+  await consent.waitFor({ state: 'hidden' });
+  assert.equal(tickets, 2, 'Quick Connect still waits for consent');
+  assert.equal(await page.locator('.terminal-pane').count(), 0);
+  await rail.getByRole('button', { name: 'Hosts', exact: true }).click();
   await page.getByRole('tab', { name: 'Dashboard', exact: true }).click();
   // Populate a denser synthetic workspace for the optional visual comparison.
   for (const [name, address, folder, pinned] of [

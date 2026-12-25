@@ -37,12 +37,6 @@ pub(super) const KEYRING_LABEL: &str = if cfg!(windows) {
     "OS keyring"
 };
 
-pub(super) fn keyring_available() -> bool {
-    #[cfg(target_os = "linux")]
-    return Path::new("/usr/bin/secret-tool").is_file();
-    #[cfg(not(target_os = "linux"))]
-    cfg!(any(windows, target_os = "macos"))
-}
 pub(super) fn executable() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     return ["/usr/bin/openconnect", "/usr/sbin/openconnect"]

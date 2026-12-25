@@ -389,10 +389,8 @@ mod tests {
             },
             replace,
         };
-        let store = rs_termix_core::Store::open(std::path::Path::new(":memory:"))
-            .await
-            .unwrap();
-        let result = execute(&store, host, req).await;
+        let lab = crate::ssh::testing::Lab::new(crate::ssh::testing::options()).await;
+        let result = execute_with(&lab.engine, host, req).await;
         if upload && !replace {
             assert!(is_conflict(&result.err().unwrap()));
         } else if upload {
@@ -504,9 +502,10 @@ mod tests {
     }
     #[tokio::test]
     async fn refused_connection_is_reported() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        // Bound but not listening, so no parallel test can take the port.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
         let error = connect(addr).await.unwrap_err();
         assert_eq!(error.downcast_ref(), Some(&FileFailure::Refused));
     }

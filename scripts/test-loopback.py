@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Real OpenSSH -> encrypted, authenticated synthetic loopback SSH/SFTP test.
+"""Real SSH client -> encrypted, authenticated synthetic loopback SSH/SFTP test.
 
 Install libraries in a throwaway venv, never in the system Python:
   python3 -m venv /tmp/rs-termix-native/loopback-venv
   /tmp/rs-termix-native/loopback-venv/bin/pip install -r scripts/requirements-test.txt
-Run after building the CLI with --identity-file and --known-hosts support:
+Run after building the CLI, once per SSH engine:
   /tmp/rs-termix-native/loopback-venv/bin/python scripts/test-loopback.py BINARY
+  /tmp/rs-termix-native/loopback-venv/bin/python scripts/test-loopback.py BINARY --ssh-engine system
+
+The built-in engine gets its key through the hosts API and its trust through the
+question a user would see. System OpenSSH gets --identity-file and --known-hosts.
+The other loopback scripts import the helpers here.
 
 No shell commands are executed by the fixture. It accepts only the ephemeral test
 public key for username "synthetic", exposes a temporary chroot through SFTP,
@@ -70,6 +75,80 @@ async def echo(process, counters):
         process.exit(0)
 
 
+ENGINES = ("builtin", "system")
+
+
+def add_engine_option(parser):
+    parser.add_argument("--ssh-engine", choices=ENGINES, default=ENGINES[0],
+                        help="SSH engine that the binary must use (default: %(default)s)")
+
+
+def engine_flags(engine, identity=None, known_hosts=None):
+    """Global options. Only system OpenSSH takes its key and trust from files."""
+    flags = ["--ssh-engine", engine]
+    if engine == "system":
+        flags += ["--identity-file", str(identity)] if identity else []
+        flags += ["--known-hosts", str(known_hosts)] if known_hosts else []
+    return flags
+
+
+def host_key_login(engine, key):
+    """Extra fields for POST /api/hosts: the built-in engine uses an attached key."""
+    return {"privateKey": key.export_private_key("openssh").decode()} if engine == "builtin" else {}
+
+
+class Trust:
+    """Answers first-use questions through POST /api/ssh, as the page does.
+
+    System OpenSSH never asks: its calls run unchanged, and `finish` checks that
+    the built-in engine took no part.
+    """
+    def __init__(self, engine, session, base, token, server_key):
+        self.engine, self.session, self.url = engine, session, base + "/api/ssh"
+        self.headers = {"Authorization": f"Bearer {token}", "Origin": base}
+        self.fingerprint = server_key.get_fingerprint()
+
+    async def ssh(self, action, **fields):
+        async with self.session.post(self.url, json={"action": action, **fields}, headers=self.headers) as response:
+            result = await response.json()
+            assert response.status == 200, f"/api/ssh {action}: HTTP {response.status} {result}"
+            return result
+
+    async def quiet(self):
+        assert (await self.ssh("prompts"))["prompts"] == [], "Unexpected SSH question"
+
+    async def first_use(self, call, purpose, answer="trust"):
+        """Await `call`, which must raise exactly one host-key question."""
+        if self.engine == "system":
+            return await call
+        task = asyncio.ensure_future(call)
+        seen = []
+        try:
+            async with asyncio.timeout(30):
+                while not task.done():
+                    for prompt in (await self.ssh("prompts"))["prompts"]:
+                        if prompt["id"] in seen:
+                            continue
+                        seen.append(prompt["id"])
+                        assert prompt["kind"] == "host-key" and prompt["purpose"] == purpose, prompt
+                        assert prompt["fingerprint"] == self.fingerprint, "Question shows another key"
+                        assert prompt["openssh"] == "none", "An empty HOME cannot know the key"
+                        await self.ssh("answer", id=prompt["id"], answer={"type": answer})
+                    await asyncio.wait([task], timeout=0.05)
+        finally:
+            if not task.done():
+                task.cancel()
+        result = await task
+        assert len(seen) == 1, f"Expected one host-key question, got {len(seen)}"
+        return result
+
+    async def finish(self, host_id):
+        """No question is left, and the trusted key shows which engine ran."""
+        await self.quiet()
+        known = [k["fingerprint"] for k in (await self.ssh("status", hostId=host_id))["hostKeys"]]
+        assert known == ([self.fingerprint] if self.engine == "builtin" else []), known
+
+
 def verify_directory_command(command, directory):
     """Decode the literal path received by sshd without executing any input."""
     import shlex
@@ -116,7 +195,9 @@ async def receive_until(ws, marker):
             if msg.type == aiohttp.WSMsgType.BINARY:
                 content.extend(msg.data)
             elif msg.type == aiohttp.WSMsgType.TEXT:
-                content.extend(msg.data.encode())
+                # Control messages are not terminal output.
+                state = json.loads(msg.data)
+                assert state.get("state") not in ("failed", "lost", "ended"), f"Terminal stopped: {state}"
             elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                 raise AssertionError("Terminal closed before authenticated fixture echo")
             if len(content) > 256 * 1024:
@@ -133,7 +214,73 @@ async def closed_without_output(ws):
             assert msg.type not in (aiohttp.WSMsgType.BINARY, aiohttp.WSMsgType.TEXT), "Rejected ticket produced terminal output"
 
 
-async def verify(binary, root, browser=False, screenshots=None):
+async def refused(ws, code, text):
+    """The reason on the screen, the same as a typed state, then a close."""
+    await receive_until(ws, text.encode())
+    async with asyncio.timeout(3):
+        msg = await ws.receive()
+    assert msg.type == aiohttp.WSMsgType.TEXT, f"Expected a state message, got {msg.type}"
+    state = json.loads(msg.data)
+    assert (state["type"], state["state"], state["code"]) == ("state", "failed", code), state
+    assert text in state["message"], state
+    await closed_without_output(ws)
+
+
+async def stop(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        await asyncio.wait_for(proc.wait(), 3)
+    except TimeoutError:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+
+
+async def verify_trust_files(binary, root, home, port, server_key, identity):
+    """The built-in engine with --identity-file and --known-hosts: trust comes
+    from that file only, nothing is asked and nothing is written."""
+    other = asyncssh.generate_private_key("ssh-ed25519")
+    for name, listed, key, code in (("match", port, server_key, None),
+                                    ("changed", port, other, "host-key-changed"),
+                                    ("unlisted", port % 65535 + 1, server_key, "host-key-unknown")):
+        known_hosts = root / f"known_hosts-{name}"
+        content = f"[127.0.0.1]:{listed} ".encode() + key.export_public_key("openssh")
+        known_hosts.write_bytes(content)
+        known_hosts.chmod(0o600)
+        proc = await asyncio.create_subprocess_exec(
+            str(binary), "--db", str(root / f"{name}.sqlite3"), "--ssh-engine", "builtin",
+            "--identity-file", str(identity), "--known-hosts", str(known_hosts),
+            "serve", "--port", "0", "--enable-terminal",
+            env=environment(home), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True)
+        try:
+            base, token = await asyncio.wait_for(startup(proc), 15)
+            headers = {"Authorization": f"Bearer {token}", "Origin": base}
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), trust_env=False,
+                                             headers=headers) as session:
+                endpoint = dict(address="127.0.0.1", port=port, username="synthetic")
+                async with session.post(base + "/api/hosts", json=dict(
+                        name=name, folder="", tags=[], pinned=False, **endpoint)) as response:
+                    assert response.status == 201
+                    host = await response.json()
+                async with session.post(base + "/api/files", json=dict(
+                        host_id=host["id"], protocol="sftp", password="", data="", replace=False,
+                        action="list", path="/", **endpoint)) as response:
+                    reply = await response.json()
+                    assert (response.status, reply.get("code")) == ((400, code) if code else (200, None)), \
+                        f"--known-hosts {name}: HTTP {response.status} {reply}"
+                await Trust("builtin", session, base, token, server_key).quiet()
+        finally:
+            await stop(proc)
+        assert known_hosts.read_bytes() == content, "The trust file was written"
+
+
+async def verify(binary, root, engine, browser=False, screenshots=None):
     chroot = root / "remote"
     home = root / "home"
     chroot.mkdir()
@@ -158,7 +305,7 @@ async def verify(binary, root, browser=False, screenshots=None):
     try:
         proc = await asyncio.create_subprocess_exec(
             str(binary), "--db", str(root / "synthetic.sqlite3"),
-            "--identity-file", str(identity), "--known-hosts", str(known_hosts),
+            *engine_flags(engine, identity, known_hosts),
             "serve", "--port", "0", "--enable-terminal",
             env=environment(home), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             start_new_session=True)
@@ -178,7 +325,9 @@ async def verify(binary, root, browser=False, screenshots=None):
             await request("GET", "/api/hosts", 403, headers={**auth, "Origin": "http://127.0.0.1:1"})
             host = await request("POST", "/api/hosts", 201, dict(
                 name="Authenticated loopback fixture", address="127.0.0.1", port=ssh_port,
-                username="synthetic", folder="", tags=["synthetic"], pinned=False))
+                username="synthetic", folder="", tags=["synthetic"], pinned=False,
+                **host_key_login(engine, client)))
+            assert "privateKey" not in host
             fields = dict(host_id=host["id"], address="127.0.0.1", port=ssh_port,
                           username="synthetic", protocol="sftp", password="", data="", replace=False)
 
@@ -186,7 +335,13 @@ async def verify(binary, root, browser=False, screenshots=None):
                 return await request("POST", "/api/files", expected,
                                      {**fields, "action": action, "path": path, **extra})
 
-            await files("list", "/", 200)
+            trust = Trust(engine, session, base, token, server_key)
+            if engine == "builtin":
+                # A declined key is not stored, and nothing is offered to that server.
+                declined = await trust.first_use(files("list", "/", 400), "files", "cancel")
+                assert declined["code"] == "cancelled", declined
+                assert counters["key_validations"] == 0
+            await trust.first_use(files("list", "/"), "files")
             await files("mkdir", "/folder with spaces")
             await files("mkdir", "/folder with spaces")
             payload = b"\x00\xffsynthetic authenticated encrypted transfer\r\n" + "café 界".encode()
@@ -293,8 +448,7 @@ async def verify(binary, root, browser=False, screenshots=None):
             await scripts("save", **selected, name="System uptime", command="uptime", directory="")
             async with session.ws_connect(ws_url, headers={"Origin": base}) as ws:
                 await ws.send_str(outdated)
-                await receive_until(ws, b"Script changed")
-                await closed_without_output(ws)
+                await refused(ws, "script-changed", "Script changed")
             await request("POST", "/api/terminal-ticket", 409, body={**ticket_body, "script":run})
             if browser:
                 script = Path(__file__).resolve().parents[1] / "apps/web/tests/scripts-live.mjs"
@@ -318,32 +472,25 @@ async def verify(binary, root, browser=False, screenshots=None):
             await request("POST", "/api/bookmarks", 409, body=bookmark)
             async with session.ws_connect(ws_url, headers={"Origin": base}) as ws:
                 await ws.send_str(stale)
-                await receive_until(ws, b"Host changed")
-                await closed_without_output(ws)
+                await refused(ws, "host-changed", "Host changed")
             assert counters["shells"] == (5 if browser else 3)
-            print(json.dumps({"result": "passed", "transport": "authenticated encrypted loopback SSH/SFTP",
+            await trust.finish(host["id"])
+            if engine == "builtin":
+                await verify_trust_files(binary, root, home, ssh_port, server_key, identity)
+            print(json.dumps({"result": "passed", "ssh_engine": engine, "transport": "authenticated encrypted loopback SSH/SFTP",
                               "embedded_browser":browser,
                               "checks": ["API bearer", "Host and Origin", "SFTP list/mkdir/idempotence",
                                          "binary Unicode-path upload/download", "409 no-clobber", "explicit replace",
                                          "stale saved-host rejection", "PTY WebSocket echo", "resize control",
                                          "single-use host-bound ticket", "SFTP keep both with occupied file and link",
                                          "saved directory PTY", "reviewed SSH script command",
-                                         "single use script", "changed script and stale host rejected before SSH"],
+                                         "single use script", "changed script and stale host rejected before SSH",
+                                         *(["host key declined, then trusted once", "--known-hosts match, changed and unlisted"]
+                                           if engine == "builtin" else ["--identity-file and --known-hosts"])],
                               "authenticated_shells": counters["shells"]}), flush=True)
     finally:
         if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), 3)
-            except TimeoutError:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                await proc.wait()
+            await stop(proc)
         listener.close()
         await listener.wait_closed()
 
@@ -351,12 +498,13 @@ async def verify(binary, root, browser=False, screenshots=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary", type=Path)
+    add_engine_option(parser)
     parser.add_argument("--browser", action="store_true", help="Exercise the embedded Scripts UI in Chrome")
     parser.add_argument("--screenshots", type=Path, help="Existing output directory for synthetic browser captures")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="rs-termix-loopback-") as directory:
-        asyncio.run(asyncio.wait_for(verify(binary, Path(directory), args.browser, args.screenshots), 90))
+        asyncio.run(asyncio.wait_for(verify(binary, Path(directory), args.ssh_engine, args.browser, args.screenshots), 90))
 
 
 if __name__ == "__main__":

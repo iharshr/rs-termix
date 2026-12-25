@@ -1,10 +1,11 @@
 //! Single-service Compose replacement. The original file stays untouched.
 //! A small, generated override pins the reviewed digest. The recovery tag and
 //! container labels survive a UI restart without recording environment values.
-use super::{Op, Row, Target, backup, engine, valid_reference};
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use super::{Ended, Op, Row, Target, backup, engine, failure::Failure, ssh_error, valid_reference};
+use crate::ssh::SshError;
+use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
-use std::{process::Stdio, time::Duration};
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{oneshot, watch},
@@ -215,7 +216,7 @@ async fn registry(t: &Target, track: &str) -> Result<String> {
         "Digest-pinned services cannot follow a tag"
     );
     let result=t.read(&["buildx","imagetools","inspect",track],false).await
-        .map_err(|e| anyhow!("Cannot resolve the tag. Check Docker Buildx, registry access and credentials on the selected engine. {e}"))?;
+        .map_err(|e| Failure::in_step(e, "Cannot resolve the tag. Check Docker Buildx, registry access and credentials on the selected engine."))?;
     let digest = result
         .lines()
         .find_map(|line| line.strip_prefix("Digest:"))
@@ -261,7 +262,7 @@ async fn revision(t: &Target, s: &Service) -> Result<String> {
         format!("{:x}", Sha256::digest(&bytes))
     };
     let hash=t.read(&["compose","-p",&s.project,"-f",&s.file,"config","--hash",&s.name],false).await
-        .map_err(|e| anyhow!("Cannot resolve the trusted service definition. Check Docker Compose, file access and project environment. {e}"))?;
+        .map_err(|e| Failure::in_step(e, "Cannot resolve the trusted service definition. Check Docker Compose, file access and project environment."))?;
     let mut fields = hash.split_whitespace();
     ensure!(
         fields.next() == Some(&s.name) && fields.next() == Some(&s.hash) && fields.next().is_none(),
@@ -324,7 +325,7 @@ impl Plan {
             let tag = recovery(&service.previous);
             ensure!(
                 image_id(t, &tag).await.map_err(|e| {
-                    anyhow!("The saved recovery tag is missing. Check image backups. {e}")
+                    Failure::in_step(e, "The saved recovery tag is missing. Check image backups.")
                 })? == service.previous,
                 CHANGED
             );
@@ -456,8 +457,9 @@ impl Plan {
             &s.name,
         ])?;
         const FAILED: &str = "Compose failed to recreate the service or wait for health";
-        let (mut child, errors) = t.spawn(cmd.stdin(Stdio::piped()), "Could not start Compose")?;
-        let mut input = child.stdin.take().context("Compose input unavailable")?;
+        cmd.stdin_piped();
+        let (mut running, errors) = t.spawn(&mut cmd, "Could not start Compose").await?;
+        let mut input = running.stdin.take().context("Compose input unavailable")?;
         let overlay = serde_json::to_vec(&overlay)?;
         // An early exit breaks the pipe. Its own error is the useful one.
         let sent = async {
@@ -466,7 +468,7 @@ impl Plan {
         }
         .await;
         drop(input);
-        t.finish(child, errors, FAILED).await?;
+        t.finish(running, errors, FAILED).await?;
         sent.context(FAILED)?;
         let first = self.current(t).await?.context(HEALTH)?;
         verify(&first, expected, s.health != "none")?;
@@ -513,25 +515,27 @@ impl Plan {
         t: &Target,
         mut cancel: oneshot::Receiver<()>,
         progress: watch::Sender<&'static str>,
-    ) -> String {
+    ) -> Ended {
         progress.send_replace("Rechecking the approved Compose service and image…");
         let candidate = tokio::select! {
-            _=&mut cancel=>return "Cancelled before service replacement. Check for any completed archives or pulls.".into(),
+            _=&mut cancel=>return "Cancelled before service replacement. Check for any completed archives or pulls.".to_owned().into(),
             r=timeout(Duration::from_secs(7200),self.prepare(t,&progress))=>match r{
                 Ok(Ok(id))=>id,
-                Ok(Err(e))=>return format!("Failed. {e} Service replacement was not started."),
-                Err(_)=>return "Timed out before Compose replacement. Check the backup list and engine.".into()
+                Ok(Err(e))=>return Ended::failed(format!("Failed. {e} Service replacement was not started."), &e),
+                Err(_)=>return "Timed out before Compose replacement. Check the backup list and engine.".to_owned().into()
             }
         };
         cancel.close();
         if cancel.try_recv().is_ok() {
-            return "Cancelled before service replacement.".into();
+            return "Cancelled before service replacement.".to_owned().into();
         }
         if candidate == self.service.image {
-            return "Completed. The service already runs that image. No recreation needed.".into();
+            return "Completed. The service already runs that image. No recreation needed."
+                .to_owned()
+                .into();
         }
         progress.send_replace(BUSY);
-        let failure = match timeout(
+        let cause = match timeout(
             Duration::from_secs(150),
             self.replace(t, &self.destination, &candidate, &self.service.image),
         )
@@ -545,18 +549,34 @@ impl Plan {
                     } else {
                         "Rolled back"
                     }
-                );
+                )
+                .into();
             }
-            Ok(Err(e)) => e.to_string().trim_end_matches('.').to_owned(),
+            Ok(Err(e)) => {
+                // The disconnect notice can trail the failed command.
+                if ssh_error(&e) == Some(&SshError::Closed)
+                    && let Some(lease) = &t.lease
+                {
+                    let mut closed = lease.closed();
+                    let _ = timeout(Duration::from_secs(2), closed.wait_for(Option::is_some)).await;
+                }
+                e
+            }
             Err(_) => {
                 return format!(
                     "Timed out waiting for Compose. Outcome unknown. Inspect the service and retained image {} before recovery.",
                     recovery(&self.service.image)
-                );
+                )
+                .into();
             }
         };
         progress.send_replace("Update failed. Restoring the original image and verifying health…");
-        match timeout(Duration::from_secs(150), self.recover(t, &candidate)).await {
+        // Recovery needs a live connection. Sign in outside its timeout.
+        let fresh = t.reconnected().await;
+        let t = fresh.as_ref().unwrap_or(t);
+        let failure = cause.to_string();
+        let failure = failure.trim_end_matches('.');
+        let detail = match timeout(Duration::from_secs(150), self.recover(t, &candidate)).await {
             Ok(Ok("original container remained active")) => {
                 format!("Failed. {failure}. Original container remained active.")
             }
@@ -568,7 +588,8 @@ impl Plan {
                 "Failed. {failure}. Could not verify rollback. Inspect the service and retained image {} before retrying.",
                 recovery(&self.service.image)
             ),
-        }
+        };
+        Ended::failed(detail, &cause)
     }
 }
 

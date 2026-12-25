@@ -22,13 +22,17 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(bytes)
 }
 
+/// Tests seal and open with this one and never touch the device key of the
+/// person who runs them. Everything else is the code that users run.
+#[cfg(test)]
+fn device_key(_create: bool) -> Result<Secret> {
+    Ok(Zeroizing::new([42; 32]))
+}
+
 // This key is separate from the database and any synced profile. Never create
 // a replacement during decryption. A lost or inaccessible key must fail closed.
-#[cfg(target_os = "linux")]
+#[cfg(all(not(test), target_os = "linux"))]
 fn device_key(create: bool) -> Result<Secret> {
-    use rustix::fs::{Mode, OFlags};
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    use std::{fs, io::Read};
     let dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -41,15 +45,22 @@ fn device_key(create: bool) -> Result<Secret> {
         .context(KEY_STORE)?
         .join("rs-termix")
         .join("device");
+    device_key_in(&dir, create)
+}
+#[cfg(target_os = "linux")]
+fn device_key_in(dir: &std::path::Path, create: bool) -> Result<Secret> {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::{fs, io::Read};
     if create {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&dir)?;
+            .create(dir)?;
     }
     let uid = rustix::process::geteuid().as_raw();
     let directory = rustix::fs::open(
-        &dir,
+        dir,
         OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY,
         Mode::empty(),
     )?;
@@ -95,7 +106,7 @@ fn device_key(create: bool) -> Result<Secret> {
     Ok(key)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(all(not(test), any(windows, target_os = "macos")))]
 fn device_key(create: bool) -> Result<Secret> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     // Concurrent first attachments must not initialize different device keys.
@@ -206,8 +217,20 @@ impl Identity {
             })
         }
     }
-    fn validate(bytes: &[u8]) -> Result<()> {
-        let file = Self::materialize(bytes).map_err(|_| anyhow!(KEY_STORE))?;
+    /// Read in process where possible, so attaching a key needs no OpenSSH.
+    /// Formats only OpenSSH reads stay attachable for it.
+    fn validate(text: &str) -> Result<()> {
+        // Its header alone says "encrypted", so a damaged one would only show
+        // up later, as a wrong passphrase.
+        if text.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
+            ensure!(encrypted_pkcs8(text).is_some(), INVALID);
+        } else if text.contains("Proc-Type: 4,ENCRYPTED") {
+            ensure!(encrypted_pem(text).is_some(), INVALID);
+        }
+        if crate::ssh::classify(text) != crate::ssh::KeyState::Unsupported {
+            return Ok(());
+        }
+        let file = Self::materialize(text.as_bytes()).map_err(|_| anyhow!(KEY_STORE))?;
         #[cfg(windows)]
         let program = r"C:\Windows\System32\OpenSSH\ssh-keygen.exe";
         #[cfg(not(windows))]
@@ -235,6 +258,69 @@ impl Identity {
         ensure!(result.status.success() || protected, INVALID);
         Ok(())
     }
+}
+
+/// Split one DER element with this tag from what follows it.
+fn der(bytes: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+    let (&[found, first], rest) = bytes.split_first_chunk::<2>()?;
+    let (length, rest) = match first {
+        0..=0x7f => (first.into(), rest),
+        0x81..=0x84 => {
+            let (length, rest) = rest.split_at_checked((first & 0x7f).into())?;
+            let length = length.iter().fold(0, |n, &b| n << 8 | usize::from(b));
+            (length, rest)
+        }
+        _ => return None,
+    };
+    (found == tag).then(|| rest.split_at_checked(length))?
+}
+
+/// Check the outline of a PKCS#8 EncryptedPrivateKeyInfo: a sequence of the
+/// algorithm and the encrypted bytes. The rest needs the passphrase.
+fn encrypted_pkcs8(text: &str) -> Option<()> {
+    use base64::Engine as _;
+    let body: String = text.lines().filter(|l| !l.starts_with("-----")).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .ok()?;
+    let (info, after) = der(&bytes, 0x30)?;
+    let (algorithm, rest) = der(info, 0x30)?;
+    let (data, end) = der(rest, 0x04)?;
+    der(algorithm, 0x06)?;
+    (after.is_empty() && end.is_empty() && !data.is_empty()).then_some(())
+}
+
+/// Check the outline of a PEM key that OpenSSL encrypted itself: its headers and
+/// whole cipher blocks, as many as the shortest key of its kind needs. More can
+/// only be known with the passphrase: a whole line missing from the middle of a
+/// long key is still taken for a wrong passphrase later.
+fn encrypted_pem(text: &str) -> Option<()> {
+    use base64::Engine as _;
+    let mut lines = text.lines();
+    // A key of 1024 bits, or of 256 bits without its optional public key.
+    let least = match lines.next()? {
+        "-----BEGIN RSA PRIVATE KEY-----" => 560,
+        "-----BEGIN EC PRIVATE KEY-----" => 56,
+        _ => return None,
+    };
+    (lines.next()?.trim_end() == "Proc-Type: 4,ENCRYPTED").then_some(())?;
+    let (cipher, iv) = lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?;
+    // The IV of a block cipher is one block.
+    let block = match cipher {
+        "DES-CBC" | "DES-EDE3-CBC" => 8,
+        "AES-128-CBC" | "AES-192-CBC" | "AES-256-CBC" => 16,
+        _ => return None,
+    };
+    let iv = iv.trim_end();
+    (iv.len() == 2 * block && iv.bytes().all(|b| b.is_ascii_hexdigit())).then_some(())?;
+    let body: String = lines
+        .map(str::trim_end)
+        .take_while(|l| !l.starts_with("-----"))
+        .collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .ok()?;
+    (bytes.len() >= least && bytes.len().is_multiple_of(block)).then_some(())
 }
 
 fn normalize(text: &str) -> Result<Zeroizing<String>> {
@@ -285,7 +371,7 @@ pub(crate) async fn save(
         Some(
             tokio::task::spawn_blocking(move || {
                 let value = normalize(&text)?;
-                Identity::validate(value.as_bytes())?;
+                Identity::validate(&value)?;
                 let master = device_key(true).map_err(|_| anyhow!(KEY_STORE))?;
                 Ok::<_, anyhow::Error>((value, master))
             })
@@ -322,19 +408,30 @@ pub(crate) async fn resolve(store: &Store, target: &Endpoint) -> Result<Option<I
     if target.id.is_empty() || crate::terminal::flags().iter().any(|s| s == "-i") {
         return Ok(None);
     }
+    let Some(bytes) = private_key(store, target).await? else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || Identity::materialize(&bytes))
+        .await
+        .context(UNAVAILABLE)?
+        .map(Some)
+        .map_err(|_| anyhow!(UNAVAILABLE))
+}
+
+/// The attached key, decrypted in memory only. Fails if the host changed.
+pub(crate) async fn private_key(
+    store: &Store,
+    target: &Endpoint,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let Some(blob) = store.encrypted_identity(target).await? else {
         return Ok(None);
     };
     let target = target.clone();
-    tokio::task::spawn_blocking(move || {
-        let master = device_key(false)?;
-        let bytes = unseal(&master, &target, &blob)?;
-        Identity::materialize(&bytes)
-    })
-    .await
-    .context(UNAVAILABLE)?
-    .map(Some)
-    .map_err(|_| anyhow!(UNAVAILABLE))
+    tokio::task::spawn_blocking(move || unseal(&device_key(false)?, &target, &blob))
+        .await
+        .context(UNAVAILABLE)?
+        .map(Some)
+        .map_err(|_| anyhow!(UNAVAILABLE))
 }
 
 pub(crate) fn flags(identity: Option<&Identity>) -> Vec<std::ffi::OsString> {
@@ -364,7 +461,7 @@ pub(crate) async fn import_termix(
     store
         .import_termix_keys(bytes, apply, include_keys, |host, text, write| {
             let value = normalize(text)?;
-            Identity::validate(value.as_bytes())?;
+            Identity::validate(&value)?;
             if write {
                 let master = device_key(true).map_err(|_| anyhow!(KEY_STORE))?;
                 Ok(Some(seal(
@@ -404,6 +501,144 @@ mod tests {
         assert!(unseal(&key, &other, &data).is_err());
         assert!(unseal(&Zeroizing::new([32; 32]), &endpoint, &data).is_err());
         assert!(unseal(&key, &endpoint, &[]).is_err());
+    }
+    #[test]
+    fn keys_are_checked_without_openssh() {
+        for text in [
+            include_str!("ssh/testdata/openssh_ed25519"),
+            include_str!("ssh/testdata/pkcs8_rsa_encrypted"),
+        ] {
+            Identity::validate(&normalize(text).unwrap()).unwrap();
+        }
+    }
+    #[test]
+    fn damaged_encrypted_keys_are_refused() {
+        let good = include_str!("ssh/testdata/pkcs8_rsa_encrypted");
+        let mut lines: Vec<_> = good.trim().lines().collect();
+        lines.remove(5);
+        let shortened = lines.join("\n");
+        let wrap = |body| {
+            format!(
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\n{body}\n-----END ENCRYPTED PRIVATE KEY-----"
+            )
+        };
+        for text in [
+            shortened,
+            wrap("bm90IGEga2V5"), // "not a key"
+            wrap("%%%"),
+            wrap(""),
+            wrap("MAA="),     // an empty sequence
+            wrap("MIT/////"), // longer than the text
+        ] {
+            let error = Identity::validate(&normalize(&text).unwrap()).unwrap_err();
+            assert_eq!(error.to_string(), INVALID, "{text}");
+        }
+    }
+    #[test]
+    fn damaged_legacy_encrypted_keys_are_refused() {
+        let aes128 = include_str!("ssh/testdata/pkcs1_rsa_aes128");
+        let validate = |text: &str| Identity::validate(&normalize(text)?);
+        for text in [
+            aes128,
+            include_str!("ssh/testdata/pkcs1_rsa_aes256"),
+            include_str!("ssh/testdata/sec1_ecdsa_encrypted"),
+            include_str!("ssh/testdata/sec1_ecdsa_encrypted_no_public"),
+            include_str!("ssh/testdata/sec1_ecdsa_encrypted_no_public_des3"),
+        ] {
+            assert!(encrypted_pem(&normalize(text).unwrap()).is_some());
+            validate(text).unwrap();
+        }
+        validate(aes128).unwrap();
+        validate(&aes128.replace('\n', "\r\n")).unwrap();
+
+        let lines: Vec<_> = aes128.trim().lines().collect();
+        let (head, body) = lines.split_at(4);
+        let (end, body) = body.split_last().unwrap();
+        let build = |head: &[&str], body: &[&str]| [head, body, &[*end]].concat().join("\n");
+        let cut = &body[0][..40];
+        let shorter: Vec<_> = body.iter().map(|_| cut).collect();
+        for (what, text) in [
+            ("empty", build(head, &[])),
+            ("garbage", build(head, &["%%% not base64 %%%"])),
+            ("too short", build(head, &body[..3])),
+            (
+                "cut in a line",
+                build(head, &[&body[..15], &[cut]].concat()),
+            ),
+            ("cut lines", build(head, &shorter[..13])),
+            ("no IV", build(&[head[0], head[1], ""], body)),
+            (
+                "short IV",
+                build(&[head[0], head[1], "DEK-Info: AES-128-CBC,2EE9", ""], body),
+            ),
+            (
+                "unknown cipher",
+                build(&[head[0], head[1], "DEK-Info: ROT-13,00", ""], body),
+            ),
+        ] {
+            let error = validate(&text).unwrap_err();
+            assert_eq!(error.to_string(), INVALID, "{what}");
+        }
+    }
+    #[tokio::test]
+    async fn saved_keys_open_only_for_their_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("keys.db")).await.unwrap();
+        let draft = |port| NewHost {
+            name: "Synthetic".into(),
+            address: "demo.invalid".into(),
+            port,
+            username: "tester".into(),
+            folder: String::new(),
+            tags: vec![],
+            pinned: false,
+        };
+        let text = include_str!("ssh/testdata/openssh_ed25519");
+        let bad = Some(Zeroizing::new("not a key".to_owned()));
+        assert!(save(&store, "", draft(22), bad, false).await.is_err());
+        assert!(store.list_hosts().await.unwrap().is_empty());
+        let key = Some(Zeroizing::new(text.to_owned()));
+        let host = save(&store, "", draft(22), key, false).await.unwrap();
+        let endpoint = Endpoint::from(&host);
+        let blob = store.encrypted_identity(&endpoint).await.unwrap().unwrap();
+        assert!(!blob.windows(8).any(|w| text.as_bytes().starts_with(w)));
+        let open = private_key(&store, &endpoint).await.unwrap().unwrap();
+        assert_eq!(&**open, normalize(text).unwrap().as_bytes());
+        // The same bytes under another destination.
+        let moved = store.save_host(None, draft(23), |_| Ok(KeyChange::Replace(blob)));
+        let moved = Endpoint::from(&moved.await.unwrap());
+        let error = private_key(&store, &moved).await.unwrap_err();
+        assert_eq!(error.to_string(), UNAVAILABLE);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn device_key_must_be_private_and_whole() {
+        use std::{
+            fs::{Permissions, set_permissions, write},
+            os::unix::fs::PermissionsExt,
+        };
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("rs-termix").join("device");
+        // Opening a key never creates one.
+        assert!(device_key_in(&dir, false).is_err());
+        assert!(!dir.exists());
+        let created = device_key_in(&dir, true).unwrap();
+        for create in [false, true] {
+            assert_eq!(device_key_in(&dir, create).unwrap(), created);
+        }
+        let path = dir.join("ssh.key");
+        let mode = |path: &std::path::Path, mode| {
+            set_permissions(path, Permissions::from_mode(mode)).unwrap()
+        };
+        mode(&path, 0o640);
+        assert!(device_key_in(&dir, true).is_err());
+        mode(&path, 0o600);
+        mode(&dir, 0o755);
+        assert!(device_key_in(&dir, true).is_err());
+        mode(&dir, 0o700);
+        write(&path, [5; 31]).unwrap();
+        assert!(device_key_in(&dir, true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [5; 31]);
     }
     #[test]
     fn reject_public_malformed_and_oversize_keys() {

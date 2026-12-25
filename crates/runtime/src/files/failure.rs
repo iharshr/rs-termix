@@ -1,6 +1,7 @@
 //! The reasons a file operation can fail, in words that are safe to show.
 
 use super::LIMIT;
+use crate::ssh::SshError;
 
 /// Longest excerpt of child or server output that may reach a user.
 const EXCERPT: usize = 200;
@@ -23,6 +24,11 @@ pub(crate) enum FileFailure {
     WriteFailed,
     /// SFTP v3 does not say whether the folder or the disk is the reason.
     TemporaryFailed,
+    /// The built-in SSH engine could not connect or lost the connection.
+    Ssh(SshError),
+    /// The session was lost while the server may have been changing something.
+    /// None: the reason is not known.
+    Unfinished(Option<SshError>),
     /// Construct with [`FileFailure::other`] so the text is always redacted.
     Other(String),
 }
@@ -37,7 +43,7 @@ impl std::fmt::Display for FileFailure {
                 "WARNING: this server's host key has CHANGED. Someone may be intercepting the connection. Do not trust it until you have verified the new fingerprint with the server's administrator."
             }
             Self::AuthFailed => {
-                "Authentication failed. Files needs an SSH key or agent that works without a prompt; passwords and key passphrases are not supported in Files yet."
+                "Authentication failed. With system OpenSSH, Files needs an SSH key or agent that works without a prompt. Use the built-in SSH engine for this host to sign in with a password or key passphrase."
             }
             Self::LoginRejected => "The server rejected the FTP username or password.",
             Self::EncryptionRequired => {
@@ -69,6 +75,22 @@ impl std::fmt::Display for FileFailure {
             Self::TemporaryFailed => {
                 "Could not create a temporary file beside the original, so it was not changed. The folder may be read-only or the disk full."
             }
+            Self::Ssh(SshError::SftpRefused) => {
+                "SFTP is not available for this user on this server. Ask its administrator to enable the SFTP subsystem."
+            }
+            Self::Ssh(SshError::ChannelRefused) => {
+                "Too many sessions are open on this server. Close a terminal or another tool that uses it, then retry."
+            }
+            Self::Ssh(error) => error.message(),
+            Self::Unfinished(reason) => {
+                let reason = reason
+                    .as_ref()
+                    .map_or("The SFTP session ended unexpectedly.", SshError::message);
+                return write!(
+                    f,
+                    "{reason} The change may be incomplete. Check the destination before retrying."
+                );
+            }
             Self::Other(detail) => return write!(f, "File operation failed: {detail}"),
         };
         f.write_str(text)
@@ -77,6 +99,14 @@ impl std::fmt::Display for FileFailure {
 impl std::error::Error for FileFailure {}
 
 impl FileFailure {
+    /// The SSH failure behind this one, for its stable code.
+    pub(super) fn ssh(&self) -> Option<&SshError> {
+        match self {
+            Self::Ssh(error) | Self::Unfinished(Some(error)) => Some(error),
+            _ => None,
+        }
+    }
+
     pub(super) fn other(detail: &str) -> Self {
         let detail = excerpt(detail);
         Self::Other(if detail.is_empty() {

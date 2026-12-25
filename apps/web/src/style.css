@@ -848,6 +848,70 @@ dd {
     gap: 0;
   }
 }
+.tab-state {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.tab-state[data-state='connected'] {
+  background: #a8cb90;
+}
+.tab-state[data-state='connecting'],
+.tab-state[data-state='reconnecting'] {
+  background: var(--accent);
+}
+.tab-state[data-state='closed'] {
+  background: transparent;
+  border: 1px solid var(--muted);
+}
+.terminal-state.waiting {
+  color: var(--accent);
+}
+/* The banner lies over the screen, so the terminal never changes size. */
+.terminal-body {
+  position: relative;
+  flex: 1;
+  min-height: 100px;
+  display: flex;
+  flex-direction: column;
+}
+.terminal-banner {
+  position: absolute;
+  z-index: 5;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  max-height: calc(100% - 16px);
+  overflow: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  box-shadow: 0 8px 24px #000a;
+  font-size: 11px;
+}
+.terminal-banner.failed {
+  border-color: #d35443;
+}
+.terminal-banner p {
+  flex: 1 1 200px;
+  overflow-wrap: anywhere;
+}
+.terminal-banner p strong {
+  display: block;
+}
+.terminal-banner > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 .terminal-surface {
   width: 100%;
   min-width: 0;

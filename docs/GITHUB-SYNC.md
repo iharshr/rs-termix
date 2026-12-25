@@ -57,7 +57,7 @@ As an alternative, [create a fine-grained personal access token](https://github.
 
 | Included in the encrypted snapshot | Stays on each device |
 | --- | --- |
-| SSH host IDs, names, addresses, ports, usernames, groups, tags and pins | Private keys, SSH agent, accepted host keys and credentials |
+| SSH host IDs, names, addresses, ports, usernames, groups, tags and pins | Private keys, saved passwords and passphrases, SSH agent, accepted host keys, SSH authentication and engine choices, and other credentials |
 | Saved remote folder bookmarks | Local file picker paths and transfer state |
 | Named layouts, ordered tab and pane definitions, host IDs and destinations, divider positions and assistant visibility | Restore-on-startup switch, last workspace, drafts, terminal buffers, active connections and Quick Connect targets |
 | Script definitions including literal command text, remote working directory and destination | Prompted parameter values, execution approvals and output |
@@ -115,7 +115,7 @@ A merge can replace data that matters on this device. Sync holds a host deletion
 
 A hold is reported alongside a successful sync or preview. It is not an error, including with `--apply`. The preview and the sync status name up to three held hosts, where each one moved or that it was deleted, and what would be affected here. The notice returns until the difference is resolved. In either UI, delete the host on both devices or give both copies the same details. If the other device moves the host back to its earlier destination, the hold ends. The scripts and folders saved here stay and are published again. If both devices then have different versions of one script, sync stops with a conflict.
 
-A hold can also be settled with the `keep-mine` and `accept-theirs` account actions. These exist in the engine and API only: desktop and web have no control for them, and the manual CLI has no option. In a browser runtime with sync enabled, the status from `POST /api/sync` lists each hold in `held`. An authenticated client sends either action with that entry's `review` value in `hold`. The entry also counts the scripts and folders saved for the host on each device. `keep-mine` publishes this device's host, folders and scripts, and removes the ones the other device saved for that host. `accept-theirs` applies the other change. It discards the folders and scripts saved here for that host, and any attached key unless the destination stays the same. The `review` value covers the contents of the scripts and folders on both sides, not only their number. If the held change is different by then, nothing is applied for it and the list is refreshed.
+You can also settle a hold in **Account & sync** on desktop or web with **Keep mine** or **Accept theirs**. Each lists what would be removed and asks again before removing anything. The manual CLI has no option. An authenticated client can use the `keep-mine` and `accept-theirs` actions of `POST /api/sync`, sending a held entry's `review` value in `hold`. **Keep mine** publishes this device's host, folders and scripts, and removes the ones the other device saved for that host. **Accept theirs** applies the other change. It discards the folders and scripts saved here for that host, and any attached key unless the destination stays the same. The `review` value covers the contents of the scripts and folders on both sides, not only their number. If the held change is different by then, nothing is applied for it and the list is refreshed.
 
 ## Manual CLI
 

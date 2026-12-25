@@ -1,6 +1,8 @@
 <script lang="ts">
   import { untrack, tick } from 'svelte';
   import type { Host } from './types';
+  import { sshCause, type SshCause } from './ssh';
+  import SshActions from './SshActions.svelte';
   type Row = {
     kind: string;
     id: string;
@@ -41,6 +43,19 @@
     onprepare: (draft: string) => void;
     ondownload?: (file: string) => Promise<void>;
   } = $props();
+  // What can be done about the message in `error`.
+  let cause = $state<
+    (SshCause & { message: string; again?: () => void }) | null
+  >(null);
+  // `again` must only read: a change may already have reached the server.
+  function fail(e: unknown, fallback: string, again?: () => void) {
+    error = e instanceof Error ? e.message : fallback;
+    cause = { ...sshCause(e), message: error, again };
+  }
+  function reload() {
+    error = '';
+    void load();
+  }
   let hostId = $state(''),
     rows = $state<Row[]>([]),
     backups = $state<Row[]>([]),
@@ -130,7 +145,7 @@
       }
     } catch (e) {
       if (current === generation && sequence === loadGeneration)
-        error = e instanceof Error ? e.message : 'Could not load Docker.';
+        fail(e, 'Could not load Docker.', reload);
     } finally {
       if (current === generation && sequence === loadGeneration)
         loading = false;
@@ -168,7 +183,13 @@
       }
     } catch (e) {
       if (current === generation)
-        error = e instanceof Error ? e.message : 'Docker operation failed.';
+        fail(
+          e,
+          'Docker operation failed.',
+          op.action === 'logs' || op.action === 'diagnose'
+            ? () => void act(op)
+            : undefined,
+        );
     } finally {
       if (current === generation) busy = false;
     }
@@ -199,7 +220,7 @@
       }
     } catch (e) {
       if (current === generation) {
-        error = e instanceof Error ? e.message : 'Could not check operation.';
+        fail(e, 'Could not check operation.', reload);
         job = null;
       }
     } finally {
@@ -289,9 +310,18 @@
   <p class="muted">
     {host
       ? `Docker runs over SSH on ${host.address}.`
-      : 'Docker runs on the machine hosting Termix, which may differ from this browser.'}
+      : 'Docker runs on the machine hosting rs-termix, which may differ from this browser.'}
   </p>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
+  {#if error && cause?.message === error}
+    <SshActions
+      code={cause.code}
+      hostKey={cause.hostKey}
+      disabled={busy || loading || !!job}
+      onsignin={reload}
+      onretry={cause.again}
+    />
+  {/if}
   <nav class="sections" aria-label="Docker sections">
     {#each ['containers', 'images', 'compose', 'volumes', 'backups'] as name}<button
         class={{ chosen: section === name }}

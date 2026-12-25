@@ -2,13 +2,17 @@
 //! Launching this mode never starts the HTTP server.
 mod account;
 mod catalog;
+mod destinations;
 mod docker;
 mod manager;
 mod network;
 mod projects;
+mod prompts;
 mod screen;
 mod scripts;
 mod sessions;
+#[cfg(test)]
+mod ssh_tests;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -48,6 +52,11 @@ struct Client {
     hosts: Rc<RefCell<Vec<Host>>>,
     saving: Rc<Cell<bool>>,
     edit_private_key: Rc<RefCell<Option<zeroize::Zeroizing<String>>>>,
+    // The SSH choices the editor opened with. None until they are read.
+    edit_ssh: Rc<Cell<Option<catalog::SshChoice>>>,
+    ssh: crate::ssh::Engine,
+    ssh_state: Rc<prompts::State>,
+    destinations: Rc<destinations::Destinations>,
     workspace: Rc<RefCell<workspace::Workspace>>,
     sessions: Rc<RefCell<Vec<sessions::Tab>>>,
     manager: Rc<RefCell<manager::Manager>>,
@@ -82,6 +91,17 @@ fn rows<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 
 impl Client {
     fn new(ui: &MainWindow, store: Store, hosts: Vec<Host>, db: PathBuf) -> Self {
+        let ssh = crate::ssh::Engine::new(store.clone(), &db);
+        Self::with_engine(ui, store, hosts, db, ssh)
+    }
+
+    fn with_engine(
+        ui: &MainWindow,
+        store: Store,
+        hosts: Vec<Host>,
+        db: PathBuf,
+        ssh: crate::ssh::Engine,
+    ) -> Self {
         ui.on_project_clones(|source| projects::clones(&source));
         Self {
             ui: ui.as_weak(),
@@ -89,6 +109,9 @@ impl Client {
             hosts: Rc::new(RefCell::new(hosts)),
             saving: Default::default(),
             edit_private_key: Default::default(),
+            edit_ssh: Default::default(),
+            ssh_state: Default::default(),
+            destinations: Rc::new(destinations::Destinations::open(&db)),
             workspace: Default::default(),
             sessions: Default::default(),
             manager: Default::default(),
@@ -97,11 +120,11 @@ impl Client {
             chat_epoch: Default::default(),
             chat_cancel: Default::default(),
             scripts: Default::default(),
-            docker: crate::docker::Manager::new(&db, true),
+            docker: crate::docker::Manager::new(&db, true).with_engine(ssh.clone()),
             docker_state: Default::default(),
             projects: crate::projects::Manager::new(&db, store.clone(), true),
             project_state: Default::default(),
-            network: crate::network::Manager::new(&db, true, true),
+            network: crate::network::Manager::new(&db, true, true).with_engine(ssh.clone()),
             network_state: Default::default(),
             account: crate::account::Manager::new(store, &db, true),
             account_pending: Default::default(),
@@ -112,6 +135,7 @@ impl Client {
             account_settings: Default::default(),
             account_generation: Default::default(),
             closing: Default::default(),
+            ssh,
             db,
         }
     }
@@ -165,14 +189,15 @@ impl Client {
             "key-paste" | "key-file" | "key-remove" | "key-keep" | "editor-cancel" => {
                 self.catalog_action(ui, action, arg)
             }
-            "new-host" | "edit" | "pin" | "save" | "delete" | "confirm-delete" | "quick-save"
-            | "search" | "hosts-prev" | "hosts-next" | "import" => {
+            "new-host" | "edit" | "pin" | "save" | "save-connect" | "delete" | "confirm-delete"
+            | "quick-save" | "search" | "hosts-prev" | "hosts-next" | "import" => {
                 self.catalog_action(ui, action, arg)
             }
-            "connect" | "quick-connect" | "select-session" | "close-session" | "disconnect"
-            | "reconnect" | "split" | "split-direction" | "copy-terminal" | "paste-terminal" => {
-                self.session_action(ui, action, arg)
-            }
+            "connect" | "connect-confirm" | "connect-cancel" | "quick-connect"
+            | "select-session" | "close-session" | "disconnect" | "reconnect" | "resume"
+            | "terminal-host-key" | "split" | "split-direction" | "copy-terminal"
+            | "paste-terminal" => self.session_action(ui, action, arg),
+            a if a.starts_with("ssh-") => self.ssh_action(ui, a, arg),
             a if a.starts_with("account-") => self.account_action(ui, a, arg),
             a if a.starts_with("project-") => self.project_action(ui, a, arg),
             a if a.starts_with("docker-") => self.docker_action(ui, action, arg),
@@ -267,13 +292,30 @@ impl Client {
                     .await?;
                 Some(save_diagnostics(&db, file.path()).await)
             },
-            |_, ui, saved| {
+            |this, ui, saved| {
+                if saved.is_none() {
+                    this.check_chooser(|ui, text| {
+                        ui.set_diagnostics_notice(
+                            format!("{text} Or run: rs-termix diagnostics --output FILE").into(),
+                        );
+                        ui.set_status(text.into());
+                    });
+                }
                 ui.set_diagnostics_busy(false);
                 let notice = diagnostics_notice(saved);
                 ui.set_diagnostics_notice(notice.as_str().into());
                 ui.set_status(notice.into());
             },
         );
+    }
+
+    /// After a dialog that returned nothing: say so if none could open at all.
+    fn check_chooser(&self, show: impl FnOnce(&MainWindow, &str) + 'static) {
+        self.task(chooser_missing(), move |_, ui, missing| {
+            if missing {
+                show(ui, NO_CHOOSER);
+            }
+        });
     }
 
     /// Whether the window may close now. While a project changes infrastructure
@@ -333,9 +375,12 @@ impl Client {
         let provider = ui.get_ai_provider().to_string();
         let ai = match provider.as_str() {
             "codex" | "claude" => {
-                if !crate::ai::runners::installed(&provider) {
+                let found = crate::ai::runners::lookup(&provider);
+                if !matches!(found, crate::ai::runners::Found::Usable(_)) {
                     ui.set_status(
-                        if provider == "codex" {
+                        if found == crate::ai::runners::Found::Exposed {
+                            "CLI found but not used: other users can write to it or its folder"
+                        } else if provider == "codex" {
                             "Install Codex CLI, then run codex login"
                         } else {
                             "Install Claude Code, then run claude auth login"
@@ -423,6 +468,39 @@ impl Client {
             },
         );
     }
+}
+
+const NO_CHOOSER: &str =
+    "No file dialog could open. Install zenity or a desktop portal (xdg-desktop-portal).";
+
+/// rfd reports a dialog that could not open like one that was cancelled.
+async fn chooser_missing() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let zenity = std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join("zenity").is_file()));
+        if zenity {
+            return false;
+        }
+        let portal = async {
+            let bus = zbus::Connection::session().await.ok()?;
+            bus.call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.freedesktop.portal.FileChooser", "version"),
+            )
+            .await
+            .ok()
+        };
+        !matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), portal).await,
+            Ok(Some(_))
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 async fn save_diagnostics(db: &Path, file: &Path) -> std::io::Result<PathBuf> {
@@ -526,6 +604,7 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
     });
     client.account_action(&ui, "account-poll", "");
     client.install_terminal_input(&ui);
+    client.watch_prompts();
     let controller = client.clone();
     ui.window()
         .on_close_requested(move || match controller.ui.upgrade() {
@@ -574,6 +653,7 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         }
         client.network.shutdown().await;
         client.sessions.borrow_mut().clear();
+        client.ssh.shutdown().await;
         anyhow::bail!(
             "rs-termix stopped after an unexpected error. A crash report was saved in the logs folder of its data directory."
         );
@@ -593,6 +673,7 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
     client.stop_ai(&ui);
     client.network.shutdown().await;
     client.sessions.borrow_mut().clear();
+    client.ssh.shutdown().await;
     startup_saved?;
     result.map_err(|e| anyhow::anyhow!("Desktop event loop failed: {e}"))
 }

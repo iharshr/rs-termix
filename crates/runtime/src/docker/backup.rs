@@ -2,10 +2,7 @@
 use super::{Row, Target};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-};
+use std::path::{Path, PathBuf};
 use tokio::{
     fs::{self, File, OpenOptions},
     io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
@@ -175,10 +172,12 @@ pub(super) async fn verified_file(dir: &Path, name: &str) -> Result<File> {
 
 pub(super) async fn remote_output(target: &Target, script: &str, limit: u64) -> Result<Vec<u8>> {
     let mut cmd = target.ssh(script)?;
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped());
-    let (mut child, errors) = target.spawn(&mut cmd, "Cannot start remote backup operation")?;
+    cmd.stdout_piped();
+    let (mut running, errors) = target
+        .spawn(&mut cmd, "Cannot start remote backup operation")
+        .await?;
     let mut data = Vec::new();
-    child
+    running
         .stdout
         .take()
         .context("Cannot read remote backup operation")?
@@ -191,7 +190,7 @@ pub(super) async fn remote_output(target: &Target, script: &str, limit: u64) -> 
         "Remote backup response exceeds limit"
     );
     target
-        .finish(child, errors, "Remote backup operation failed")
+        .finish(running, errors, "Remote backup operation failed")
         .await?;
     Ok(data)
 }
@@ -219,10 +218,12 @@ pub(super) async fn save_remote_command(
             "set -eu; d={REMOTE_DIR}; test ! -L \"$d\"; test -f \"$d/{name}\"; test ! -L \"$d/{name}\"; cat \"$d/{name}\""
         );
         let mut cmd = target.ssh(&script)?;
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped());
-        let (mut child, errors) = target.spawn(&mut cmd, "Cannot download Docker backup")?;
+        cmd.stdout_piped();
+        let (mut running, errors) = target
+            .spawn(&mut cmd, "Cannot download Docker backup")
+            .await?;
         let (actual, _) = stream(
-            &mut child
+            &mut running
                 .stdout
                 .take()
                 .context("Cannot download Docker backup")?,
@@ -230,7 +231,7 @@ pub(super) async fn save_remote_command(
         )
         .await?;
         target
-            .finish(child, errors, "Backup download failed")
+            .finish(running, errors, "Backup download failed")
             .await?;
         ensure!(
             actual == digest,
@@ -266,10 +267,12 @@ pub(super) async fn save(target: &Target, id: &str, local: bool, remote: bool) -
     }
     let (temp, mut file) = temporary(&target.dir).await?;
     let mut command = target.docker(&["image", "save", id])?;
-    command.stdout(Stdio::piped()).stdin(Stdio::null());
-    let (mut child, errors) = target.spawn(&mut command, "Cannot start Docker image save")?;
+    command.stdout_piped();
+    let (mut running, errors) = target
+        .spawn(&mut command, "Cannot start Docker image save")
+        .await?;
     let (digest, size) = stream(
-        &mut child
+        &mut running
             .stdout
             .take()
             .context("Cannot read Docker image save")?,
@@ -277,7 +280,7 @@ pub(super) async fn save(target: &Target, id: &str, local: bool, remote: bool) -
     )
     .await?;
     target
-        .finish(child, errors, "Docker image save failed")
+        .finish(running, errors, "Docker image save failed")
         .await?;
     ensure!(size > 0, "Docker returned an empty image archive");
     file.sync_all()
@@ -307,9 +310,11 @@ pub(super) async fn load(target: &Target, name: &str, remote: bool) -> Result<St
     }
     let mut file = verified_file(&target.dir, name).await?;
     let mut cmd = target.docker(&["image", "load"])?;
-    cmd.stdin(Stdio::piped()).stdout(Stdio::null());
-    let (mut child, errors) = target.spawn(&mut cmd, "Cannot start Docker image load")?;
-    let mut input = child
+    cmd.stdin_piped();
+    let (mut running, errors) = target
+        .spawn(&mut cmd, "Cannot start Docker image load")
+        .await?;
+    let mut input = running
         .stdin
         .take()
         .context("Cannot write Docker image load")?;
@@ -320,7 +325,7 @@ pub(super) async fn load(target: &Target, name: &str, remote: bool) -> Result<St
     .await;
     drop(input);
     target
-        .finish(child, errors, "Docker image load failed")
+        .finish(running, errors, "Docker image load failed")
         .await?;
     sent.context("Docker image load failed")?;
     Ok("Docker image archive verified and loaded".into())
@@ -388,10 +393,10 @@ pub(super) async fn list(target: &Target) -> Result<Vec<Row>> {
             "set -eu; d={REMOTE_DIR}; if test -d \"$d\"; then test ! -L \"$d\"; find \"$d\" -maxdepth 1 -type f -name '*.tar' -exec basename {{}} \\;; fi"
         );
         let mut cmd = target.ssh(&script)?;
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped());
-        let (mut child, errors) = target.spawn(&mut cmd, "Cannot list remote backups")?;
+        cmd.stdout_piped();
+        let (mut running, errors) = target.spawn(&mut cmd, "Cannot list remote backups").await?;
         let mut bytes = Vec::new();
-        child
+        running
             .stdout
             .take()
             .context("Cannot list remote backups")?
@@ -403,7 +408,7 @@ pub(super) async fn list(target: &Target) -> Result<Vec<Row>> {
             bail!("Remote backup listing exceeds limit");
         }
         target
-            .finish(child, errors, "Cannot list remote backups")
+            .finish(running, errors, "Cannot list remote backups")
             .await?;
         let listing = std::str::from_utf8(&bytes).context("Invalid remote backup listing")?;
         rows.extend(listing.lines().filter_map(|s| row(s, true)).take(1000));
@@ -437,6 +442,8 @@ mod tests {
         verified_file(&dir, &name).await.unwrap();
         let target = Target {
             identity: None,
+            lease: None,
+            route: None,
             host: None,
             dir: dir.clone(),
         };

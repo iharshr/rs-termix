@@ -7,6 +7,8 @@ The caller provisions Xvfb/Xwayland; this script NEVER starts an X server.
     scripts/test-native-ssh.py /absolute/rs-termix /tmp/empty-native-ssh-output
 
 Uses reviewed coordinates from desktop-smoke.json and the compact 1280x800 layout.
+--paste-key starts without a known_hosts file. It reads the fingerprint in the
+first-use dialog, compares it with the fixture's key and only then trusts it.
 No real profiles/keys, production desktop, external SSH, shell execution or daemon.
 Native terminal contents are verified through its actual Ctrl+Shift+C action and
 an X11 clipboard request, alongside server-side authenticated input assertions.
@@ -26,6 +28,7 @@ import subprocess
 import tempfile
 
 import asyncssh
+from PIL import Image, ImageDraw, ImageFont
 
 HERE = Path(__file__).resolve().parent
 
@@ -214,31 +217,126 @@ async def verify_page_hints(x, proc, inputs, output):
     await asyncio.sleep(.25)
 
 
-async def add_local_key(inputs, proc, db, client, port):
+FINGERPRINT = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/:"
+
+
+def read_fingerprint(frame, left, middle, length=50):
+    """Read one line of the app's 12 px JetBrains Mono by comparing each cell with
+    every character that a SHA256 fingerprint can contain."""
+    scale, advance, top = 16, 7.2, middle - 8
+    path = HERE.parent / "crates/runtime/fonts/JetBrainsMono-Regular.ttf"
+    font = ImageFont.truetype(str(path), 12 * scale)
+    gray = frame.convert("L")
+    background = gray.getpixel((left - 4, middle))
+    peak = max(gray.crop((left, top, left + 360, top + 16)).tobytes())
+    if peak - background < 60:
+        raise AssertionError("No readable fingerprint in the dialog")
+    glyphs = {}
+
+    def glyph(char, offset):
+        if (char, offset) not in glyphs:
+            cell = Image.new("L", (9 * scale, 16 * scale), 0)
+            ImageDraw.Draw(cell).text(((offset + 1) * scale, 12 * scale), char,
+                                      font=font, fill=255, anchor="ls")
+            glyphs[char, offset] = cell.resize((9, 16), Image.Resampling.BOX).tobytes()
+        return glyphs[char, offset]
+
+    text = ""
+    for index in range(length):
+        x = left + advance * index
+        column, offset = int(x), round((x - int(x)) * 5) / 5
+        cell = [max(0, (value - background) * 255 / (peak - background))
+                for value in gray.crop((column - 1, top, column + 8, top + 16)).tobytes()]
+        text += min(FINGERPRINT, key=lambda char: sum(
+            (a - b) ** 2 for a, b in zip(cell, glyph(char, offset))))
+    return text
+
+
+# The host-key question at 1280x800, with Cancel focused.
+TRUST_BOX = (376, 278, 903, 521)
+TRUST_ACCEPT = (825, 491)
+
+
+def trust_dialog(x, hint=False):
+    """Whether the question is open, by its border and its primary button, and
+    whether the hint about dropped keys stands beside its buttons."""
+    frame = x.read()
+    left, top, right, bottom = TRUST_BOX
+    hinted = sum(count for count, color in frame.crop((392, 476, 680, 506)).getcolors(9000)
+                 if color[0] > 150) > 100
+    return (all(frame.getpixel(point) == (148, 100, 49)
+                for point in [(640, top), (640, bottom), (left, 400), (right, 400)])
+            and frame.getpixel((766, 491)) == (245, 145, 69) and hinted == hint)
+
+
+async def trust_first_use(inputs, proc, db, server, counts, output):
+    """Answer the first-use question like a careful user."""
+    x = inputs.x
+
+    def stored():
+        with sqlite3.connect(db) as conn:
+            return conn.execute("SELECT count(*) FROM local_host_keys").fetchone()[0]
+
+    await until(lambda: trust_dialog(x), proc, 8)
+    # A Return meant for whatever was open before must not answer the question.
+    # The hint about the dropped key moves nothing in the dialog.
+    inputs.key(0xff0d)
+    await until(lambda: trust_dialog(x, hint=True), proc, 4)
+    x.read().save(output / "trust-early-key.png")
+    # The next key after a pause removes the notice. Shift does nothing else.
+    await asyncio.sleep(.6)
+    inputs.key(0xffe1)
+    await until(lambda: trust_dialog(x), proc, 4)
+    frame = x.read()
+    frame.save(output / "trust.png")
+    assert frame.getpixel((720, 476)) == (255, 180, 120), "Cancel is not focused"
+    # Only the focused, safe choice answers to Return.
+    inputs.key(0xff0d)
+    await until(lambda: not trust_dialog(x), proc, 4)
+    await asyncio.sleep(.4)
+    x.read().save(output / "trust-cancelled.png")
+    assert counts["shells"] == counts["key_validations"] == stored() == 0
+    x.click((1249, 85))  # Retry
+    await until(lambda: trust_dialog(x), proc, 8)
+    await asyncio.sleep(.6)
+    shown = read_fingerprint(x.read(), 401, 427)
+    expected = server.get_fingerprint()
+    assert shown == expected, f"The dialog shows {shown}, the server has {expected}"
+    x.click(TRUST_ACCEPT)
+    await until(lambda: counts["shells"] == 1 and stored() == 1, proc, 8)
+    await asyncio.sleep(.4)
+    x.read().save(output / "trusted.png")
+
+
+async def add_local_key(inputs, proc, db, client, port, output):
     GUI.display_guard()
     x = inputs.x
     x.click((306, 19))
-    await asyncio.sleep(.3)
-    await inputs.focus((506, 286))
+    await asyncio.sleep(.4)
+    x.read().save(output / "new-host.png")
+    await inputs.focus((506, 159))
     for ch in "127.0.0.1":
         inputs.key(ord(ch))
         await asyncio.sleep(.02)
-    await inputs.focus((506, 344))
+    await inputs.focus((506, 217))
     await inputs.text("synthetic")
-    await inputs.focus((823, 344))
+    await inputs.focus((835, 217))
     inputs.key(ord("a"), (0xffe3,))
     await inputs.text(str(port))
-    await paste_identity(x, client)
+    x.click((462, 281))  # Authentication: Private key
+    await asyncio.sleep(.3)
+    await paste_identity(x, client, (433, 359))
+    x.read().save(output / "new-host-key.png")
+    x.click((828, 699))  # Save & Connect
     with sqlite3.connect(db) as conn:
         def saved():
             return conn.execute("SELECT name,address,port,username FROM hosts").fetchall()
         await until(saved, proc, timeout=6)
         assert saved() == [("127.0.0.1", "127.0.0.1", port, "synthetic")]
         assert conn.execute("SELECT count(*) FROM local_ssh_keys").fetchone() == (1,)
-    await asyncio.sleep(.3)
 
 
-async def paste_identity(x, client):
+async def paste_identity(x, client, button):
     # Tk owns a synthetic clipboard only on our private, disposable X server.
     import tkinter
     GUI.display_guard()
@@ -248,13 +346,12 @@ async def paste_identity(x, client):
         clipboard.clipboard_clear()
         clipboard.clipboard_append(client.export_private_key("openssh").decode())
         clipboard.update()
-        x.click((429, 541))
+        x.click(button)
         for _ in range(40):
             clipboard.update()
             await asyncio.sleep(.01)
     finally:
         clipboard.destroy()
-    x.click((846, 628))
 
 
 async def verify_repair(inputs, proc, db, client, counts, output, plan):
@@ -263,18 +360,21 @@ async def verify_repair(inputs, proc, db, client, counts, output, plan):
     await asyncio.sleep(1.4)
     x.read().save(output / "rejection.png")
     assert counts["shells"] == 0
-    x.click((1145, 84))  # Edit SSH key in the disconnected pane
+    x.click((1176, 85))  # Edit host in the banner of the failed pane
     await asyncio.sleep(.4)
     x.read().save(output / "key-editor.png")
     with sqlite3.connect(db) as conn:
         def sealed():
             return conn.execute("SELECT ciphertext FROM local_ssh_keys").fetchone()
         rejected = sealed()
-        await paste_identity(x, client)
+        await paste_identity(x, client, (433, 344))
+        x.read().save(output / "key-staged.png")
+        assert sealed() == rejected
+        x.click((737, 699))  # Save, without connecting
         await until(lambda: sealed() != rejected, proc, 5)
     await asyncio.sleep(.3)
     assert counts["shells"] == 0
-    x.click((1240, 84))  # Retry the same endpoint with its updated key
+    x.click((1249, 85))  # Retry the same endpoint with its updated key
     await until(lambda: counts["shells"] == 1, proc, 6)
     await asyncio.sleep(.3)
     x.read().save(output / "repaired.png")
@@ -428,9 +528,9 @@ async def verify(binary, output, x, paste_key, workspace, repair):
         commands = []
 
         async def echo(process):
-            index = len(streams)
+            index, stream = len(streams), bytearray()
             commands.append(process.command)
-            streams.append(bytearray())
+            streams.append(stream)
             counts["shells"] += 1
             process.stdout.write(f"nativefixture{index}ready\r\n".encode() + b"\x1b[?1h")
             try:
@@ -441,8 +541,8 @@ async def verify(binary, output, x, paste_key, workspace, repair):
                         continue  # Native pane layout forwards authenticated PTY resize.
                     if not data:
                         break
-                    streams[index].extend(data)
-                    if len(streams[index]) > 65536:
+                    stream.extend(data)
+                    if len(stream) > 65536:
                         break
                     # Echo ordinary input continuously so native screen text can
                     # be verified regardless of transport chunk boundaries. Do
@@ -496,8 +596,10 @@ async def verify(binary, output, x, paste_key, workspace, repair):
             x.move((x.width // 2, x.height // 2))
             with (output / "native.log").open("wb") as log:
                 key_flags = [] if paste_key or repair else ["--identity-file", str(identity)]
+                # The pasted key starts like a new user, with nothing trusted yet.
+                trust_flags = [] if paste_key else ["--known-hosts", str(trust)]
                 proc = subprocess.Popen([str(binary), "--db", str(db), *key_flags,
-                                         "--known-hosts", str(trust), "desktop"], env=env,
+                                         *trust_flags, "desktop"], env=env,
                                         stdout=log, stderr=log, start_new_session=True)
                 await until(lambda: GUI.meaningful(x.read(), [(40,0,290,180),(400,45,520,350)]), proc)
                 await asyncio.sleep(.6)
@@ -517,12 +619,17 @@ async def verify(binary, output, x, paste_key, workspace, repair):
                         return proc
                     return await verify_workspace(inputs, proc, db, output, streams, counts, plan, restart)
                 if paste_key:
-                    await add_local_key(inputs, proc, db, client, port)
-                    # Restart against the saved profile. No identity argument or clipboard remains.
+                    await add_local_key(inputs, proc, db, client, port, output)
+                    await trust_first_use(inputs, proc, db, server, counts, output)
+                    # Restart against the saved profile. No identity argument or clipboard
+                    # remains, and the accepted host key must still be trusted.
                     GUI.stop(proc)
                     x.clear()
-                    proc = subprocess.Popen([str(binary), "--db", str(db), "--known-hosts",
-                                             str(trust), "desktop"], env=env, stdout=log,
+                    counts.update(shells=0, key_validations=0)
+                    streams.clear()
+                    commands.clear()
+                    x.move((x.width // 2, x.height // 2))
+                    proc = subprocess.Popen([str(binary), "--db", str(db), "desktop"], env=env, stdout=log,
                                             stderr=log, start_new_session=True)
                     await until(lambda: GUI.meaningful(x.read(), [(50,90,260,75),(400,130,420,350)]), proc)
                     await asyncio.sleep(.6)
@@ -729,7 +836,8 @@ async def verify(binary, output, x, paste_key, workspace, repair):
                           "opening Scripts without SSH and preserving Assistant across tools",
                           "header AI and Account, Shift-click tool split and orientation",
                           "retained terminal screen and input alongside AI",
-                          "pasted per-host key" if paste_key else "process-wide identity file",
+                          *(["pasted per-host key", "first-use host key: early key ignored, Cancel, fingerprint compared, trusted"]
+                            if paste_key else ["process-wide identity file"]),
                           "two encrypted authenticated native PTYs",
                           "per-pane printable input and Return", "application Up arrow", "Ctrl+L", "Alt+X",
                           "per-pane native VT output via actual clipboard action", "native SFTP list",
