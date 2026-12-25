@@ -1,5 +1,5 @@
 //! Broker protocol 2: a `u32` length and one JSON message per frame, at most 256 KiB.
-use super::super::{Bundle, Stage, TunnelInfo, login};
+use super::super::{Bundle, Stage, TunnelInfo, openconnect::helper};
 use rs_termix_core::{OpenVpnSpec, valid_vpn_protocol, vpn_material::Material};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, ErrorKind, Write};
@@ -7,7 +7,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 #[cfg(any(windows, target_os = "macos"))]
-#[allow(unused_imports)] // For `openconnect` and `openvpn`, which do not call it yet.
 pub(in crate::network::vpn) use super::client::start;
 
 pub(super) const LIMIT: usize = 256 * 1024;
@@ -108,7 +107,10 @@ impl ToBroker {
                         ] {
                             raw.extend([key, "='", value, "'\n"]);
                         }
-                        login::secrets(raw.as_bytes()).is_some()
+                        // It drops a name that an address does not need. Here that is
+                        // a destination nobody asked for.
+                        helper::secrets(raw.as_bytes())
+                            .is_some_and(|f| resolve.is_none() || f.contains_key("resolve"))
                     }
             }
             Self::OpenVpn {

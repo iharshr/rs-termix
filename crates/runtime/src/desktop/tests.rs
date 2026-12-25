@@ -27,9 +27,14 @@ impl EventLoopProxy for Proxy {
             .map_err(|_| slint::EventLoopError::EventLoopTerminated)
     }
 }
-struct Headless(Rc<MinimalSoftwareWindow>, mpsc::Sender<Event>);
+/// The window of the test, and whether a component took it.
+struct Headless(Rc<MinimalSoftwareWindow>, mpsc::Sender<Event>, Cell<bool>);
 impl Platform for Headless {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+        // The tray icon gets one of its own, and does not replace what is painted.
+        if self.2.replace(true) {
+            return Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer));
+        }
         Ok(self.0.clone())
     }
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
@@ -125,7 +130,8 @@ fn job(action: &str, output: &str, running: bool) -> Reply {
 async fn window_follows_sync_projects_docker_and_diagnostics() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let (sender, events) = mpsc::channel();
-    slint::platform::set_platform(Box::new(Headless(window.clone(), sender))).unwrap();
+    slint::platform::set_platform(Box::new(Headless(window.clone(), sender, Cell::new(false))))
+        .unwrap();
     let temp = tempfile::tempdir().unwrap();
     // Loopback only: no home directory and no agent.
     let lab = Lab::new(crate::ssh::testing::options()).await;
@@ -139,6 +145,7 @@ async fn window_follows_sync_projects_docker_and_diagnostics() {
         lab.engine.clone(),
     );
     client.watch_prompts();
+    client.install_network(&ui);
     let controller = client.clone();
     ui.on_navigate(move |page| {
         let ui = controller.ui.upgrade().unwrap();
@@ -377,4 +384,17 @@ async fn window_follows_sync_projects_docker_and_diagnostics() {
     assert!(std::fs::read_to_string(&file).unwrap().len() > 100);
     let failed = save_diagnostics(&db, &temp.path().join("missing/report.txt")).await;
     assert!(diagnostics_notice(Some(failed)).starts_with("Could not save"));
+}
+
+#[test]
+fn a_terminal_keeps_ctrl_q() {
+    let control = ModifiersState::CONTROL;
+    let both = control | ModifiersState::SHIFT;
+    let other_systems = !cfg!(target_os = "macos");
+    assert_eq!(quits("q", control, false), other_systems);
+    assert_eq!(quits("Q", both, true), other_systems);
+    assert!(!quits("q", control, true));
+    assert!(!quits("Q", both, false));
+    assert!(!quits("q", ModifiersState::empty(), false));
+    assert!(!quits("w", control, false));
 }

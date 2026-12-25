@@ -1,11 +1,15 @@
 use super::{
-    super::{BoxFuture, Session, Stage, StageSender, Tunnel, TunnelEvent, TunnelInfo, VpnError},
+    super::{
+        Asker, BoxFuture, Interaction, Session, Stage, StageSender, Tunnel, TunnelEvent,
+        TunnelInfo, VpnError,
+    },
     broker::{PROBE, READY},
-    client::{BrokerTunnel, Channel, Question, start_on},
+    client::{BrokerTunnel, Channel, Question, one_line, start_on},
     openconnect::{Host, Limits, Line, arguments, drive, parse},
     protocol::{FromBroker, LIMIT, ToBroker, read, write},
     *,
 };
+use crate::ssh::{Broker, Field, PromptKind, Purpose};
 use rs_termix_core::{
     OpenVpnSpec,
     vpn_material::{Bundle, Material},
@@ -154,6 +158,12 @@ fn every_field_refuses_line_ends_nul_and_lengths_out_of_range() {
         bad["openConnect"][field] = value.into();
         assert!(!valid(&bad), "{field}");
     }
+    // An address needs no name to lead to it, so one would be a second destination.
+    let mut bad = connect.clone();
+    bad["openConnect"]["connectUrl"] = "https://192.0.2.1/".into();
+    assert!(!valid(&bad));
+    bad["openConnect"]["resolve"] = serde_json::Value::Null;
+    assert!(valid(&bad));
     for (value, expected) in [("1", true), ("", false), ("1\n2", false)] {
         let value = secret(value);
         assert_eq!(ToBroker::Answer { value }.valid(), expected);
@@ -362,6 +372,18 @@ async fn started(ended: client::Ended) -> Result<(Box<BrokerTunnel>, DuplexStrea
     Ok((Box::new(tunnel?), server?))
 }
 
+#[test]
+fn what_is_routed_is_not_part_of_the_protocol() {
+    let info = TunnelInfo {
+        routing: Some(super::super::Routing::All),
+        ..info()
+    };
+    let mut json = serde_json::to_value(&info).unwrap();
+    assert!(json.get("routing").is_none());
+    json["routing"] = "all".into();
+    assert!(serde_json::from_value::<TunnelInfo>(json).is_err());
+}
+
 #[tokio::test]
 async fn a_tunnel_reports_events_traffic_and_its_session() -> Result<()> {
     let (mut tunnel, mut server) = started(ended).await?;
@@ -505,102 +527,6 @@ async fn failures_before_the_tunnel_and_dropping_close_the_channel() -> Result<(
     Ok(())
 }
 
-// ---- The old sign-in. Its bridge is compiled once, on Linux in `nm`. ----
-
-#[cfg(target_os = "linux")]
-use super::super::nm::legacy;
-use super::super::{Login, Status, Worker, oneshot, supervised, vault::Secret};
-#[cfg(not(target_os = "linux"))]
-use super::legacy;
-
-/// A connected tunnel as the supervisor gets it, or one that still saves the sign-in.
-async fn bridged(saves: bool) -> Result<(Box<Worker>, DuplexStream, tempfile::TempDir)> {
-    let folder = tempfile::tempdir()?;
-    let db = folder.path().join("test.db");
-    let store = rs_termix_core::Store::open(&db).await?;
-    let spec = serde_json::from_value(serde_json::json!({
-        "name": "Office", "kind": "openconnect", "gateway": "vpn.example.invalid",
-        "protocol": "gp", "username": "tester"
-    }))?;
-    let login = Login {
-        db: Arc::from(db.as_path()),
-        profile: store.save_network_profile(None, spec).await?,
-        store,
-        password: None,
-        passphrase: None,
-        pins: Default::default(),
-        remember: false,
-        tunnel: None,
-    };
-    let mut saved = Secret::default();
-    if saves {
-        saved.password = Some(crate::credentials::HANGS.into());
-        saved.dirty = true;
-    }
-    let (tunnel, server) = started(ended).await?;
-    let (stop, cancel) = oneshot::channel();
-    let (tx, mut status) = watch::channel(Status::Starting);
-    let task = supervised(StageSender::new(Stage::Configuring), async move {
-        let start = async { Ok(tunnel as Box<dyn Tunnel>) };
-        legacy::run(start, login, saved, &tx, cancel).await
-    });
-    let changed = timeout(Duration::from_millis(200), status.changed()).await;
-    assert_eq!(changed.is_err(), saves);
-    let worker = Worker {
-        status,
-        stop: Some(stop),
-        task,
-        ended: None,
-        server: String::new(),
-    };
-    Ok((Box::new(worker), server, folder))
-}
-
-/// Without a confirmed end, the supervisor must not reconnect.
-#[tokio::test]
-async fn the_old_sign_in_confirms_the_end_of_a_lost_tunnel() -> Result<()> {
-    let down = |clean| Some(FromBroker::Down { clean });
-    for saves in [false, true] {
-        for (last, expected) in [
-            (None, VpnError::Cleanup),
-            (down(false), VpnError::Cleanup),
-            (down(true), VpnError::Lost),
-        ] {
-            let (mut worker, mut server, _folder) = bridged(saves).await?;
-            if let Some(last) = last {
-                write(&mut server, &last).await?;
-            }
-            drop(server);
-            let event = timeout(Duration::from_secs(5), worker.next()).await?;
-            assert!(matches!(event, TunnelEvent::Lost(error) if error == expected));
-            let clean = expected != VpnError::Cleanup;
-            assert_eq!(worker.stop(true).await.is_ok(), clean);
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_disconnect_does_not_wait_for_the_keyring() -> Result<()> {
-    let (worker, mut server, _folder) = bridged(true).await?;
-    let peer = async {
-        let stop: ToBroker = read(&mut server).await?;
-        assert!(matches!(
-            stop,
-            ToBroker::Stop {
-                keep_session: false
-            }
-        ));
-        write(&mut server, &FromBroker::Down { clean: true }).await?;
-        drop(server);
-        anyhow::Ok(())
-    };
-    let both = async { tokio::join!(worker.stop(false), peer) };
-    let (stopped, peer) = timeout(Duration::from_secs(5), both).await?;
-    stopped?;
-    peer
-}
-
 /// Nobody waits for the attempt any more, but the supervisor waits for its stage.
 #[tokio::test]
 async fn an_abandoned_start_holds_the_stage_until_the_broker_has_ended() -> Result<()> {
@@ -675,6 +601,42 @@ async fn a_challenge_is_asked_once_and_ends_with_the_attempt() -> Result<()> {
     peer?;
     assert_eq!(tunnel.err(), Some(VpnError::Timeout));
     Ok(())
+}
+
+/// An empty answer would end the whole attempt at the broker.
+#[tokio::test]
+async fn an_unusable_answer_to_a_challenge_is_asked_again() {
+    let broker = Broker::new(Duration::from_secs(30));
+    let ask = Asker::new(
+        broker.clone(),
+        "1".into(),
+        "Office".into(),
+        Interaction::Ask(Purpose::Vpn),
+    );
+    let kind = PromptKind::Interactive {
+        title: "The server asks:".into(),
+        instructions: String::new(),
+        fields: vec![Field {
+            label: "Answer".into(),
+            echo: true,
+        }],
+    };
+    let user = async {
+        for value in ["", "two\nlines", "123456"] {
+            while broker.list().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let answer = serde_json::json!({"type": "fields", "values": [value]});
+            let answer = serde_json::from_value(answer).unwrap();
+            broker.answer(&broker.list()[0].id, answer).ok().unwrap();
+        }
+    };
+    let both = async { tokio::join!(one_line(&ask, kind), user) };
+    let (value, ()) = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .unwrap();
+    assert_eq!(*value.unwrap(), "123456");
+    assert!(broker.list().is_empty());
 }
 
 // ---- The OpenConnect process. ----

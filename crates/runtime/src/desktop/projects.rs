@@ -391,6 +391,8 @@ impl Client {
         ui.set_project_stopping(false);
         // The warning describes a job that has ended.
         ui.set_close_warning("".into());
+        // A hidden window may have stayed only for this command.
+        self.connections_changed(ui);
     }
     fn project_request(&self, ui: &MainWindow, request: Request) {
         if !request.ticket.is_empty() && request.action != "save" {

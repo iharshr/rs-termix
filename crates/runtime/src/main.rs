@@ -18,7 +18,7 @@ mod identity;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 mod instance;
 mod network;
-#[allow(dead_code)] // scaffold: removed by desktop-ui
+#[cfg(feature = "desktop")]
 mod notify;
 mod projects;
 mod scripts;
@@ -1403,42 +1403,60 @@ mod tests {
             "action":"save","spec":{"name":"test","kind":"openconnect","gateway":"vpn.example.invalid","protocol":"gp"}
         })).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(listing["vpnAvailable"], false);
-        assert_eq!(listing["vpnPasswordAvailable"], false);
         assert_eq!(listing["keyringAvailable"], false);
-        for action in ["connectSavedVpn", "forgetVpn"] {
-            let profile = &listing["rows"][0]["profile"];
-            let (status, err) = call(
-                &app,
-                &token,
-                "POST",
-                url,
-                json!({
-                    "action": action, "id":profile["id"], "revision":profile["revision"]
-                }),
-            )
-            .await;
-            assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert!(err["error"].as_str().unwrap().contains("--enable-vpn"));
-        }
-        let (status, denied)=call(&app,&token,"POST",url,json!({
-            "action":"connectVpn","password":"do-not-reflect",
-            "spec":{"name":"","kind":"openconnect","gateway":"vpn.example.invalid","username":"fixture","protocol":"gp"}
-        })).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(denied["error"].as_str().unwrap().contains("--enable-vpn"));
-        assert!(!denied.to_string().contains("do-not-reflect"));
-        let (_, after) = call(&app, &token, "POST", url, json!({"action":"list"})).await;
-        assert_eq!(after["rows"], listing["rows"]);
         assert_eq!(listing["tunnelsEnabled"], false);
         let row = &listing["rows"][0];
         assert_eq!(row["state"], "stopped");
         assert_eq!(row["canStart"], false);
-        let (status, error)=call(&app,&token,"POST",url,json!({
-            "action":"start", "id":row["profile"]["id"],"revision":row["profile"]["revision"],"review":row["review"]
-        })).await;
+        let (id, revision) = (&row["profile"]["id"], &row["profile"]["revision"]);
+        let save = json!({"action":"saveVpn","remember":false,"connect":false,"spec":{
+            "name":"","kind":"openconnect","gateway":"vpn.example.invalid","protocol":"gp",
+            "username":"fixture"}});
+        let file = json!({"file":{"name":"a.ovpn","text":"remote a"}});
+        // Every action and field that acts, through the router.
+        let mut acting = vec![
+            json!({"action":"connect","id":id,"revision":revision}),
+            json!({"action":"connect","id":id,"revision":revision,"password":"do-not-reflect"}),
+            json!({"action":"desktopSignIn","id":id,"revision":revision}),
+            json!({"action":"vpnOptions","id":id,"reconnect":true,"onLaunch":true}),
+            json!({"action":"addVpnFile","id":id,"revision":revision,"import":file}),
+        ];
+        for (field, value) in [
+            ("connect", json!(true)),
+            ("remember", json!(true)),
+            ("password", json!("do-not-reflect")),
+            ("passphrase", json!("do-not-reflect")),
+        ] {
+            let mut request = save.clone();
+            request[field] = value;
+            acting.push(request);
+        }
+        for request in acting {
+            let (status, denied) = call(&app, &token, "POST", url, request.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{request}");
+            assert!(denied["error"].as_str().unwrap().contains("--enable-vpn"));
+            assert!(!denied.to_string().contains("do-not-reflect"));
+        }
+        // What older pages sent is no request any more.
+        for action in ["connectVpn", "connectSavedVpn", "forgetVpn", "trust"] {
+            let request = json!({"action":action,"id":id,"revision":revision,
+                "password":"do-not-reflect"});
+            let (status, error) = call(&app, &token, "POST", url, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{action}");
+            assert!(!error.to_string().contains("do-not-reflect"));
+        }
+        // A VPN is not started like a tunnel.
+        let (status, _) = call(
+            &app,
+            &token,
+            "POST",
+            url,
+            json!({"action":"start","id":id,"revision":revision,"review":row["review"]}),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(error["error"].as_str().unwrap().contains("--enable-vpn"));
+        let (_, after) = call(&app, &token, "POST", url, json!({"action":"list"})).await;
+        assert_eq!(after["rows"], listing["rows"]);
         drop(app);
         let _ = std::fs::remove_file(path);
     }
@@ -1502,9 +1520,15 @@ mod tests {
             body["vpn"].clone()
         };
         assert_eq!(read().await, Value::Null);
+        // An OpenVPN profile says that it needs a password. An OpenConnect server would have
+        // to be asked.
         let spec = serde_json::from_value(json!({
-            "name": "Office", "kind": "openconnect", "gateway": "192.0.2.1:443",
-            "protocol": "anyconnect", "username": "tester"
+            "name": "Office", "kind": "openvpn", "username": "tester",
+            "openvpn": {
+                "remotes": [{"host": "vpn.invalid", "port": 1194, "proto": "udp"}],
+                "needs": ["ca"], "password": true, "routing": "all",
+                "options": {"remote-cert-tls": "server"}
+            }
         }));
         let profile = store.save_network_profile(None, spec.unwrap()).await;
         let id = profile.unwrap().id;
@@ -1620,7 +1644,6 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(listing["vpnAvailable"], false);
         let row = &listing["rows"][0];
         assert_eq!(row["canStart"], true);
         assert!(row["review"].as_str().unwrap().contains("GatewayPorts"));
@@ -2256,6 +2279,96 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE
         );
         cleanup(app, path);
+    }
+
+    #[tokio::test]
+    async fn each_flag_opens_its_part_of_the_ssh_route() {
+        for flags in 0..8 {
+            let [terminals, docker, vpn] = [1, 2, 4].map(|bit| flags & bit != 0);
+            let case = format!("terminals {terminals}, docker {docker}, vpn {vpn}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.sqlite");
+            let (mut state, token) = state_at(&path, terminals).await;
+            state.docker = docker::Manager::new(&path, docker).with_engine(state.ssh.clone());
+            state.network =
+                network::Manager::new(&path, terminals, vpn).with_engine(state.ssh.clone());
+            let ssh = state.ssh.clone();
+            let app = router(state);
+            let send = async |body: Value| call(&app, &token, "POST", "/api/ssh", body).await;
+            let open = |allowed, status| {
+                if allowed {
+                    status
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            };
+
+            let any = open(terminals || docker || vpn, StatusCode::OK);
+            assert_eq!(send(json!({"action": "prompts"})).await.0, any, "{case}");
+            let subject = ssh::Subject {
+                host_id: None,
+                profile_id: Some("office".into()),
+                target: "Office".into(),
+            };
+            let kind = ssh::PromptKind::Password {
+                retry: false,
+                can_remember: false,
+            };
+            let question = ssh
+                .prompts()
+                .ask_about(subject, ssh::Purpose::Vpn, kind, None);
+            let page = async {
+                let id = ssh.prompts().list()[0].id.clone();
+                let answer = json!({"action": "answer", "id": id,
+                    "answer": {"type": "secret", "value": "do-not-reflect"}});
+                let (status, reply) = send(answer).await;
+                assert_eq!(status, any, "{case}");
+                assert!(!reply.to_string().contains("do-not-reflect"));
+                let answered = ssh.prompts().list().is_empty();
+                assert_eq!(answered, status == StatusCode::OK, "{case}");
+                // So that the question ends in any case.
+                let cancel = serde_json::from_value(json!({"type": "cancel"}));
+                let _ = ssh.prompts().answer(&id, cancel.unwrap());
+            };
+            // The question is asked first: join polls in this order.
+            let (_, ()) = tokio::join!(question, page);
+
+            // VPN alone opens nothing else. The host does not exist, and a test needs terminals.
+            let tools = terminals || docker;
+            let expected = json!({"address": "ssh.invalid", "port": 22, "username": "demo"});
+            for (body, status) in [
+                (
+                    json!({"action": "status", "hostId": "gone"}),
+                    open(tools, StatusCode::NOT_FOUND),
+                ),
+                (
+                    json!({"action": "preferences", "hostId": "gone", "auth": "auto",
+                        "sshEngine": "builtin"}),
+                    open(tools, StatusCode::NOT_FOUND),
+                ),
+                (
+                    json!({"action": "rememberPassword", "hostId": "gone",
+                        "password": "do-not-reflect"}),
+                    open(tools, StatusCode::NOT_FOUND),
+                ),
+                (
+                    json!({"action": "forgetSecret", "hostId": "gone", "kind": "password"}),
+                    open(tools, StatusCode::NOT_FOUND),
+                ),
+                (
+                    json!({"action": "forgetHostKey", "address": "ssh.invalid", "port": 22,
+                        "fingerprint": "SHA256:synthetic"}),
+                    open(tools, StatusCode::CONFLICT),
+                ),
+            ] {
+                let (got, reply) = send(body.clone()).await;
+                assert_eq!(got, status, "{case}: {body}");
+                assert!(!reply.to_string().contains("do-not-reflect"));
+            }
+            let test = json!({"action": "test", "hostId": "gone", "expected": expected});
+            let got = send(test).await.0;
+            assert_eq!(got == StatusCode::FORBIDDEN, !terminals, "{case}: {got}");
+        }
     }
 
     #[tokio::test]

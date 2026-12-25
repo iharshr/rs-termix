@@ -233,6 +233,20 @@ fn sign_in_declined(error: &anyhow::Error) -> bool {
     )
 }
 impl Client {
+    /// The file was dropped on the Network page, or nowhere in particular and is a VPN
+    /// profile.
+    pub(super) fn for_network(
+        &self,
+        ui: &MainWindow,
+        path: &std::path::Path,
+        point: Option<(f32, f32)>,
+    ) -> bool {
+        ui.invoke_page_shown("network".into())
+            && match point {
+                Some((x, y)) => ui.invoke_inside_pane("network".into(), x, y),
+                None => super::network::is_profile(path),
+            }
+    }
     pub(super) fn dropped(&self, ui: &MainWindow, path: PathBuf, point: Option<(f32, f32)>) {
         use slint::Model;
         let panels = ui.get_tool_panels();

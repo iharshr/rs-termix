@@ -815,7 +815,7 @@ impl Client {
                 return false;
             };
             // The dialog may not have taken the focus yet.
-            if client.dialog_open(&window) {
+            if client.dialog_open(&window) || window.invoke_dialog_shown() {
                 client.ssh_state.typed();
                 return false;
             }

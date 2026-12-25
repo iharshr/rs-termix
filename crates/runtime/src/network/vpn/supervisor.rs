@@ -1,7 +1,7 @@
 //! The one VPN of this runtime. A single task owns the attempt or the tunnel and the secrets
 //! of the run, so every command finds one clear state: connect, switch, disconnect, resume.
 use super::{
-    Answers, Asker, Attempt, Backend, BoxFuture, Need, Password, Pin, Question, Session, Setup,
+    Answers, Asker, Attempt, Backend, BoxFuture, Need, Password, Permit, Pin, Session, Setup,
     Stage, Tunnel, TunnelEvent, VpnBackend, VpnError, VpnStatus, check_passphrase, lock, material,
     oneshot, setup, timeout, vault, watch,
 };
@@ -53,7 +53,7 @@ const SETUP: Duration = seconds(30);
 const PASSPHRASES: usize = 3;
 
 const CLOSED: &str = "Runtime is shutting down";
-const NOT_SAVED: &str = "Connected. Could not save the password in the system keyring.";
+const NOT_SAVED: &str = "Could not save the sign-in in the system keyring.";
 const UNREADABLE: &str = "The saved sign-in could not be read. Unlock your keyring.";
 const PINS_UNREADABLE: &str = "The saved server certificate could not be read. Unlock your keyring, or forget the sign-in and check the certificate again.";
 const BUSY: &str = "This VPN is already on. Disconnect it before you sign in again.";
@@ -159,10 +159,11 @@ struct Shared {
     /// Somebody shows the byte counts, and when a page last polled.
     looking: Mutex<(bool, Option<Instant>)>,
     look: Notify,
-    question: Question,
     setup: Mutex<Option<(Instant, Setup)>>,
+    permits: vault::Permits,
 }
 impl Shared {
+    /// What is routed is only shown while the tunnel works.
     fn publish(&self, change: impl FnOnce(&mut VpnStatus)) {
         self.status.send_if_modified(|status| {
             let Some(status) = status else {
@@ -170,6 +171,7 @@ impl Shared {
             };
             let before = status.clone();
             change(status);
+            status.routing = status.routing.filter(|_| status.stage == Stage::Connected);
             *status != before
         });
     }
@@ -192,17 +194,14 @@ type Task = Box<dyn FnOnce() + Send>;
 type Choose<B> = dyn Fn(&NetworkSpec, bool) -> B + Send + Sync;
 impl Default for Supervisor {
     fn default() -> Self {
-        let question = Question::default();
-        let asked = question.clone();
-        Self::new(System::default(), question, move |spec, system| {
-            Backend::of(spec.kind, system, &asked)
+        Self::new(System::default(), |spec, system| {
+            Backend::of(spec.kind, system)
         })
     }
 }
 impl Supervisor {
     fn new<B: VpnBackend>(
         system: System,
-        question: Question,
         backend: impl Fn(&NetworkSpec, bool) -> B + Send + Sync + 'static,
     ) -> Self {
         let shared = Arc::new(Shared {
@@ -211,8 +210,8 @@ impl Supervisor {
             profile: Mutex::default(),
             looking: Mutex::default(),
             look: Notify::new(),
-            question,
             setup: Mutex::default(),
+            permits: vault::Permits::default(),
         });
         let (commands, receiver) = mpsc::unbounded_channel();
         // It ends with the last `Supervisor`, which has the only sender.
@@ -278,6 +277,15 @@ impl Supervisor {
         }
     }
 
+    /// To save the sign-in of this VPN. Taken as soon as the user asks for it.
+    pub(in crate::network) fn permit(&self, id: &str) -> Permit {
+        self.shared.permits.get(id)
+    }
+    /// Before its sign-in is forgotten: no save that began earlier stores anything any more.
+    pub(in crate::network) async fn withdraw(&self, id: &str) {
+        self.shared.permits.withdraw(id).await;
+    }
+
     pub(in crate::network) fn status(&self, id: &str) -> Option<VpnStatus> {
         self.shared.status.borrow().clone().filter(|s| s.id == id)
     }
@@ -293,10 +301,6 @@ impl Supervisor {
         let id = self.active()?.id;
         lock(&self.shared.profile).clone().filter(|p| p.id == id)
     }
-    pub(in crate::network) fn question(&self) -> &Question {
-        &self.shared.question
-    }
-
     /// What is missing on this computer. Remembered for 30 seconds.
     pub(in crate::network) async fn setup(&self) -> Setup {
         #[cfg(test)]
@@ -385,6 +389,8 @@ pub(in crate::network) struct Start {
     pub launch: bool,
     /// The sign-in dialog of the operating system.
     pub system: bool,
+    /// From when the user asked, for what was typed.
+    pub permit: Permit,
 }
 
 type Started = oneshot::Sender<Result<(), ConnectRefusal>>;
@@ -439,7 +445,8 @@ async fn command(commands: &mut mpsc::UnboundedReceiver<Command>, id: &str, name
                     name: name.into(),
                 }));
             }
-            // An active VPN keeps what it needs to reconnect.
+            // An active VPN keeps what it needs to reconnect. Nothing typed before that gets
+            // saved, because its permit was withdrawn.
             Some(Command::Forget(_)) => (),
             Some(Command::Resumed) => return Event::Resumed,
             Some(Command::Shutdown(reply)) => return Event::End(End::Shutdown(reply)),
@@ -473,9 +480,10 @@ struct Memory {
     code: bool,
     /// The saved password was refused together with a one-time code, so either was wrong.
     doubted: bool,
-    /// The user wants what was typed to be saved after the first success.
-    keep_password: bool,
-    keep_passphrase: bool,
+    /// The user wants what was typed to be saved after the first success. With the permit of
+    /// that request, so a sign-in that was forgotten since is not saved.
+    keep_password: Option<Permit>,
+    keep_passphrase: Option<Permit>,
 }
 impl Memory {
     fn new(spec: NetworkSpec) -> Self {
@@ -489,8 +497,8 @@ impl Memory {
             trusted_once: vec![],
             code: false,
             doubted: false,
-            keep_password: false,
-            keep_passphrase: false,
+            keep_password: None,
+            keep_passphrase: None,
         }
     }
     fn saved(&mut self, shared: &Shared, saved: Saved) {
@@ -587,27 +595,49 @@ impl Drop for Network {
 struct Saving {
     id: String,
     task: JoinHandle<Saved>,
+    permit: Permit,
 }
 impl Saving {
     /// `job` gets what the unfinished work before it for the same VPN led to.
     fn queue<F: Future<Output = Saved> + Send + 'static>(
         saving: &mut Option<Self>,
         id: &str,
+        permit: Permit,
         job: impl FnOnce(Saved) -> F + Send + 'static,
     ) {
         let before = saving.take();
-        let same = before.as_ref().is_some_and(|b| b.id == id);
+        let (name, allowed) = (id.to_owned(), permit.clone());
         let task = tokio::spawn(async move {
-            let before = match before {
-                Some(before) => before.task.await.unwrap_or_default(),
-                None => Saved::default(),
-            };
-            job(if same { before } else { Saved::default() }).await
+            let mut last = Saved::default();
+            if let Some(mut before) = before {
+                let saved = before.result().await;
+                if before.id == name {
+                    last = saved;
+                }
+            }
+            // The sign-in was forgotten while this waited.
+            if allowed.withdrawn() {
+                return Saved::default();
+            }
+            job(last).await
         });
         *saving = Some(Self {
             id: id.into(),
             task,
+            permit,
         });
+    }
+    /// Whether it may still change what is saved for this VPN.
+    fn concerns(&self, id: &str) -> bool {
+        self.id == id && !self.permit.withdrawn()
+    }
+    /// Once. Nothing, if the sign-in was forgotten since. Safe to cancel.
+    async fn result(&mut self) -> Saved {
+        let saved = (&mut self.task).await.unwrap_or_default();
+        if self.permit.withdrawn() {
+            return Saved::default();
+        }
+        saved
     }
 }
 
@@ -629,6 +659,7 @@ struct Save {
     pins: Vec<Pin>,
     /// The server refused the saved password, or accepted it.
     rejected: Option<bool>,
+    permit: Permit,
 }
 impl Save {
     async fn run(mut self, mut saved: Saved) -> Saved {
@@ -651,6 +682,7 @@ impl Save {
                 &self.profile,
                 self.password.as_ref(),
                 &self.pins,
+                &self.permit,
             );
             let result = result.await;
             failed = result.is_err();
@@ -660,12 +692,20 @@ impl Save {
             }
         }
         if let Some(passphrase) = &self.passphrase {
-            let id = &self.profile.id;
-            let result = vault::remember_passphrase(&self.store, &self.db, id, passphrase).await;
+            let result = vault::remember_passphrase(
+                &self.store,
+                &self.db,
+                &self.profile.id,
+                passphrase,
+                &self.permit,
+            );
+            let result = result.await;
             saved.passphrase |= result.is_ok();
             failed |= result.is_err();
         }
-        if let Some(rejected) = self.rejected {
+        if let Some(rejected) = self.rejected
+            && let Ok(_storing) = self.permit.hold().await
+        {
             let _ = self
                 .store
                 .set_vpn_rejected(&self.profile.id, rejected)
@@ -674,7 +714,11 @@ impl Save {
         saved.notice = if failed {
             Some(NOT_SAVED.into())
         } else {
-            other_vpn().await.or(saved.notice)
+            // An earlier failure must not get lost.
+            match saved.notice {
+                None => other_vpn().await,
+                earlier => earlier,
+            }
         };
         saved
     }
@@ -710,7 +754,7 @@ impl<B: VpnBackend> Actor<B> {
         loop {
             let (start, reply) = match next.take() {
                 Some(start) => start,
-                None => match self.commands.recv().await {
+                None => match self.idle().await {
                     None => return,
                     Some(Command::Start(start, reply)) => (start, reply),
                     Some(Command::Stop(id, reply)) => {
@@ -749,6 +793,24 @@ impl<B: VpnBackend> Actor<B> {
                     return;
                 }
             }
+        }
+    }
+
+    /// The next command. Meanwhile, a failed run learns what became of its save.
+    async fn idle(&mut self) -> Option<Command> {
+        loop {
+            tokio::select! {
+                biased;
+                command = self.commands.recv() => return command,
+                (id, saved) = done(&mut self.saving) => self.saved(&id, saved),
+            }
+        }
+    }
+    fn saved(&mut self, id: &str, saved: Saved) {
+        if let Some((active, memory)) = &mut self.memory
+            && id == active
+        {
+            memory.saved(&self.shared, saved);
         }
     }
 
@@ -793,13 +855,13 @@ impl<B: VpnBackend> Actor<B> {
         memory.passphrase_unreadable = false;
         if let Some(password) = start.password {
             memory.password = Some((password, false));
-            memory.keep_password = start.remember;
+            memory.keep_password = start.remember.then(|| start.permit.clone());
             // Whether the keyring holds the same one is not known.
             memory.pins = None;
         }
         if let Some(passphrase) = start.passphrase {
             memory.passphrase = Some((passphrase, false));
-            memory.keep_passphrase = start.remember;
+            memory.keep_passphrase = start.remember.then_some(start.permit);
         }
         self.memory = Some((run.id.clone(), memory));
         *lock(&self.shared.profile) = Some(start.profile);
@@ -954,13 +1016,14 @@ impl<B: VpnBackend> Actor<B> {
 
     /// Before the next attempt. Ends early when the network is back.
     async fn wait(&mut self, run: &mut Run, delay: Duration) -> Option<End> {
-        let system = &self.shared.system;
+        let shared = self.shared.clone();
+        let system = &shared.system;
         let until = system.clock.now() + delay;
         let mut tick = system.clock.now() + WAIT_TICK;
         run.network.begin(system);
         loop {
             let left = until.saturating_duration_since(system.clock.now());
-            self.shared.publish(|status| {
+            shared.publish(|status| {
                 status.retry_in_ms = Some(left.as_millis().try_into().unwrap_or(u64::MAX));
             });
             tokio::select! {
@@ -970,6 +1033,7 @@ impl<B: VpnBackend> Actor<B> {
                     Event::Again(start, reply) => return Some(End::Again(start, reply)),
                     Event::Resumed => break,
                 },
+                (id, saved) = done(&mut self.saving) => self.saved(&id, saved),
                 () = system.clock.sleep_until(tick.min(until)) => {
                     let now = system.clock.now();
                     if now >= until || run.network.moved(system, false) {
@@ -980,7 +1044,7 @@ impl<B: VpnBackend> Actor<B> {
                 }
             }
         }
-        self.shared.publish(|status| status.retry_in_ms = None);
+        shared.publish(|status| status.retry_in_ms = None);
         None
     }
 
@@ -997,6 +1061,8 @@ impl<B: VpnBackend> Actor<B> {
         let ask = Asker::new(run.broker.clone(), run.id.clone(), target, interaction);
         let answers = ask.answers.clone();
         let (id, name, broker) = (run.id.clone(), run.name.clone(), run.broker.clone());
+        // For what the user answers in this attempt.
+        let permit = self.shared.permits.get(&id);
         let mut prompts = broker.subscribe();
         let memory = &mut self.memory.as_mut().expect("set for every run").1;
         let mut used = None;
@@ -1041,7 +1107,7 @@ impl<B: VpnBackend> Actor<B> {
         self.shared.publish(|status| status.asking = false);
         let answers = std::mem::take(&mut *lock(&answers));
         let outcome = result.as_ref().ok().map(|r| r.as_ref().err());
-        self.settle(run, answers, used, outcome).await;
+        self.settle(run, answers, used, outcome, permit).await;
         if matches!(result, Ok(Ok(_))) {
             return result;
         }
@@ -1093,6 +1159,7 @@ impl<B: VpnBackend> Actor<B> {
         answers: Answers,
         used: Option<Used>,
         outcome: Option<Option<&VpnError>>,
+        permit: Permit,
     ) {
         // It ended before the profile was read, or used a session.
         let Some(used) = used else {
@@ -1106,9 +1173,6 @@ impl<B: VpnBackend> Actor<B> {
         if outcome != Some(None) {
             if refused || rejected {
                 self.refused(run, used.saved, refused).await;
-            } else if answers.unclear {
-                // It may have been the password, so it is asked for or read again.
-                self.drop_password(run);
             }
             if outcome == Some(Some(&VpnError::PassphraseWrong)) {
                 self.wrong_passphrase(run);
@@ -1118,12 +1182,14 @@ impl<B: VpnBackend> Actor<B> {
         let memory = &mut self.memory.as_mut().expect("set for every run").1;
         memory.code |= answers.code;
         memory.doubted = false;
-        let mut keep = std::mem::take(&mut memory.keep_password);
+        // If the permit of an earlier request is still valid, `permit` is the same one.
+        let valid = |keep: Option<Permit>| keep.is_some_and(|permit| !permit.withdrawn());
+        let mut keep = valid(memory.keep_password.take());
         if let Some((password, remember)) = answers.password {
             memory.password = Some((password, false));
             keep = remember;
         }
-        let mut keep_passphrase = std::mem::take(&mut memory.keep_passphrase);
+        let mut keep_passphrase = valid(memory.keep_passphrase.take());
         if let Some((passphrase, remember)) = answers.passphrase {
             memory.passphrase = Some((passphrase, false));
             keep_passphrase = remember;
@@ -1153,16 +1219,17 @@ impl<B: VpnBackend> Actor<B> {
                 (accepted && used.rejected).then_some(false)
             },
             profile: used.profile,
+            permit: permit.clone(),
         };
         // The keyring can wait for an unlock, and the tunnel is up already.
-        Saving::queue(&mut self.saving, &run.id, |saved| save.run(saved));
+        Saving::queue(&mut self.saving, &run.id, permit, |saved| save.run(saved));
     }
 
     fn drop_password(&mut self, run: &mut Run) {
         run.session = None;
         if let Some((_, memory)) = &mut self.memory {
             memory.password = None;
-            memory.keep_password = false;
+            memory.keep_password = None;
             // It may be the saved one that has to be read again.
             memory.pins = None;
         }
@@ -1173,7 +1240,7 @@ impl<B: VpnBackend> Actor<B> {
     async fn refused(&mut self, run: &mut Run, saved: bool, sure: bool) {
         self.drop_password(run);
         // It may be on its way to the keyring.
-        let pending = self.saving.as_ref().is_some_and(|s| s.id == run.id);
+        let pending = self.saving.as_ref().is_some_and(|s| s.concerns(&run.id));
         if !saved && !pending {
             return;
         }
@@ -1188,12 +1255,21 @@ impl<B: VpnBackend> Actor<B> {
         }
         if pending {
             let (store, id) = (run.store.clone(), run.id.clone());
-            Saving::queue(&mut self.saving, &run.id, async move |before: Saved| {
-                if before.password {
-                    let _ = store.set_vpn_rejected(&id, true).await;
-                }
-                before
-            });
+            let permit = self.shared.permits.get(&id);
+            let allowed = permit.clone();
+            Saving::queue(
+                &mut self.saving,
+                &run.id,
+                permit,
+                async move |before: Saved| {
+                    if before.password
+                        && let Ok(_storing) = allowed.hold().await
+                    {
+                        let _ = store.set_vpn_rejected(&id, true).await;
+                    }
+                    before
+                },
+            );
         }
     }
 
@@ -1201,20 +1277,26 @@ impl<B: VpnBackend> Actor<B> {
         let Some((_, memory)) = &mut self.memory else {
             return;
         };
-        memory.keep_passphrase = false;
+        memory.keep_passphrase = None;
         let saved = memory.passphrase.take().is_some_and(|(_, saved)| saved);
-        let pending = self.saving.as_ref().is_some_and(|s| s.id == run.id);
+        let pending = self.saving.as_ref().is_some_and(|s| s.concerns(&run.id));
         if !saved && !pending {
             return;
         }
         // Nothing locks an account here, but without this it would be tried for ever.
         let (store, db, id) = (run.store.clone(), run.db.clone(), run.id.clone());
-        Saving::queue(&mut self.saving, &run.id, async move |mut before: Saved| {
-            if saved || std::mem::take(&mut before.passphrase) {
-                let _ = vault::forget_passphrase(&store, &db, &id).await;
-            }
-            before
-        });
+        let permit = self.shared.permits.get(&id);
+        Saving::queue(
+            &mut self.saving,
+            &run.id,
+            permit,
+            async move |mut before: Saved| {
+                if saved || std::mem::take(&mut before.passphrase) {
+                    let _ = vault::forget_passphrase(&store, &db, &id).await;
+                }
+                before
+            },
+        );
     }
 
     /// While the tunnel is up.
@@ -1280,7 +1362,7 @@ impl<B: VpnBackend> Actor<B> {
                     }
                     TunnelEvent::Resumed => {
                         quiet.back();
-                        shared.publish(|status| status.stage = Stage::Connected);
+                        shared.publish(|status| works(status, &*tunnel));
                     }
                     TunnelEvent::Lost(error) => {
                         run.session = tunnel.session();
@@ -1298,11 +1380,7 @@ impl<B: VpnBackend> Actor<B> {
                         return self.lost(tunnel, error).await;
                     }
                 },
-                (id, saved) = done(&mut self.saving) => if let Some((active, memory)) = &mut self.memory
-                    && id == *active
-                {
-                    memory.saved(&shared, saved);
-                },
+                (id, saved) = done(&mut self.saving) => self.saved(&id, saved),
                 () = shared.look.notified() => (),
                 () = system.clock.sleep_until(at) => {
                     let now = system.clock.now();
@@ -1319,7 +1397,7 @@ impl<B: VpnBackend> Actor<B> {
                         }
                     }
                     if quiet.answered(received(&*tunnel)) {
-                        shared.publish(|status| status.stage = Stage::Connected);
+                        shared.publish(|status| works(status, &*tunnel));
                     }
                     if quiet.asked.is_some_and(|t| now >= t + QUIET) {
                         // The time that passed counts.
@@ -1360,11 +1438,11 @@ impl<B: VpnBackend> Actor<B> {
 
 /// The end of a save, and of which VPN. Without one, never. Safe to cancel.
 async fn done(saving: &mut Option<Saving>) -> (String, Saved) {
-    let Some(Saving { id, task }) = saving else {
+    let Some(running) = saving else {
         return std::future::pending().await;
     };
-    let saved = task.await.unwrap_or_default();
-    let id = std::mem::take(id);
+    let saved = running.result().await;
+    let id = std::mem::take(&mut running.id);
     *saving = None;
     (id, saved)
 }
@@ -1373,6 +1451,21 @@ async fn done(saving: &mut Option<Saving>) -> (String, Saved) {
 async fn undone(mut stages: watch::Receiver<Stage>) -> bool {
     let gone = async { while stages.changed().await.is_ok() {} };
     timeout(TEARDOWN, gone).await.is_ok() && *stages.borrow() != Stage::Failed
+}
+
+/// A channel for one of several attempts that share `outer`. What is left of it keeps `outer`
+/// open as well, also if nobody waits. The task ends with the last sender, and says whether
+/// the teardown was clean.
+fn forward(outer: &watch::Sender<Stage>) -> (watch::Sender<Stage>, JoinHandle<bool>) {
+    let (own, mut stages) = watch::channel(*outer.borrow());
+    let outer = outer.clone();
+    let task = tokio::spawn(async move {
+        while stages.changed().await.is_ok() {
+            outer.send_replace(*stages.borrow_and_update());
+        }
+        *stages.borrow() != Stage::Failed
+    });
+    (own, task)
 }
 
 async fn tear_down(tunnel: Box<dyn Tunnel>, keep_session: bool) -> Result<(), VpnError> {
@@ -1391,6 +1484,12 @@ fn describe(status: &mut VpnStatus, info: &super::TunnelInfo) {
     let address = info.address.or(info.address6);
     status.address = address.map(|a| a.to_string());
     status.server = Some(info.server.clone()).filter(|s| !s.is_empty());
+    status.routing = info.routing;
+}
+/// After an interruption.
+fn works(status: &mut VpnStatus, tunnel: &dyn Tunnel) {
+    status.stage = Stage::Connected;
+    status.routing = tunnel.info().routing;
 }
 
 /// Whether anything still comes through the tunnel.
@@ -1446,7 +1545,8 @@ struct SignIn<'a, B> {
 impl<B: VpnBackend> SignIn<'_, B> {
     /// What is still being written has to be there before the keyring is read.
     async fn written(&mut self) {
-        if self.saving.as_ref().is_some_and(|s| s.id == self.run.id) {
+        let id = &self.run.id;
+        if self.saving.as_ref().is_some_and(|s| s.concerns(id)) {
             let (_, saved) = done(self.saving).await;
             self.memory.saved(self.shared, saved);
         }
@@ -1493,13 +1593,9 @@ impl<B: VpnBackend> SignIn<'_, B> {
         let attempt = |ask: Asker, session: Option<Session>| Attempt {
             login: vault::Login {
                 db: run.db.clone(),
-                store: run.store.clone(),
-                profile: profile.clone(),
                 password: None,
                 passphrase: None,
                 pins: BTreeMap::new(),
-                remember: false,
-                tunnel: None,
             },
             profile: profile.clone(),
             material: None,
@@ -1566,10 +1662,18 @@ impl<B: VpnBackend> SignIn<'_, B> {
             let mut resume = attempt(ask, Some(session));
             resume.login.pins = login.login.pins.clone();
             resume.trusted_once = login.trusted_once.clone();
+            // Its own channel: a sign-in may only follow once nothing is left of it.
+            let (own, clean) = forward(&stage);
+            resume.stage = own;
             run.network.look_up(&shared.system, &run.server);
             match backend.connect(resume).await {
                 Err(VpnError::Cleanup) => return Err(VpnError::Cleanup),
-                Err(error) if !error.retryable() => run.session = None,
+                Err(error) if !error.retryable() => {
+                    if !matches!(timeout(TEARDOWN, clean).await, Ok(Ok(true))) {
+                        return Err(VpnError::Cleanup);
+                    }
+                    run.session = None;
+                }
                 result => return result,
             }
         }
@@ -1644,7 +1748,7 @@ impl<B: VpnBackend> SignIn<'_, B> {
             let saved = *saved;
             memory.passphrase = None;
             if !saved {
-                memory.keep_passphrase = false;
+                memory.keep_passphrase = None;
                 return Err(VpnError::PassphraseWrong);
             }
         }
@@ -1671,16 +1775,20 @@ impl Manager {
         store: &Store,
         request: Connect,
     ) -> Result<(), ConnectRefusal> {
-        self.vpn_start(store, request, false).await
+        self.vpn_start(store, request, false, None).await
     }
 
-    /// `system`: with the sign-in dialog of the operating system.
+    /// `system`: with the sign-in dialog of the operating system. `permit`: from when the user
+    /// asked, if that was before this call.
     pub(in crate::network) async fn vpn_start(
         &self,
         store: &Store,
         request: Connect,
         system: bool,
+        permit: Option<Permit>,
     ) -> Result<(), ConnectRefusal> {
+        // Before the first wait.
+        let permit = permit.unwrap_or_else(|| self.supervisor.permit(&request.id));
         if !self.vpn_enabled {
             return Err(ConnectRefusal::Unavailable(setup::DISABLED));
         }
@@ -1712,6 +1820,7 @@ impl Manager {
             replace: request.replace,
             launch: false,
             system,
+            permit,
         };
         self.supervisor.start(start).await
     }
@@ -1738,6 +1847,7 @@ impl Manager {
             return;
         };
         let start = Start {
+            permit: self.supervisor.permit(&profile.id),
             store: store.clone(),
             db: self.db.clone(),
             broker: self.prompts(),
@@ -1788,8 +1898,8 @@ impl Manager {
         self.supervisor.shared.status.subscribe()
     }
 
-    #[allow(dead_code)] // scaffold: removed by desktop-ui
     /// Whether a window shows the byte counts.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))] // The window's.
     pub(crate) fn vpn_traffic(&self, shown: bool) {
         self.supervisor.look(Some(shown));
     }

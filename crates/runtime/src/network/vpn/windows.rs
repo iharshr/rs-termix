@@ -118,7 +118,6 @@ fn settings() -> Option<PathBuf> {
         .then_some(file)
 }
 /// The bundled OpenVPN. Only the installed application has one.
-#[allow(dead_code)] // For `openvpn::helper`, which does not start it yet.
 pub(super) fn openvpn() -> Option<PathBuf> {
     let exe = std::env::current_exe()
         .ok()?

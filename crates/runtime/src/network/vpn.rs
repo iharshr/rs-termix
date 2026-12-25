@@ -5,7 +5,6 @@ mod material;
 mod nm;
 mod openconnect;
 mod openvpn;
-#[allow(dead_code)] // scaffold: removed by vpn-openvpn, with the last user of its codes
 mod status;
 mod supervisor;
 #[cfg(any(windows, target_os = "macos", test))]
@@ -23,15 +22,18 @@ mod macos;
 #[cfg(target_os = "macos")]
 use macos as platform;
 mod vault;
-use super::{Certificate, NetworkKind, NetworkSpec, Outcome, Status, mpsc, oneshot, watch};
+use super::{NetworkKind, NetworkSpec, Outcome, Status, oneshot, watch};
 use crate::ssh::{Answer, AskError, Broker, Interaction, PromptKind, Subject};
 use futures_util::future::BoxFuture;
 pub(crate) use material::sweep;
 pub(super) use material::{check_passphrase, open, seal};
-use openconnect::login;
+#[cfg(feature = "desktop")]
+pub(crate) use openconnect::PROTOCOLS;
 pub(super) use openvpn::import;
 use rs_termix_core::{NetworkProfile, vpn_material::Bundle};
-pub(crate) use status::{ErrorView, Need, Stage, VpnError, VpnStatus, setup};
+#[cfg(test)]
+pub(crate) use status::ErrorView;
+pub(crate) use status::{Need, Routing, Stage, VpnError, VpnStatus, setup};
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::{
@@ -46,7 +48,7 @@ pub(crate) use supervisor::{Connect, ConnectRefusal};
 #[cfg(any(test, target_os = "linux"))]
 use tokio::time::sleep;
 use tokio::{process::Command, time::timeout};
-pub(super) use vault::{Login, check_edit, current, forget, remember, remember_passphrase};
+pub(super) use vault::{Permit, check_edit, current, forget, remember, remember_passphrase};
 use zeroize::Zeroizing;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -92,6 +94,9 @@ pub(super) struct TunnelInfo {
     pub address6: Option<IpAddr>,
     pub server: String,
     pub interface: Option<String>,
+    /// Linux only. Not part of the broker protocol.
+    #[serde(skip)]
+    pub routing: Option<Routing>,
 }
 
 /// A signed-in OpenConnect session. In memory only, and without `Debug`.
@@ -121,7 +126,6 @@ pub(super) struct Attempt {
     pub trusted_once: Vec<Pin>,
     /// Use this instead of signing in. The attempt then has no password and may not ask: if
     /// the server refuses the session, report it, and the supervisor signs in again.
-    #[allow(dead_code)] // scaffold: removed by vpn-openconnect
     pub session: Option<Session>,
     pub ask: Asker,
     /// What still has to be undone after the attempt was dropped or has failed keeps a clone.
@@ -155,9 +159,6 @@ pub(super) struct Answers {
     pub code: bool,
     /// The server refused a password of this attempt.
     pub refused: bool,
-    /// The client failed without saying whether the server refused the password.
-    /// scaffold: only for `login.rs`, and removed with it.
-    pub unclear: bool,
 }
 /// While the window is hidden, and for every certificate.
 const PATIENT: Duration = Duration::from_secs(600);
@@ -186,7 +187,6 @@ impl Asker {
     }
 
     /// The same for an answer that is useless later, whether or not a window is open.
-    #[allow(dead_code)] // scaffold: removed by vpn-openvpn, for the dynamic challenge
     pub(super) async fn ask_within(
         &self,
         need: Need,
@@ -280,26 +280,19 @@ impl Asker {
     }
 }
 
-/// `login.rs` still signs in to OpenConnect servers.
-/// scaffold: false as soon as `openconnect::OpenConnect` connects, then removed with
-/// `login.rs`, `Question` and the `Trust` action. By vpn-openconnect and the integrator.
-const OLD_LOGIN: bool = true;
-
 /// What a click on Connect runs.
 pub(super) enum Backend {
     OpenConnect,
     OpenVpn,
-    Worker { system: bool, question: Question },
+    /// The sign-in dialog of the operating system, instead of our own questions.
+    Desktop,
 }
 impl Backend {
-    /// `system`: the sign-in dialog of the operating system instead of ours.
-    pub(super) fn of(kind: NetworkKind, system: bool, question: &Question) -> Self {
+    /// `system`: the user asked for the sign-in of the desktop.
+    pub(super) fn of(kind: NetworkKind, system: bool) -> Self {
         match kind {
             NetworkKind::Openvpn => Self::OpenVpn,
-            _ if system || OLD_LOGIN => Self::Worker {
-                system,
-                question: question.clone(),
-            },
+            _ if system => Self::Desktop,
             _ => Self::OpenConnect,
         }
     }
@@ -309,13 +302,10 @@ impl VpnBackend for Backend {
         match self {
             Self::OpenConnect => openconnect::OpenConnect.connect(attempt).await,
             Self::OpenVpn => openvpn::OpenVpn.connect(attempt).await,
-            Self::Worker { system, question } => work(attempt, *system, question).await,
+            Self::Desktop => work(attempt).await,
         }
     }
 }
-
-/// A certificate that `login.rs` asks about, for the `Trust` action.
-pub(super) type Question = Arc<Mutex<Option<(Certificate, mpsc::Sender<(String, bool)>)>>>;
 
 /// A connection that a task of its own brings up, keeps and removes.
 struct Worker {
@@ -353,8 +343,8 @@ impl Tunnel for Worker {
             // Without an error, it was stopped from outside rs-termix.
             let error = self.end().await.err().map(failure);
             TunnelEvent::Lost(match error {
-                // A refused session says nothing about the password, so sign in again.
-                Some(VpnError::Activation | VpnError::NeedsSignIn(_)) => VpnError::Lost,
+                // It was up, so this is no failed activation.
+                Some(VpnError::Activation) => VpnError::Lost,
                 error => error.unwrap_or(VpnError::Cancelled),
             })
         })
@@ -376,51 +366,14 @@ impl Tunnel for Worker {
     }
 }
 
-/// The error behind a text of `login.rs`, of `tunnel/legacy.rs` or of `manage`.
+/// The error behind a text of `manage` or `system_sign_in`.
 fn failure(text: &'static str) -> VpnError {
-    use VpnError::*;
-    let known = [
-        Cancelled,
-        PromptTimeout,
-        NeedsSignIn(Need::Password),
-        ApprovalNeeded,
-        CertificateRefused,
-        ChallengeUnsupported,
-        Rejected,
-        Dns,
-        Refused,
-        Unreachable,
-        Timeout,
-        Tls,
-        Lost,
-        Activation,
-        PluginOutdated,
-        Configuration,
-        Permission,
-        Cleanup,
-        Internal,
-        ClientMissing(setup::NO_NETWORK_MANAGER),
-        ClientMissing(setup::NO_OPENCONNECT_PLUGIN),
-        ClientMissing(setup::NOT_INSTALLED),
-        ClientMissing(setup::PORTABLE_UNSAFE),
-        ClientMissing(setup::DAMAGED),
-    ];
-    if let Some(error) = known.into_iter().find(|e| e.message() == text) {
-        return error;
-    }
     match text {
-        CLEANUP => Cleanup,
-        // `login.rs` says this for every failure of the client, also without a network. As
-        // `Rejected` it would lock out a good password, and a retry could lock an account.
-        t if t.starts_with(LOGIN_FAILED) => Activation,
-        t if t.starts_with("Additional sign-in") => NeedsSignIn(Need::Code),
-        t if t.starts_with("Could not verify") => CertificateRefused,
-        t if t.starts_with("VPN disconnected") => Lost,
-        _ => Activation,
+        CLEANUP => VpnError::Cleanup,
+        t if t.starts_with("VPN disconnected") => VpnError::Lost,
+        _ => VpnError::Activation,
     }
 }
-
-const LOGIN_FAILED: &str = "VPN login failed";
 
 /// The task of a [`Worker`]. It goes on when the attempt is dropped, and the supervisor waits
 /// for it through `stage`.
@@ -437,77 +390,31 @@ fn supervised(
     })
 }
 
-async fn work(
-    attempt: Attempt,
-    system: bool,
-    question: &Question,
-) -> Result<Box<dyn Tunnel>, VpnError> {
-    struct Clear<'a>(&'a Question);
-    impl Drop for Clear<'_> {
-        fn drop(&mut self) {
-            *lock(self.0) = None;
-        }
-    }
-    let silent = attempt.ask.interaction == Interaction::Silent;
-    // Neither of the two can ask through our dialog.
-    if attempt.login.password.is_none() && (silent || !system) {
-        let kind = PromptKind::Password {
-            retry: false,
-            can_remember: true,
-        };
-        if system {
-            return Err(VpnError::NeedsSignIn(Need::Password));
-        }
-        let Answer::Secret { value, .. } = attempt.ask.ask(Need::Password, kind).await? else {
-            return Err(VpnError::Internal);
-        };
-        let mut attempt = attempt;
-        attempt.login.password = Some(Password(value.0.to_string()));
-        return Box::pin(work(attempt, system, question)).await;
+/// The sign-in of the desktop. It asks in its own window, so never for a silent attempt.
+async fn work(attempt: Attempt) -> Result<Box<dyn Tunnel>, VpnError> {
+    if attempt.ask.interaction == Interaction::Silent {
+        return Err(VpnError::NeedsSignIn(Need::Password));
     }
     let (stop, cancel) = oneshot::channel();
-    let (trust, approvals) = mpsc::channel(1);
     let (tx, status) = watch::channel(Status::Starting);
     let spec = attempt.profile.spec;
-    let mut login = attempt.login;
-    login.tunnel = Some((attempt.stage.clone(), silent));
     let mut worker = Worker {
         status,
         stop: Some(stop),
         ended: None,
         server: supervisor::server(&spec),
         task: supervised(attempt.stage.clone(), async move {
-            if system {
-                system_sign_in(&spec, &tx, cancel).await
-            } else {
-                login::connect(login, &tx, cancel, approvals).await
-            }
+            system_sign_in(&spec, &tx, cancel).await
         }),
     };
     attempt.stage.send_replace(Stage::SigningIn);
-    let clear = Clear(question);
-    loop {
-        let now = worker.status.borrow_and_update().clone();
-        match now {
-            Status::Running | Status::RunningWarning(_) => break,
-            Status::Verify(_) if silent => {
-                return Err(VpnError::NeedsSignIn(Need::Certificate));
-            }
-            Status::Verify(certificate) => {
-                *lock(clear.0) = Some((certificate, trust.clone()));
-            }
-            _ => *lock(clear.0) = None,
-        }
+    while !matches!(*worker.status.borrow_and_update(), Status::Running) {
         // The sender goes with the task.
         if worker.status.changed().await.is_err() {
             let error = worker.end().await.err();
-            if error.is_some_and(|text| text.starts_with(LOGIN_FAILED)) {
-                lock(&attempt.ask.answers).unclear = true;
-            }
             return Err(error.map_or(VpnError::Cancelled, failure));
         }
     }
-    drop(clear);
     Ok(Box::new(worker))
 }
 
@@ -567,66 +474,20 @@ pub(super) fn default_name(spec: &mut NetworkSpec, taken: &[&str]) {
 }
 #[cfg(target_os = "linux")]
 const ID: &str = "/usr/bin/id";
-#[cfg(target_os = "linux")]
-const UNAVAILABLE: &str = "VPN activation requires Linux NetworkManager, its OpenConnect plugin and a desktop authentication agent.";
 const CLEANUP: &str =
     "VPN cleanup unconfirmed. Check the rs-termix connection in the OS network panel.";
 #[cfg(any(test, target_os = "linux"))]
 const AUTH: &str =
     "VPN activation failed. Check the gateway, OS sign-in and NetworkManager permissions.";
 
-pub(super) fn capability(enabled: bool) -> (bool, &'static str) {
-    if !enabled {
-        return (
-            false,
-            "VPN activation is disabled. Use serve --enable-vpn on the runtime computer.",
-        );
-    }
-    #[cfg(target_os = "linux")]
-    return linux_capability();
-    #[cfg(any(windows, target_os = "macos"))]
-    if platform::installed() {
-        #[cfg(windows)]
-        if !platform::check_service() {
-            return (
-                false,
-                "VPN service unavailable. Repair the rs-termix installation.",
-            );
-        }
-        if executable().is_none() {
-            return (
-                false,
-                "VPN files are missing or untrusted. Repair the rs-termix installation.",
-            );
-        }
-        (
-            true,
-            "VPN setup complete. Connecting changes routes and DNS on this computer.",
-        )
-    } else if executable().is_some() {
-        (
-            true,
-            "Approve the system VPN prompt to change routes and DNS on this computer.",
-        )
-    } else if cfg!(windows) {
-        (
-            false,
-            "Run the rs-termix VPN setup installer, or install OpenConnect and its driver for portable use.",
-        )
-    } else {
-        (
-            false,
-            "Install the rs-termix VPN package, or use MacPorts OpenConnect for portable use.",
-        )
-    }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    (false, "System VPN is unavailable on this platform.")
-}
-
 // Explicit, catalog-free diagnostics. Never consult a keyring or connect to a gateway.
-pub(crate) async fn check_installation() -> anyhow::Result<&'static str> {
-    let (available, note) = capability(true);
-    anyhow::ensure!(available, "{note}");
+pub(crate) async fn check_installation() -> anyhow::Result<String> {
+    // The files only: package checks run where NetworkManager does not.
+    #[cfg(target_os = "linux")]
+    let setup = Setup::installed();
+    #[cfg(not(target_os = "linux"))]
+    let setup = Setup::check().await;
+    let note = readiness(setup)?;
     let mut command =
         Command::new(executable().ok_or_else(|| anyhow::anyhow!("Missing OpenConnect CLI."))?);
     command.env_clear().env("LC_ALL", "C");
@@ -647,35 +508,9 @@ pub(crate) async fn check_installation() -> anyhow::Result<&'static str> {
     #[cfg(any(windows, target_os = "macos"))]
     if platform::installed() {
         timeout(Duration::from_secs(20), tunnel::probe()).await??;
-        return Ok("Bundled OpenConnect and VPN service ready.");
+        return Ok("Bundled OpenConnect and VPN service ready.".into());
     }
     Ok(note)
-}
-
-#[cfg(target_os = "linux")]
-fn linux_capability() -> (bool, &'static str) {
-    if !Path::new(NMCLI).is_file()
-        || ![
-            "/usr/libexec/nm-openconnect-service",
-            "/usr/lib/NetworkManager/nm-openconnect-service",
-            "/usr/lib/nm-openconnect-service",
-            "/usr/lib64/NetworkManager/nm-openconnect-service",
-        ]
-        .iter()
-        .any(|path| Path::new(path).is_file())
-    {
-        return (false, UNAVAILABLE);
-    }
-    if executable().is_none() {
-        return (
-            true,
-            "Install OpenConnect for password login, or use OS sign-in.",
-        );
-    }
-    (
-        true,
-        "VPN uses NetworkManager and can change system routes and DNS on this computer.",
-    )
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -783,6 +618,18 @@ pub(super) fn system_sign_in_available() -> bool {
     false
 }
 
+/// The answer of `--check-vpn`. It fails if OpenConnect, which every package brings, is not
+/// ready, and names what OpenVPN lacks.
+fn readiness(setup: Setup) -> anyhow::Result<String> {
+    if let Some(text) = setup.openconnect {
+        anyhow::bail!("{text}");
+    }
+    Ok(match setup.openvpn {
+        None => "VPN files for OpenConnect and OpenVPN are installed.".into(),
+        Some(text) => format!("OpenConnect is installed. OpenVPN: {text}"),
+    })
+}
+
 /// What is missing for each kind of VPN, as one of the texts in [`setup`].
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub(crate) struct Setup {
@@ -795,6 +642,26 @@ impl Setup {
             NetworkKind::Openvpn => self.openvpn,
             _ => self.openconnect,
         }
+    }
+    /// NetworkManager's plugin is not enough for OpenConnect: we sign in with its program.
+    #[cfg(target_os = "linux")]
+    fn with_client(mut self, found: bool) -> Self {
+        let missing = (!found).then_some(setup::NO_OPENCONNECT);
+        self.openconnect = self.openconnect.or(missing);
+        self
+    }
+    /// Like [`Setup::check`], without asking whether NetworkManager runs.
+    #[cfg(target_os = "linux")]
+    fn installed() -> Self {
+        let text = |service| match nm::installed(service) {
+            Err(VpnError::ClientMissing(text)) => Some(text),
+            _ => None,
+        };
+        Self {
+            openvpn: text("org.freedesktop.NetworkManager.openvpn"),
+            openconnect: text(nm::OPENCONNECT),
+        }
+        .with_client(executable().is_some())
     }
     /// Starts nothing and signs in nowhere.
     async fn check() -> Self {
@@ -811,13 +678,11 @@ impl Setup {
                 text("org.freedesktop.NetworkManager.openvpn"),
                 text("org.freedesktop.NetworkManager.openconnect")
             );
-            let client = executable()
-                .is_none()
-                .then_some(setup::NO_OPENCONNECT_PLUGIN);
             Self {
                 openvpn,
-                openconnect: openconnect.or(client),
+                openconnect,
             }
+            .with_client(executable().is_some())
         }
         #[cfg(any(windows, target_os = "macos"))]
         {
@@ -939,6 +804,49 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    #[test]
+    fn the_kind_picks_the_backend_and_only_openconnect_has_the_desktop_sign_in() {
+        use NetworkKind::{Openconnect, Openvpn};
+        for system in [false, true] {
+            assert!(matches!(Backend::of(Openvpn, system), Backend::OpenVpn));
+        }
+        assert!(matches!(
+            Backend::of(Openconnect, false),
+            Backend::OpenConnect
+        ));
+        assert!(matches!(Backend::of(Openconnect, true), Backend::Desktop));
+    }
+
+    #[test]
+    fn the_installation_check_says_what_the_setup_says() {
+        let openconnect = Setup {
+            openvpn: None,
+            openconnect: Some(setup::NO_NETWORK_MANAGER),
+        };
+        let error = readiness(openconnect).unwrap_err();
+        assert_eq!(error.to_string(), setup::NO_NETWORK_MANAGER);
+        let openvpn = Setup {
+            openvpn: Some(setup::NO_OPENVPN_PLUGIN),
+            openconnect: None,
+        };
+        assert!(
+            readiness(openvpn)
+                .unwrap()
+                .contains(setup::NO_OPENVPN_PLUGIN)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_missing_client_is_not_reported_as_a_missing_plugin() {
+        let plugins = Setup::default();
+        assert_eq!(
+            plugins.with_client(false).openconnect,
+            Some(setup::NO_OPENCONNECT)
+        );
+        assert_eq!(plugins.with_client(true).openconnect, None);
+    }
+
     fn spec() -> NetworkSpec {
         serde_json::from_value(serde_json::json!({
             "kind":"openconnect","name":"Office","username":"person@example.org",
@@ -973,7 +881,6 @@ mod tests {
                 .iter()
                 .any(|arg| matches!(arg.as_str(), "vpn.secrets" | "--ask"))
         );
-        assert!(!capability(false).0);
     }
 
     #[tokio::test]
@@ -1013,50 +920,13 @@ mod tests {
                 VpnError::Lost,
             ),
             ("something else", VpnError::Lost),
-            // The server refused the session, not the password.
-            ("This VPN needs a password or code.", VpnError::Lost),
         ] {
             let (mut lost, _clean) = worker(Err(text));
             assert!(matches!(lost.next().await, TunnelEvent::Lost(e) if e == error));
             assert_eq!(lost.stop(true).await, Ok(()));
         }
-        // The texts of `login.rs`, which mean anything from no network to a wrong password.
-        for text in [
-            "VPN login failed. Check the server, username and password or try OS sign-in.",
-            "VPN login failed. Check the OpenConnect installation, server, username and password.",
-        ] {
-            assert!(text.starts_with(LOGIN_FAILED));
-            assert_eq!(failure(text), VpnError::Activation);
-        }
-        // What `nm::activate` and `tunnel::client::open` return for an OpenConnect session.
-        for error in [
-            VpnError::Cancelled,
-            VpnError::PromptTimeout,
-            VpnError::NeedsSignIn(Need::Password),
-            VpnError::ApprovalNeeded,
-            VpnError::ChallengeUnsupported,
-            VpnError::Dns,
-            VpnError::Refused,
-            VpnError::Unreachable,
-            VpnError::Timeout,
-            VpnError::Lost,
-            VpnError::Activation,
-            VpnError::PluginOutdated,
-            VpnError::Configuration,
-            VpnError::Permission,
-            VpnError::Cleanup,
-            VpnError::Internal,
-            VpnError::ClientMissing(setup::NO_NETWORK_MANAGER),
-            VpnError::ClientMissing(setup::NO_OPENCONNECT_PLUGIN),
-            VpnError::ClientMissing(setup::NOT_INSTALLED),
-            VpnError::ClientMissing(setup::PORTABLE_UNSAFE),
-            VpnError::ClientMissing(setup::DAMAGED),
-        ] {
-            let std::borrow::Cow::Borrowed(text) = error.message() else {
-                panic!("not a fixed text");
-            };
-            assert_eq!(failure(text), error);
-        }
+        assert_eq!(failure(CLEANUP), VpnError::Cleanup);
+        assert_eq!(failure(AUTH), VpnError::Activation);
     }
 
     /// What the desktop sign-in leaves behind when it is cancelled in the system's dialog.

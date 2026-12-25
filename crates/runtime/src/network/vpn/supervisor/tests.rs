@@ -1,6 +1,11 @@
 use super::*;
 use crate::{
-    network::{Action, Refusal, profiles::approve, vpn::TunnelInfo},
+    credentials,
+    network::{
+        Action, Refusal,
+        profiles::approve,
+        vpn::{Routing, TunnelInfo},
+    },
     ssh::Prompt,
 };
 use futures_util::future::BoxFuture;
@@ -121,6 +126,7 @@ struct Control {
     unclean: AtomicBool,
     session: AtomicBool,
     dropped: AtomicBool,
+    routing: Mutex<Option<Routing>>,
 }
 fn tunnel() -> (Fake, Arc<Control>) {
     let (sender, events) = mpsc::unbounded_channel();
@@ -131,6 +137,7 @@ fn tunnel() -> (Fake, Arc<Control>) {
         unclean: AtomicBool::new(false),
         session: AtomicBool::new(false),
         dropped: AtomicBool::new(false),
+        routing: Mutex::default(),
     });
     let fake = Fake {
         events,
@@ -158,6 +165,7 @@ impl Tunnel for Fake {
             address6: None,
             server: "192.0.2.1:443".into(),
             interface: None,
+            routing: *lock(&self.control.routing),
         }
     }
     fn next(&mut self) -> BoxFuture<'_, TunnelEvent> {
@@ -256,8 +264,7 @@ impl Lab {
         let script = Script::default();
         let backend = script.clone();
         let mut manager = Manager::new(&db, true, true);
-        manager.supervisor =
-            Supervisor::new(system, Question::default(), move |_, _| backend.clone());
+        manager.supervisor = Supervisor::new(system, move |_, _| backend.clone());
         Self {
             dir,
             store,
@@ -305,7 +312,9 @@ impl Lab {
     }
     async fn remember(&self, profile: &NetworkProfile, password: &str) {
         let password = Password(password.into());
-        vault::remember(&self.store, &self.manager.db, profile, Some(&password), &[])
+        let permit = Permit::default();
+        let (store, db) = (&self.store, &self.manager.db);
+        vault::remember(store, db, profile, Some(&password), &[], &permit)
             .await
             .unwrap();
     }
@@ -846,29 +855,6 @@ async fn a_password_refused_after_connecting_is_not_sent_again() {
 }
 
 #[tokio::test]
-async fn an_unclear_failure_keeps_the_saved_password() {
-    let lab = Lab::new().await;
-    let vpn = lab.save(openconnect("Office")).await;
-    lab.remember(&vpn, "planted-saved").await;
-    let unclear = || {
-        run(async |attempt: Attempt| {
-            lock(&attempt.ask.answers).unclear = true;
-            Err(VpnError::Activation)
-        })
-    };
-    for typed in [None, Some("planted-typed"), None] {
-        lab.play(unclear());
-        lab.connect(&vpn, typed).await;
-        lab.reach(Stage::Failed).await;
-        assert!(!lab.rejected(&vpn.id).await);
-    }
-    // A typed one that may be wrong is not used by the next click.
-    let saved = Some("planted-saved".to_owned());
-    let typed = Some("planted-typed".to_owned());
-    assert_eq!(lab.passwords(), [saved.clone(), typed, saved]);
-}
-
-#[tokio::test]
 async fn launch_needs_a_saved_sign_in_and_waits_for_the_network() {
     let lab = Lab::new().await;
     let vpn = lab
@@ -1282,6 +1268,47 @@ async fn the_session_comes_first_and_the_sign_in_after_it() {
     lab.reach(Stage::Reconnecting).await;
     lab.pass_until(Stage::Connected).await;
     assert!(!lab.seen()[4].session);
+}
+
+#[tokio::test]
+async fn the_sign_in_waits_for_what_the_session_left_behind() {
+    for clean in [true, false] {
+        let lab = Lab::new().await;
+        let vpn = lab.save(openconnect("Office")).await;
+        let control = lab.up();
+        control.session.store(true, SeqCst);
+        lab.connect(&vpn, Some("planted")).await;
+        lab.reach(Stage::Connected).await;
+        let (done, wait) = oneshot::channel::<bool>();
+        lab.play(run(async move |attempt: Attempt| {
+            let stage = attempt.stage.clone();
+            tokio::spawn(async move {
+                if wait.await != Ok(true) {
+                    stage.send_replace(Stage::Failed);
+                }
+            });
+            Err(VpnError::Activation)
+        }));
+        lab.up();
+        control.send(TunnelEvent::Lost(VpnError::Lost));
+        lab.reach(Stage::Reconnecting).await;
+        while lab.seen().len() < 2 {
+            if lab.time.sleepers.load(SeqCst) > 0 {
+                lab.time.passed.send_modify(|(p, _)| *p += seconds(1));
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        a_moment().await;
+        assert_eq!(lab.seen().len(), 2, "the sign-in started too early");
+        done.send(clean).unwrap();
+        if clean {
+            lab.pass_until(Stage::Connected).await;
+            assert_eq!(lab.seen().len(), 3);
+        } else {
+            lab.pass_until(Stage::Failed).await;
+            assert_eq!((lab.code(), lab.seen().len()), (Some("cleanup"), 2));
+        }
+    }
 }
 
 #[tokio::test]
@@ -1798,7 +1825,8 @@ async fn an_unreadable_keyring_stops_a_typed_password_only_if_it_holds_pins() {
         port: Some(443),
         fingerprint: "pin-sha256:synthetic".into(),
     };
-    vault::remember(&lab.store, &lab.manager.db, &vpn, None, &[pin])
+    let permit = Permit::default();
+    vault::remember(&lab.store, &lab.manager.db, &vpn, None, &[pin], &permit)
         .await
         .unwrap();
     let control_again = lab.up();
@@ -1927,48 +1955,16 @@ async fn keys_are_unlocked_before_the_server_is_contacted() {
 }
 
 #[tokio::test]
-async fn the_old_page_can_answer_a_certificate_and_stop() {
+async fn a_running_vpn_is_neither_edited_nor_removed_and_stops_after_a_sync_removed_it() {
     let lab = Lab::new().await;
     let vpn = lab.save(openconnect("Office")).await;
     lab.play(Step::Hang);
     lab.connect(&vpn, Some("planted")).await;
     lab.reach(Stage::Configuring).await;
-    let certificate = crate::network::Certificate {
-        token: "token".into(),
-        server: "vpn.invalid".into(),
-        fingerprint: "pin-sha256:synthetic".into(),
-        reason: "The certificate issuer is unknown.",
-        changed: false,
-        port: None,
-    };
-    let (answer, mut answers) = mpsc::channel(1);
-    *lock(lab.manager.supervisor.question()) = Some((certificate, answer));
-    let listing = lab.manager.apply(&lab.store, Action::List).await.unwrap();
-    let row = &listing.rows[0];
-    assert!(row.running && row.state == "verify");
-    assert_eq!(row.certificate.as_ref().unwrap().token, "token");
-    let trust = |challenge: &str, remember| Action::Trust {
-        id: vpn.id.clone(),
-        revision: vpn.revision.clone(),
-        challenge: challenge.into(),
-        remember,
-    };
-    // A stale question, and a pin without a port.
-    for (challenge, remember) in [("other", false), ("token", true)] {
-        let refused = lab.manager.apply(&lab.store, trust(challenge, remember));
-        assert!(refused.await.err().unwrap().to_string().contains("expired"));
-    }
-    lab.manager
-        .apply(&lab.store, trust("token", false))
-        .await
-        .unwrap();
-    assert_eq!(answers.recv().await, Some(("token".into(), false)));
-
-    // Neither an edit nor a removal while it runs.
     let edit = Action::Save {
         id: Some(vpn.id.clone()),
         revision: Some(vpn.revision.clone()),
-        spec: vpn.spec.clone(),
+        spec: Box::new(vpn.spec.clone()),
     };
     let remove = Action::Remove {
         id: vpn.id.clone(),
@@ -1985,11 +1981,392 @@ async fn the_old_page_can_answer_a_certificate_and_stop() {
         .unwrap();
     let listing = lab.manager.apply(&lab.store, Action::List).await.unwrap();
     assert!(listing.rows[0].running);
-    let stop = Action::Stop {
-        id: vpn.id.clone(),
-        revision: vpn.revision.clone(),
-    };
+    let stop = Action::Disconnect { id: vpn.id.clone() };
     let listing = lab.manager.apply(&lab.store, stop).await.unwrap();
     assert!(listing.rows.is_empty());
     assert_eq!(lab.stage(), Stage::Off);
+}
+
+#[tokio::test]
+async fn what_is_routed_shows_only_while_the_tunnel_works() {
+    let lab = Lab::new().await;
+    let vpn = lab.save(openconnect("Office")).await;
+    // Windows and macOS do not tell.
+    lab.up();
+    lab.connect(&vpn, None).await;
+    assert_eq!(lab.reach(Stage::Connected).await.routing, None);
+    lab.manager.vpn_disconnect(&vpn.id).await.unwrap();
+
+    let control = lab.up();
+    *lock(&control.routing) = Some(Routing::AllIpv4);
+    lab.connect(&vpn, None).await;
+    let status = lab.reach(Stage::Connected).await;
+    assert_eq!(status.routing, Some(Routing::AllIpv4));
+    let news = |routing| {
+        *lock(&control.routing) = Some(routing);
+        control.send(TunnelEvent::Info(TunnelInfo {
+            routing: Some(routing),
+            ..TunnelInfo::default()
+        }));
+    };
+    news(Routing::All);
+    lab.until("all", |s| s.routing == Some(Routing::All)).await;
+    control.send(TunnelEvent::Interrupted);
+    assert_eq!(lab.reach(Stage::Reconnecting).await.routing, None);
+    // Not even news shows it before the tunnel works again.
+    news(Routing::VpnOnly);
+    lab.settled().await;
+    assert_eq!(lab.status().routing, None);
+    control.send(TunnelEvent::Resumed);
+    let status = lab.reach(Stage::Connected).await;
+    assert_eq!(status.routing, Some(Routing::VpnOnly));
+    control.send(TunnelEvent::Lost(VpnError::Lost));
+    assert_eq!(lab.reach(Stage::Reconnecting).await.routing, None);
+    lab.manager.vpn_disconnect(&vpn.id).await.unwrap();
+    assert_eq!(lab.status().routing, None);
+}
+
+/// An OpenConnect profile whose key may need a passphrase that only the client can check.
+async fn with_key(lab: &Lab) -> NetworkProfile {
+    use rs_termix_core::{MaterialChange, vpn_material::Material};
+    let mut spec = openconnect("Office");
+    spec.needs = vec!["pkcs12".into()];
+    let mut bundle = Bundle::new();
+    bundle
+        .insert(Material::Pkcs12, &[0x30, 0x80, 1, 0, 0])
+        .unwrap();
+    let seal = |id: &str| {
+        Ok(MaterialChange::Replace {
+            kinds: bundle.kinds(),
+            ciphertext: material::seal(id, &bundle)?,
+        })
+    };
+    lab.store.save_vpn(None, spec, seal).await.unwrap()
+}
+/// Asks for a certificate, and connects once it is trusted.
+fn asks_for_trust() -> Step {
+    run(async |attempt: Attempt| {
+        let kind = PromptKind::Certificate {
+            server: "vpn.invalid".into(),
+            port: Some(443),
+            fingerprint: "pin-sha256:synthetic".into(),
+            reason: "The certificate issuer is unknown.",
+            changed: false,
+            can_remember: true,
+        };
+        attempt.ask.ask(Need::Certificate, kind).await?;
+        boxed(tunnel().0)
+    })
+}
+async fn soon(what: &str, done: impl AsyncFn() -> bool) {
+    for _ in 0..5000 {
+        if done().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("{what}");
+}
+
+#[tokio::test]
+async fn no_save_from_before_a_forget_stores_anything_after_it() {
+    // Which write waits for the keyring, and whether it ends before the forget.
+    for (waits, first) in [
+        ("password", false),
+        ("password", true),
+        ("passphrase", false),
+        ("passphrase", true),
+    ] {
+        let case = format!("{waits} {first}");
+        let lab = Lab::new().await;
+        let vpn = with_key(&lab).await;
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let secret = |kind: &str| format!("planted-{kind}-{unique}");
+        let held = secret(waits);
+        credentials::hold(&held);
+        let request = |password: &str| Connect {
+            remember: true,
+            passphrase: Some(Password(secret("passphrase"))),
+            ..Lab::request(&vpn, Some(password))
+        };
+        lab.play(asks_for_trust());
+        let start = lab
+            .manager
+            .vpn_connect(&lab.store, request(&secret("password")));
+        start.await.unwrap();
+        lab.answer(serde_json::json!({"type": "trust"})).await;
+        lab.reach(Stage::Connected).await;
+        soon(&case, async || credentials::arrived(&held)).await;
+        lab.manager.vpn_disconnect(&vpn.id).await.unwrap();
+
+        let saved = async || {
+            let login = lab.store.vpn_logins().await.unwrap().remove(&vpn.id);
+            let passphrase = lab.store.vpn_passphrase(&vpn.id).await.unwrap();
+            (login.map(|l| (l.has_password, l.pin_count)), passphrase)
+        };
+        let forget = async || {
+            let id = vpn.id.clone();
+            let forget = lab.manager.apply(&lab.store, Action::ForgetVpnLogin { id });
+            timeout(seconds(5), forget).await.unwrap().unwrap();
+        };
+        if first {
+            credentials::release(&held);
+            soon(&case, async || {
+                let (login, passphrase) = saved().await;
+                login == Some((true, 1)) && passphrase.is_some()
+            })
+            .await;
+            forget().await;
+        } else {
+            forget().await;
+            credentials::release(&held);
+        }
+        // The next save comes after everything that still waited, and is not affected.
+        lab.up();
+        let next = Connect {
+            passphrase: None,
+            ..request(&format!("next-{unique}"))
+        };
+        lab.manager.vpn_connect(&lab.store, next).await.unwrap();
+        lab.reach(Stage::Connected).await;
+        assert_eq!(lab.seen()[1].pins, 0, "{case}");
+        soon(&case, async || saved().await.0.is_some()).await;
+        let (login, passphrase) = saved().await;
+        assert_eq!(login, Some((true, 0)), "{case}");
+        assert!(passphrase.is_none(), "{case}");
+        for kind in ["password", "passphrase"] {
+            assert!(!credentials::stored(&secret(kind)), "{case}: {kind}");
+        }
+        assert!(credentials::stored(&format!("next-{unique}")), "{case}");
+        assert_eq!(lab.status().notice, None, "{case}");
+        lab.manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_form_that_waits_for_the_keyring_stores_nothing_after_a_forget() {
+    let lab = Lab::new().await;
+    let vpn = lab.save(openconnect("Office")).await;
+    let word = format!("planted-{}", uuid::Uuid::new_v4().simple());
+    credentials::hold(&word);
+    let save = serde_json::json!({"action": "saveVpn", "id": vpn.id, "revision": vpn.revision,
+        "spec": vpn.spec, "password": word, "remember": true, "connect": false});
+    let save = lab
+        .manager
+        .apply(&lab.store, serde_json::from_value(save).ok().unwrap());
+    let forget = async {
+        soon("the save", async || credentials::arrived(&word)).await;
+        let id = vpn.id.clone();
+        let forget = Action::ForgetVpnLogin { id };
+        lab.manager.apply(&lab.store, forget).await.unwrap();
+        credentials::release(&word);
+    };
+    let (saved, ()) = tokio::join!(save, forget);
+    let text = saved.err().unwrap().to_string();
+    assert!(text.contains("Could not save") && !text.contains(&word));
+    assert!(lab.store.vpn_logins().await.unwrap().is_empty());
+    assert!(!credentials::stored(&word));
+}
+
+/// The text is a password of this test alone, so [`credentials::stored`] finds only that.
+fn word() -> String {
+    format!("planted-{}", uuid::Uuid::new_v4().simple())
+}
+impl Lab {
+    async fn forget(&self, vpn: &NetworkProfile) -> anyhow::Result<()> {
+        let id = vpn.id.clone();
+        let forget = self
+            .manager
+            .apply(&self.store, Action::ForgetVpnLogin { id });
+        forget.await.map(drop)
+    }
+    /// No save is running or about to: the next one is stored after everything before it. It
+    /// also replaces what an earlier one stored, so tests hold what must never arrive.
+    async fn saves_are_done(&self, vpn: &NetworkProfile) {
+        self.reach(Stage::Connected).await;
+        self.manager.vpn_disconnect(&vpn.id).await.unwrap();
+        self.up();
+        let last = word();
+        let request = Connect {
+            remember: true,
+            ..Self::request(vpn, Some(&last))
+        };
+        self.manager
+            .vpn_connect(&self.store, request)
+            .await
+            .unwrap();
+        soon("the last save", async || credentials::stored(&last)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_forget_during_a_switch_stops_the_save_that_the_switch_asked_for() {
+    let lab = Lab::new().await;
+    let a = with_key(&lab).await;
+    let b = lab.save(openconnect("B")).await;
+    let (clean, wait) = oneshot::channel();
+    lab.play(leaves(wait));
+    lab.connect(&b, None).await;
+    lab.reach(Stage::Configuring).await;
+    let (password, passphrase) = (word(), word());
+    credentials::hold(&password);
+    credentials::hold(&passphrase);
+    let request = Connect {
+        remember: true,
+        replace: true,
+        passphrase: Some(Password(passphrase.clone())),
+        ..Lab::request(&a, Some(&password))
+    };
+    lab.play(asks_for_trust());
+    let forget = async {
+        lab.reach(Stage::Disconnecting).await;
+        lab.forget(&a).await.unwrap();
+        clean.send(true).unwrap();
+    };
+    let (started, ()) = tokio::join!(lab.manager.vpn_connect(&lab.store, request), forget);
+    started.unwrap();
+    // This is after the forget, so it is saved.
+    lab.answer(serde_json::json!({"type": "trust"})).await;
+    lab.reach(Stage::Connected).await;
+    // What was typed still signs in.
+    assert_eq!(lab.passwords()[1], Some(password.clone()));
+    soon("the pin", async || {
+        let login = lab.store.vpn_logins().await.unwrap().remove(&a.id);
+        login.is_some_and(|l| (l.has_password, l.pin_count) == (false, 1))
+    })
+    .await;
+    lab.saves_are_done(&a).await;
+    assert!(!credentials::arrived(&password) && !credentials::arrived(&passphrase));
+    assert!(lab.store.vpn_passphrase(&a.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_forget_also_ends_the_wish_to_save_of_a_failed_attempt() {
+    // The keyring entry can be deleted, or it is locked.
+    for locked in [false, true] {
+        let lab = Lab::new().await;
+        let vpn = lab.save(openconnect("Office")).await;
+        if locked {
+            lab.remember(&vpn, credentials::LOCKED).await;
+        }
+        let typed = word();
+        credentials::hold(&typed);
+        let request = Connect {
+            remember: true,
+            ..Lab::request(&vpn, Some(&typed))
+        };
+        lab.play(Step::Fail(VpnError::Timeout));
+        lab.manager.vpn_connect(&lab.store, request).await.unwrap();
+        lab.reach(Stage::Failed).await;
+        assert_eq!(lab.forget(&vpn).await.is_err(), locked);
+        lab.up();
+        lab.connect(&vpn, None).await;
+        lab.reach(Stage::Connected).await;
+        let left = locked.then(|| credentials::LOCKED.to_owned());
+        assert_eq!(lab.passwords()[1], left);
+        lab.saves_are_done(&vpn).await;
+        assert!(!credentials::arrived(&typed), "{locked}");
+    }
+}
+
+#[tokio::test]
+async fn an_attempt_that_starts_during_a_forget_does_not_save_the_old_wish() {
+    let lab = Lab::new().await;
+    let vpn = lab.save(openconnect("Office")).await;
+    let typed = word();
+    credentials::hold(&typed);
+    let request = Connect {
+        remember: true,
+        ..Lab::request(&vpn, Some(&typed))
+    };
+    lab.play(Step::Fail(VpnError::Timeout));
+    lab.manager.vpn_connect(&lab.store, request).await.unwrap();
+    lab.reach(Stage::Failed).await;
+    // The forget has withdrawn the permit, but the task has not dropped its memory yet.
+    lab.up();
+    lab.manager.supervisor.withdraw(&vpn.id).await;
+    lab.connect(&vpn, None).await;
+    lab.manager.supervisor.forget(&vpn.id);
+    lab.reach(Stage::Connected).await;
+    assert_eq!(lab.passwords()[1], Some(typed.clone()));
+    lab.saves_are_done(&vpn).await;
+    assert!(!credentials::arrived(&typed));
+}
+
+#[tokio::test]
+async fn a_request_that_is_still_being_checked_saves_nothing_after_a_forget() {
+    // The form that only saves, the form that connects, and Connect.
+    for action in ["save", "save and connect", "connect"] {
+        let lab = Lab::new().await;
+        let vpn = lab.save(openconnect("Office")).await;
+        let typed = word();
+        credentials::hold(&typed);
+        let request = if action == "connect" {
+            serde_json::json!({"action": "connect", "id": vpn.id, "revision": vpn.revision,
+                "password": typed, "remember": true})
+        } else {
+            serde_json::json!({"action": "saveVpn", "id": vpn.id, "revision": vpn.revision,
+                "spec": vpn.spec, "password": typed, "remember": true,
+                "connect": action != "save"})
+        };
+        let request = serde_json::from_value(request).ok().unwrap();
+        lab.up();
+        let mut request = Box::pin(lab.manager.vpn_action(&lab.store, request));
+        // It waits for the database for the first time.
+        assert!(futures_util::poll!(&mut request).is_pending(), "{action}");
+        lab.manager.supervisor.withdraw(&vpn.id).await;
+        let result = timeout(seconds(5), request).await.expect("no save");
+        assert_eq!(result.is_err(), action == "save");
+        if action != "save" {
+            lab.saves_are_done(&vpn).await;
+        }
+        assert!(!credentials::arrived(&typed), "{action}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_save_is_shown_whatever_failed_and_whenever() {
+    let refused = || credentials::REFUSED.to_owned();
+    let not_saved = |s: &VpnStatus| s.notice.as_deref() == Some(NOT_SAVED);
+    // The passphrase alone fails.
+    let lab = Lab::new().await;
+    let vpn = with_key(&lab).await;
+    lab.up();
+    let request = Connect {
+        remember: true,
+        passphrase: Some(Password(refused())),
+        ..Lab::request(&vpn, Some("planted"))
+    };
+    lab.manager.vpn_connect(&lab.store, request).await.unwrap();
+    let status = lab.until("passphrase", not_saved).await;
+    assert_eq!(status.stage, Stage::Connected);
+    assert!(lab.store.vpn_logins().await.unwrap()[&vpn.id].has_password);
+    assert!(lab.store.vpn_passphrase(&vpn.id).await.unwrap().is_none());
+
+    // It fails only after the tunnel was lost: while waiting, and after the end.
+    for (error, stage) in [
+        (VpnError::Lost, Stage::Reconnecting),
+        (VpnError::Activation, Stage::Failed),
+    ] {
+        let lab = Lab::new().await;
+        let vpn = lab.save(openconnect("Office")).await;
+        let word = format!("planted-{}", uuid::Uuid::new_v4().simple());
+        credentials::hold(&word);
+        let control = lab.up();
+        let request = Connect {
+            remember: true,
+            ..Lab::request(&vpn, Some(&(word.clone() + credentials::REFUSED)))
+        };
+        lab.manager.vpn_connect(&lab.store, request).await.unwrap();
+        lab.reach(Stage::Connected).await;
+        soon("the save", async || credentials::arrived(&word)).await;
+        control.send(TunnelEvent::Lost(error));
+        assert_eq!(lab.reach(stage).await.notice, None);
+        credentials::release(&word);
+        let status = lab.until("later", not_saved).await;
+        assert_eq!(status.stage, stage);
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains(MARK) && !json.contains(credentials::REFUSED));
+        lab.manager.shutdown().await;
+    }
 }

@@ -89,7 +89,7 @@ jobs:
         working-directory: apps/web
         env:
           CHROME_PATH: /usr/bin/google-chrome
-      - run: npm run test:network
+      - run: npm run test:network && npm run test:vpn
         working-directory: apps/web
         env:
           CHROME_PATH: /usr/bin/google-chrome

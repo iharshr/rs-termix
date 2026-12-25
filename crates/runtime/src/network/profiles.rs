@@ -5,7 +5,7 @@ use crate::network::{ConnectRefusal, Manager, VpnError};
 use anyhow::{Result, anyhow, bail, ensure};
 use rs_termix_core::{
     MaterialChange, NetworkKind, NetworkProfile, NetworkSpec, Store, VpnOptions,
-    openvpn::{OpenVpnSpec, Remote},
+    openvpn::{OpenVpnSpec, Remote, Routing},
     vpn_material::{Bundle, Material},
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -99,7 +99,17 @@ impl Import {
     }
     /// For the review. Nothing is stored.
     pub(crate) fn preview(self) -> Result<Imported> {
-        let (_, imported) = self.read()?;
+        let (_, mut imported) = self.read()?;
+        // NetworkManager cannot leave the routing to the server: it behaves as `all`, so
+        // that is what the choice starts with and what gets saved (contract 4.4).
+        if cfg!(target_os = "linux") && imported.spec.routing == Routing::Server {
+            imported.spec.routing = Routing::All;
+            for line in &mut imported.review.routing {
+                if line == "Let the server decide" {
+                    *line = "Send all traffic through this VPN".into();
+                }
+            }
+        }
         Ok(Imported {
             name: imported.name,
             username: imported.username,
@@ -348,6 +358,8 @@ impl Manager {
         store: &Store,
         save: SaveVpn,
     ) -> Result<String, anyhow::Error> {
+        // Before the first wait: the user can forget the sign-in while this goes on.
+        let permit = save.id.as_ref().map(|id| self.supervisor.permit(id));
         let mut spec = save.spec;
         ensure!(spec.kind.is_vpn(), "Not a VPN profile");
         ensure!(
@@ -460,18 +472,23 @@ impl Manager {
                 reason,
                 saved: Some(id.clone()),
             };
-            self.vpn_connect(store, connect).await.map_err(refused)?;
+            self.vpn_start(store, connect, false, permit)
+                .await
+                .map_err(refused)?;
         } else if save.remember {
             let not_saved = |_| {
                 anyhow!("The VPN was saved. Could not save the password in the system keyring.")
             };
-            if password.is_some() {
-                let saved = vpn::remember(store, &self.db, &profile, password.as_ref(), &[]).await;
+            let permit = permit.unwrap_or_else(|| self.supervisor.permit(&id));
+            if let Some(password) = &password {
+                let saved =
+                    vpn::remember(store, &self.db, &profile, Some(password), &[], &permit).await;
                 saved.map_err(not_saved)?;
                 store.set_vpn_rejected(&id, false).await?;
             }
             if let Some(passphrase) = &passphrase {
-                let saved = vpn::remember_passphrase(store, &self.db, &id, passphrase).await;
+                let saved =
+                    vpn::remember_passphrase(store, &self.db, &id, passphrase, &permit).await;
                 saved.map_err(not_saved)?;
             }
         }

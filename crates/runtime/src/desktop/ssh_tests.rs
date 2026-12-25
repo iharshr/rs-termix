@@ -14,24 +14,24 @@ use slint::{
 };
 use std::{sync::mpsc, time::Duration};
 
-struct Stage<'a> {
-    window: &'a MinimalSoftwareWindow,
-    events: &'a mpsc::Receiver<Event>,
-    ui: &'a MainWindow,
-    client: &'a Client,
+pub(super) struct Stage<'a> {
+    pub(super) window: &'a MinimalSoftwareWindow,
+    pub(super) events: &'a mpsc::Receiver<Event>,
+    pub(super) ui: &'a MainWindow,
+    pub(super) client: &'a Client,
 }
 impl Stage<'_> {
-    fn act(&self, action: &str, arg: &str) {
+    pub(super) fn act(&self, action: &str, arg: &str) {
         self.client.action(self.ui, action, arg);
     }
-    async fn until(&self, done: impl Fn() -> bool) {
+    pub(super) async fn until(&self, done: impl Fn() -> bool) {
         until(self.events, done).await;
     }
-    fn paint(&self, name: &str) {
+    pub(super) fn paint(&self, name: &str) {
         paint(self.window, name);
         self.client.draw_terminals(self.ui);
     }
-    fn press(&self, text: impl Into<SharedString>) {
+    pub(super) fn press(&self, text: impl Into<SharedString>) {
         let text = text.into();
         self.ui
             .window()
@@ -41,19 +41,19 @@ impl Stage<'_> {
             .dispatch_event(WindowEvent::KeyReleased { text });
         slint::platform::update_timers_and_animations();
     }
-    fn press_times(&self, key: Key, times: usize) {
+    pub(super) fn press_times(&self, key: Key, times: usize) {
         for _ in 0..times {
             self.press(key);
         }
     }
-    fn write(&self, text: &str) {
+    pub(super) fn write(&self, text: &str) {
         for c in text.chars() {
             self.press(c);
         }
     }
     /// Go on typing into the dialog that just appeared, for longer than the time
     /// in which keys are ignored. Painting first would already be a pause.
-    async fn rush(&self) {
+    pub(super) async fn rush(&self) {
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_millis(900) {
             for key in "ls -la\t \n".chars() {
@@ -62,12 +62,12 @@ impl Stage<'_> {
             }
         }
     }
-    async fn pause(&self) {
+    pub(super) async fn pause(&self) {
         tokio::time::sleep(Duration::from_millis(450)).await;
     }
     /// Wait for a question, paint it, and pass the time in which answers are
     /// ignored.
-    async fn asked(&self, kind: &str, name: &str) -> String {
+    pub(super) async fn asked(&self, kind: &str, name: &str) -> String {
         self.until(|| self.ui.get_ssh_prompt_kind() == kind).await;
         let id = self.ui.get_ssh_prompt_id().to_string();
         self.paint(name);
@@ -75,16 +75,16 @@ impl Stage<'_> {
         assert_eq!(self.ui.get_ssh_prompt_id(), id.as_str());
         id
     }
-    async fn answered(&self, id: &str) {
+    pub(super) async fn answered(&self, id: &str) {
         self.until(|| self.ui.get_ssh_prompt_id() != id).await;
     }
     /// Both steps, with the pause that tells them from a double click.
-    async fn forget_key(&self) {
+    pub(super) async fn forget_key(&self) {
         self.act("ssh-forget-key", "");
         self.pause().await;
         self.act("ssh-forget-key-confirm", "");
     }
-    fn click(&self, x: f32, y: f32) {
+    pub(super) fn click(&self, x: f32, y: f32) {
         let position = slint::LogicalPosition::new(x, y);
         let button = slint::platform::PointerEventButton::Left;
         for event in [
@@ -96,23 +96,23 @@ impl Stage<'_> {
         }
         slint::platform::update_timers_and_animations();
     }
-    fn screen_size(&self) -> (u16, u16) {
+    pub(super) fn screen_size(&self) -> (u16, u16) {
         let id = self.pane().id;
         let tabs = self.client.sessions.borrow();
         let tab = tabs.iter().find(|t| t.id == id.as_str());
         tab.unwrap().screen.size()
     }
-    fn pane(&self) -> PaneInfo {
+    pub(super) fn pane(&self) -> PaneInfo {
         self.ui
             .get_panes()
             .iter()
             .find(|p| p.page == "terminal")
             .unwrap_or_default()
     }
-    async fn status(&self, status: &str) {
+    pub(super) async fn status(&self, status: &str) {
         self.until(|| self.pane().status == status).await;
     }
-    fn screen(&self) -> String {
+    pub(super) fn screen(&self) -> String {
         let id = self.pane().id;
         self.client.screen_text(&id)
     }
@@ -142,6 +142,7 @@ pub(super) async fn surface(
     other_questions(&stage, lab).await;
     focus_stays_inside(&stage, lab, &id).await;
     changed_host(&stage, &server, lab, &id).await;
+    network::tests::vpn(&stage, &server, lab).await;
 }
 
 async fn editor_and_terminal(stage: &Stage<'_>, server: &Server, lab: &Lab) -> String {
@@ -592,24 +593,22 @@ async fn tools(stage: &Stage<'_>, server: &Server, id: &str) {
 
     server.on_exec(|_| Reply::text(""));
     stage.act("network-open", "");
+    let page = ui.global::<NetworkUi>();
     stage
-        .until(|| ui.get_network_hosts().row_count() == 1 && !client.network_busy())
+        .until(|| page.get_loaded() && !client.network_busy())
         .await;
     stage.act("network-new", "");
-    ui.set_network_name("Loopback".into());
-    ui.set_network_kind(2);
-    ui.set_network_host_index(0);
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    ui.set_network_port(port.to_string().into());
+    assert_eq!(page.get_hosts().row_count(), 1);
+    page.set_name("Loopback".into());
+    page.set_kind(2);
+    page.set_host(0);
+    let port = free_port();
+    page.set_port(port.to_string().into());
     stage.act("network-save", "");
     stage
-        .until(|| ui.get_network_rows().row_count() == 1 && !client.network_busy())
+        .until(|| page.get_tunnels().row_count() == 1 && !client.network_busy())
         .await;
-    let tunnel = || ui.get_network_rows().row_data(0).unwrap();
+    let tunnel = || page.get_tunnels().row_data(0).unwrap();
 
     // The server's key changes: every tool refuses and shows the same warning.
     server.rotate_host_key();
@@ -625,11 +624,10 @@ async fn tools(stage: &Stage<'_>, server: &Server, id: &str) {
     assert!(row().feedback.contains("host key has CHANGED"));
     stage.act("ssh-changed-close", "");
 
-    stage.act("network-start", &tunnel().id);
-    stage.act("network-confirm", "");
+    stage.act("network-tunnel-switch", &tunnel().id);
     for _ in 0..200 {
         stage.until(|| !client.network_busy()).await;
-        if tunnel().state == "failed" {
+        if tunnel().state == "Failed" {
             break;
         }
         stage.act("network-refresh", "");
@@ -665,8 +663,8 @@ async fn tools(stage: &Stage<'_>, server: &Server, id: &str) {
         .await;
     // The tunnel and the terminal that were refused before follow.
     stage.until(|| !client.network_busy()).await;
-    assert_eq!(tunnel().state, "failed");
-    assert!(!tunnel().key_changed && tunnel().can_start);
+    assert_eq!(tunnel().state, "Failed");
+    assert!(!tunnel().key_changed && tunnel().button == "Try again");
     let notices = ui.get_panes();
     assert!(notices.iter().all(|pane| pane.notice_fix != "host-key"));
 
@@ -713,237 +711,143 @@ async fn tools(stage: &Stage<'_>, server: &Server, id: &str) {
     stage.act("network-open", "");
     stage.until(|| !client.network_busy()).await;
 
-    stage.act("network-start", &tunnel().id);
-    stage.act("network-confirm", "");
+    stage.act("network-tunnel-switch", &tunnel().id);
     let prompt = stage.asked("host-key", "prompt-tunnel").await;
     assert!(ui.get_ssh_prompt_target().starts_with("Tunnel"));
     stage.act("ssh-trust", &prompt);
     for _ in 0..200 {
         stage.until(|| !client.network_busy()).await;
-        if tunnel().state == "running" {
+        if tunnel().state == "Running" {
             break;
         }
         stage.act("network-refresh", "");
     }
-    assert_eq!(tunnel().state, "running");
-    stage.act("network-stop", &tunnel().id);
+    assert_eq!(tunnel().state, "Running");
+    stage.act("network-tunnel-switch", &tunnel().id);
     stage.until(|| !client.network_busy()).await;
 }
 
-/// The received counter is last, so an elided text would hide a change in it.
-fn traffic_fits(stage: &Stage<'_>, row: &NetworkRow) {
-    let ui = stage.ui;
-    let sidebar = ui.get_sidebar_open();
-    let shown = |traffic: &str, name: &str, width| {
-        let mut row = row.clone();
-        row.traffic = traffic.into();
-        ui.set_network_rows(rows(vec![row]));
-        paint_at(stage.window, name, width, 520)
-    };
-    for (open, width) in [(true, 760), (false, 760), (true, 1100), (true, 1280)] {
-        ui.set_sidebar_open(open);
-        let long = shown(
-            "12 open  ·  ↑ 1023.9 MiB  ↓ 1023.9 MiB",
-            "traffic-long",
-            width,
-        );
-        let page = ui.invoke_page_width("network".into());
-        // Both layouts, the wide one also at its narrowest.
-        assert_eq!(page >= 770.0, width >= 1100, "{page}px");
-        assert!(width != 1100 || page < 775.0, "{page}px");
-        let other = shown(
-            "12 open  ·  ↑ 1023.9 MiB  ↓ 1023.9 MiX",
-            "traffic-other",
-            width,
-        );
-        assert!(long != other, "cut off on a page of {page}px");
-    }
-    ui.set_sidebar_open(sidebar);
-    ui.set_network_rows(rows(vec![row.clone()]));
+pub(super) fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
 }
 
-/// The page lists every two seconds. No click may get lost meanwhile, and none may
-/// approve something else than what was shown.
+/// One byte there and back through a SOCKS tunnel.
+async fn say_hello(proxy: &str) -> tokio::net::TcpStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = target.local_addr().unwrap().port().to_be_bytes();
+    tokio::spawn(async move {
+        let (mut socket, _) = target.accept().await.unwrap();
+        let byte = socket.read_u8().await.unwrap();
+        socket.write_u8(byte).await.unwrap();
+        let _ = socket.read_u8().await;
+    });
+    let mut client = tokio::net::TcpStream::connect(proxy).await.unwrap();
+    client.write_all(&[5, 1, 0]).await.unwrap();
+    client.read_exact(&mut [0; 2]).await.unwrap();
+    let request = [5, 1, 0, 1, 127, 0, 0, 1, port[0], port[1]];
+    client.write_all(&request).await.unwrap();
+    let mut reply = [0; 10];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[..2], [5, 0]);
+    client.write_u8(1).await.unwrap();
+    assert_eq!(client.read_u8().await.unwrap(), 1);
+    client
+}
+
+/// No click may get lost while the page lists, and none may approve something else than
+/// what was shown.
 async fn clicks_while_listing(stage: &Stage<'_>, first: &str) {
     let (ui, client) = (stage.ui, stage.client);
+    let page = ui.global::<NetworkUi>();
     let settled = || async { stage.until(|| !client.network_busy()).await };
     let state = |id: &str| {
-        let row = ui.get_network_rows().iter().find(|r| r.id == id);
+        let row = page.get_tunnels().iter().find(|r| r.id == id);
         row.map_or(String::new(), |r| r.state.to_string())
     };
     let listing = || {
         stage.act("network-refresh", "");
         assert!(client.network_busy());
     };
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
 
     // A form opens and saves during a listing, and a double click saves once.
     settled().await;
     listing();
     stage.act("network-new", "");
-    assert!(ui.get_network_editing());
-    ui.set_network_name("Second".into());
-    ui.set_network_kind(2);
-    ui.set_network_host_index(0);
-    ui.set_network_port(port.to_string().into());
+    assert_eq!(page.get_view(), "tunnel");
+    page.set_name("Second".into());
+    page.set_kind(2);
+    page.set_host(0);
+    page.set_port(free_port().to_string().into());
     stage.act("network-save", "");
     stage.act("network-save", "");
     settled().await;
-    assert_eq!(ui.get_network_rows().row_count(), 2);
-    assert!(!ui.get_network_editing());
-    // The next form stays open when the save of the one before it ends.
+    assert_eq!(page.get_tunnels().row_count(), 2);
+    assert_eq!(page.get_view(), "");
+    // Editing needs the tunnel stopped.
+    assert_eq!(state(first), "Running");
     stage.act("network-edit", first);
+    assert_eq!(page.get_view(), "");
+    assert!(!page.get_notice().is_empty());
+
+    let second = page.get_tunnels().iter().find(|r| r.name == "Second");
+    let second = second.unwrap().id;
+    // The next form stays open when the save of the one before it ends.
+    stage.act("network-edit", &second);
     stage.act("network-save", "");
     stage.act("network-new", "");
     settled().await;
-    assert!(ui.get_network_editing());
-    ui.set_network_editing(false);
+    assert_eq!(page.get_view(), "tunnel");
+    stage.act("network-cancel", "");
 
-    let second = ui.get_network_rows().iter().find(|r| r.name == "Second");
-    let second = second.unwrap().id;
-    // Editing needs the tunnel stopped, so the save above was refused.
-    assert_eq!(state(first), "running");
     listing();
-    stage.act("network-start", &second);
-    stage.act("network-confirm", "");
+    stage.act("network-tunnel-switch", &second);
     settled().await;
     for _ in 0..500 {
-        if state(&second) == "running" {
+        if state(&second) == "Running" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
         listing();
         settled().await;
     }
-    assert_eq!(state(&second), "running");
+    assert_eq!(state(&second), "Running");
 
     // Two Stops during one listing. Neither replaces the other.
     listing();
-    stage.act("network-stop", first);
-    stage.act("network-stop", &second);
-    stage.act("network-stop", &second);
+    stage.act("network-tunnel-switch", first);
+    stage.act("network-tunnel-switch", &second);
+    stage.act("network-tunnel-switch", &second);
     settled().await;
-    for id in [first, &second] {
-        assert!(
-            ["stopped", "stopping"].contains(&&*state(id)),
-            "{}",
-            state(id)
-        );
-    }
     for _ in 0..500 {
-        if state(first) == "stopped" && state(&second) == "stopped" {
+        if state(first) == "Stopped" && state(&second) == "Stopped" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
         listing();
         settled().await;
     }
+    assert!(state(first) == "Stopped" && state(&second) == "Stopped");
 
-    // The answer about a certificate is sent as well. Nothing waits for this one,
-    // and the refusal stays visible although the click after it succeeds.
-    for answer in ["network-trust", "network-remember-pin"] {
-        client.network_state.borrow_mut().items[0].certificate =
-            Some(crate::network::Certificate {
-                token: "synthetic".into(),
-                server: "vpn.invalid".into(),
-                fingerprint: "synthetic".into(),
-                reason: "synthetic",
-                changed: false,
-                port: Some(443),
-            });
-        listing();
-        stage.act(answer, "synthetic");
-        stage.act("network-open", "");
-        settled().await;
-        let notice = ui.get_network_notice();
-        assert!(
-            notice.contains("Certificate request expired") || notice.contains("keyring"),
-            "{answer}: {notice}"
-        );
-    }
-
-    // Approve belongs to the profile whose review was shown, also if another
-    // review opens before it is sent.
+    // What is confirmed belongs to the profile whose question was shown, also if another
+    // question opens before it is sent.
     listing();
     stage.act("network-remove", &second);
     stage.act("network-confirm", "");
     stage.act("network-remove", first);
     settled().await;
-    assert_eq!(ui.get_network_rows().row_count(), 1);
-    assert_eq!(state(first), "stopped");
-    assert_eq!(ui.get_network_confirm(), "remove");
-    ui.set_network_confirm("".into());
-    vpn_rows(stage).await;
-}
-
-/// The form of this page does not show every field of a VPN, and must not lose one.
-async fn vpn_rows(stage: &Stage<'_>) {
-    let (ui, store) = (stage.ui, &stage.client.store);
-    let settled = || async { stage.until(|| !stage.client.network_busy()).await };
-    let add = async |spec: serde_json::Value| {
-        let spec = serde_json::from_value(spec).unwrap();
-        store.save_network_profile(None, spec).await.unwrap()
-    };
-    let office = add(serde_json::json!({
-        "name": "Office", "kind": "openconnect", "gateway": "vpn.invalid",
-        "protocol": "anyconnect", "group": "Staff", "os": "win",
-        "needs": ["cert", "key"]
-    }))
-    .await;
-    let imported = add(serde_json::json!({
-        "name": "Imported", "kind": "openvpn",
-        "openvpn": {
-            "remotes": [{"host": "vpn.invalid", "port": 1194, "proto": "udp"}],
-            "needs": ["ca", "cert", "key"], "password": false, "routing": "all",
-            "options": {"remote-cert-tls": "server"}
-        }
-    }))
-    .await;
-    // Profiles of a newer version are not listed, so the page says how many there are.
-    use crate::network::testing::{add_unreadable, remove_unreadable};
-    assert_eq!(ui.get_network_unreadable(), 0);
-    let listed = ui.get_network_rows().row_count() + 2;
-    add_unreadable(&stage.client.db, 2).await;
-    stage.act("network-refresh", "");
-    settled().await;
-    assert_eq!(ui.get_network_unreadable(), 2);
-    assert_eq!(ui.get_network_rows().row_count(), listed);
-    remove_unreadable(&stage.client.db).await;
-    stage.act("network-refresh", "");
-    settled().await;
-    assert_eq!(ui.get_network_unreadable(), 0);
-
-    stage.act("network-edit", &imported.id);
-    assert!(!ui.get_network_editing());
-    assert!(ui.get_network_notice().contains("cannot edit OpenVPN"));
-
-    stage.act("network-edit", &office.id);
-    ui.set_network_name("Renamed".into());
-    stage.act("network-save", "");
-    settled().await;
-    let saved = store.list_network_profiles().await.unwrap().profiles;
-    let edited = saved.iter().find(|p| p.id == office.id).unwrap();
-    let mut expected = office.spec.clone();
-    expected.name = "Renamed".into();
-    assert_eq!(edited.spec, expected);
-    assert!(saved.contains(&imported));
-    for profile in [edited, &imported] {
-        store
-            .remove_network_profile(&profile.id, &profile.revision)
-            .await
-            .unwrap();
-    }
-    stage.act("network-refresh", "");
-    settled().await;
+    assert_eq!(page.get_tunnels().row_count(), 1);
+    assert_eq!(state(first), "Stopped");
+    assert_eq!(page.get_ask(), "remove");
+    stage.act("network-dismiss", "escape");
+    assert_eq!(page.get_ask(), "");
 }
 
 /// List again until the only tunnel is in `state`.
-async fn tunnel_state(stage: &Stage<'_>, state: &str) -> NetworkRow {
-    let tunnel = || stage.ui.get_network_rows().row_data(0).unwrap();
+async fn tunnel_state(stage: &Stage<'_>, state: &str) -> NetRow {
+    let page = stage.ui.global::<NetworkUi>();
+    let tunnel = || page.get_tunnels().row_data(0).unwrap();
     for _ in 0..500 {
         stage.until(|| !stage.client.network_busy()).await;
         if tunnel().state == state {
@@ -957,84 +861,83 @@ async fn tunnel_state(stage: &Stage<'_>, state: &str) -> NetworkRow {
 
 async fn tunnels(stage: &Stage<'_>, server: &Server, lab: &Lab, id: &str) {
     let ui = stage.ui;
+    let page = ui.global::<NetworkUi>();
     let forget = || async {
         lab.engine
             .forget_secret(id, SecretKind::Password)
             .await
             .unwrap();
     };
-    let start = |id: &str| {
-        stage.act("network-start", id);
-        stage.act("network-confirm", "");
-    };
-    let stopped = tunnel_state(stage, "stopped").await;
-    assert_eq!(stopped.label, "stopped");
-    start(&stopped.id);
-    let running = tunnel_state(stage, "running").await;
-    assert_eq!(running.traffic, "0 open  ·  ↑ 0 B  ↓ 0 B");
-    let port: u16 = ui.get_network_port().parse().unwrap();
-    let open = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .unwrap();
-    for _ in 0..100 {
-        stage.act("network-refresh", "");
-        stage.until(|| !stage.client.network_busy()).await;
-        if ui.get_network_rows().row_data(0).unwrap().traffic != running.traffic {
-            break;
-        }
-    }
-    let counted = tunnel_state(stage, "running").await;
-    assert!(counted.traffic.starts_with("1 open"), "{}", counted.traffic);
+    let switch = |id: &str| stage.act("network-tunnel-switch", id);
+    let stopped = tunnel_state(stage, "Stopped").await;
+    assert!(!stopped.on && !stopped.busy && stopped.blocked.is_empty());
+    assert!(!stage.client.network_waits());
+    // A tunnel that was saved here needs no review.
+    switch(&stopped.id);
+    let running = tunnel_state(stage, "Running").await;
+    assert_eq!(page.get_ask(), "");
+    assert!(running.on && !running.busy);
+    let listen = running.caption.split(' ').next().unwrap().to_owned();
+    assert_eq!(
+        running.caption,
+        format!("{listen} → SOCKS proxy through Loopback")
+    );
+    assert_eq!(running.text, "Running · ↓ 0 B ↑ 0 B");
+    // While something runs, the row follows it without a click.
+    assert!(stage.client.network_waits());
+    let open = say_hello(&listen).await;
+    stage
+        .until(|| {
+            slint::platform::update_timers_and_animations();
+            let row = page.get_tunnels().row_data(0).unwrap();
+            row.text != running.text
+        })
+        .await;
     stage.paint("network-running");
-    traffic_fits(stage, &counted);
     drop(open);
-    clicks_while_listing(stage, &counted.id).await;
-    start(&counted.id);
-    tunnel_state(stage, "running").await;
+    clicks_while_listing(stage, &running.id).await;
+    switch(&running.id);
+    tunnel_state(stage, "Running").await;
 
-    // Still running while it reconnects. Stop also works during a listing.
+    // Still on while it reconnects. The switch also stops it during a listing.
     server.drop_connections();
-    let lost = tunnel_state(stage, "reconnecting").await;
-    assert!(lost.active && !lost.can_start && lost.detail.contains("attempt 1"));
-    assert!(ui.get_network_active());
+    let lost = tunnel_state(stage, "Reconnecting").await;
+    assert!(!lost.on && lost.busy && lost.text.contains("attempt 1"));
     stage.paint("network-reconnecting");
     stage.act("network-refresh", "");
     assert!(stage.client.network_busy());
-    stage.act("network-stop", &lost.id);
-    tunnel_state(stage, "stopped").await;
+    switch(&lost.id);
+    tunnel_state(stage, "Stopped").await;
 
-    // It cannot ask by itself. Sign in starts it again, without another review.
-    start(&lost.id);
-    tunnel_state(stage, "running").await;
-    stage.act("network-sign-in", &lost.id);
-    assert!(!stage.client.network_busy());
+    // It cannot ask by itself. Its button starts it again.
+    switch(&lost.id);
+    tunnel_state(stage, "Running").await;
     forget().await;
     server.drop_connections();
-    let waiting = tunnel_state(stage, "needs-login").await;
-    assert_eq!(waiting.label, "needs sign-in");
-    assert!(!waiting.active && waiting.can_start);
+    let waiting = tunnel_state(stage, "Needs sign-in").await;
+    assert_eq!(waiting.button, "Sign in");
+    assert!(!waiting.on && !waiting.busy);
     assert_eq!(ui.get_ssh_prompt_id(), "");
     stage.paint("network-needs-login");
-    stage.act("network-sign-in", &waiting.id);
+    stage.act(&waiting.act, &waiting.id);
     let prompt = stage.asked("password", "prompt-tunnel-password").await;
-    assert_eq!(ui.get_network_confirm(), "");
     assert!(ui.get_ssh_prompt_target().starts_with("Tunnel"));
-    assert_eq!(tunnel_state(stage, "starting").await.label, "starting");
+    assert!(tunnel_state(stage, "Connecting").await.busy);
     stage.press(Key::Escape);
     stage.answered(&prompt).await;
     // Cancelling is not shown as a failure.
-    let cancelled = tunnel_state(stage, "failed").await;
-    assert_eq!(cancelled.label, "cancelled");
-    assert_eq!(cancelled.detail, SshError::Cancelled.message());
+    let cancelled = tunnel_state(stage, "Cancelled").await;
+    assert!(!cancelled.bad);
     stage.paint("network-cancelled");
-    start(&cancelled.id);
+    switch(&cancelled.id);
     let prompt = stage.asked("password", "prompt-tunnel-again").await;
     stage.write("synthetic-1");
     stage.press(Key::Return);
     stage.answered(&prompt).await;
-    tunnel_state(stage, "running").await;
-    stage.act("network-stop", &cancelled.id);
-    tunnel_state(stage, "stopped").await;
+    tunnel_state(stage, "Running").await;
+    switch(&cancelled.id);
+    tunnel_state(stage, "Stopped").await;
+    assert!(!stage.client.network_waits());
 
     // An approved Docker operation whose sign-in is cancelled never began.
     stage.act("docker-open", "");
@@ -1251,28 +1154,6 @@ async fn other_questions(stage: &Stage<'_>, lab: &Lab) {
             prompts.ask(&target, Purpose::Terminal, kind).await
         })
     };
-    // Questions this window cannot show yet are refused, never answered or shown.
-    for kind in [
-        PromptKind::Certificate {
-            server: "vpn.invalid".into(),
-            port: Some(443),
-            fingerprint: "pin-sha256:synthetic".into(),
-            reason: "The certificate issuer is unknown.",
-            changed: false,
-            can_remember: true,
-        },
-        PromptKind::Choice {
-            title: "Group".into(),
-            choices: vec!["a".into(), "b".into()],
-            can_remember: false,
-        },
-    ] {
-        let question = ask(kind);
-        stage.until(|| question.is_finished()).await;
-        assert_eq!(question.await.unwrap().err(), Some(SshError::Cancelled));
-        assert_eq!(ui.get_ssh_prompt_id(), "");
-    }
-
     // A key that contradicts OpenSSH: Enter cancels.
     let conflict = ask(PromptKind::HostKey {
         algorithm: "ssh-ed25519".into(),

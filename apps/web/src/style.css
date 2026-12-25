@@ -1174,6 +1174,18 @@ dd {
   font-size: 11px;
   white-space: nowrap;
 }
+.tab-tools > .vpn-chip {
+  display: inline-flex;
+  align-items: center;
+  width: auto;
+  max-width: 150px;
+  padding: 5px 8px;
+}
+.vpn-chip .text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .header-shortcut svg {
   width: 15px;
   height: 15px;

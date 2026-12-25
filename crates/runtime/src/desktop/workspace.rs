@@ -240,6 +240,7 @@ impl Client {
             ui.set_panes(rows(panes));
         }
         self.refresh_terminal_selection(ui);
+        self.network_visible(ui);
         ui.window().request_redraw();
     }
 

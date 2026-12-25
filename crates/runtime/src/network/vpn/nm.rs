@@ -3,9 +3,8 @@
 //! Secrets go only through our own secret agent, never into the settings: NetworkManager
 //! writes those to a file.
 use super::{
-    Asker, BoxFuture, Duration, Interaction, Login, Need, Outcome, Session, Stage, StageSender,
-    Status, Tunnel, TunnelEvent, TunnelInfo, VpnError, oneshot, openvpn::IpOptions, status::setup,
-    timeout, vault::Secret, watch,
+    Asker, BoxFuture, Duration, Interaction, Need, Routing, Session, Stage, StageSender, Tunnel,
+    TunnelEvent, TunnelInfo, VpnError, oneshot, openvpn::IpOptions, status::setup, timeout,
 };
 use futures_util::StreamExt;
 use std::{
@@ -38,7 +37,7 @@ const AGENT: &str = "/org/freedesktop/NetworkManager/SecretAgent";
 const AGENTS: &str = "/org/freedesktop/NetworkManager/AgentManager";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const LOGIND: &str = "org.freedesktop.login1";
-const OPENCONNECT: &str = "org.freedesktop.NetworkManager.openconnect";
+pub(super) const OPENCONNECT: &str = "org.freedesktop.NetworkManager.openconnect";
 const OPENVPN: &str = "org.freedesktop.NetworkManager.openvpn";
 const DYNAMIC_CHALLENGE: &str = "x-dynamic-challenge";
 const MESSAGE: &str = "x-vpn-message:";
@@ -87,7 +86,6 @@ pub(super) trait Secrets: Send {
     }
 }
 
-#[allow(dead_code)] // scaffold: removed by vpn-openvpn
 pub(super) async fn activate(
     request: Request,
     secrets: Box<dyn Secrets>,
@@ -104,8 +102,12 @@ pub(super) async fn available(service: &str) -> Result<(), VpnError> {
     System::default().available(service).await
 }
 
+/// Whether a plugin for `service` is installed, running NetworkManager or not.
+pub(super) fn installed(service: &str) -> Result<(), VpnError> {
+    System::default().plugin(service).map(drop)
+}
+
 /// Whether the installed plugin for `service` knows this option.
-#[allow(dead_code)] // scaffold: removed by vpn-openvpn
 pub(super) fn plugin_supports(service: &str, option: &str) -> bool {
     Plugin::find(&System::default().plugins, service).is_some_and(|p| p.supports(option))
 }
@@ -160,6 +162,8 @@ struct System {
     /// None: the system bus.
     address: Option<String>,
     plugins: Vec<PathBuf>,
+    /// The kernel's routing tables.
+    routes: PathBuf,
 }
 impl Default for System {
     fn default() -> Self {
@@ -168,6 +172,7 @@ impl Default for System {
             plugins: ["/etc/NetworkManager/VPN", "/usr/lib/NetworkManager/VPN"]
                 .map(PathBuf::from)
                 .to_vec(),
+            routes: "/proc/net".into(),
         }
     }
 }
@@ -1095,6 +1100,7 @@ async fn activate_on(
                     if state == ACTIVATED {
                         lock(&tunnel.shared.record).connected = true;
                         tunnel.read_details().await;
+                        tunnel.read_routing();
                         tunnel.link.undo = None;
                         return Ok(tunnel);
                     }
@@ -1184,21 +1190,30 @@ impl NmTunnel {
     }
 
     /// Keep the session that this tunnel uses, for a reconnect.
-    #[allow(dead_code)] // scaffold: removed by vpn-openconnect
     pub(super) fn with_session(mut self, session: Session) -> Self {
         self.session = Some(session);
         self
     }
 
-    /// What the computer's routes send through this tunnel now.
-    #[allow(dead_code)] // scaffold: removed by vpn-supervisor
-    pub(super) fn routing(&self) -> Option<&'static str> {
+    /// What the computer's routes send through this tunnel now. None: not known.
+    fn routing(&self) -> Option<Routing> {
         let interface = self.info.interface.as_deref()?;
-        let read = |path| std::fs::read_to_string(path).unwrap_or_default();
-        Some(routing_text(
-            default_interface(&read("/proc/net/route"), false).as_deref() == Some(interface),
-            default_interface(&read("/proc/net/ipv6_route"), true).as_deref() == Some(interface),
-        ))
+        let through = |table: &str, v6| routes_everything(table, v6, interface);
+        let v4 = std::fs::read_to_string(self.system.routes.join("route")).ok()?;
+        // Does not exist if the kernel has no IPv6.
+        let v6 = std::fs::read_to_string(self.system.routes.join("ipv6_route"));
+        Some(
+            match (through(&v4, false), through(&v6.unwrap_or_default(), true)) {
+                (true, true) => Routing::All,
+                (true, false) => Routing::AllIpv4,
+                (false, _) => Routing::VpnOnly,
+            },
+        )
+    }
+    /// True if it changed. NetworkManager may set the routes after it reports the tunnel.
+    fn read_routing(&mut self) -> bool {
+        let routing = self.routing();
+        std::mem::replace(&mut self.info.routing, routing) != routing
     }
 
     /// Address and interface. A failed or slow read changes nothing.
@@ -1306,9 +1321,9 @@ impl Tunnel for NmTunnel {
                         if let Some(event) = self.meter.sample(Instant::now(), self.traffic()) {
                             return event;
                         }
-                        if self.info.interface.is_none() && self.reads > 0
-                            && self.read_details().await
-                        {
+                        let found = self.info.interface.is_none() && self.reads > 0
+                            && self.read_details().await;
+                        if self.read_routing() || found {
                             return TunnelEvent::Info(self.info.clone());
                         }
                     }
@@ -1370,32 +1385,50 @@ fn counters(folder: &Path, interface: &str) -> Option<(u64, u64)> {
     Some((read("rx_bytes")?, read("tx_bytes")?))
 }
 
-/// The interface of the default route with the lowest metric, from the kernel's table.
-fn default_interface(table: &str, v6: bool) -> Option<String> {
-    table
+/// Whether the kernel's table sends the whole internet through this interface. As in the kernel,
+/// the most specific route wins, then the lowest metric: many VPNs leave the default route alone
+/// and add two halves, or for IPv6 a few blocks. Routes narrower than a sixteenth are ignored.
+fn routes_everything(table: &str, v6: bool, interface: &str) -> bool {
+    struct Wide<'a> {
+        interface: &'a str,
+        /// The first four bits, and how many of them count.
+        start: u32,
+        length: u32,
+        metric: u32,
+    }
+    let routes: Vec<_> = table
         .lines()
         .filter_map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            let (interface, default, metric) = if v6 {
-                let default = fields.first()?.bytes().all(|b| b == b'0') && *fields.get(1)? == "00";
-                let metric = u32::from_str_radix(fields.get(5)?, 16).ok()?;
-                (*fields.get(9)?, default, metric)
+            let hex = |field: &str| u32::from_str_radix(field, 16).ok();
+            let route = if v6 {
+                Wide {
+                    interface: fields.get(9)?,
+                    start: hex(fields[0].get(..1)?)?,
+                    length: hex(fields[1])?,
+                    metric: hex(fields[5])?,
+                }
             } else {
-                let default = *fields.get(1)? == "00000000" && *fields.get(7)? == "00000000";
-                (fields[0], default, fields.get(6)?.parse().ok()?)
+                // The kernel prints addresses as numbers in its own byte order.
+                Wide {
+                    interface: fields.first()?,
+                    start: u32::from_be(hex(fields.get(1)?)?) >> 28,
+                    length: hex(fields.get(7)?)?.count_ones(),
+                    metric: fields[6].parse().ok()?,
+                }
             };
-            (default && interface != "lo").then_some((metric, interface))
+            (route.length <= 4 && route.interface != "lo").then_some(route)
         })
-        .min_by_key(|(metric, _)| *metric)
-        .map(|(_, interface)| interface.to_owned())
-}
-fn routing_text(v4: bool, v6: bool) -> &'static str {
-    match (v4, v6) {
-        (true, true) => "All traffic",
-        (true, false) => "All IPv4 traffic",
-        (false, true) => "All IPv6 traffic",
-        (false, false) => "Only the VPN's networks",
-    }
+        .collect();
+    // Public addresses: 2000::/3, and everything below the multicast addresses of IPv4.
+    let mut internet = if v6 { 2..4 } else { 0..14 };
+    internet.all(|block| {
+        routes
+            .iter()
+            .filter(|route| (route.start ^ block) >> (4 - route.length) == 0)
+            .min_by_key(|route| (std::cmp::Reverse(route.length), route.metric))
+            .is_some_and(|route| route.interface == interface)
+    })
 }
 
 // ---- NetworkManager's objects. ----
@@ -1494,41 +1527,6 @@ fn other_in(objects: &Objects) -> Option<String> {
         (up && ["vpn", "wireguard"].contains(&kind.as_str()) && !id.starts_with("rs-termix-"))
             .then_some(id)
     })
-}
-
-// ---- The connection of `openconnect::login`, until vpn-openconnect replaces that. ----
-
-#[path = "tunnel/legacy.rs"]
-pub(super) mod legacy;
-
-pub(super) async fn connect(
-    login: Login,
-    saved: Secret,
-    session: Zeroizing<Vec<u8>>,
-    status: &watch::Sender<Status>,
-    cancel: oneshot::Receiver<()>,
-) -> Outcome {
-    connect_on(System::default(), login, saved, session, status, cancel).await
-}
-async fn connect_on(
-    system: System,
-    mut login: Login,
-    saved: Secret,
-    session: Zeroizing<Vec<u8>>,
-    status: &watch::Sender<Status>,
-    cancel: oneshot::Receiver<()>,
-) -> Outcome {
-    let spec = login.profile.spec.clone();
-    let tunnel = login.tunnel.take();
-    let start = async move {
-        let (stage, silent) = tunnel.ok_or(VpnError::Internal)?;
-        let session = legacy::session(&session).ok_or(VpnError::Internal)?;
-        let (request, secrets) = openconnect(&spec.protocol, &spec.gateway, &session);
-        activate_on(system, request, secrets, silent, &stage)
-            .await
-            .map(|tunnel| Box::new(tunnel) as Box<dyn Tunnel>)
-    };
-    legacy::run(start, login, saved, status, cancel).await
 }
 
 /// Returns when the computer has woken up from sleep, or an error without logind.

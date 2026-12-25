@@ -329,6 +329,8 @@ impl Client {
                         }
                     }
                 }
+                // A hidden window may have stayed only for this job.
+                this.connections_changed(ui);
             },
         );
     }

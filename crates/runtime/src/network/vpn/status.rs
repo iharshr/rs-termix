@@ -19,6 +19,17 @@ pub(crate) enum Stage {
     Failed,
 }
 
+/// What the computer's routes really send through the tunnel, whatever the profile asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Only NetworkManager's tunnels tell.
+pub(crate) enum Routing {
+    /// IPv4 and IPv6.
+    All,
+    AllIpv4,
+    VpnOnly,
+}
+
 /// Fields without a value are left out of the JSON.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +44,9 @@ pub(crate) struct VpnStatus {
     pub address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// Only while connected, and only where it can be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing: Option<Routing>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes_in: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,6 +72,7 @@ impl VpnStatus {
             since: None,
             address: None,
             server: None,
+            routing: None,
             bytes_in: None,
             bytes_out: None,
             attempt: 0,
@@ -142,18 +157,25 @@ pub(crate) mod setup {
         "VPN is off for this server. Start it with serve --enable-vpn.";
     pub(crate) const NO_NETWORK_MANAGER: &str =
         "VPN needs NetworkManager, which is not running on this computer.";
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // NetworkManager's.
     pub(crate) const NO_OPENVPN_PLUGIN: &str = "Install the NetworkManager plugin for OpenVPN (network-manager-openvpn or NetworkManager-openvpn).";
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // NetworkManager's.
     pub(crate) const NO_OPENCONNECT_PLUGIN: &str = "Install the NetworkManager plugin for OpenConnect (network-manager-openconnect or NetworkManager-openconnect).";
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // Elsewhere it is part of ours.
+    pub(crate) const NO_OPENCONNECT: &str =
+        "Install OpenConnect (package openconnect), version 9 or newer.";
     pub(crate) const NOT_INSTALLED: &str =
         "VPN on this system needs the rs-termix installer, which is not released yet.";
+    #[cfg_attr(target_os = "linux", allow(dead_code))] // Only Windows and macOS.
     pub(crate) const PORTABLE_UNSAFE: &str = "To use this VPN, first move rs-termix to a folder that only administrators can change, such as Program Files or /usr/local/bin.";
-    pub(crate) const NO_KEYRING: &str = "Install libsecret-tools to remember passwords.";
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))] // Linux reaches it only for tests.
     pub(crate) const DAMAGED: &str =
         "The VPN component is damaged. Repair the rs-termix installation.";
 }
 
 impl VpnError {
     /// `client-missing` where no more precise text of [`setup`] applies.
+    #[cfg_attr(target_os = "linux", allow(dead_code))] // Linux names what is missing.
     pub(crate) fn missing() -> Self {
         Self::ClientMissing(if cfg!(target_os = "linux") {
             setup::NO_NETWORK_MANAGER
@@ -200,6 +222,7 @@ impl VpnError {
     }
 
     /// The reverse of `code`, for what the broker reports. Anything else is `Internal`.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))] // The broker's, and the window's tests.
     pub(crate) fn from_code(code: &str) -> Self {
         match code {
             "cancelled" => Self::Cancelled,
@@ -370,6 +393,21 @@ mod tests {
         }
         for code in ["", "Rejected", "secret text"] {
             assert_eq!(VpnError::from_code(code), VpnError::Internal);
+        }
+    }
+
+    #[test]
+    fn what_is_routed_has_stable_names_and_is_left_out_if_unknown() {
+        let mut status = VpnStatus::off("1", "Office");
+        let json = |status: &VpnStatus| serde_json::to_value(status).unwrap();
+        assert!(json(&status).get("routing").is_none());
+        for (routing, name) in [
+            (Routing::All, "all"),
+            (Routing::AllIpv4, "all-ipv4"),
+            (Routing::VpnOnly, "vpn-only"),
+        ] {
+            status.routing = Some(routing);
+            assert_eq!(json(&status)["routing"], name);
         }
     }
 

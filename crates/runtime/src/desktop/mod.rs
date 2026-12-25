@@ -1,6 +1,7 @@
 //! The desktop entry point owns the window and calls services directly.
 //! Launching this mode never starts the HTTP server.
 mod account;
+mod background;
 mod catalog;
 mod destinations;
 mod docker;
@@ -19,7 +20,13 @@ mod tools;
 mod workspace;
 
 use rs_termix_core::{Host, Store};
-use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+use slint::winit_030::{
+    EventResult, WinitWindowAccessor,
+    winit::{
+        event::WindowEvent,
+        keyboard::{Key, ModifiersState},
+    },
+};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{
     cell::{Cell, RefCell},
@@ -72,6 +79,7 @@ struct Client {
     project_state: Rc<RefCell<projects::State>>,
     network: crate::network::Manager,
     network_state: Rc<RefCell<network::State>>,
+    background: Rc<background::State>,
     account: crate::account::Manager,
     account_pending: Rc<Cell<bool>>,
     // Explicit layouts own pane orientation across account polling.
@@ -126,6 +134,7 @@ impl Client {
             project_state: Default::default(),
             network: crate::network::Manager::new(&db, true, true).with_engine(ssh.clone()),
             network_state: Default::default(),
+            background: Default::default(),
             account: crate::account::Manager::new(store, &db, true),
             account_pending: Default::default(),
             layout_orientation: Default::default(),
@@ -204,10 +213,9 @@ impl Client {
             a if a.starts_with("network-") => self.network_action(ui, action, arg),
             a if a.starts_with("script") => self.script_action(ui, action, arg),
             "diagnostics" => self.export_diagnostics(ui),
-            "window-close" => {
-                self.closing.set(true);
-                let _ = slint::quit_event_loop();
-            }
+            "window-close" => self.close_confirmed(ui),
+            "window-open" => self.open_window(ui),
+            "app-quit" => self.quit(ui, false),
             "copy-mcp" => self.copy(ui, ui.get_mcp_command().to_string()),
             "ai-send" => self.ask(ui),
             "ai-stop" => self.stop_ai(ui),
@@ -544,7 +552,8 @@ async fn raises(
             token = instance.raised() => token,
             _ = &mut closed => break,
         };
-        let _ = window.upgrade_in_event_loop(|ui| raise(&ui));
+        let _ =
+            window.upgrade_in_event_loop(|ui| ui.invoke_action("window-open".into(), "".into()));
     }
     instance.close();
     std::future::pending::<()>().await;
@@ -561,6 +570,17 @@ fn raise(ui: &MainWindow) {
     });
 }
 
+/// Ctrl+Q, which a remote program may need: in a terminal it takes Shift as well. On macOS
+/// the menu of the application has Cmd+Q.
+fn quits(key: &str, modifiers: ModifiersState, terminal: bool) -> bool {
+    let held = if terminal {
+        ModifiersState::CONTROL | ModifiersState::SHIFT
+    } else {
+        ModifiersState::CONTROL
+    };
+    !cfg!(target_os = "macos") && key.eq_ignore_ascii_case("q") && modifiers == held
+}
+
 pub(super) async fn run(
     store: Store,
     db: PathBuf,
@@ -568,6 +588,7 @@ pub(super) async fn run(
 ) -> anyhow::Result<()> {
     let hosts = store.list_hosts().await?;
     let startup = store.desktop_startup().await;
+    let settings = store.desktop_settings().await;
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
@@ -578,19 +599,10 @@ pub(super) async fn run(
     client.show_hosts(&ui, "", 0);
     client.workspace_action(&ui, "open-page", "dashboard");
     ui.set_version_text(concat!("v", env!("CARGO_PKG_VERSION")).into());
-    ui.set_uptime_text("0m".into());
-    let tick = slint::Timer::default();
-    let opened = std::time::Instant::now();
-    let window = ui.as_weak();
-    tick.start(
-        slint::TimerMode::Repeated,
-        std::time::Duration::from_secs(60),
-        move || {
-            if let Some(ui) = window.upgrade() {
-                ui.set_uptime_text(format!("{}m", opened.elapsed().as_secs() / 60).into());
-            }
-        },
-    );
+    client.count_uptime(&ui);
+    if let Ok(settings) = settings {
+        client.set_desktop_settings(&ui, settings);
+    }
     ui.set_activity("Your activity appears here as you work.".into());
     ui.set_status("Local workspace  ·  SQLite".into());
     ui.set_ai_endpoint(ai_base().into());
@@ -649,22 +661,39 @@ pub(super) async fn run(
     client.account_action(&ui, "account-poll", "");
     client.install_terminal_input(&ui);
     client.watch_prompts();
+    client.install_network(&ui);
+    // Without an icon the program still works.
+    if let Ok(tray) = Tray::new() {
+        client.install_tray(tray);
+    }
     let controller = client.clone();
     ui.window()
         .on_close_requested(move || match controller.ui.upgrade() {
-            Some(window) if !controller.may_close(&window) => {
-                slint::CloseRequestResponse::KeepWindowShown
-            }
-            _ => slint::CloseRequestResponse::HideWindow,
+            Some(window) => controller.close_requested(&window),
+            None => slint::CloseRequestResponse::HideWindow,
         });
     client.install_workspace(&ui);
     let controller = client.clone();
     // Some native drag sources supply no cursor coordinates. In that case
     // use the destination chooser if there is more than one file pane.
     let pointer = Cell::new(None);
+    let modifiers = Cell::new(ModifiersState::empty());
     ui.window().on_winit_window_event(move |_, event| {
         if let Some(window) = controller.ui.upgrade() {
             match event {
+                WindowEvent::ModifiersChanged(now) => modifiers.set(now.state()),
+                WindowEvent::KeyboardInput { event, .. }
+                    if event.state.is_pressed()
+                        && !event.repeat
+                        && matches!(&event.logical_key, Key::Character(key)
+                            if quits(key, modifiers.get(), window.get_terminal_focused())) =>
+                {
+                    if window.invoke_dialog_shown() {
+                        return EventResult::Propagate;
+                    }
+                    controller.quit(&window, false);
+                    return EventResult::PreventDefault;
+                }
                 WindowEvent::CursorMoved { position, .. } => {
                     let p = position.to_logical::<f32>(window.window().scale_factor().into());
                     pointer.set(Some((p.x, p.y)));
@@ -673,7 +702,11 @@ pub(super) async fn run(
                     pointer.set(None);
                 }
                 WindowEvent::DroppedFile(path) => {
-                    controller.dropped(&window, path.clone(), pointer.get())
+                    if controller.for_network(&window, path, pointer.get()) {
+                        controller.network_dropped(&window, path.clone());
+                    } else {
+                        controller.dropped(&window, path.clone(), pointer.get());
+                    }
                 }
                 WindowEvent::RedrawRequested => controller.draw_terminals(&window),
                 _ => {}
@@ -696,7 +729,11 @@ pub(super) async fn run(
     });
     // A panic in a callback unwinds through the event loop. Close connections
     // before the process exits instead of leaving a dead window and its children.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ui.run()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ui.show()?;
+        // It goes on without a window.
+        slint::run_event_loop_until_quit()
+    }));
     shutdown.abort();
     drop(closed);
     let Ok(result) = result else {
@@ -711,6 +748,7 @@ pub(super) async fn run(
             "rs-termix stopped after an unexpected error. A crash report was saved in the logs folder of its data directory."
         );
     };
+    let _ = ui.hide();
     // Finish an explicit preference change even if the window closed immediately.
     let pending = client.startup_write.borrow_mut().take();
     if let Some(mut pending) = pending {

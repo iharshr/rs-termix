@@ -1,11 +1,15 @@
-// Questions from the built-in SSH engine, and changed host keys, for one dialog.
+// Questions of SSH servers and VPNs, and changed host keys, for one dialog.
+import type { VpnStatus } from './types';
+import { acceptVpn, isBusy, stamp, vpn } from './vpn.svelte';
+
 export type Request = <T>(url: string, options?: RequestInit) => Promise<T>;
 
 export type Prompt = {
   id: string;
   hostId?: string | null;
+  profileId?: string;
   target: string;
-  purpose: 'terminal' | 'files' | 'tunnel' | 'docker' | 'test';
+  purpose: 'terminal' | 'files' | 'tunnel' | 'docker' | 'test' | 'vpn';
   expiresInMs: number;
 } & (
   | {
@@ -25,10 +29,27 @@ export type Prompt = {
       instructions: string;
       fields: { label: string; echo: boolean }[];
     }
+  | {
+      kind: 'certificate';
+      server: string;
+      port: number | null;
+      fingerprint: string;
+      reason: string;
+      changed: boolean;
+      canRemember: boolean;
+    }
+  | {
+      kind: 'choice';
+      title: string;
+      choices: string[];
+      canRemember: boolean;
+    }
 );
 
 export type Answer =
   | { type: 'trust' }
+  | { type: 'trust-once' }
+  | { type: 'choice'; index: number; remember: boolean }
   | { type: 'cancel' }
   | { type: 'secret'; value: string; remember: boolean }
   | { type: 'fields'; values: string[] };
@@ -53,9 +74,11 @@ export function isChangedKey(value: unknown): value is ChangedKey {
   );
 }
 
-// While something is waiting for SSH, ask for questions every second.
+// While something is waiting for SSH or a VPN, ask every second.
 const FAST = 1000;
 const SLOW = 5000;
+const pace = () =>
+  holds || vpn.status?.asking || isBusy(vpn.status?.stage) ? FAST : SLOW;
 
 let holds = 0;
 let changed: ChangedKey | null = null;
@@ -85,7 +108,11 @@ function stopTimer() {
   timer = undefined;
 }
 
-type Listing = { generation?: number; prompts?: Prompt[] };
+type Listing = {
+  generation?: number;
+  prompts?: Prompt[];
+  vpn?: VpnStatus | null;
+};
 
 function accept(reply: Listing) {
   if (!Array.isArray(reply?.prompts)) return;
@@ -108,23 +135,24 @@ async function poll() {
   polling = true;
   const send = request;
   try {
-    const reply = await send<Listing>('/api/ssh', {
-      method: 'POST',
-      body: JSON.stringify({ action: 'prompts' }),
-    });
-    if (request === send) accept(reply);
+    const at = stamp();
+    const reply = await send<Listing>('/api/status');
+    if (request === send) {
+      accept(reply);
+      if (reply?.vpn !== undefined) acceptVpn(at, reply.vpn);
+    }
   } catch {
-    // The server is stopping or SSH is off. Try again later.
+    // The server is stopping. Try again later.
   } finally {
     polling = false;
     if (again) {
       again = false;
       void poll();
-    } else schedule(holds ? FAST : SLOW);
+    } else schedule(pace());
   }
 }
 
-/** Poll for questions until the returned function is called. */
+/** Poll for questions and the VPN until the returned function is called. */
 export function startPrompts(send: Request) {
   request = send;
   generation = -1;
@@ -133,7 +161,7 @@ export function startPrompts(send: Request) {
     else void poll();
   };
   document.addEventListener('visibilitychange', visibility);
-  schedule(holds ? FAST : SLOW);
+  schedule(pace());
   return () => {
     document.removeEventListener('visibilitychange', visibility);
     stopTimer();

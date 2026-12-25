@@ -13,17 +13,21 @@ use super::{App, Bytes, IntoResponse, Json, Response, State, StatusCode, error};
 use crate::ssh::{Broker, Engine, EngineChoice, SshError, Target};
 use anyhow::{Result, anyhow, ensure};
 pub(crate) use profiles::Refusal;
-#[allow(unused_imports)] // scaffold: removed by desktop-ui, which fills these
-pub use profiles::{Certificates, DataFile, Import, ProfileFile, SaveVpn};
+#[cfg(any(feature = "desktop", test))]
+pub use profiles::{Certificates, DataFile, ProfileFile};
+pub use profiles::{Import, SaveVpn};
 use profiles::{approve, missing, review};
 use rs_termix_core::{Endpoint, NetworkKind, NetworkProfile, NetworkSpec, Store};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, oneshot, watch};
+#[cfg(test)]
+pub(crate) use vpn::ErrorView;
+#[cfg(feature = "desktop")]
+pub(crate) use vpn::PROTOCOLS;
 pub use vpn::Password;
 pub(crate) use vpn::sweep;
-#[allow(unused_imports)] // scaffold: removed by desktop-ui
-pub(crate) use vpn::{Connect, ConnectRefusal, ErrorView, Setup, Stage, VpnError, VpnStatus};
+pub(crate) use vpn::{Connect, ConnectRefusal, Setup, Stage, VpnError, VpnStatus};
 
 #[derive(Deserialize)]
 #[serde(
@@ -39,7 +43,7 @@ pub enum Action {
     Save {
         id: Option<String>,
         revision: Option<String>,
-        spec: NetworkSpec,
+        spec: Box<NetworkSpec>,
     },
     Remove {
         id: String,
@@ -96,32 +100,6 @@ pub enum Action {
         revision: String,
         review: Option<String>,
     },
-    #[serde(rename = "connectVpn")]
-    ConnectVpn {
-        id: Option<String>,
-        revision: Option<String>,
-        spec: NetworkSpec,
-        password: Password,
-        #[serde(default)]
-        remember: bool,
-    },
-    #[serde(rename = "connectSavedVpn")]
-    ConnectSavedVpn {
-        id: String,
-        revision: String,
-    },
-    #[serde(rename = "forgetVpn")]
-    ForgetVpn {
-        id: String,
-        revision: String,
-    },
-    Trust {
-        id: String,
-        revision: String,
-        challenge: String,
-        #[serde(default)]
-        remember: bool,
-    },
     Stop {
         id: String,
         revision: String,
@@ -132,13 +110,9 @@ pub enum Action {
 #[serde(rename_all = "camelCase")]
 pub struct Listing {
     pub rows: Vec<Row>,
-    pub vpn_available: bool,
-    pub vpn_password_available: bool,
-    pub vpn_os_login: bool,
     pub keyring_label: &'static str,
     pub keyring_available: bool,
     pub tunnels_enabled: bool,
-    pub vpn_note: String,
     /// Saved profiles that need a newer version of rs-termix.
     pub unreadable: usize,
     /// NetworkManager's own sign-in dialog can be used.
@@ -157,8 +131,6 @@ pub struct Row {
     pub running: bool,
     pub saved_password: bool,
     pub saved_pins: u8,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub certificate: Option<Certificate>,
     /// Only for tunnels of the built-in SSH engine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub traffic: Option<forward::TrafficView>,
@@ -187,16 +159,6 @@ pub struct RowOptions {
     pub on_launch: bool,
 }
 
-#[derive(Clone, Serialize)]
-pub struct Certificate {
-    pub token: String,
-    pub server: String,
-    pub fingerprint: String,
-    pub reason: &'static str,
-    pub changed: bool,
-    pub port: Option<u16>,
-}
-
 #[derive(Clone)]
 pub struct Manager {
     db: Arc<Path>,
@@ -218,7 +180,6 @@ struct Registry {
 #[derive(Clone)]
 enum Status {
     Starting,
-    Verify(Certificate),
     Running,
     RunningWarning(&'static str),
     /// The connection was lost. The number of attempts so far.
@@ -233,11 +194,7 @@ impl Status {
     fn active(&self) -> bool {
         matches!(
             self,
-            Self::Starting
-                | Self::Verify(_)
-                | Self::Running
-                | Self::RunningWarning(_)
-                | Self::Reconnecting(_)
+            Self::Starting | Self::Running | Self::RunningWarning(_) | Self::Reconnecting(_)
         )
     }
 }
@@ -393,7 +350,7 @@ async fn current_host(store: &Store, spec: &NetworkSpec) -> Result<bool> {
         == Some(expected))
 }
 
-/// An old form waits this long for a teardown, then shows that it goes on.
+/// A stop request waits this long for a teardown, then shows that it goes on.
 const STOPPING: Duration = Duration::from_secs(1);
 
 impl Manager {
@@ -455,6 +412,11 @@ impl Manager {
     /// Password, passphrase and pins.
     async fn forget_login(&self, store: &Store, id: &str, revision: &str) -> Result<()> {
         self.vpn_idle(id)?;
+        vpn::current(store, id, revision).await?;
+        self.supervisor.withdraw(id).await;
+        // What was typed is gone even if the keyring is locked or slow. Again afterwards,
+        // because an attempt may have read the keyring meanwhile.
+        self.supervisor.forget(id);
         vpn::forget(store, &self.db, id, revision).await?;
         self.supervisor.forget(id);
         Ok(())
@@ -462,17 +424,6 @@ impl Manager {
 
     /// What concerns a VPN, without the lock of the tunnels. None: done.
     async fn vpn_action(&self, store: &Store, action: Action) -> Result<Option<Action>> {
-        let connect = |id, revision, password, remember, review| Connect {
-            id,
-            revision,
-            password,
-            passphrase: None,
-            remember,
-            replace: false,
-            review,
-        };
-        // The old actions know only one kind of error.
-        let plain = |refusal: ConnectRefusal| anyhow!(refusal.to_string());
         match action {
             Action::Refresh => self.supervisor.check_setup_again(),
             Action::ImportVpn(_) => anyhow::bail!("Nothing to list for an import"),
@@ -542,121 +493,19 @@ impl Manager {
                     openconnect && vpn::system_sign_in_available(),
                     "The sign-in of the desktop is not available for this VPN."
                 );
-                let request = connect(id, revision, None, false, review);
-                let result = self.vpn_start(store, request, true).await;
+                let request = Connect {
+                    id,
+                    revision,
+                    password: None,
+                    passphrase: None,
+                    remember: false,
+                    replace: false,
+                    review,
+                };
+                let result = self.vpn_start(store, request, true, None).await;
                 result.map_err(Refusal::from)?;
             }
 
-            // ---- The old actions, until both front ends use the ones above. ----
-            Action::ConnectVpn {
-                id,
-                revision,
-                mut spec,
-                password,
-                remember,
-            } => {
-                ensure!(self.vpn_enabled, vpn::setup::DISABLED);
-                ensure!(
-                    !remember || crate::credentials::available().await,
-                    "The OS credential store is unavailable. Turn off Remember password or check your installation."
-                );
-                ensure!(
-                    id.is_some() == revision.is_some(),
-                    "Missing profile revision"
-                );
-                ensure!(
-                    spec.kind == NetworkKind::Openconnect && !spec.username.is_empty(),
-                    "Enter a VPN username."
-                );
-                password.validate()?;
-                name_vpn(store, id.as_deref(), &mut spec).await?;
-                spec.validate()?;
-                if let Some(id) = &id {
-                    self.vpn_idle(id)?;
-                    vpn::check_edit(store, id, revision.as_deref(), &spec).await?;
-                }
-                if let Some(VpnStatus { id, name, .. }) = self.supervisor.active() {
-                    return Err(plain(ConnectRefusal::VpnActive { id, name }));
-                }
-                // The submitted profile is the exact destination on the sign-in form.
-                // Save only its metadata. Passwords never enter the storage/sync model.
-                let profile = store
-                    .save_network_profile(id.as_deref().zip(revision.as_deref()), spec)
-                    .await?;
-                self.supervisor.forget(&profile.id);
-                let request = connect(profile.id, profile.revision, Some(password), remember, None);
-                self.vpn_connect(store, request).await.map_err(plain)?;
-            }
-            Action::ConnectSavedVpn { id, revision } => {
-                ensure!(self.vpn_enabled, vpn::setup::DISABLED);
-                ensure!(
-                    store
-                        .vpn_logins()
-                        .await?
-                        .get(&id)
-                        .is_some_and(|m| m.has_password),
-                    "Enter your VPN password first."
-                );
-                let request = connect(id, revision, None, false, None);
-                self.vpn_connect(store, request).await.map_err(plain)?;
-            }
-            Action::ForgetVpn { id, revision } => {
-                ensure!(self.vpn_enabled, vpn::setup::DISABLED);
-                self.forget_login(store, &id, &revision).await?;
-            }
-            Action::Trust {
-                id,
-                revision,
-                challenge,
-                remember,
-            } => {
-                ensure!(
-                    !remember || crate::credentials::available().await,
-                    "The OS keyring is unavailable. Use Trust once."
-                );
-                let active = self.supervisor.active_profile();
-                let open = active.is_some_and(|p| p.id == id && p.revision == revision);
-                let question = self.supervisor.question().lock();
-                let question = question.unwrap_or_else(|e| e.into_inner());
-                let (_, answer) = question
-                    .as_ref()
-                    .filter(|(c, _)| {
-                        open && c.token == challenge && (!remember || c.port.is_some())
-                    })
-                    .ok_or_else(|| {
-                        anyhow!("Certificate request expired. Check the connection again.")
-                    })?;
-                answer
-                    .try_send((challenge, remember))
-                    .map_err(|_| anyhow!("Certificate request already answered."))?;
-            }
-            Action::Start {
-                id,
-                revision,
-                review,
-            } => {
-                let Ok(profile) = vpn::current(store, &id, &revision).await else {
-                    return Ok(Some(Action::Start {
-                        id,
-                        revision,
-                        review,
-                    }));
-                };
-                let review = Some(review).filter(|r| !r.is_empty());
-                // For OpenConnect, this was always the sign-in of the desktop.
-                let system = profile.spec.kind == NetworkKind::Openconnect;
-                ensure!(
-                    !system || cfg!(target_os = "linux"),
-                    "Use Connect to sign in to this VPN."
-                );
-                let request = connect(id, revision, None, false, review);
-                self.vpn_start(store, request, system)
-                    .await
-                    .map_err(plain)?;
-            }
-            Action::Stop { id, .. } if self.supervisor.status(&id).is_some() => {
-                let _ = tokio::time::timeout(STOPPING, self.vpn_disconnect(&id)).await;
-            }
             other => return Ok(Some(other)),
         }
         Ok(None)
@@ -668,11 +517,8 @@ impl Manager {
             "Runtime is shutting down"
         );
         let action = self.vpn_action(store, action).await?;
-        self.vpn_polled();
-        let (vpn_available, vpn_note) = vpn::capability(self.vpn_enabled);
-        let vpn_password_available = vpn_available && vpn::executable().is_some();
         // Before the lock, because these ask the buses.
-        let keyring_available = vpn_password_available && crate::credentials::available().await;
+        let keyring_available = self.vpn_enabled && crate::credentials::available().await;
         let setup = if self.vpn_enabled {
             self.supervisor.setup().await
         } else {
@@ -705,7 +551,7 @@ impl Manager {
                     vpn::check_edit(store, id, revision.as_deref(), &spec).await?;
                 }
                 let profile = store
-                    .save_network_profile(id.as_deref().zip(revision.as_deref()), spec)
+                    .save_network_profile(id.as_deref().zip(revision.as_deref()), *spec)
                     .await?;
                 jobs.remove(&profile.id);
                 self.supervisor.forget(&profile.id);
@@ -720,6 +566,7 @@ impl Manager {
                         self.vpn_enabled,
                         "Enable VPN and forget the saved login before removing this profile."
                     );
+                    self.supervisor.withdraw(&id).await;
                     vpn::forget(store, &self.db, &id, &revision).await?;
                 }
                 store.remove_network_profile(&id, &revision).await?;
@@ -820,7 +667,6 @@ impl Manager {
                 detail: description(spec),
                 can_start: false,
                 running: false,
-                certificate: None,
                 traffic: None,
                 code: None,
                 host_key: None,
@@ -839,11 +685,7 @@ impl Manager {
                 row.missing = missing(spec, kinds.get(id));
                 row.saved_passphrase =
                     kinds.contains_key(id) && store.vpn_passphrase(id).await?.is_some();
-                let blocked = match spec.kind {
-                    NetworkKind::Openvpn => setup.openvpn,
-                    _ => (!vpn_available).then_some(vpn_note),
-                };
-                self.vpn_row(&mut row, blocked);
+                self.vpn_row(&mut row, setup.of(spec.kind));
                 rows.push(row);
                 continue;
             }
@@ -869,8 +711,7 @@ impl Manager {
                         .map(str::to_owned)
                         .unwrap_or_else(|| description(spec)),
                 ),
-                // Only a VPN asks about a certificate.
-                Status::Starting | Status::Verify(_) => ("starting", description(spec)),
+                Status::Starting => ("starting", description(spec)),
                 Status::Running => ("running", description(spec)),
                 Status::RunningWarning(warning) => ("running", warning.to_owned()),
                 Status::Reconnecting(attempt) => {
@@ -908,40 +749,29 @@ impl Manager {
         }
         Ok(Listing {
             rows,
-            vpn_available,
-            vpn_password_available,
-            vpn_os_login: vpn_available && cfg!(target_os = "linux"),
             keyring_label: vpn::KEYRING_LABEL,
             keyring_available,
             tunnels_enabled: self.tunnels_enabled,
-            vpn_note: vpn_note.into(),
             unreadable,
             desktop_sign_in: self.vpn_enabled && vpn::system_sign_in_available(),
             setup,
         })
     }
 
-    /// The status of a VPN, and the same in the fields that the old front ends read.
+    /// The status of a VPN, and the same in the state and detail of its row.
     fn vpn_row(&self, row: &mut Row, blocked: Option<&'static str>) {
         let spec = &row.profile.spec;
         let status = self.supervisor.status(&row.profile.id);
         let status = status.unwrap_or_else(|| VpnStatus::off(&row.profile.id, &spec.name));
         let message = status.error.as_ref().map(|e| e.message.clone());
         row.running = status.active();
-        if row.running {
-            let question = self.supervisor.question().lock();
-            let question = question.unwrap_or_else(|e| e.into_inner());
-            row.certificate = question.as_ref().map(|(c, _)| c.clone());
-        }
         row.state = match status.stage {
-            _ if row.certificate.is_some() => "verify",
             Stage::Off => "stopped",
             Stage::Connected => "running",
             Stage::Reconnecting => "reconnecting",
             Stage::Disconnecting => "stopping",
-            // The button of this state would open the sign-in of the desktop.
-            Stage::NeedsSignIn if spec.kind == NetworkKind::Openvpn => "needs-login",
-            Stage::NeedsSignIn | Stage::Failed => "failed",
+            Stage::NeedsSignIn => "needs-login",
+            Stage::Failed => "failed",
             _ => "starting",
         }
         .into();
@@ -1000,7 +830,11 @@ pub(super) async fn handle(State(app): State<App>, body: Bytes) -> Response {
         action => action,
     };
     match app.network.apply(&app.store, action).await {
-        Ok(listing) => Json(listing).into_response(),
+        Ok(listing) => {
+            // A page that lists is being looked at, so the bytes are counted for it.
+            app.network.vpn_polled();
+            Json(listing).into_response()
+        }
         Err(e) => failed(&e),
     }
 }
@@ -1086,10 +920,10 @@ mod tests {
         let save = |profile: Option<&NetworkProfile>, name: &str| Action::Save {
             id: profile.map(|p| p.id.clone()),
             revision: profile.map(|p| p.revision.clone()),
-            spec: NetworkSpec {
+            spec: Box::new(NetworkSpec {
                 name: name.into(),
                 ..spec.clone()
-            },
+            }),
         };
         let first = manager.apply(&store, save(None, "Office")).await.unwrap();
         assert_eq!((first.rows.len(), first.unreadable), (1, 0));
@@ -1124,7 +958,7 @@ mod tests {
         let save = Action::Save {
             id: None,
             revision: None,
-            spec,
+            spec: Box::new(spec),
         };
         let listing = manager.apply(&store, save).await.unwrap();
         assert_eq!(listing.unreadable, 0);
@@ -1268,6 +1102,14 @@ mod tests {
         let seen = serde_json::to_value(file.preview().unwrap()).unwrap();
         assert_eq!(seen["hasPassword"], false);
         assert_eq!(seen["review"]["servers"].as_array().unwrap().len(), 1);
+        // The file asks for no routes, and on Linux NetworkManager cannot leave that open.
+        if cfg!(target_os = "linux") {
+            assert_eq!(seen["openvpn"]["routing"], "all");
+            assert_eq!(
+                seen["review"]["routing"][0],
+                "Send all traffic through this VPN"
+            );
+        }
         assert!(!seen.to_string().contains("BEGIN"));
 
         let mut chosen = seen["openvpn"].clone();

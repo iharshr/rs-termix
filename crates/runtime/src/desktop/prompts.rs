@@ -1,6 +1,6 @@
 //! Questions and warnings of the SSH engine. They look the same whether a
 //! terminal, Files, a tunnel or Docker caused them.
-use super::{Client, MainWindow, SshField, rows, sessions::Review};
+use super::{Client, MainWindow, RadioOption, SshField, rows, sessions::Review};
 use crate::ssh::{
     Answer, AnswerError, Engine, HostKeyInfo, OpensshRecord, Prompt, PromptKind, Purpose, Secret,
     SecretKind, SshError, Target, TestReport,
@@ -17,6 +17,9 @@ use std::{
 /// A dialog can appear while the user types elsewhere. Keys are not meant for it
 /// until there was a pause this long.
 const SETTLE: Duration = Duration::from_millis(400);
+
+/// So many choices fit into the dialog.
+const SEEN: usize = 8;
 
 /// A refused host key with the keys stored for the same address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +138,7 @@ struct View {
     retry: bool,
     can_remember: bool,
     fields: Vec<(String, bool)>,
+    choices: Vec<String>,
 }
 fn view(prompt: &Prompt) -> View {
     let mut view = View {
@@ -146,7 +150,9 @@ fn view(prompt: &Prompt) -> View {
         retry: false,
         can_remember: false,
         fields: vec![],
+        choices: vec![],
     };
+    let vpn = prompt.purpose == Purpose::Vpn;
     match &prompt.kind {
         PromptKind::HostKey {
             algorithm,
@@ -169,7 +175,8 @@ fn view(prompt: &Prompt) -> View {
             can_remember,
         } => {
             view.kind = "password";
-            view.title = "Enter the SSH password".into();
+            let kind = if vpn { "VPN" } else { "SSH" };
+            view.title = format!("Enter the {kind} password");
             if *retry {
                 view.detail = "That password was not accepted. Try again.".into();
             }
@@ -205,8 +212,46 @@ fn view(prompt: &Prompt) -> View {
                 .join("\n");
             view.fields = fields.iter().map(|f| (f.label.clone(), f.echo)).collect();
         }
-        // Refused before they are shown.
-        PromptKind::Certificate { .. } | PromptKind::Choice { .. } => {}
+        PromptKind::Certificate {
+            server,
+            port,
+            fingerprint,
+            reason,
+            changed,
+            can_remember,
+        } => {
+            view.kind = "certificate";
+            (view.conflict, view.can_remember) = (*changed, *can_remember);
+            view.title = if *changed {
+                "WARNING: this VPN server's certificate has changed"
+            } else {
+                "Trust this VPN server?"
+            }
+            .into();
+            let advice = if *changed {
+                "Someone may be intercepting the connection. Check the new fingerprint with your administrator before you trust it."
+            } else {
+                "Compare this fingerprint with your VPN administrator before you trust this server."
+            };
+            view.detail = format!("{reason} {advice}").trim().to_owned();
+            let server = match port {
+                Some(port) if server.contains(':') => format!("[{server}]:{port}"),
+                Some(port) => format!("{server}:{port}"),
+                None => server.clone(),
+            };
+            view.fingerprint = format!("{server}\n{fingerprint}");
+        }
+        PromptKind::Choice {
+            title,
+            choices,
+            can_remember,
+        } => {
+            view.kind = "choice";
+            view.title = "The server asks:".into();
+            view.detail = title.clone();
+            view.can_remember = *can_remember;
+            view.choices.clone_from(choices);
+        }
     }
     view
 }
@@ -292,19 +337,8 @@ impl Client {
     /// the warning of another. The oldest question comes first, and what was
     /// typed stays until that question is gone.
     pub(super) fn next_dialog(&self, ui: &MainWindow) {
-        let mut prompts = self.ssh.prompts().list();
-        // This window cannot show these yet, and nobody else may answer them.
-        // scaffold: removed by desktop-ui
-        prompts.retain(|prompt| {
-            let unknown = matches!(
-                prompt.kind,
-                PromptKind::Certificate { .. } | PromptKind::Choice { .. }
-            );
-            if unknown {
-                let _ = self.ssh.prompts().answer(&prompt.id, Answer::Cancel);
-            }
-            !unknown
-        });
+        let prompts = self.ssh.prompts().list();
+        self.question_waits(ui, &prompts);
         ui.set_ssh_prompt_count(prompts.len() as i32);
         if !ui.get_ssh_changed_server().is_empty() || !ui.get_connect_review_to().is_empty() {
             return;
@@ -355,6 +389,19 @@ impl Client {
                 })
                 .collect(),
         ));
+        let few = view.choices.len() <= SEEN;
+        let (seen, listed) = if few {
+            (view.choices, vec![])
+        } else {
+            (vec![], view.choices)
+        };
+        let option = |label: String| RadioOption {
+            label: label.into(),
+            ..Default::default()
+        };
+        ui.set_ssh_prompt_choices(rows(seen.into_iter().map(option).collect()));
+        ui.set_ssh_prompt_options(rows(listed.into_iter().map(Into::into).collect()));
+        ui.set_ssh_prompt_choice(0);
         ui.set_ssh_prompt_id(prompt.id.as_str().into());
         self.ssh_state.appeared();
     }
@@ -367,7 +414,9 @@ impl Client {
 
     /// A closed dialog leaves nothing focused. Let the user type on.
     pub(super) fn refocus(&self, ui: &MainWindow) {
-        if ui.invoke_page_shown("terminal".into()) && !ui.get_editor_open() && !self.dialog_open(ui)
+        if ui.invoke_page_shown("terminal".into())
+            && !ui.get_editor_open()
+            && !ui.invoke_dialog_shown()
         {
             ui.invoke_focus_terminal(ui.get_terminal_index());
         }
@@ -380,6 +429,8 @@ impl Client {
             fields.set_row_data(index, field);
         }
         ui.set_ssh_prompt_fields(rows(vec![]));
+        ui.set_ssh_prompt_choices(rows(vec![]));
+        ui.set_ssh_prompt_options(rows(vec![]));
         ui.set_ssh_prompt_id("".into());
         ui.set_ssh_prompt_kind("".into());
         ui.set_ssh_prompt_notice("".into());
@@ -411,7 +462,7 @@ impl Client {
 
     pub(super) fn ssh_action(&self, ui: &MainWindow, action: &str, arg: &str) {
         match action {
-            "ssh-trust" | "ssh-answer" | "ssh-cancel" => {
+            "ssh-trust" | "ssh-trust-once" | "ssh-choice" | "ssh-answer" | "ssh-cancel" => {
                 // The dialog may have moved on to the next question.
                 if arg.is_empty() || ui.get_ssh_prompt_id() != arg {
                     return;
@@ -420,6 +471,14 @@ impl Client {
                     "ssh-cancel" => Some(Answer::Cancel),
                     _ if !self.ssh_state.settled() => return,
                     "ssh-trust" => Some(Answer::Trust),
+                    "ssh-trust-once" => Some(Answer::TrustOnce),
+                    "ssh-choice" => usize::try_from(ui.get_ssh_prompt_choice())
+                        .ok()
+                        .map(|index| Answer::Choice {
+                            index,
+                            remember: ui.get_ssh_prompt_can_remember()
+                                && ui.get_ssh_prompt_remember(),
+                        }),
                     _ => self.typed_answer(ui),
                 };
                 let Some(answer) = answer else {

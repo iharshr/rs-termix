@@ -275,6 +275,7 @@ pub(super) async fn drive(
                 address6,
                 server,
                 interface: None,
+                routing: None,
             },
             &mut commands,
             &mut lines,

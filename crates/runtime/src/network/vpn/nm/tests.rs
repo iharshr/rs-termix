@@ -4,6 +4,7 @@ use std::{
     io::{BufRead, BufReader},
     process::{Child, Command, Stdio},
 };
+use tokio::sync::watch;
 use zbus::{object_server::SignalEmitter, zvariant::Value};
 
 const PASSWORD: &str = "synthetic-password";
@@ -66,6 +67,7 @@ impl Bus {
         System {
             address: Some(self.address.clone()),
             plugins: vec![self.folder.path().into()],
+            routes: self.folder.path().into(),
         }
     }
     async fn connect(&self) -> Connection {
@@ -539,6 +541,147 @@ async fn a_tunnel_comes_up_with_its_secret_only_through_the_agent() {
     assert_eq!(lock(&fake.seen).deactivations, 1);
 }
 
+/// The kernel's tables with a default route of eth0 and of these interfaces, which wins.
+fn routes(fake: &Fake, v4: &[&str], v6: &[&str]) {
+    let zero = "0".repeat(32);
+    let mut table = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+        eth0 00000000 0100000A 0003 0 0 100 00000000 0 0 0\n\
+        tun-test 0000000A 00000000 0001 0 0 50 000000FF 0 0 0\n"
+        .to_owned();
+    for name in v4 {
+        table += &format!("{name} 00000000 00000000 0001 0 0 50 00000000 0 0 0\n");
+    }
+    let mut table6 = format!("{zero} 00 {zero} 00 {zero} 00000064 1 0 00000003 eth0\n");
+    for name in v6 {
+        table6 += &format!("{zero} 00 {zero} 00 {zero} 00000032 1 0 00000003 {name}\n");
+    }
+    let folder = fake.bus.folder.path();
+    std::fs::write(folder.join("route"), table).unwrap();
+    std::fs::write(folder.join("ipv6_route"), table6).unwrap();
+}
+
+#[tokio::test]
+async fn a_tunnel_says_what_the_computer_really_routes_through_it() {
+    let Some(fake) = fake(Play::Up, ["yes", "yes"]).await else {
+        return;
+    };
+    const TUNNEL: &[&str] = &["tun-test"];
+    // No tables: nothing is claimed.
+    let mut tunnel = fake.start(false).await.0.unwrap();
+    assert_eq!(tunnel.info().routing, None);
+    // NetworkManager sets the routes a moment later. The first look is immediate.
+    routes(&fake, TUNNEL, &[]);
+    let event = timeout(Duration::from_secs(3), tunnel.next()).await;
+    let Ok(TunnelEvent::Info(info)) = event else {
+        panic!("no news about the routes");
+    };
+    assert_eq!(info.routing, Some(Routing::AllIpv4));
+    for (v4, v6, expected) in [
+        (TUNNEL, TUNNEL, Routing::All),
+        (&[], &[], Routing::VpnOnly),
+        // Half of the internet goes past it, so this is not "all".
+        (&[], TUNNEL, Routing::VpnOnly),
+        (&["wlan0"], &[], Routing::VpnOnly),
+    ] {
+        routes(&fake, v4, v6);
+        assert!(tunnel.read_routing() || tunnel.info.routing == Some(expected));
+        assert_eq!(tunnel.info().routing, Some(expected));
+        assert!(!tunnel.read_routing());
+    }
+    // Two halves win over a default route, whoever has them.
+    let halves = |name: &str| {
+        let half = |start: u32| {
+            let [start, mask] = [start << 31, 1 << 31].map(u32::to_be);
+            format!("{name} {start:08X} 00000000 0001 0 0 900 {mask:08X} 0 0 0\n")
+        };
+        [half(0), half(1)]
+    };
+    let blocks = |name: &str, blocks: &[(&str, u8)]| {
+        let zero = "0".repeat(32);
+        let line = |(start, length): &(&str, u8)| {
+            format!("{start:0<32} {length:02x} {zero} 00 {zero} 00000384 1 0 00000001 {name}\n")
+        };
+        blocks.iter().map(line).collect::<String>()
+    };
+    let (ours, theirs) = (halves("tun-test"), halves("tun9"));
+    // As OpenVPN adds them.
+    let public = &[("0", 3), ("2", 4), ("3", 4), ("fc", 7)];
+    for (v4, v6, more, more6, expected) in [
+        (
+            &[][..],
+            &[][..],
+            ours.concat(),
+            String::new(),
+            Routing::AllIpv4,
+        ),
+        (&[], &[], ours[0].clone(), String::new(), Routing::VpnOnly),
+        (
+            TUNNEL,
+            TUNNEL,
+            theirs.concat(),
+            String::new(),
+            Routing::VpnOnly,
+        ),
+        (
+            TUNNEL,
+            TUNNEL,
+            theirs[1].clone(),
+            String::new(),
+            Routing::VpnOnly,
+        ),
+        (
+            &[],
+            &[],
+            ours.concat(),
+            blocks("tun-test", public),
+            Routing::All,
+        ),
+        (
+            &[],
+            &[],
+            ours.concat(),
+            blocks("tun-test", &[("0", 1), ("8", 1)]),
+            Routing::All,
+        ),
+        (
+            TUNNEL,
+            TUNNEL,
+            String::new(),
+            blocks("tun9", public),
+            Routing::AllIpv4,
+        ),
+        // Multicast, and a network too small to matter.
+        (
+            TUNNEL,
+            TUNNEL,
+            format!(
+                "eth0 {:08X} 00000000 0001 0 0 0 {:08X} 0 0 0\n",
+                (0xE000_0000_u32).to_be(),
+                (0xF000_0000_u32).to_be()
+            ),
+            blocks("eth0", &[("fe80", 64), ("ff", 8)]),
+            Routing::All,
+        ),
+    ] {
+        routes(&fake, v4, v6);
+        for (name, more) in [("route", &more), ("ipv6_route", &more6)] {
+            let path = fake.bus.folder.path().join(name);
+            let table = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, table + more).unwrap();
+        }
+        assert_eq!(tunnel.routing(), Some(expected), "{more}{more6}");
+    }
+    // A kernel without IPv6.
+    routes(&fake, TUNNEL, &[]);
+    std::fs::remove_file(fake.bus.folder.path().join("ipv6_route")).unwrap();
+    assert_eq!(tunnel.routing(), Some(Routing::AllIpv4));
+    Box::new(tunnel).stop(false).await.unwrap();
+    // Known at once if the routes are there first.
+    let tunnel = fake.start(false).await.0.unwrap();
+    assert_eq!(tunnel.info().routing, Some(Routing::AllIpv4));
+    Box::new(tunnel).stop(false).await.unwrap();
+}
+
 #[tokio::test]
 async fn another_program_gets_nothing_from_the_agent() {
     let Some(fake) = fake(Play::Up, ["yes", "yes"]).await else {
@@ -889,87 +1032,6 @@ async fn an_abandoned_activation_holds_the_stage_until_the_connection_is_gone() 
     }
 }
 
-/// The session of the old sign-in, from its output to a tunnel and back.
-#[tokio::test]
-async fn the_old_sign_in_brings_its_session_up_and_down() {
-    let pin = format!("pin-sha256:{}=", "A".repeat(43));
-    let output =
-        format!("COOKIE='synthetic'\nCONNECT_URL='https://gw.invalid:443/'\nFINGERPRINT='{pin}'\n");
-    let folder = tempfile::tempdir().unwrap();
-    let db = folder.path().join("test.db");
-    let store = rs_termix_core::Store::open(&db).await.unwrap();
-    let spec = serde_json::from_value(serde_json::json!({
-        "name": "Office", "kind": "openconnect", "gateway": "vpn.example.invalid",
-        "protocol": "gp", "username": "tester"
-    }));
-    let profile = store.save_network_profile(None, spec.unwrap()).await;
-    let profile = profile.unwrap();
-    // Up, given up while it starts, and a silent attempt that would raise a dialog.
-    for (play, permission, silent) in [
-        (Play::Up, "yes", false),
-        (Play::Nothing, "yes", false),
-        (Play::Up, "auth", true),
-    ] {
-        let Some(fake) = fake(play, [permission, "yes"]).await else {
-            return;
-        };
-        let plugin = format!("[VPN Connection]\nservice={OPENCONNECT}\n");
-        std::fs::write(fake.bus.folder.path().join("openconnect.name"), plugin).unwrap();
-        let (stage, mut stages) = watch::channel(Stage::SigningIn);
-        let login = Login {
-            db: Arc::from(db.as_path()),
-            store: store.clone(),
-            profile: profile.clone(),
-            password: None,
-            passphrase: None,
-            pins: Default::default(),
-            remember: false,
-            tunnel: Some((stage, silent)),
-        };
-        let (status, mut changes) = watch::channel(Status::Starting);
-        let (stop, cancel) = oneshot::channel();
-        let session = Zeroizing::new(output.clone().into_bytes());
-        let system = fake.bus.system();
-        let run = connect_on(system, login, Secret::default(), session, &status, cancel);
-        let user = async {
-            if silent {
-                return Some(stop);
-            }
-            if play == Play::Up {
-                changes.changed().await.unwrap();
-                assert!(matches!(*changes.borrow(), Status::Running));
-            } else {
-                while *stages.borrow_and_update() != Stage::Configuring {
-                    stages.changed().await.unwrap();
-                }
-            }
-            stop.send(()).unwrap();
-            None
-        };
-        let both = async { tokio::join!(run, user) };
-        let (result, _stop) = timeout(GONE, both).await.unwrap();
-        // Everything that the attempt began is over.
-        let released = async { while stages.changed().await.is_ok() {} };
-        timeout(GONE * 2, released).await.unwrap();
-        assert_ne!(*stages.borrow(), Stage::Failed);
-        let seen = lock(&fake.seen);
-        if silent {
-            assert!(matches!(&VpnError::ApprovalNeeded.message(), text if Err(&**text) == result));
-            assert_eq!(seen.activations, 0);
-            continue;
-        }
-        assert_eq!(result, Ok(()));
-        assert!(!seen.settings.contains("synthetic"));
-        if play == Play::Up {
-            let secrets = seen.secrets[0].as_ref().unwrap();
-            assert_eq!(secrets["cookie"], "synthetic");
-            assert_eq!(secrets["gateway"], "https://gw.invalid:443/");
-            assert_eq!(secrets["gwcert"], pin);
-            assert_eq!(seen.deactivations, 1);
-        }
-    }
-}
-
 /// The dialog of the system is open, so the path of the connection is not known yet.
 #[tokio::test]
 async fn an_attempt_given_up_during_the_approval_is_looked_up_by_its_id() {
@@ -1047,6 +1109,7 @@ async fn detection_needs_the_service_and_its_plugin() {
     let system = System {
         address: Some("unix:path=/nonexistent/bus".into()),
         plugins: Vec::new(),
+        routes: PathBuf::new(),
     };
     assert_eq!(
         missing(system.available(OPENVPN).await),
@@ -1228,16 +1291,16 @@ fn counters_routes_and_names_are_read_from_the_system() {
         eth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
         tun0\t00000000\t00000000\t0001\t0\t0\t50\t00000000\t0\t0\t0\n\
         tun0\t0000000A\t00000000\t0001\t0\t0\t50\t000000FF\t0\t0\t0\n";
-    assert_eq!(default_interface(v4, false).as_deref(), Some("tun0"));
+    assert!(routes_everything(v4, false, "tun0") && !routes_everything(v4, false, "eth0"));
     let zero = "0".repeat(32);
     let v6 = format!(
         "{zero} 00 {zero} 00 {zero} 00000064 00000001 00000000 00000003 eth0\n\
          {zero} 00 {zero} 00 {zero} ffffffff 00000001 00000000 00200200 lo\n"
     );
-    assert_eq!(default_interface(&v6, true).as_deref(), Some("eth0"));
-    for table in ["", "x", "eth0 00000000", &zero] {
-        assert_eq!(default_interface(table, false), None);
-        assert_eq!(default_interface(table, true), None);
+    assert!(routes_everything(&v6, true, "eth0") && !routes_everything(&v6, true, "lo"));
+    for table in ["", "\n", "x", "eth0 00000000", &zero] {
+        assert!(!routes_everything(table, false, "eth0"));
+        assert!(!routes_everything(table, true, "eth0"));
     }
 
     for (remote, expected) in [
@@ -1266,6 +1329,7 @@ async fn secrets_and_control_characters_in_the_settings_are_refused() {
         let system = System {
             address: Some("unix:path=/nonexistent/bus".into()),
             plugins: Vec::new(),
+            routes: PathBuf::new(),
         };
         let stage = StageSender::new(Stage::SigningIn);
         let secrets = Box::new(Given::default());

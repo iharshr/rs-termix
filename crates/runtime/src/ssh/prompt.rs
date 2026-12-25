@@ -65,7 +65,6 @@ pub(crate) enum PromptKind {
         fields: Vec<Field>,
     },
     /// A VPN server the system does not trust, or whose saved pin does not match.
-    #[allow(dead_code)] // scaffold: removed by vpn-openconnect, which asks it
     Certificate {
         server: String,
         port: Option<u16>,
@@ -75,7 +74,6 @@ pub(crate) enum PromptKind {
         can_remember: bool,
     },
     /// A group or gateway. The choices were written by the server.
-    #[allow(dead_code)] // scaffold: removed by vpn-openconnect, which asks it
     Choice {
         title: String,
         choices: Vec<String>,
@@ -231,7 +229,7 @@ impl Broker {
         self.inner.vpn.load(Relaxed)
     }
     /// While the window is hidden, a VPN question waits longer.
-    #[allow(dead_code)] // scaffold: removed by desktop-ui, which hides the window
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))] // The window's.
     pub(crate) fn set_hidden(&self, hidden: bool) {
         self.inner.hidden.store(hidden, Relaxed);
     }

@@ -33,7 +33,6 @@ pub(crate) use channel::{
 pub(crate) use error::{HostKeyInfo, Need, SshError};
 pub(crate) use keys::{KeyState, classify, decode};
 pub(crate) use pool::Lease;
-#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) use prompt::Field;
 #[cfg(any(feature = "desktop", test))]
 pub(crate) use prompt::OpensshRecord;

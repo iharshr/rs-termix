@@ -1,6 +1,6 @@
 <script lang="ts">
   import Assistant from './Assistant.svelte';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import {
     Search,
     Server,
@@ -38,13 +38,15 @@
   import Terminal from './Terminal.svelte';
   import Files from './Files.svelte';
   import Scripts from './Scripts.svelte';
-  import Network from './Network.svelte';
+  const networkComponent = () => import('./Network.svelte');
+  import StatusDot from './lib/StatusDot.svelte';
+  import { acceptRows, chip, stamp, vpn } from './vpn.svelte';
   import SshPrompt from './SshPrompt.svelte';
   import { holdPrompts, reportChangedKey, setFileTrust } from './ssh';
   const projectsComponent = () => import('./Projects.svelte');
   let projectsBlocked = $state(false);
   const dockerComponent = () => import('./Docker.svelte');
-  import type { ScriptRun } from './types';
+  import type { NetworkListing, ScriptRun } from './types';
   import type {
     Host,
     HostWrite,
@@ -708,7 +710,7 @@
     const release =
       url === '/api/files' ||
       url === '/api/docker' ||
-      (url === '/api/network' && action !== 'list') ||
+      (url === '/api/network' && action !== 'list' && action !== 'refresh') ||
       action === 'test'
         ? holdPrompts()
         : undefined;
@@ -732,9 +734,10 @@
       let message = 'Request failed',
         output: string | undefined,
         code: string | undefined,
-        hostKey: unknown;
+        hostKey: unknown,
+        body: { [key: string]: any } = {};
       try {
-        const body = await response.json();
+        body = await response.json();
         message = body.error || message;
         output = body.output;
         code = body.code;
@@ -747,6 +750,8 @@
         output,
         code,
         hostKey,
+        // The Network page also reads `saved`, `review`, `id` and `name`.
+        body,
       });
     }
     return response.status === 204 ? (undefined as T) : response.json();
@@ -841,6 +846,24 @@
       throw new Error('Could not download image backup.');
     await response.body.pipeTo(await handle.createWritable());
   }
+  // The top bar shows a VPN also before the Network page was opened.
+  async function loadVpn() {
+    const at = stamp();
+    try {
+      const { rows } = await request<NetworkListing>('/api/network', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'list' }),
+      });
+      if (Array.isArray(rows)) acceptRows(at, rows);
+    } catch {
+      // The Network page shows what is wrong.
+    }
+  }
+  $effect(() => {
+    // Again after a sync brought other profiles.
+    void accountGeneration;
+    if (runtime) untrack(() => void loadVpn());
+  });
   async function load() {
     loading = true;
     error = '';
@@ -1366,7 +1389,7 @@
     { icon: Bot, name: 'Ask assistant', run: () => (assistantOpen = true) },
     {
       icon: NetworkIcon,
-      name: 'Network · SSH tunnels & OpenConnect VPN',
+      name: 'Network · SSH tunnels & VPN',
       run: () => open('network', 'Network'),
     },
     {
@@ -1796,6 +1819,17 @@
           >
             {selectedTabs.length}/4 selected
           </span>{/if}
+        {#if chip()}
+          {const state = $derived(chip()!)}
+          <button
+            class="vpn-chip"
+            title={vpn.status?.error?.message ?? 'Open Network'}
+            aria-label={`${state.text}. Open Network`}
+            onclick={() => open('network', 'Network')}
+          >
+            <StatusDot state={state.dot} label={state.text} />
+          </button>
+        {/if}
         <button
           class="header-shortcut"
           title={runtime?.aiConfigured
@@ -2111,12 +2145,16 @@
           role="tabpanel"
           aria-label="Network"
         >
-          <Network
-            refresh={accountGeneration}
-            {hosts}
-            {request}
-            visible={isVisible(tab.id)}
-          />
+          {#await networkComponent()}<p role="status">
+              Loading Network…
+            </p>{:then module}<module.default
+              refresh={accountGeneration}
+              {hosts}
+              {request}
+              visible={isVisible(tab.id)}
+            />{:catch}<p role="alert">
+              Could not load Network. Reopen the tab to retry.
+            </p>{/await}
         </div>{/each}
       {#each tabs.filter((t) => t.kind === 'scripts') as tab (tab.id)}
         <div
@@ -2519,10 +2557,7 @@
     </div>
   </div>{/if}
 <svelte:window onbeforeunload={beforeUnload} />
-<SshPrompt
-  {request}
-  enabled={!!(runtime?.terminalEnabled || runtime?.dockerEnabled)}
-/>
+<SshPrompt {request} enabled={!!runtime} />
 {#if deleting}<div class="overlay">
     <div
       class="dialog"

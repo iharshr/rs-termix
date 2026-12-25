@@ -2,8 +2,11 @@
 //!
 //! Most of this text was written by the server. It is shown through
 //! `prompt::plain` and never logged, so no `Debug` here contains any of it.
-use super::login::valid_pin;
-use std::{fmt, net::SocketAddr};
+use super::helper::valid_pin;
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+};
 
 /// Bytes between two prompts, and bytes of one context.
 const LIMIT: usize = 64 * 1024;
@@ -57,6 +60,8 @@ pub(super) struct Certificate {
     /// Only if the client named the address it connected to for this server.
     /// Without it the certificate can be trusted once but not saved.
     pub port: Option<u16>,
+    /// The address that belongs to `port`.
+    pub address: Option<IpAddr>,
     pub fingerprint: String,
     pub reason: &'static str,
 }
@@ -78,9 +83,9 @@ pub(super) struct Reader {
     size: usize,
     context: Vec<String>,
     context_size: usize,
-    /// The port of the last connection, until its TLS handshake names the server.
-    port: Option<u16>,
-    peer: Option<(String, u16)>,
+    /// The last connection, until its TLS handshake names the server.
+    address: Option<SocketAddr>,
+    peer: Option<(String, SocketAddr)>,
     /// A TLS handshake has started, so a server may have written what follows.
     /// Never reset: a server could imitate the line that would do it.
     tls: bool,
@@ -228,16 +233,12 @@ impl Reader {
         if let Some(address) = line.strip_prefix("Connected to ") {
             if !address.starts_with("HTTPS on ") {
                 self.peer = None;
-                self.port = address
-                    .parse::<SocketAddr>()
-                    .ok()
-                    .map(|a| a.port())
-                    .filter(|p| *p > 0);
+                self.address = address.parse().ok().filter(|a: &SocketAddr| a.port() > 0);
             }
         } else if let Some(server) = line.strip_prefix("SSL negotiation with ") {
             // Without a new address the client went back to the same server.
-            if let Some(port) = self.port.take() {
-                self.peer = Some((server.into(), port));
+            if let Some(address) = self.address.take() {
+                self.peer = Some((server.into(), address));
             } else if self.peer.as_ref().is_some_and(|(name, _)| name != server) {
                 self.peer = None;
             }
@@ -262,17 +263,20 @@ impl Reader {
             .next()?
             .strip_prefix("Certificate from VPN server \"")?
             .strip_suffix("\" failed verification.")?;
+        let peer = self.peer.as_ref().filter(|(name, _)| name == server);
         rs_termix_core::valid_address(server).then(|| Certificate {
             server: server.into(),
-            port: self
-                .peer
-                .as_ref()
-                .filter(|(name, _)| name == server)
-                .map(|(_, port)| *port),
+            port: peer.map(|(_, address)| address.port()),
+            address: peer.map(|(_, address)| address.ip()),
             fingerprint: fingerprint.into(),
             reason,
         })
     }
+}
+
+/// Whether an `Input` with this label asks for the passphrase of the key in the profile.
+pub(super) fn for_key(label: &str) -> bool {
+    KEY_PROMPTS.contains(&label)
 }
 
 enum Choices {

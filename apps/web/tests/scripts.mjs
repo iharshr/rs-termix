@@ -80,8 +80,11 @@ try {
         status: 403,
         json: { error: 'Synthetic ticket failure' },
       });
-    } else if (path === '/api/ssh') {
-      body = { generation: 0, prompts: [] };
+    } else if (path === '/api/status') {
+      body = { generation: 0, prompts: [], vpn: null };
+    } else if (path === '/api/network') {
+      // The top bar asks once whether there is a VPN.
+      body = { rows: [] };
     } else throw new Error(`Unexpected endpoint ${path}`);
     await route.fulfill({ json: body });
   });

@@ -4,35 +4,78 @@ use crate::credentials;
 use anyhow::{Result, anyhow, ensure};
 use rs_termix_core::{NetworkProfile, Store, VpnLogin, VpnPassphrase};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
+};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Servers whose certificate one profile can remember.
 const PINS: usize = 8;
 const LOCKED: &str = "Couldn't clear the VPN login. Unlock your OS keyring and try again.";
 
+/// The right to save the sign-in of one VPN, taken when the user asks for it. It ends when the
+/// user forgets that sign-in, so whatever waited until then stores nothing. A later request
+/// has a new one. There is only one valid permit for each profile.
+#[derive(Clone, Default)]
+pub(crate) struct Permit(Arc<Right>);
+#[derive(Default)]
+struct Right {
+    withdrawn: AtomicBool,
+    /// Held while the database learns about a finished save.
+    storing: tokio::sync::Mutex<()>,
+}
+impl Permit {
+    pub(super) fn withdrawn(&self) -> bool {
+        self.0.withdrawn.load(SeqCst)
+    }
+    /// Nobody can forget the sign-in before the guard is gone. Not for work on the keyring,
+    /// which can take long.
+    pub(super) async fn hold(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let storing = self.0.storing.lock().await;
+        ensure!(!self.withdrawn(), "This VPN login was forgotten.");
+        Ok(storing)
+    }
+}
+/// The current permit of each profile.
+#[derive(Default)]
+pub(super) struct Permits(Mutex<HashMap<String, Permit>>);
+impl Permits {
+    pub(super) fn get(&self, id: &str) -> Permit {
+        super::lock(&self.0).entry(id.into()).or_default().clone()
+    }
+    /// Afterwards, what is stored for this VPN can only become less, except by a new save.
+    pub(super) async fn withdraw(&self, id: &str) {
+        let permit = {
+            let mut permits = super::lock(&self.0);
+            let permit = permits.remove(id);
+            // Before anybody gets the next one, and before this future can be dropped.
+            if let Some(permit) = &permit {
+                permit.0.withdrawn.store(true, SeqCst);
+            }
+            permit
+        };
+        if let Some(permit) = permit {
+            let _stored = permit.0.storing.lock().await;
+        }
+    }
+}
+
 /// What an attempt may use to sign in. No `Debug`: it carries secrets.
 pub(crate) struct Login {
     pub db: Arc<Path>,
-    pub store: Store,
-    pub profile: NetworkProfile,
     pub password: Option<Password>,
     /// Already checked against the key, except for a PKCS#12 file.
-    #[allow(dead_code)] // scaffold: removed by vpn-openconnect and vpn-openvpn
     pub passphrase: Option<Password>,
     /// Pins saved on this device, by [`peer`].
-    #[allow(dead_code)] // scaffold: removed by vpn-openconnect
     pub pins: BTreeMap<String, String>,
-    /// scaffold: only for `login.rs`. The supervisor saves what is to be remembered.
-    pub remember: bool,
-    /// scaffold: only for `login.rs`. Where the tunnel reports to, and whether it may not
-    /// raise a dialog of the system.
-    pub tunnel: Option<(super::StageSender, bool)>,
 }
 impl Login {
     /// The fingerprint this server has to have.
-    #[allow(dead_code)] // scaffold: removed by vpn-openconnect
     pub(super) fn pin(&self, server: &str, port: u16) -> Option<&str> {
         self.pins.get(&peer(server, port)).map(String::as_str)
     }
@@ -192,7 +235,9 @@ pub(crate) async fn remember_passphrase(
     db: &Path,
     id: &str,
     value: &Password,
+    permit: &Permit,
 ) -> Result<()> {
+    drop(permit.hold().await?);
     if matches!(passphrase(store, db, id).await, Ok(Some(saved)) if saved.0 == value.0) {
         return Ok(());
     }
@@ -203,7 +248,11 @@ pub(crate) async fn remember_passphrase(
     };
     let key = passphrase_key(db, &entry.binding)?;
     credentials::set_vpn(&key, &value.0).await?;
-    if let Err(error) = store.set_vpn_passphrase(id, Some(&entry)).await {
+    let stored = async {
+        let _storing = permit.hold().await?;
+        store.set_vpn_passphrase(id, Some(&entry)).await
+    };
+    if let Err(error) = stored.await {
         let _ = credentials::delete_vpn(&key).await;
         return Err(error);
     }
@@ -262,8 +311,6 @@ pub(crate) struct Secret {
     #[zeroize(skip)]
     pub pins: BTreeMap<String, String>,
     #[serde(skip)]
-    pub dirty: bool,
-    #[serde(skip)]
     pub previous: Option<String>,
 }
 
@@ -311,7 +358,13 @@ pub(super) async fn read(
     Ok(Some(saved))
 }
 
-async fn write(store: &Store, db: &Path, profile: &NetworkProfile, saved: &Secret) -> Result<()> {
+async fn write(
+    store: &Store,
+    db: &Path,
+    profile: &NetworkProfile,
+    saved: &Secret,
+    permit: &Permit,
+) -> Result<()> {
     let marker = uuid::Uuid::new_v4().to_string();
     let entry = VpnLogin {
         binding: binding(profile, &marker),
@@ -324,10 +377,13 @@ async fn write(store: &Store, db: &Path, profile: &NetworkProfile, saved: &Secre
     credentials::set_vpn(&id, &value).await?;
     // Swap only after a successful write. A concurrent edit must not
     // attach this login to a replacement target.
-    if let Err(e) = store
-        .set_vpn_login(profile, saved.previous.as_deref(), Some(&entry))
-        .await
-    {
+    let stored = async {
+        let _storing = permit.hold().await?;
+        store
+            .set_vpn_login(profile, saved.previous.as_deref(), Some(&entry))
+            .await
+    };
+    if let Err(e) = stored.await {
         let _ = credentials::delete_vpn(&id).await;
         return Err(e);
     }
@@ -342,7 +398,9 @@ pub(crate) async fn remember(
     profile: &NetworkProfile,
     password: Option<&Password>,
     pins: &[Pin],
+    permit: &Permit,
 ) -> Result<()> {
+    drop(permit.hold().await?);
     let mut saved = match read(store, db, profile).await {
         Ok(saved) => saved.unwrap_or_default(),
         Err(error) => {
@@ -372,40 +430,9 @@ pub(crate) async fn remember(
     }
     ensure!(saved.pins.len() <= PINS, "Too many VPN certificates");
     if changed {
-        write(store, db, profile, &saved).await?;
+        write(store, db, profile, &saved, permit).await?;
     }
     Ok(())
-}
-
-// scaffold: both only for `login.rs`, and removed with it.
-impl Login {
-    pub async fn load(&mut self) -> Result<Secret> {
-        let Some(saved) = read(&self.store, &self.db, &self.profile).await? else {
-            ensure!(self.password.is_some(), "No saved VPN login");
-            return Ok(Secret::default());
-        };
-        if self.password.is_none() {
-            let password = Password(
-                saved
-                    .password
-                    .clone()
-                    .ok_or_else(|| anyhow!("No saved password"))?,
-            );
-            password.validate()?;
-            self.password = Some(password);
-        }
-        Ok(saved)
-    }
-
-    pub async fn save(&self, saved: &Secret) -> Result<()> {
-        if !saved.dirty {
-            if saved.previous.is_some() {
-                let _ = reap(&self.store, &self.db).await;
-            }
-            return Ok(());
-        }
-        write(&self.store, &self.db, &self.profile, saved).await
-    }
 }
 
 #[cfg(test)]
@@ -427,7 +454,6 @@ mod tests {
                 })
                 .collect(),
             previous: None,
-            dirty: false,
         };
         let encoded = serde_json::to_string(&secret).unwrap();
         assert!(encoded.len() <= 2560);
@@ -457,24 +483,13 @@ mod tests {
             openvpn: None,
         };
         let profile = store.save_network_profile(None, spec.clone()).await?;
-        let mut login = Login {
-            db: Arc::from(db.as_path()),
-            store: store.clone(),
-            profile: profile.clone(),
-            password: None,
-            passphrase: None,
-            pins: Default::default(),
-            remember: false,
-            tunnel: None,
-        };
-        assert!(login.load().await.is_err());
-        let secret = Secret {
+        assert!(read(&store, &db, &profile).await?.is_none());
+        let first = Secret {
             password: Some("fixture-only".into()),
             pins: Default::default(),
-            dirty: true,
             previous: None,
         };
-        login.save(&secret).await?;
+        write(&store, &db, &profile, &first, &Permit::default()).await?;
         let entry = store.vpn_logins().await?.remove(&profile.id).unwrap();
         let key_id = key(&db, &entry.binding)?;
         let other_db = tempfile::NamedTempFile::new_in(dir.path())?;
@@ -491,34 +506,31 @@ mod tests {
                 _ => target.spec.protocol = "anyconnect".into(),
             }
             assert_ne!(entry.binding, binding(&target, &entry.marker));
-            login.profile = target;
-            assert!(login.load().await.is_err());
-            assert!(login.password.is_none());
+            assert!(!matches!(read(&store, &db, &target).await, Ok(Some(_))));
         }
         let mut renamed = spec;
         renamed.name = "Renamed".into();
         let next = store
             .save_network_profile(Some((&profile.id, &profile.revision)), renamed)
             .await?;
-        login.profile = profile.clone();
-        assert!(login.save(&secret).await.is_err());
+        // The profile as it was before the change stores and forgets nothing.
+        let stale = write(&store, &db, &profile, &first, &Permit::default()).await;
+        assert!(stale.is_err());
         assert!(
             forget(&store, &db, &profile.id, &profile.revision)
                 .await
                 .is_err()
         );
-        login.profile = next.clone();
-        let mut replacement = login.load().await?;
-        assert!(login.password.take().is_some_and(|p| p.0 == "fixture-only"));
+        let mut replacement = read(&store, &db, &next).await?.unwrap();
+        assert_eq!(replacement.password.as_deref(), Some("fixture-only"));
         replacement.password = Some("replacement".into());
-        replacement.dirty = true;
-        login.save(&replacement).await?;
+        write(&store, &db, &next, &replacement, &Permit::default()).await?;
         assert!(credentials::get_vpn(&key_id).await.is_err());
         assert!(store.retired_vpn_logins().await?.is_empty());
-        login.load().await?;
-        assert!(login.password.take().is_some_and(|p| p.0 == "replacement"));
+        let found = read(&store, &db, &next).await?.unwrap();
+        assert_eq!(found.password.as_deref(), Some("replacement"));
         forget(&store, &db, &next.id, &next.revision).await?;
-        assert!(login.load().await.is_err());
+        assert!(read(&store, &db, &next).await?.is_none());
         assert!(store.vpn_logins().await?.is_empty());
         Ok(())
     }
@@ -575,7 +587,7 @@ mod tests {
         let (dir, store, vpn) = saved(openvpn()).await;
         let db = dir.path().join("test.db");
         let password = Password(credentials::LOCKED.into());
-        remember(&store, &db, &vpn, Some(&password), &[])
+        remember(&store, &db, &vpn, Some(&password), &[], &Permit::default())
             .await
             .unwrap();
         store.set_vpn_rejected(&vpn.id, true).await.unwrap();
@@ -585,6 +597,21 @@ mod tests {
         assert!(store.vpn_options().await.unwrap()[&vpn.id].rejected);
         assert!(!unlocked(&store, &db, &vpn.id).await.unwrap());
         assert!(unlocked(&store, &db, "missing").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_forget_waits_for_a_save_that_is_being_stored_and_stops_the_others() {
+        let permits = Permits::default();
+        let (old, other) = (permits.get("1"), permits.get("2"));
+        let storing = old.hold().await.unwrap();
+        let mut withdraw = Box::pin(permits.withdraw("1"));
+        let limit = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(limit, &mut withdraw).await.is_err());
+        drop(storing);
+        withdraw.await;
+        assert!(old.hold().await.is_err() && old.withdrawn());
+        assert!(other.hold().await.is_ok());
+        assert!(permits.get("1").hold().await.is_ok());
     }
 
     #[tokio::test]
@@ -599,7 +626,7 @@ mod tests {
         store.set_vpn_login(&vpn, None, Some(&entry)).await.unwrap();
         let password = Password("synthetic".into());
         let db = dir.path().join("test.db");
-        let result = remember(&store, &db, &vpn, Some(&password), &[]).await;
+        let result = remember(&store, &db, &vpn, Some(&password), &[], &Permit::default()).await;
         assert!(result.is_err());
         let kept = &store.vpn_logins().await.unwrap()[&vpn.id];
         assert_eq!((kept.pin_count, &kept.marker), (1, &entry.marker));
@@ -616,7 +643,7 @@ mod tests {
             fingerprint: "pin-sha256:synthetic".into(),
         };
         let add = async |password: Option<&Password>, pins: &[Pin]| {
-            remember(&store, &db, &vpn, password, pins).await
+            remember(&store, &db, &vpn, password, pins, &Permit::default()).await
         };
         add(None, &[pin(Some(443))]).await.unwrap();
         add(Some(&password), &[]).await.unwrap();
@@ -631,7 +658,7 @@ mod tests {
 
         // A passphrase needs a key, and goes when the key is replaced.
         assert!(
-            remember_passphrase(&store, &db, &vpn.id, &password)
+            remember_passphrase(&store, &db, &vpn.id, &password, &Permit::default())
                 .await
                 .is_err()
         );
@@ -648,7 +675,7 @@ mod tests {
                 .unwrap();
         };
         replace(1).await;
-        remember_passphrase(&store, &db, &vpn.id, &password)
+        remember_passphrase(&store, &db, &vpn.id, &password, &Permit::default())
             .await
             .unwrap();
         let entry = store.vpn_passphrase(&vpn.id).await.unwrap().unwrap();
@@ -658,7 +685,7 @@ mod tests {
         assert_eq!(found.0, "synthetic");
         replace(2).await;
         assert!(passphrase(&store, &db, &vpn.id).await.unwrap().is_none());
-        remember_passphrase(&store, &db, &vpn.id, &password)
+        remember_passphrase(&store, &db, &vpn.id, &password, &Permit::default())
             .await
             .unwrap();
         // The entry of the old key was deleted with the next write.

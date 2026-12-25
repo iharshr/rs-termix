@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { KeyRound, ShieldAlert, ShieldCheck } from '@lucide/svelte';
   import {
     answerPrompt,
     changedKeyForgotten,
     dismissChangedKey,
+    holdPrompts,
     onChangedKey,
     onPrompts,
     pollPrompts,
@@ -16,6 +17,7 @@
     type Prompt,
     type Request,
   } from './ssh';
+  import { isBusy, vpn } from './vpn.svelte';
   let {
     request,
     enabled,
@@ -30,6 +32,7 @@
     secret = $state(''),
     values = $state<string[]>([]),
     remember = $state(false),
+    chosen = $state<number>(),
     busy = $state(false),
     // A question can appear while the user is typing elsewhere, so keys reach
     // it only a moment later.
@@ -53,6 +56,17 @@
   let engaged = false;
   let dialog = $state<HTMLDialogElement>();
   const prompt = $derived(prompts[0]);
+  const newCertificate = $derived(
+    prompt?.kind === 'certificate' && prompt.changed,
+  );
+  const TITLES = {
+    'host-key': 'Trust this server?',
+    password: 'Password required',
+    passphrase: 'Key passphrase required',
+    interactive: 'The server asks a question',
+    certificate: 'Trust this VPN server?',
+    choice: 'Choose how to connect',
+  };
   // What the dialog is about. A new subject resets its inputs and focus.
   const subject = $derived(
     prompt
@@ -77,7 +91,13 @@
     };
   });
   $effect(() => {
-    if (enabled) return startPrompts(request);
+    // Starting reads the VPN status. A new status must not restart the poll.
+    if (enabled) return untrack(() => startPrompts(request));
+  });
+  // A status that came with the list brings the next poll closer.
+  const quick = $derived(!!vpn.status?.asking || isBusy(vpn.status?.stage));
+  $effect(() => {
+    if (enabled && quick) return untrack(holdPrompts);
   });
   $effect(() => {
     const next = subject;
@@ -90,6 +110,7 @@
     secret = '';
     values = prompt?.kind === 'interactive' ? prompt.fields.map(() => '') : [];
     remember = false;
+    chosen = undefined;
     busy = false;
     error = '';
     clearTimeout(arming);
@@ -162,7 +183,13 @@
   }
   function submit(event: SubmitEvent) {
     event.preventDefault();
-    if (!prompt || prompt.kind === 'host-key') return;
+    if (!prompt || prompt.kind === 'host-key' || prompt.kind === 'certificate')
+      return;
+    if (prompt.kind === 'choice') {
+      if (chosen !== undefined)
+        void answer({ type: 'choice', index: chosen, remember });
+      return;
+    }
     void answer(
       prompt.kind === 'interactive'
         ? { type: 'fields', values: [...values] }
@@ -224,7 +251,11 @@
 
 <dialog
   bind:this={dialog}
-  class={['dialog', 'ssh-prompt', { danger: !prompt && !!changed }]}
+  class={[
+    'dialog',
+    'ssh-prompt',
+    { danger: prompt ? newCertificate : !!changed },
+  ]}
   aria-labelledby="ssh-prompt-title"
   aria-describedby="ssh-prompt-target"
   tabindex="-1"
@@ -246,21 +277,21 @@
   {#if prompt}
     {#key prompt.id}
       <div class="dialog-heading">
-        {#if prompt.kind === 'host-key'}<ShieldCheck />{:else}<KeyRound />{/if}
+        {#if newCertificate}<ShieldAlert
+          />{:else if prompt.kind === 'host-key' || prompt.kind === 'certificate'}<ShieldCheck
+          />{:else}<KeyRound />{/if}
         <h2 id="ssh-prompt-title">
-          {prompt.kind === 'host-key'
-            ? 'Trust this server?'
-            : prompt.kind === 'password'
-              ? 'Password required'
-              : prompt.kind === 'passphrase'
-                ? 'Key passphrase required'
-                : 'The server asks a question'}
+          {newCertificate
+            ? 'Warning: VPN certificate changed'
+            : TITLES[prompt.kind]}
         </h2>
       </div>
       <p class="ssh-target" id="ssh-prompt-target">
         {prompt.target} · {prompt.purpose === 'test'
           ? 'connection test'
-          : prompt.purpose}{prompts.length > 1
+          : prompt.purpose === 'vpn'
+            ? 'VPN'
+            : prompt.purpose}{prompts.length > 1
           ? ` · 1 of ${prompts.length}`
           : ''}
       </p>
@@ -288,6 +319,47 @@
               not continue unless you know why it changed.
             </p>
           {/if}
+        {:else if prompt.kind === 'certificate'}
+          <p>
+            {prompt.changed
+              ? "This VPN server's certificate has changed. Check the new fingerprint with your administrator before you trust it."
+              : 'Compare the fingerprint with one from your VPN administrator.'}
+          </p>
+          <dl class="destination">
+            <div>
+              <dt>Server</dt>
+              <dd class="fingerprint">
+                {prompt.server}{prompt.port ? `:${prompt.port}` : ''}
+              </dd>
+            </div>
+            <div>
+              <dt>Fingerprint</dt>
+              <dd class="fingerprint">{prompt.fingerprint}</dd>
+            </div>
+          </dl>
+          {#if prompt.reason}<p class="server-text">{prompt.reason}</p>{/if}
+        {:else if prompt.kind === 'choice'}
+          <fieldset class="choices">
+            <legend class="server-text">
+              {prompt.title || 'The VPN server asks you to choose.'}
+            </legend>
+            {#each prompt.choices as choice, index}
+              <label class="remember">
+                <input
+                  type="radio"
+                  name="ssh-prompt-choice"
+                  value={index}
+                  data-autofocus={index === 0 ? '' : undefined}
+                  bind:group={chosen}
+                />
+                <span class="server-text">{choice}</span>
+              </label>
+            {/each}
+          </fieldset>
+          {#if prompt.canRemember}<label class="remember">
+              <input type="checkbox" bind:checked={remember} />
+              Remember this choice
+            </label>{/if}
         {:else if prompt.kind === 'interactive'}
           <p>The server asks:</p>
           {#if prompt.title}<p class="server-text">{prompt.title}</p>{/if}
@@ -333,13 +405,16 @@
         {#if manual}<p role="status">
             You were typing. Click here or press Tab to answer.
           </p>{/if}
+        {#if newCertificate && hurried}<p role="status">
+            Keys came too quickly. Pause, then press again.
+          </p>{/if}
         <div class="dialog-actions">
           <button
             type="button"
             class="secondary"
             disabled={busy}
-            data-autofocus={prompt.kind === 'host-key' &&
-            prompt.openssh === 'conflict'
+            data-autofocus={newCertificate ||
+            (prompt.kind === 'host-key' && prompt.openssh === 'conflict')
               ? ''
               : undefined}
             onclick={cancel}
@@ -356,11 +431,40 @@
             >
               Trust and connect
             </button>
+          {:else if prompt.kind === 'certificate'}
+            {const alone = $derived(!prompt.canRemember)}
+            <button
+              type="button"
+              class={alone && !prompt.changed ? 'primary' : 'secondary'}
+              disabled={busy || !armed}
+              data-autofocus={alone && !prompt.changed ? '' : undefined}
+              onclick={(event) => {
+                if (!newCertificate || deliberate(event))
+                  void answer({ type: 'trust-once' });
+              }}
+            >
+              Trust once
+            </button>
+            {#if prompt.canRemember}
+              <button
+                type="button"
+                class={prompt.changed ? 'danger' : 'primary'}
+                disabled={busy || !armed}
+                data-autofocus={prompt.changed ? undefined : ''}
+                onclick={(event) => {
+                  if (!newCertificate || deliberate(event))
+                    void answer({ type: 'trust' });
+                }}
+              >
+                {prompt.changed ? 'Trust the new certificate' : 'Trust'}
+              </button>
+            {/if}
           {:else}
             <button
               type="submit"
               class="primary"
-              disabled={busy}
+              disabled={busy ||
+                (prompt.kind === 'choice' && chosen === undefined)}
               data-autofocus={prompt.kind === 'interactive' &&
               !prompt.fields.length
                 ? ''
@@ -495,6 +599,19 @@
   }
   .remember input {
     width: auto;
+    flex: none;
+  }
+  .choices {
+    min-width: 0;
+    max-height: 40vh;
+    margin: 10px 0 0;
+    padding: 0;
+    border: 0;
+    overflow: auto;
+  }
+  .choices .remember {
+    min-height: 28px;
+    margin: 0;
   }
   .server-text {
     white-space: pre-wrap;

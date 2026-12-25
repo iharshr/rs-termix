@@ -7,6 +7,7 @@
   let {
     checked,
     label,
+    about,
     busy = false,
     stateText,
     error,
@@ -22,6 +23,8 @@
     /** The last confirmed value. A click only calls `onchange`. */
     checked: boolean;
     label: string;
+    /** Names the thing in announcements, if the label is an action. */
+    about?: string;
     /** On its way. Unlike other controls, pressing it now cancels. */
     busy?: boolean;
     /** One word for the state: "Connecting". */
@@ -54,7 +57,7 @@
   $effect(() => {
     const now = error ?? word;
     if (before !== undefined && now !== before)
-      news = now ? `${label}: ${now}` : '';
+      news = now ? `${about ?? label}: ${now}` : '';
     before = now;
   });
 

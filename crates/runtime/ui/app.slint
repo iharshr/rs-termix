@@ -3,11 +3,13 @@ import {
     Palette, ScrollView, LineEdit, TextEdit, CheckBox, ComboBox
 }
 from "std-widgets.slint";
+import { NetworkPage, NetworkQuestion, VpnChip, NetworkUi } from "network.slint";
+import { RadioGroup, RadioOption, Select, TipHost } from "widgets.slint";
+export { NetworkUi, NetRow, NeededFile, Tray, TrayMark, TrayVpn } from "network.slint";
+export { DotState, RadioOption } from "widgets.slint";
 export struct ProjectField { label:string, value:string, block:bool }
 export struct HeldRow { review:string, title:string, theirs:string, mine:string, accept-loss:string, keep-loss:string }
 export struct DockerRow { kind:string, id:string, name:string, image:string, status:string, file:string, recovery:bool, can-update:bool }
-export struct NetworkRow { id:string, name:string, state:string, detail:string, active:bool, can-start:bool, vpn:bool, saved-password:bool, saved-pins:int, key-changed:bool,
-    label:string, traffic:string }
 export struct HostRow {
     id:string, name:string, address:string, username:string, port:string, folder:string, tags:string, pinned:bool, group:string
 }
@@ -33,14 +35,6 @@ component Muted inherits Label {
     color:#a5a79e;
     font-size:11px;
 }
-component NetworkSummary inherits VerticalLayout {
-    in property <NetworkRow> entry;
-    in property <string> credential-label;
-    horizontal-stretch:1;
-    Label { text:entry.name+"  ·  "+entry.label+(entry.saved-password ? "  ·  " + credential-label : "")+(entry.saved-pins>0 ? "  ·  Trusted servers "+entry.saved-pins : ""); font-weight:700; overflow:elide; color:entry.label=="failed" || entry.state=="needs-login" ? #ff977b : entry.state=="running" ? #94d9ab : entry.active ? #ffab66 : #e4e5df; }
-    Muted { text:entry.detail; overflow:elide; }
-}
-
 component Btn inherits Rectangle {
     in property <bool> enabled:true;
     opacity:root.enabled ? 1 : 0.45;
@@ -260,6 +254,7 @@ component TerminalPane inherits Rectangle {
     private property <bool> offline:root.status=="Ready to connect";
     callback key(KeyEvent)->EventResult;
     in property <int> focus-ticket;
+    out property <bool> focused:focus.has-focus;
     in property <string> notice;
     in property <string> notice-action;
     in property <string> notice-fix;
@@ -369,14 +364,18 @@ component SshPromptDialog inherits Modal {
     in property <bool> can-remember;
     in-out property <bool> remember;
     in property <[SshField]> fields;
+    in property <[RadioOption]> choices;
+    in property <[string]> options;
+    in-out property <int> choice;
     in property <int> count;
     callback trust();
+    callback trust-once();
     callback submit();
     private property <int> focused;
     private property <int> field-ticket;
     function focus-field(index:int) { root.focused=index; root.field-ticket+=1; }
     // Trusting a key is never the default. It takes a click or Tab.
-    enter=>{ if root.fields.length>0 {root.focus-field(0);} else {cancel-button.focus();} }
+    enter=>{ if root.fields.length>0 || root.kind=="choice" {root.focus-field(0);} else {cancel-button.focus();} }
     first=>{ root.enter(); }
     last=>{ confirm-button.focus(); }
     // While the dialog closes, the focus already belongs to something else.
@@ -397,7 +396,7 @@ component SshPromptDialog inherits Modal {
                     width:parent.visible-width;
                     padding:16px; spacing:10px; alignment:start;
                     HorizontalLayout {
-                        Label { text:root.title; font-size:18px; overflow:elide; horizontal-stretch:1; }
+                        Label { text:root.title; font-size:18px; wrap:word-wrap; horizontal-stretch:1; }
                         if root.count>1: Muted { text:"1 of "+root.count; horizontal-alignment:right; }
                     }
                     Label { text:root.target; wrap:word-wrap; color:#ffab66; }
@@ -426,7 +425,27 @@ component SshPromptDialog inherits Modal {
                             }
                         }
                     }
-                    if root.can-remember: CheckBox { text:"Remember on this device"; checked<=>root.remember; }
+                    if root.kind=="choice": FocusScope {
+                        focus-on-click:false; focus-on-tab-navigation:false;
+                        // Enter sends what is marked, as in a field.
+                        key-pressed(event)=>{if event.text==Key.Return {if !event.repeat {root.submit();} return accept;} return reject;}
+                        VerticalLayout {
+                            if root.choices.length>0: RadioGroup {
+                                private property <int> ticket:root.field-ticket;
+                                changed ticket => { self.focus(); }
+                                init=>{if root.trap>0 {self.focus();}}
+                                label:root.detail; options:root.choices; current<=>root.choice;
+                            }
+                            // Too many to see at once.
+                            if root.choices.length==0: Select {
+                                private property <int> ticket:root.field-ticket;
+                                changed ticket => { self.focus(); }
+                                init=>{if root.trap>0 {self.focus();}}
+                                label:root.detail; hide-label:true; options:root.options; current<=>root.choice;
+                            }
+                        }
+                    }
+                    if root.can-remember && root.kind!="certificate": CheckBox { text:root.kind=="choice" ? "Remember this choice" : "Remember on this device"; checked<=>root.remember; }
                 }
             }
             HorizontalLayout {
@@ -434,11 +453,15 @@ component SshPromptDialog inherits Modal {
                 // Always has its place, so that no button moves when it appears.
                 Muted { text:root.notice; wrap:word-wrap; overflow:elide; horizontal-stretch:1; color:#e8a858; }
                 cancel-button := Btn { text:"Cancel"; clicked=>{root.dismissed();} }
+                // A changed certificate has one way on, and a pin that cannot be saved too.
+                if root.kind=="certificate" && !root.conflict && root.can-remember: Btn { text:"Trust once"; clicked=>{root.trust-once();} }
                 confirm-button := Btn {
-                    private property <bool> trusting:root.kind=="host-key";
-                    text:self.trusting ? (root.conflict ? "Trust anyway" : "Trust & connect") : root.kind=="passphrase" ? "Unlock" : "Continue";
+                    private property <bool> certificate:root.kind=="certificate";
+                    private property <bool> trusting:root.kind=="host-key" || self.certificate;
+                    text:self.certificate ? (root.conflict ? "Trust the new certificate" : root.can-remember ? "Trust & remember" : "Trust once") :
+                        self.trusting ? (root.conflict ? "Trust anyway" : "Trust & connect") : root.kind=="passphrase" ? "Unlock" : "Continue";
                     primary:!self.danger; danger:self.trusting && root.conflict;
-                    clicked=>{if self.trusting {root.trust();} else {root.submit();}}
+                    clicked=>{if self.certificate && !root.can-remember {root.trust-once();} else if self.trusting {root.trust();} else {root.submit();}}
                 }
             }
         }
@@ -664,6 +687,11 @@ export component MainWindow inherits Window {
     in property <bool> diagnostics-busy;
     in property <string> diagnostics-notice;
     init => { Palette.color-scheme = ColorScheme.dark; }
+    // Elsewhere the rail and Ctrl+Q do this. Without it, macOS would end the program
+    // itself, with a VPN still up.
+    if Platform.os==OperatingSystemType.macos: MenuBar {
+        Menu { title:"rs-termix"; MenuItem { title:"Quit rs-termix"; role:quit; activated=>{root.action("app-quit","");} } }
+    }
     title:"rs-termix";
     preferred-width:1280px;
     preferred-height:800px;
@@ -689,6 +717,8 @@ export component MainWindow inherits Window {
     in-out property <string> script-preview;
     in-out property <string> script-mode;
     in-out property <bool> script-delete;
+    // No window is on the screen, so nothing has to be kept up to date for it.
+    in property <bool> window-hidden;
     in-out property <string> version-text;
     in-out property <string> uptime-text;
     in-out property <int> pinned-count;
@@ -787,6 +817,9 @@ export component MainWindow inherits Window {
     in-out property <int> terminal-index;
     private property <int> focus-ticket;
     private property <PaneInfo> current-terminal:root.terminal-index<panes.length ? panes[root.terminal-index] : {id:"",page:"",host-id:"",frame:@image-url("quick.svg"),title:"",status:"",live:false,notice:"",notice-action:"",notice-fix:"",room:0px};
+    // The terminal that gets the keys, or -1.
+    private property <int> terminal-focus:-1;
+    out property <bool> terminal-focused:root.terminal-focus>=0;
     callback terminal-key(int,KeyEvent)->bool;
     callback focus-terminal(int);
     focus-terminal(index)=>{root.terminal-index=index;root.focus-ticket+=1;}
@@ -817,8 +850,13 @@ export component MainWindow inherits Window {
     // "keep:" or "accept:" and the review that waits for a second click.
     in-out property <string> account-hold-confirm;
     private property <bool> account-working:root.account-busy || root.account-request-busy;
-    Timer { interval:root.account-busy || root.account-code!="" ? 5000ms : 15000ms; running:root.page-shown("account") || root.account-automatic || root.account-busy || root.account-code!=""; triggered=>{root.action("account-poll","");} }
-    Timer { interval:10000ms; running:root.page-shown("account") && root.account-needs-setup && root.account-checks-left>0; triggered=>{root.account-checks-left -= 1; if !root.account-working {root.action("account-check-install","");}} }
+    // Both only show what the account does by itself.
+    out property <bool> account-polls: !root.window-hidden
+        && (root.page-shown("account") || root.account-automatic || root.account-busy || root.account-code!="");
+    out property <bool> account-checks: !root.window-hidden
+        && root.page-shown("account") && root.account-needs-setup && root.account-checks-left>0;
+    Timer { interval:root.account-busy || root.account-code!="" ? 5000ms : 15000ms; running:root.account-polls; triggered=>{root.action("account-poll","");} }
+    Timer { interval:10000ms; running:root.account-checks; triggered=>{root.account-checks-left -= 1; if !root.account-working {root.action("account-check-install","");}} }
 
     in-out property <bool> editor-open;
     in-out property <string> edit-id;
@@ -862,6 +900,10 @@ export component MainWindow inherits Window {
     in-out property <bool> ssh-prompt-can-remember;
     in-out property <bool> ssh-prompt-remember;
     in-out property <[SshField]> ssh-prompt-fields;
+    // For a choice: up to eight to see at once, or a longer list.
+    in-out property <[RadioOption]> ssh-prompt-choices;
+    in-out property <[string]> ssh-prompt-options;
+    in-out property <int> ssh-prompt-choice;
     in property <int> ssh-prompt-count;
     // A refused host key. An empty server means there is none.
     in-out property <string> ssh-changed-server;
@@ -875,9 +917,15 @@ export component MainWindow inherits Window {
     // A key over one of these dialogs. True if it must be dropped.
     callback dialog-key()->bool;
     // Only the topmost dialog holds the focus. The order is the one they are drawn in.
-    private property <string> top-dialog:root.close-warning!="" ? "close" : root.ssh-prompt-id!="" ? "prompt" :
+    private property <string> open-dialog:root.close-warning!="" ? "close" : root.ssh-prompt-id!="" ? "prompt" :
         root.connect-review-to!="" ? "moved" : root.ssh-changed-server!="" ? "changed" : root.delete-open ? "delete" :
         root.editor-open ? "editor" : root.layout-open ? "layout" : "";
+    // Quitting can be chosen in the menu of the system while a dialog is open, so that
+    // question goes above it.
+    private property <string> top-dialog:NetworkUi.ask=="quit" && root.open-dialog!="" && root.open-dialog!="close"
+        ? "quit" : root.open-dialog;
+    // Something is open that takes the keys.
+    pure public function dialog-shown()->bool { return root.top-dialog!="" || NetworkUi.ask!=""; }
     private property <int> dialog-ticket:1;
     pure function trap(dialog:string)->int { return root.top-dialog==dialog ? root.dialog-ticket : 0; }
     in-out property <string> quick-address;
@@ -922,47 +970,6 @@ export component MainWindow inherits Window {
     private property <bool> docker-working:root.docker-busy || root.docker-running;
     in property <string> docker-tab:"containers";
     Timer { interval:1500ms; running:root.docker-running; triggered=>{root.action("docker-poll","");} }
-    in-out property <[NetworkRow]> network-rows;
-    in-out property <[string]> network-hosts;
-    in-out property <int> network-host-index:0;
-    in-out property <string> network-name;
-    in-out property <int> network-kind:0;
-    in-out property <string> network-port:"8080";
-    in-out property <string> network-target;
-    in-out property <string> network-target-port:"80";
-    in-out property <string> network-gateway;
-    in-out property <int> network-protocol:0;
-    in-out property <string> network-user;
-    in-out property <string> network-password;
-    in property <bool> network-password-available;
-    in property <bool> network-keyring;
-    in property <bool> network-os-login;
-    in property <string> network-keyring-label;
-    in property <bool> network-can-pin;
-    in property <bool> network-changed-pin;
-    in-out property <bool> network-remember;
-    in property <string> network-challenge;
-    in property <string> network-challenge-id;
-    in property <string> network-server;
-    in property <string> network-cert-reason;
-    in property <string> network-pin;
-    private property <bool> network-shown:root.page-shown("network");
-    changed network-shown => { if !root.network-shown {root.network-password="";root.network-remember=false;} }
-    changed network-kind => {root.network-password="";root.network-remember=false;}
-    changed network-gateway => {root.network-password="";root.network-remember=false;}
-    changed network-user => {root.network-password="";root.network-remember=false;}
-    changed network-protocol => {root.network-password="";root.network-remember=false;}
-    in-out property <string> network-notice;
-    in-out property <int> network-unreadable;
-    in-out property <string> network-review;
-    in-out property <string> network-confirm;
-    in-out property <bool> network-editing:false;
-    in property <bool> network-active;
-    Timer {
-        interval:2s;
-        running:root.page-shown("network") && root.network-active;
-        triggered=>{root.action("network-refresh","");}
-    }
     // Tab starts here when the focused control of a dialog disappeared.
     FocusEdge { x:0px; y:0px; enabled:root.top-dialog!=""; reached=>{root.dialog-ticket+=1;} }
     Rectangle {
@@ -1078,7 +1085,12 @@ export component MainWindow inherits Window {
                                 root.rail-pinned=!root.rail-pinned;root.action("account-settings","");
                             }
                         }
-                        Muted{
+                        RailButton {
+                            icon:@image-url("quit.svg"); label:"Quit rs-termix";
+                            clicked=>{root.rail-hover=false;root.action("app-quit","");}
+                        }
+                        // The rail is full at the smallest height.
+                        if root.height>=600px: Muted{
                             text:"RS";
                             horizontal-alignment:center;
                             height:25px;
@@ -1312,8 +1324,11 @@ export component MainWindow inherits Window {
                         clicked=>{root.show-sidebar(root.sidebar);}
                     }
                     Btn {
-                        text:"▦ Dashboard";
-                        width:102px;
+                        // In a narrow window the VPN chip takes the room of the word.
+                        private property <bool> short:NetworkUi.chip!="" && root.workspace-width<600px;
+                        label:"Dashboard";
+                        text:self.short ? "▦" : "▦ Dashboard";
+                        width:self.short ? 30px : 102px;
                         accent:root.page-shown("dashboard");
                         selected(shift)=>{root.action(shift ? "workspace-split" : "workspace-select","dashboard");}
                         flat:!self.accent;
@@ -1360,6 +1375,7 @@ export component MainWindow inherits Window {
                             clicked=>{tab-strip.first=min(tab-strip.last,tab-strip.first+1);}
                         }
                     }
+                    if NetworkUi.chip!="": VpnChip { active:root.page-shown("network"); }
                     Btn {
                         label:"Saved layouts"; text:root.workspace-width>=840px ? "Layouts" : "";
                         icon:@image-url("layouts.svg"); icon-left:7px; width:root.workspace-width>=840px ? 90px : 30px;
@@ -1730,119 +1746,9 @@ export component MainWindow inherits Window {
                 TextEdit { text:root.docker-detail; read-only:true; height:root.height<700px ? 64px : 88px; }
             }
             }
-            if root.page-shown("network"): ToolPane {
-                usable-height:root.network-challenge!="" ? 550px : 460px;
+            if root.page-shown("network"): NetworkPage {
                 x:root.page-x("network"); y:root.page-y("network");
                 width:root.page-width("network"); height:root.page-height("network");
-                 VerticalLayout {
-                padding:16px; spacing:8px;
-                HorizontalLayout { height:30px; spacing:8px;
-                    Label { text:"Tunnels & VPN"; font-size:18px; font-weight:700; horizontal-stretch:1; }
-                    Btn { text:"Refresh"; clicked=>{root.action("network-refresh","");} }
-                    Btn { text:"+ VPN"; primary:true; clicked=>{root.action("network-vpn","");} }
-                    Btn { text:root.page-width("network")<620px ? "+ Tunnel" : "+ New profile"; accent:true; clicked=>{root.action("network-new","");} }
-                }
-                Muted { text:root.network-editing && root.network-kind==3 ? "Enter your VPN server address. GlobalProtect selects a single gateway automatically." : "Connections stay active between tabs. An SSH tunnel may ask you to sign in when it starts."; wrap:word-wrap; height:30px; }
-                if root.network-notice!="": Label { text:root.network-notice; wrap:word-wrap; height:32px; }
-                if root.network-unreadable>0: Label { text:root.network-unreadable==1 ? "1 profile needs a newer version of rs-termix." : root.network-unreadable+" profiles need a newer version of rs-termix."; wrap:word-wrap; }
-                if root.network-challenge!="": Rectangle {
-                    height:184px; background:#251d14; border-width:1px; border-color:#784b29; border-radius:6px;
-                    VerticalLayout { padding:12px; spacing:6px;
-                        Label { text:root.network-cert-reason; font-weight:700; color:#ffab66; wrap:word-wrap; }
-                        Label { text:root.network-server; wrap:word-wrap; }
-                        Label { text:root.network-pin; font-size:11px; wrap:word-wrap; }
-                        Muted { text:"Compare this fingerprint with your VPN administrator before trusting this server."; wrap:word-wrap; }
-                        HorizontalLayout { height:30px; spacing:8px;
-                            Rectangle {}
-                            Btn { text:"Cancel connection"; clicked=>{root.action("network-stop",root.network-challenge-id);} }
-                            Btn { text:"Trust once"; accent:!root.network-can-pin; clicked=>{root.action("network-trust",root.network-challenge);} }
-                            if root.network-can-pin: Btn { text:root.network-changed-pin ? "Replace trust" : "Trust & remember"; accent:true; clicked=>{root.action("network-remember-pin",root.network-challenge);} }
-                        }
-                    }
-                }
-                if root.network-confirm!="": Rectangle {
-                    height:165px; background:#251d14; border-color:#65401d; border-width:1px;
-                    VerticalLayout { padding:12px; spacing:8px;
-                        ScrollView {
-                            VerticalLayout {
-                                Label { text:root.network-review; wrap:word-wrap; }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing:8px;
-                            Rectangle {}
-                            Btn { text:"Cancel"; clicked=>{root.network-confirm="";} }
-                            Btn { text:root.network-confirm=="remove" ? "Remove profile" : root.network-confirm=="forget" ? "Forget login" : "Approve and start"; accent:true; clicked=>{root.action("network-confirm","");} }
-                        }
-                    }
-                }
-                if root.network-editing && root.network-confirm=="" && root.network-challenge=="": VerticalLayout {
-                    spacing:8px;
-                    if root.network-kind!=3: HorizontalLayout { height:32px; spacing:8px;
-                        LineEdit { text<=>root.network-name; placeholder-text:"Profile name"; accessible-label:"Profile name"; }
-                        ComboBox { width:248px; model:["Local forwarding", "Remote forwarding", "Dynamic SOCKS", "OpenConnect VPN"]; current-index<=>root.network-kind; }
-                    }
-                    if root.network-kind!=3: HorizontalLayout { height:32px; spacing:8px;
-                        ComboBox { model:root.network-hosts; current-index<=>root.network-host-index; }
-                        Muted { width:131px; text:root.network-kind==1 ? "Server listen port" : "Local listen port"; }
-                        LineEdit { width:109px; text<=>root.network-port; accessible-label:"Listen port"; }
-                    }
-                    if root.network-kind<2: HorizontalLayout { height:32px; spacing:8px;
-                        LineEdit { text<=>root.network-target; placeholder-text:"Target hostname / IP"; }
-                        Muted { width:131px; text:"Target port"; }
-                        LineEdit { width:109px; text<=>root.network-target-port; accessible-label:"Target port"; }
-                    }
-                    if root.network-kind==3: VerticalLayout { spacing:8px;
-                        HorizontalLayout { height:32px; spacing:8px;
-                            LineEdit { text<=>root.network-gateway; placeholder-text:"VPN server · hostname or IP"; accessible-label:"VPN gateway"; }
-                            ComboBox { width:182px; model:["Cisco AnyConnect", "GlobalProtect (gp)", "Juniper (nc)", "Pulse", "Fortinet", "F5", "Array"]; current-index<=>root.network-protocol; }
-                        }
-                        HorizontalLayout { height:32px; spacing:8px;
-                            LineEdit { text<=>root.network-user; placeholder-text:"Username"; accessible-label:"VPN username"; }
-                            if root.network-password-available: LineEdit {
-                                text<=>root.network-password; input-type:InputType.password;
-                                placeholder-text:"VPN password"; accessible-label:"VPN password";
-                                accepted=>{if root.network-password!="" {root.action("network-connect","");}}
-                            }
-                        }
-                        HorizontalLayout { height:32px; spacing:8px;
-                            LineEdit { text<=>root.network-name; placeholder-text:"Profile name (optional)"; accessible-label:"Profile name"; }
-                            if root.network-keyring: CheckBox { text:"Remember password"; checked<=>root.network-remember; }
-                        }
-                    }
-                    HorizontalLayout { height:root.network-kind==3 ? 44px : 32px; spacing:8px;
-                        Muted { horizontal-stretch:1; text:root.network-kind==3 ? (root.network-password-available ? (root.network-remember ? (root.page-width("network")<620px ? root.network-keyring-label : "Saved in " + root.network-keyring-label + " on this computer. Never synced.") : "Session only · " + root.network-keyring-label) : (root.network-os-login ? "Save a profile to use OS sign-in." : "Save a profile; see connection requirements above.")) : root.network-kind==1 ? "SSH server listens → this device reaches the target" : root.network-kind==2 ? "Connect your SOCKS client to 127.0.0.1 on this device." : "This device listens → the SSH host reaches the target"; wrap:word-wrap; }
-                        Btn { text:"Cancel"; clicked=>{root.network-editing=false;root.network-password="";root.network-remember=false;} }
-                        Btn { text:"Save profile"; accent:root.network-kind!=3 || !root.network-password-available; clicked=>{root.action("network-save","");} }
-                        if root.network-kind==3 && root.network-password-available: Btn { text:"Save & connect"; primary:true; clicked=>{root.action("network-connect","");} }
-                    }
-                }
-                ScrollView { VerticalLayout { spacing:7px;
-                    if root.network-rows.length==0: Muted { text:"No network profiles. Add an SSH tunnel or VPN above."; height:48px; }
-                    for n in root.network-rows: Rectangle {
-                        private property <bool> counted:n.active && n.traffic!="" && root.page-width("network")>=460px;
-                        private property <bool> stacked:root.page-width("network")<770px && (counted || ((n.vpn || n.key-changed) && !n.active));
-                        height:stacked ? 92px : 64px; background:#1b1c18; border-color:#34352e; border-width:1px;
-                        VerticalLayout { padding-left:8px; padding-right:8px; padding-top:stacked ? 10px : 16px; padding-bottom:stacked ? 10px : 16px; spacing:8px;
-                            if stacked: NetworkSummary { entry:n; credential-label:root.network-keyring-label; }
-                            HorizontalLayout { height:32px; spacing:stacked ? 4px : 8px;
-                                if !stacked: NetworkSummary { entry:n; credential-label:root.network-keyring-label; }
-                                // Never elided: the last counter would be the one to go.
-                                if counted: Muted { text:n.traffic; horizontal-alignment:stacked ? left : right; min-width:self.preferred-width; horizontal-stretch:0; }
-                                if stacked: Rectangle {}
-                                if n.key-changed: Btn { text:"Host key…"; danger:true; label:"Review the changed host key of "+n.name; clicked=>{root.action("network-host-key",n.id);} }
-                                if n.active && n.state!="verify": Btn { text:n.vpn ? (n.state=="running" ? "Disconnect" : "Cancel") : "Stop / cancel"; clicked=>{root.action("network-stop",n.id);} }
-                                if n.can-start && n.state=="needs-login": Btn { text:"Sign in"; primary:true; label:"Sign in to "+n.name; clicked=>{root.action("network-sign-in",n.id);} }
-                                if !n.active && n.can-start && n.state!="needs-login" && (!n.vpn || root.network-os-login): Btn { text:n.vpn ? "OS sign-in" : "Review start"; accent:!n.vpn || !root.network-password-available; clicked=>{root.action("network-start",n.id);} }
-                                if !n.active && n.saved-password && root.network-password-available: Btn { text:"Connect"; primary:true; clicked=>{root.action("network-reconnect",n.id);} }
-                                if !n.active: Btn { text:n.vpn && root.network-password-available && !n.saved-password ? "Connect…" : "Edit"; accent:n.vpn && root.network-password-available && !n.saved-password; clicked=>{root.action("network-edit",n.id);} }
-                                if !n.active && (n.saved-password || n.saved-pins>0): Btn { text:"Forget login"; clicked=>{root.action("network-forget",n.id);} }
-                                if !n.active: Btn { text:"Remove"; clicked=>{root.action("network-remove",n.id);} }
-                            }
-                        }
-                    }
-                } }
-            }
             }
             for panel in root.tool-panels: ToolPane {
                 visible:panel.page=="scripts" && root.tab-shown(panel.id);
@@ -2069,9 +1975,10 @@ export component MainWindow inherits Window {
                 width:root.page-width(pane.id); height:root.page-height(pane.id);
                 frame:pane.frame; title:pane.title; status:pane.status; notice:pane.notice; notice-action:pane.notice-action; notice-fix:pane.notice-fix; room:pane.room;
                 // A terminal waits for the focus until no dialog is open.
-                focus-ticket:root.top-dialog=="" && root.terminal-index==index && pane.page=="terminal" ? root.focus-ticket : 0;
+                focus-ticket:!root.dialog-shown() && root.terminal-index==index && pane.page=="terminal" ? root.focus-ticket : 0;
                 key(e)=>{return root.terminal-key(index,e) ? accept : reject;}
                 activated=>{root.terminal-index=index;root.selected-host=pane.host-id;}
+                changed focused => { if self.focused {root.terminal-focus=index;} else if root.terminal-focus==index {root.terminal-focus=-1;} }
                 reconnect=>{root.action("reconnect",pane.id);}
                 resume=>{root.action("resume",pane.id);}
                 edit=>{root.action("edit",pane.host-id);}
@@ -2545,6 +2452,7 @@ export component MainWindow inherits Window {
             }
         }
     }
+    NetworkQuestion { width:root.width; height:root.height; covered:root.top-dialog!=""; }
     if root.layout-open: Modal {
         background:#05060477;
         trap:root.trap("layout");
@@ -2855,8 +2763,10 @@ export component MainWindow inherits Window {
         notice:root.ssh-prompt-notice; conflict:root.ssh-prompt-conflict; warn:root.ssh-prompt-retry;
         can-remember:root.ssh-prompt-can-remember; remember<=>root.ssh-prompt-remember;
         fields:root.ssh-prompt-fields; count:root.ssh-prompt-count;
+        choices:root.ssh-prompt-choices; options:root.ssh-prompt-options; choice<=>root.ssh-prompt-choice;
         trust=>{root.action("ssh-trust",root.ssh-prompt-id);}
-        submit=>{root.action("ssh-answer",root.ssh-prompt-id);}
+        trust-once=>{root.action("ssh-trust-once",root.ssh-prompt-id);}
+        submit=>{root.action(root.ssh-prompt-kind=="choice" ? "ssh-choice" : "ssh-answer",root.ssh-prompt-id);}
         dismissed=>{root.action("ssh-cancel",root.ssh-prompt-id);}
         trap:root.trap("prompt");
         typed=>{return root.dialog-key();}
@@ -2898,4 +2808,7 @@ export component MainWindow inherits Window {
             }
         }
     }
+    if root.top-dialog=="quit": NetworkQuestion { width:root.width; height:root.height; }
+    // Above everything: the tip of the control with the keyboard focus.
+    TipHost { width:root.width; height:root.height; }
 }

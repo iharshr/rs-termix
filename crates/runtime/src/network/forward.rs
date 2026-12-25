@@ -544,7 +544,7 @@ mod tests {
             let action = Action::Save {
                 id: None,
                 revision: None,
-                spec: spec.clone(),
+                spec: Box::new(spec.clone()),
             };
             let listing = self.manager.apply(&self.lab.store, action).await.unwrap();
             let saved = |r: &Row| r.profile.spec.name == spec.name;

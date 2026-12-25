@@ -1,0 +1,829 @@
+// The Network page: VPNs and tunnels, their forms, and the chip in the title area.
+// `R/desktop/network.rs` fills `NetworkUi` and answers its one callback.
+import {
+    Banner, Button, ButtonSize, ButtonVariant, Checkbox, Dialog, DialogSize, DotState, EmptyState, FocusRing,
+    Label, MenuAction, MenuButton, Muted, Prose, RadioGroup, RadioOption, Select, StatusDot, Strong, Switch, TextField, Theme,
+    Title, Tone, ToolPane
+} from "widgets.slint";
+
+// One VPN or tunnel. All texts are ready to show.
+export struct NetRow {
+    id: string, name: string, vpn: bool, dot: DotState, on: bool, busy: bool,
+    // Below the name: the server, or where a tunnel leads.
+    caption: string,
+    // The state in one or two words, and the whole line.
+    state: string, text: string, bad: bool,
+    note: string,
+    // What helps now, for example "Sign in", and its action.
+    button: string, act: string,
+    reconnect: bool, launch: bool, saved: bool, desktop: bool, key-changed: bool,
+    // Why the switch cannot be used.
+    blocked: string,
+}
+// A file that an imported profile needs. `key` goes back to the program.
+export struct NeededFile { key: string, label: string, optional: bool }
+
+export global NetworkUi {
+    callback action(panel: string, name: string, arg: string);
+    in-out property <[NetRow]> vpns;
+    in-out property <[NetRow]> tunnels;
+    in-out property <bool> loaded;
+    in-out property <int> unreadable;
+    // Above the lists or, in a form, above its buttons.
+    in-out property <string> notice;
+    in-out property <bool> notice-bad;
+    // What this computer lacks for the saved VPNs.
+    in-out property <string> setup;
+
+    // "": the lists. "vpn", "openvpn", "import" or "tunnel": a form.
+    in-out property <string> view;
+    in-out property <bool> editing;
+    in-out property <bool> busy;
+    // Raised to move the focus to the first field of the form.
+    in-out property <int> form;
+    in-out property <string> form-setup;
+
+    in-out property <string> name;
+    in-out property <string> name-error;
+    in-out property <string> server;
+    in-out property <string> server-error;
+    in-out property <[string]> types;
+    in-out property <int> type: -1;
+    in-out property <string> type-error;
+    in-out property <string> username;
+    in-out property <string> username-error;
+    in-out property <string> password;
+    in-out property <string> password-error;
+    in-out property <string> password-hint;
+    in-out property <bool> ask-password: true;
+    in-out property <string> passphrase;
+    in-out property <string> passphrase-error;
+    in-out property <string> passphrase-hint;
+    in-out property <bool> ask-passphrase;
+    in-out property <bool> remember;
+    // "": passwords can be remembered.
+    in-out property <string> no-keyring;
+    in-out property <string> certificate;
+    in-out property <string> certificate-hint;
+    in-out property <bool> has-certificate;
+    in-out property <string> certificate-error;
+    in-out property <bool> ask-key;
+    in-out property <string> key-file;
+    in-out property <string> key-error;
+    in-out property <bool> advanced;
+    in-out property <string> group;
+    in-out property <string> group-error;
+    in-out property <[string]> systems;
+    in-out property <int> system;
+    in-out property <bool> reconnect: true;
+    in-out property <bool> launch;
+    // "Replaces NAME."
+    in-out property <string> launch-hint;
+
+    in-out property <string> servers;
+    in-out property <string> signs-in;
+    in-out property <[NeededFile]> needed;
+    in-out property <[string]> problems;
+    in-out property <[string]> warnings;
+    in-out property <bool> asks-check;
+    in-out property <bool> check: true;
+    in-out property <[string]> unknown;
+    in-out property <bool> skip-unknown;
+    in-out property <[string]> refused;
+    in-out property <[string]> ignored;
+    in-out property <bool> show-ignored;
+    in-out property <[RadioOption]> routings;
+    in-out property <int> routing;
+    in-out property <[string]> networks;
+    out property <string> blocked: root.needed-now ? "Add the files it needs first." : root.problems.length > 0 ? "This file cannot be used because of its problems."
+        : root.unknown.length > 0 && !root.skip-unknown ? "Tick “Save without these settings” first." : "";
+    in-out property <bool> needed-now;
+
+    in-out property <int> kind;
+    in-out property <[string]> hosts;
+    in-out property <int> host: -1;
+    in-out property <string> host-error;
+    in-out property <string> port;
+    in-out property <string> port-error;
+    in-out property <string> target;
+    in-out property <string> target-error;
+    in-out property <string> target-port;
+    in-out property <string> target-port-error;
+
+    // One question at a time. "": none.
+    in-out property <string> ask;
+    in-out property <string> ask-row;
+    in-out property <string> ask-title;
+    in-out property <string> ask-text;
+    in-out property <string> ask-action;
+    in-out property <string> ask-cancel: "Cancel";
+    in-out property <bool> ask-danger;
+    // Raised when a question closed: its row takes the focus back.
+    in-out property <int> back;
+
+    // Empty without a VPN.
+    in-out property <string> chip;
+    in-out property <string> chip-label;
+    in-out property <DotState> chip-dot;
+
+    // "auto", "background" or "quit".
+    in-out property <int> on-close;
+    in-out property <bool> notify: true;
+
+    public function act(name: string, arg: string) { root.action("network", name, arg); }
+}
+
+// Always there while a VPN exists. The word says what the dot shows.
+export component VpnChip inherits Rectangle {
+    in property <bool> active;
+    property <bool> by-pointer;
+    function open() { NetworkUi.act("network-open", ""); }
+    width: min(Theme.s-8 * 5, line.preferred-width);
+    horizontal-stretch: 0;
+    border-radius: Theme.r-2;
+    background: root.active ? (touch.has-hover ? Theme.selected-hover : Theme.selected) : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: NetworkUi.chip-label;
+    accessible-action-default => { root.open(); }
+    scope := FocusScope {
+        focus-lost => { root.by-pointer = false; }
+        key-pressed(event) => {
+            root.by-pointer = false;
+            if event.text == Key.Return || event.text == Key.Space {
+                if !event.repeat { root.open(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    line := HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        padding-left: Theme.s-4;
+        padding-right: Theme.s-4;
+        spacing: Theme.s-3;
+        StatusDot {
+            state: NetworkUi.chip-dot;
+            hide-label: true;
+            accessible-role: none;
+        }
+        Muted {
+            text: NetworkUi.chip;
+            color: Theme.text;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.by-pointer = true;
+            scope.focus();
+            root.open();
+        }
+    }
+    FocusRing {
+        shown: scope.has-focus && !root.by-pointer;
+        inset: true;
+    }
+}
+
+component Row inherits Rectangle {
+    in property <NetRow> entry;
+    property <bool> locked: root.entry.on || root.entry.busy;
+    property <string> lock: root.entry.vpn ? "Disconnect this VPN first." : "Stop this tunnel first.";
+    property <int> back: NetworkUi.back;
+    changed back => { if NetworkUi.ask-row == root.entry.id { switch.focus(); } }
+    vertical-stretch: 0;
+    min-height: line.min-height;
+    background: Theme.panel;
+    border-radius: Theme.r-2;
+    border-width: Theme.border-width;
+    border-color: Theme.line;
+    accessible-role: groupbox;
+    accessible-label: root.entry.name;
+    accessible-description: root.entry.text;
+    line := HorizontalLayout {
+        padding: Theme.s-5;
+        spacing: Theme.s-4;
+        VerticalLayout {
+            alignment: start;
+            padding-top: (Theme.lh-strong - Theme.s-5) / 2;
+            StatusDot {
+                state: root.entry.dot;
+                label: root.entry.state;
+                hide-label: true;
+                // The line beside it says the same.
+                accessible-role: none;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: Theme.s-1;
+            Strong {
+                text: root.entry.name;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+            if root.entry.caption != "": Muted {
+                text: root.entry.caption;
+                wrap: char-wrap;
+            }
+            Prose {
+                text: root.entry.text;
+                color: root.entry.bad ? Theme.bad : Theme.text;
+                accessible-role: AccessibleRole.text;
+                accessible-label: root.entry.text;
+                accessible-live-region: root.entry.bad ? AccessibleLiveness.assertive : AccessibleLiveness.off;
+            }
+            if root.entry.note != "": Prose {
+                text: root.entry.note;
+                color: Theme.warn;
+                accessible-live-region: AccessibleLiveness.polite;
+            }
+            if root.entry.button != "" || root.entry.key-changed: HorizontalLayout {
+                alignment: start;
+                padding-top: Theme.s-1;
+                spacing: Theme.s-4;
+                if root.entry.key-changed: Button {
+                    text: "Host key…";
+                    label: "Review the changed host key of " + root.entry.name;
+                    size: sm;
+                    clicked => { NetworkUi.act("network-host-key", root.entry.id); }
+                }
+                if root.entry.button != "": Button {
+                    text: root.entry.button;
+                    label: root.entry.button + ", " + root.entry.name;
+                    size: sm;
+                    clicked => {
+                        NetworkUi.ask-row = root.entry.id;
+                        NetworkUi.act(root.entry.act, root.entry.id);
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            switch := Switch {
+                label: (root.locked ? "Disconnect " : "Connect ") + root.entry.name;
+                checked: root.entry.on;
+                busy: root.entry.busy;
+                state-text: root.entry.state;
+                enabled: root.entry.blocked == "" || root.locked;
+                reason: root.entry.blocked;
+                toggled => {
+                    NetworkUi.ask-row = root.entry.id;
+                    NetworkUi.act(root.entry.vpn ? "network-vpn-switch" : "network-tunnel-switch", root.entry.id);
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            MenuButton {
+                label: "More for " + root.entry.name;
+                icon: @image-url("more.svg");
+                icon-only: true;
+                size: sm;
+                variant: ghost;
+                property <MenuAction> edit: { label: "Edit", disabled: root.locked, reason: root.lock };
+                property <MenuAction> launch: { label: "Connect on launch", checkable: true, checked: root.entry.launch };
+                property <MenuAction> again: { label: "Reconnect automatically", checkable: true, checked: root.entry.reconnect };
+                property <MenuAction> forget: {
+                    label: "Forget sign-in…", separator: true, disabled: root.locked || !root.entry.saved,
+                    reason: root.locked ? root.lock : "Nothing is saved for this VPN."
+                };
+                property <MenuAction> remove: { label: "Remove…", danger: true, separator: true, disabled: root.locked, reason: root.lock };
+                items: !root.entry.vpn ? [self.edit, self.remove]
+                    : root.entry.desktop ? [self.edit, self.launch, self.again, self.forget, { label: "Desktop sign-in", disabled: root.locked, reason: root.lock }, self.remove]
+                    : [self.edit, self.launch, self.again, self.forget, self.remove];
+                selected(index) => {
+                    NetworkUi.ask-row = root.entry.id;
+                    if !root.entry.vpn {
+                        NetworkUi.act(index == 0 ? "network-edit" : "network-remove", root.entry.id);
+                    } else {
+                        NetworkUi.act(index == 0 ? "network-vpn-edit" : index == 1 ? "network-vpn-launch"
+                            : index == 2 ? "network-vpn-reconnect" : index == 3 ? "network-vpn-forget"
+                            : index == 4 && root.entry.desktop ? "network-vpn-desktop-sign-in" : "network-vpn-remove", root.entry.id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+component Lists inherits VerticalLayout {
+    in property <bool> narrow;
+    property <int> back: NetworkUi.back;
+    changed back => { if NetworkUi.ask-row == "" { add.focus(); } }
+    spacing: Theme.s-5;
+    alignment: start;
+    HorizontalLayout {
+        spacing: Theme.s-4;
+        Title {
+            text: "Network";
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        add := Button {
+            text: "Add VPN";
+            variant: primary;
+            clicked => { NetworkUi.act("network-vpn-new", ""); }
+        }
+        Button {
+            text: root.narrow ? "Import" : "Import .ovpn";
+            label: "Import .ovpn";
+            clicked => { NetworkUi.act("network-vpn-import", ""); }
+        }
+        Button {
+            text: "Add tunnel";
+            clicked => { NetworkUi.act("network-new", ""); }
+        }
+    }
+    if NetworkUi.notice != "": Banner {
+        tone: NetworkUi.notice-bad ? Tone.bad : Tone.info;
+        text: NetworkUi.notice;
+        dismissable: true;
+        dismissed => { NetworkUi.notice = ""; }
+    }
+    if NetworkUi.setup != "" && NetworkUi.setup != NetworkUi.notice: Banner {
+        tone: warn;
+        text: NetworkUi.setup;
+    }
+    if NetworkUi.unreadable > 0: Banner {
+        tone: warn;
+        text: NetworkUi.unreadable == 1 ? "1 profile needs a newer version of rs-termix." : NetworkUi.unreadable + " profiles need a newer version of rs-termix.";
+    }
+    Strong { text: "VPN"; }
+    if NetworkUi.loaded && NetworkUi.vpns.length == 0: EmptyState {
+        compact: true;
+        title: "No VPNs yet.";
+        text: "Add the server your provider gave you, or drop an .ovpn file here.";
+    }
+    for row in NetworkUi.vpns: Row { entry: row; }
+    Strong { text: "Tunnels"; }
+    if NetworkUi.loaded && NetworkUi.tunnels.length == 0: EmptyState {
+        compact: true;
+        title: "No tunnels yet.";
+        text: "A tunnel forwards a port through one of your SSH hosts.";
+    }
+    for row in NetworkUi.tunnels: Row { entry: row; }
+    Strong { text: "On this device"; }
+    Select {
+        label: "When I close the window";
+        options: ["Keep running while a VPN or tunnel is active", "Always keep running", "Quit"];
+        current: NetworkUi.on-close;
+        selected(index) => { NetworkUi.act("network-on-close", "" + index); }
+    }
+    Checkbox {
+        label: "Show notifications";
+        checked: NetworkUi.notify;
+        toggled(on) => { NetworkUi.act("network-notify", on ? "on" : "off"); }
+    }
+}
+
+// Title, fields and buttons. Enter in a field does what the main button does.
+component Form inherits VerticalLayout {
+    in property <string> title;
+    in property <bool> connects: true;
+    in property <string> reason;
+    spacing: Theme.s-5;
+    alignment: start;
+    Title { text: root.title; }
+    if NetworkUi.form-setup != "": Banner {
+        tone: warn;
+        text: NetworkUi.form-setup;
+    }
+    @children
+    if NetworkUi.notice != "": Banner {
+        tone: NetworkUi.notice-bad ? Tone.bad : Tone.info;
+        text: NetworkUi.notice;
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: Theme.s-4;
+        Button {
+            text: "Cancel";
+            clicked => { NetworkUi.act("network-cancel", ""); }
+        }
+        Button {
+            text: "Save";
+            variant: root.connects ? ButtonVariant.secondary : ButtonVariant.primary;
+            enabled: root.reason == "";
+            reason: root.reason;
+            busy: NetworkUi.busy;
+            clicked => { NetworkUi.act(root.connects ? "network-vpn-save" : "network-save", ""); }
+        }
+        if root.connects: Button {
+            text: "Save & Connect";
+            variant: primary;
+            enabled: root.reason == "";
+            reason: root.reason;
+            busy: NetworkUi.busy;
+            clicked => { NetworkUi.act("network-vpn-save-connect", ""); }
+        }
+    }
+}
+component Name inherits TextField {
+    label: "Name";
+    hint: "The server address, if you leave it empty.";
+    value <=> NetworkUi.name;
+    error: NetworkUi.name-error;
+    accepted => { NetworkUi.act("network-vpn-save-connect", ""); }
+}
+component SignIn inherits VerticalLayout {
+    // Moves the focus to the username.
+    in property <bool> first;
+    property <int> form: NetworkUi.form;
+    changed form => { if root.first { user.focus(); } }
+    spacing: Theme.s-5;
+    alignment: start;
+    user := TextField {
+        label: "Username";
+        optional: true;
+        hint: "Leave it empty if the server should ask.";
+        value <=> NetworkUi.username;
+        error: NetworkUi.username-error;
+        accepted => { NetworkUi.act("network-vpn-save-connect", ""); }
+    }
+    if NetworkUi.ask-password: TextField {
+        label: "Password";
+        secret: true;
+        optional: true;
+        hint: NetworkUi.password-hint;
+        value <=> NetworkUi.password;
+        error: NetworkUi.password-error;
+        accepted => { NetworkUi.act("network-vpn-save-connect", ""); }
+    }
+}
+component Passphrase inherits TextField {
+    label: "Key passphrase";
+    secret: true;
+    optional: true;
+    hint: NetworkUi.passphrase-hint;
+    value <=> NetworkUi.passphrase;
+    error: NetworkUi.passphrase-error;
+    accepted => { NetworkUi.act("network-vpn-save-connect", ""); }
+}
+component Remember inherits Checkbox {
+    label: "Remember on this device";
+    checked <=> NetworkUi.remember;
+    enabled: NetworkUi.no-keyring == "";
+    hint: NetworkUi.no-keyring;
+}
+component Advanced inherits HorizontalLayout {
+    alignment: start;
+    Button {
+        text: NetworkUi.advanced ? "Hide advanced settings" : "Advanced settings";
+        variant: ghost;
+        expandable: true;
+        expanded: NetworkUi.advanced;
+        clicked => { NetworkUi.advanced = !NetworkUi.advanced; }
+    }
+}
+component Connecting inherits VerticalLayout {
+    spacing: Theme.s-5;
+    alignment: start;
+    Checkbox {
+        label: "Reconnect automatically";
+        checked <=> NetworkUi.reconnect;
+    }
+    Checkbox {
+        label: "Connect when rs-termix starts";
+        checked <=> NetworkUi.launch;
+        hint: NetworkUi.launch ? NetworkUi.launch-hint : "";
+    }
+}
+component FileLine inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> file;
+    in property <string> pick: "Choose file…";
+    in property <bool> removable;
+    callback chosen();
+    callback removed();
+    spacing: Theme.s-4;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        Label {
+            text: root.label;
+            wrap: word-wrap;
+        }
+        if root.file != "": Muted {
+            text: root.file;
+            wrap: char-wrap;
+        }
+    }
+    if root.removable: VerticalLayout {
+        alignment: center;
+        Button {
+            text: "Remove";
+            label: "Remove " + root.label;
+            variant: ghost;
+            clicked => { root.removed(); }
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        Button {
+            text: root.pick;
+            label: root.pick + " " + root.label;
+            clicked => { root.chosen(); }
+        }
+    }
+}
+
+component VpnForm inherits Form {
+    property <int> form: NetworkUi.form;
+    changed form => { server.focus(); }
+    init => { server.focus(); }
+    title: NetworkUi.editing ? "Edit VPN" : "Add VPN";
+    server := TextField {
+        label: "Server";
+        placeholder: "vpn.example.com";
+        value <=> NetworkUi.server;
+        error: NetworkUi.server-error;
+        accepted => { NetworkUi.act("network-vpn-save-connect", ""); }
+    }
+    Select {
+        label: "Type";
+        options: NetworkUi.types;
+        current <=> NetworkUi.type;
+        error: NetworkUi.type-error;
+        selected(index) => { NetworkUi.act("network-vpn-type", "" + index); }
+    }
+    SignIn { }
+    Remember { }
+    FileLine {
+        label: "Client certificate (optional)";
+        file: NetworkUi.certificate != "" ? NetworkUi.certificate : NetworkUi.certificate-hint;
+        removable: NetworkUi.certificate != "" || NetworkUi.has-certificate;
+        chosen => { NetworkUi.act("network-vpn-files", "certificate"); }
+        removed => { NetworkUi.act("network-vpn-files-remove", ""); }
+    }
+    if NetworkUi.certificate-error != "": Prose {
+        text: NetworkUi.certificate-error;
+        color: Theme.bad;
+        accessible-live-region: AccessibleLiveness.assertive;
+    }
+    if NetworkUi.ask-key: FileLine {
+        label: "Private key file";
+        file: NetworkUi.key-file;
+        chosen => { NetworkUi.act("network-vpn-files", "key"); }
+    }
+    if NetworkUi.key-error != "": Prose {
+        text: NetworkUi.key-error;
+        color: Theme.bad;
+        accessible-live-region: AccessibleLiveness.assertive;
+    }
+    if NetworkUi.ask-passphrase: Passphrase { }
+    Advanced { }
+    if NetworkUi.advanced: Name { }
+    if NetworkUi.advanced: TextField {
+        label: "Group or gateway";
+        optional: true;
+        value <=> NetworkUi.group;
+        error: NetworkUi.group-error;
+    }
+    if NetworkUi.advanced: Select {
+        label: "Reported system";
+        hint: "Some servers only accept certain systems.";
+        options: NetworkUi.systems;
+        current <=> NetworkUi.system;
+    }
+    if NetworkUi.advanced: Connecting { }
+}
+
+component Findings inherits VerticalLayout {
+    in property <string> title;
+    in property <[string]> lines;
+    in property <color> ink: Theme.text;
+    spacing: Theme.s-1;
+    alignment: start;
+    Strong {
+        text: root.title;
+        color: root.ink;
+        wrap: word-wrap;
+    }
+    for line in root.lines: Prose {
+        text: line;
+        color: Theme.text-2;
+    }
+}
+// An .ovpn file before it is saved, or a saved OpenVPN profile.
+component FileForm inherits Form {
+    title: NetworkUi.editing ? "Edit VPN" : "Import VPN";
+    reason: NetworkUi.blocked;
+    name := Name { }
+    init => { name.focus(); }
+    VerticalLayout {
+        spacing: Theme.s-1;
+        Label {
+            text: "Servers: " + NetworkUi.servers;
+            wrap: char-wrap;
+        }
+        if NetworkUi.signs-in != "": Label {
+            text: "Signs in with: " + NetworkUi.signs-in;
+            wrap: word-wrap;
+        }
+    }
+    if NetworkUi.needed.length > 0: VerticalLayout {
+        spacing: Theme.s-4;
+        Strong { text: "Needs these files"; }
+        for file in NetworkUi.needed: FileLine {
+            label: file.label + (file.optional ? " (optional)" : "");
+            chosen => { NetworkUi.act("network-vpn-files", file.key); }
+        }
+    }
+    if NetworkUi.problems.length > 0: Findings {
+        title: "This file cannot be used";
+        ink: Theme.bad;
+        lines: NetworkUi.problems;
+        accessible-role: AccessibleRole.text;
+        accessible-label: "This file cannot be used because of its problems.";
+        accessible-live-region: AccessibleLiveness.assertive;
+    }
+    if NetworkUi.warnings.length > 0: Findings {
+        title: "Warnings";
+        ink: Theme.warn;
+        lines: NetworkUi.warnings;
+    }
+    if NetworkUi.asks-check: Checkbox {
+        label: "Require a server certificate";
+        checked <=> NetworkUi.check;
+    }
+    if NetworkUi.unknown.length > 0: Findings {
+        title: "Unknown settings";
+        ink: Theme.warn;
+        lines: NetworkUi.unknown;
+    }
+    if NetworkUi.unknown.length > 0: Checkbox {
+        label: "Save without these settings";
+        checked <=> NetworkUi.skip-unknown;
+    }
+    if NetworkUi.refused.length > 0: Findings {
+        title: "Refused";
+        lines: NetworkUi.refused;
+    }
+    if NetworkUi.ignored.length > 0: HorizontalLayout {
+        alignment: start;
+        Button {
+            text: (NetworkUi.show-ignored ? "Hide " : "Show ") + NetworkUi.ignored.length + (NetworkUi.ignored.length == 1 ? " ignored setting" : " ignored settings");
+            variant: ghost;
+            expandable: true;
+            expanded: NetworkUi.show-ignored;
+            clicked => { NetworkUi.show-ignored = !NetworkUi.show-ignored; }
+        }
+    }
+    if NetworkUi.show-ignored && NetworkUi.ignored.length > 0: Findings {
+        title: "Ignored settings";
+        lines: NetworkUi.ignored;
+    }
+    VerticalLayout {
+        spacing: Theme.s-2;
+        Strong { text: "Traffic"; }
+        RadioGroup {
+            label: "Traffic";
+            options: NetworkUi.routings;
+            current <=> NetworkUi.routing;
+        }
+        Prose {
+            text: "If websites stop loading while connected, choose 'Only the VPN's own networks'.";
+            color: Theme.text-2;
+        }
+        for line in NetworkUi.networks: Muted {
+            text: line;
+            wrap: word-wrap;
+        }
+    }
+    if NetworkUi.ask-password: SignIn { }
+    if NetworkUi.ask-passphrase: Passphrase { }
+    if NetworkUi.ask-password || NetworkUi.ask-passphrase: Remember { }
+    if NetworkUi.editing: Advanced { }
+    if NetworkUi.editing && NetworkUi.advanced: Connecting { }
+}
+
+component TunnelForm inherits Form {
+    property <int> form: NetworkUi.form;
+    changed form => { name.focus(); }
+    init => { name.focus(); }
+    title: NetworkUi.editing ? "Edit tunnel" : "Add tunnel";
+    connects: false;
+    name := TextField {
+        label: "Name";
+        value <=> NetworkUi.name;
+        error: NetworkUi.name-error;
+        accepted => { NetworkUi.act("network-save", ""); }
+    }
+    Select {
+        label: "Type";
+        options: ["Local forwarding", "Remote forwarding", "SOCKS proxy"];
+        current <=> NetworkUi.kind;
+    }
+    Select {
+        label: "SSH host";
+        placeholder: NetworkUi.hosts.length > 0 ? "Choose a host" : "No saved hosts";
+        options: NetworkUi.hosts;
+        current <=> NetworkUi.host;
+        error: NetworkUi.host-error;
+    }
+    TextField {
+        label: "Listening port";
+        hint: NetworkUi.kind == 1 ? "On the SSH server. Its GatewayPorts setting can expose the port to others." : "On 127.0.0.1 of this device.";
+        value <=> NetworkUi.port;
+        error: NetworkUi.port-error;
+        accepted => { NetworkUi.act("network-save", ""); }
+    }
+    if NetworkUi.kind < 2: TextField {
+        label: "Target host";
+        placeholder: "db.internal";
+        value <=> NetworkUi.target;
+        error: NetworkUi.target-error;
+        accepted => { NetworkUi.act("network-save", ""); }
+    }
+    if NetworkUi.kind < 2: TextField {
+        label: "Target port";
+        value <=> NetworkUi.target-port;
+        error: NetworkUi.target-port-error;
+        accepted => { NetworkUi.act("network-save", ""); }
+    }
+}
+
+export component NetworkPage inherits ToolPane {
+    property <bool> narrow: root.width < Theme.pane-inset;
+    property <string> view: NetworkUi.view;
+    changed view => { root.content-y = 0px; }
+    content-height: max(self.visible-height, body.preferred-height);
+    Rectangle {
+        width: root.content-width;
+        height: root.content-height;
+        background: Theme.bg;
+        body := VerticalLayout {
+            width: 100%;
+            padding: root.narrow ? Theme.inset-narrow : Theme.inset;
+            alignment: start;
+            if NetworkUi.view == "": Lists { narrow: root.narrow; }
+            if NetworkUi.view == "vpn": VpnForm { }
+            if NetworkUi.view == "import" || NetworkUi.view == "openvpn": FileForm { }
+            if NetworkUi.view == "tunnel": TunnelForm { }
+        }
+    }
+}
+
+// Reviews, "Switch to B", removing, forgetting and quitting. `covered` while a more
+// urgent dialog is open: then this one waits and opens again.
+export component NetworkQuestion inherits Dialog {
+    in property <bool> covered;
+    size: DialogSize.sm;
+    open: NetworkUi.ask != "" && !root.covered;
+    title: NetworkUi.ask-title;
+    text: NetworkUi.ask-text;
+    action: NetworkUi.ask-action;
+    cancel-text: NetworkUi.ask-cancel;
+    danger: NetworkUi.ask-danger;
+    start-on-cancel: NetworkUi.ask-danger || NetworkUi.ask == "review";
+    confirmed => { NetworkUi.act("network-confirm", ""); }
+    closed(why) => { NetworkUi.act("network-dismiss", why); }
+    restore-focus => { if NetworkUi.ask == "" { NetworkUi.back += 1; } }
+}
+
+// The menu of the tray icon, at most eight of them.
+export struct TrayVpn { id: string, name: string, on: bool }
+export enum TrayMark { off, on, attention }
+export component Tray inherits SystemTrayIcon {
+    in property <TrayMark> mark;
+    in property <string> tip: "rs-termix";
+    in property <string> status;
+    in property <[TrayVpn]> vpns;
+    // A VPN is active: quitting ends it.
+    in property <bool> disconnects;
+    out property <string> quit-text: root.disconnects ? "Quit and disconnect VPN" : "Quit";
+    callback open();
+    callback quit();
+    callback toggled(id: string);
+    title: "rs-termix";
+    tooltip: root.tip;
+    icon: root.mark == TrayMark.on ? @image-url("tray-on.svg") : root.mark == TrayMark.attention ? @image-url("tray-mark.svg") : @image-url("tray-off.svg");
+    clicked => { root.open(); }
+    Menu {
+        MenuItem {
+            title: root.status;
+            enabled: false;
+        }
+        for vpn in root.vpns: MenuItem {
+            title: vpn.name;
+            checkable: true;
+            checked: vpn.on;
+            activated => { root.toggled(vpn.id); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Open rs-termix";
+            activated => { root.open(); }
+        }
+        MenuItem {
+            title: root.quit-text;
+            activated => { root.quit(); }
+        }
+    }
+}

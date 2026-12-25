@@ -1,31 +1,143 @@
-use super::{Client, MainWindow, NetworkRow, prompts::ChangedKey, rows};
-use crate::network::{Action, Password, Row};
-use rs_termix_core::{Endpoint, NetworkKind, NetworkProfile, NetworkSpec};
-use std::collections::VecDeque;
+//! The Network page. It shows the status that the supervisor publishes, and reads the
+//! whole list only after an action and when the page opens.
+mod form;
+#[cfg(test)]
+pub(super) mod tests;
+mod text;
 
-const PROTOCOLS: [&str; 7] = ["anyconnect", "gp", "nc", "pulse", "fortinet", "f5", "array"];
+pub(super) use form::is_profile;
+
+use super::{Client, DotState, MainWindow, NetRow, NetworkUi, prompts::ChangedKey, rows};
+use crate::network::{Action, ConnectRefusal, Listing, Password, Refusal, Row, Stage, VpnStatus};
+use rs_termix_core::{Host, NetworkKind};
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
+use std::{collections::VecDeque, time::Duration};
+
+/// Nobody publishes changes of a tunnel yet, so an active one is asked for: while its row
+/// is visible, and otherwise only to notice its end. Asking also counts the VPN's bytes, so
+/// out of sight it is not done while a VPN is active.
+const TUNNEL_SHOWN: Duration = Duration::from_secs(2);
+const TUNNEL_HIDDEN: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 pub(super) struct State {
-    pub items: Vec<Row>,
-    edit: Option<NetworkProfile>,
-    pending: Option<Row>,
-    hosts: Vec<rs_termix_core::Host>,
-    /// Counts the opened forms, so that a finished save closes only its own.
-    form: u64,
+    pub(super) items: Vec<Row>,
+    hosts: Vec<Host>,
+    desktop_sign_in: bool,
+    setup: [Option<&'static str>; 2],
+    form: form::Form,
+    /// The page is on the screen.
+    shown: bool,
     /// The name and key of the request that is on its way.
     running: Option<(String, String)>,
-    /// Clicked meanwhile. The page lists again every two seconds, and that must not
-    /// swallow a click.
+    /// Clicked meanwhile. No click may get lost.
     queue: VecDeque<Job>,
     /// Why a request was refused, while the ones after it still run.
     refused: Option<String>,
+    /// What the open question is about.
+    asked: Option<Asked>,
+    /// Lists again while a tunnel is active. Stopped otherwise.
+    tunnels: Timer,
+    /// Counts the minutes of a connected VPN while its row is visible.
+    minute: Timer,
 }
-/// What the user approved, exactly as it was shown at the click.
 struct Job {
     name: String,
     /// The profile, or the form for a save.
     key: String,
-    action: Action,
+    work: Work,
+}
+enum Work {
+    Action(Box<Action>),
+    Want(Want),
+}
+impl Work {
+    fn action(action: Action) -> Self {
+        Self::Action(Box::new(action))
+    }
+}
+/// Something to start. It can need a review first, or the end of another VPN.
+#[derive(Clone)]
+struct Want {
+    id: String,
+    how: How,
+    replace: bool,
+    review: Option<String>,
+}
+/// No `Debug`: it carries what the user typed.
+#[derive(Clone)]
+enum How {
+    Connect {
+        password: Option<Password>,
+        passphrase: Option<Password>,
+        remember: bool,
+    },
+    Desktop,
+    Files(form::File),
+    Tunnel,
+}
+enum Asked {
+    Start(Want),
+    Do { name: &'static str, id: String },
+    Help,
+    Quit,
+}
+impl Want {
+    fn connect(id: &str) -> Self {
+        let how = How::Connect {
+            password: None,
+            passphrase: None,
+            remember: false,
+        };
+        Self::new(id, how)
+    }
+    fn new(id: &str, how: How) -> Self {
+        Self {
+            id: id.into(),
+            how,
+            replace: false,
+            review: None,
+        }
+    }
+    fn action(self, revision: String) -> Action {
+        let Self {
+            id,
+            how,
+            replace,
+            review,
+        } = self;
+        match how {
+            How::Connect {
+                password,
+                passphrase,
+                remember,
+            } => Action::Connect {
+                id,
+                revision,
+                password,
+                passphrase,
+                remember,
+                replace,
+                review,
+            },
+            How::Desktop => Action::DesktopSignIn {
+                id,
+                revision,
+                review,
+            },
+            How::Files(file) => Action::AddVpnFile {
+                id,
+                revision,
+                import: file.import(),
+                review,
+            },
+            How::Tunnel => Action::Start {
+                id,
+                revision,
+                review: review.unwrap_or_default(),
+            },
+        }
+    }
 }
 impl State {
     fn busy(&self) -> bool {
@@ -41,50 +153,326 @@ impl State {
             .find(|(_, k)| *k == key)
             .is_some_and(|(n, _)| n == name)
     }
-}
-const FORM: &str = "network-form";
-/// The state in words. Closing a question is not a failure.
-fn label(row: &Row) -> &str {
-    match (row.state.as_str(), row.code) {
-        ("needs-login", _) => "needs sign-in",
-        ("failed", Some("cancelled")) => "cancelled",
-        (state, _) => state,
+    fn row(&self, id: &str) -> Option<&Row> {
+        self.items.iter().find(|r| r.profile.id == id)
+    }
+    fn setup(&self, kind: NetworkKind) -> Option<&'static str> {
+        self.setup[usize::from(kind == NetworkKind::Openconnect)]
     }
 }
-fn size(bytes: u64) -> String {
-    let mut value = bytes as f64;
-    let mut unit = "B";
-    for next in ["KiB", "MiB", "GiB", "TiB"] {
-        // Not "1024.0 KiB".
-        if value < 1023.95 {
-            break;
-        }
-        value /= 1024.0;
-        unit = next;
-    }
-    if unit == "B" {
-        return format!("{bytes} B");
-    }
-    format!("{value:.1} {unit}")
-}
-fn traffic(row: &Row) -> String {
-    row.traffic.as_ref().map_or(String::new(), |t| {
-        format!(
-            "{} open  ·  ↑ {}  ↓ {}",
-            t.connections,
-            size(t.sent),
-            size(t.received)
-        )
-    })
-}
+
 fn changed_key(rows: &[Row], id: &str) -> Option<ChangedKey> {
     let row = rows.iter().find(|r| r.profile.id == id)?;
     ChangedKey::from_json(row.host_key.as_ref()?)
 }
+
+/// Change what differs and keep the rest, with the focus that is in it.
+fn update(model: ModelRc<NetRow>, new: Vec<NetRow>) -> Option<ModelRc<NetRow>> {
+    // Another number of rows, or others.
+    let same = model.row_count() == new.len() && model.iter().zip(&new).all(|(a, b)| a.id == b.id);
+    if !same {
+        return Some(std::rc::Rc::new(VecModel::from(new)).into());
+    }
+    for (index, row) in new.into_iter().enumerate() {
+        if model.row_data(index).as_ref() != Some(&row) {
+            model.set_row_data(index, row);
+        }
+    }
+    None
+}
+
+fn now() -> i64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| d.as_millis().try_into().unwrap_or(i64::MAX))
+}
+
+pub(super) fn dot(status: &VpnStatus) -> DotState {
+    match status.stage {
+        Stage::Off => DotState::Off,
+        Stage::Connected => DotState::On,
+        Stage::NeedsSignIn => DotState::Warn,
+        Stage::Failed => DotState::Bad,
+        _ if status.asking => DotState::Warn,
+        _ => DotState::Busy,
+    }
+}
+
 impl Client {
     #[cfg(test)]
     pub(super) fn network_busy(&self) -> bool {
         self.network_state.borrow().busy()
+    }
+    /// A timer of this page runs.
+    #[cfg(test)]
+    pub(super) fn network_waits(&self) -> bool {
+        let state = self.network_state.borrow();
+        state.tunnels.running() || state.minute.running()
+    }
+
+    /// Follow the VPN for as long as the window exists.
+    pub(super) fn install_network(&self, ui: &MainWindow) {
+        let client = self.clone();
+        ui.global::<NetworkUi>().on_action(move |_, name, arg| {
+            if let Some(ui) = client.ui.upgrade() {
+                client.action(&ui, &name, &arg);
+            }
+        });
+        self.install_forms(ui);
+        let client = self.clone();
+        let mut status = self.network.vpn_status();
+        slint::spawn_local(async move {
+            loop {
+                if let Some(ui) = client.ui.upgrade() {
+                    let now = status.borrow_and_update().clone();
+                    client.vpn_changed(&ui, now.as_ref());
+                } else {
+                    break;
+                }
+                if status.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("Slint UI thread");
+        // The chip and the tray need the VPNs before the page opens. Without a profile,
+        // nothing looks for VPN clients or a keyring.
+        let store = self.store.clone();
+        self.task(
+            async move { store.list_network_profiles().await },
+            |this, ui, list| {
+                if list.is_ok_and(|l| !l.profiles.is_empty() || l.unreadable > 0) {
+                    this.network_action(ui, "network-refresh", "");
+                }
+            },
+        );
+    }
+
+    /// The panes or the window changed. Opening the page lists again.
+    pub(super) fn network_visible(&self, ui: &MainWindow) {
+        let shown = !self.background.hidden() && ui.invoke_page_shown("network".into());
+        let before = std::mem::replace(&mut self.network_state.borrow_mut().shown, shown);
+        if shown == before {
+            return;
+        }
+        self.network.vpn_traffic(shown);
+        if shown {
+            self.look_again();
+            self.show_network(ui);
+        } else {
+            self.network_state.borrow().minute.stop();
+        }
+        self.watch_tunnels();
+    }
+
+    /// The active or last VPN of this run.
+    pub(super) fn vpn(&self) -> Option<VpnStatus> {
+        #[cfg(test)]
+        if let Some(status) = &*self.background.vpn.borrow() {
+            return Some(status.clone());
+        }
+        self.network.vpn_status().borrow().clone()
+    }
+    /// The name of the VPN that quitting would end.
+    pub(super) fn active_vpn(&self) -> Option<String> {
+        self.vpn().filter(VpnStatus::active).map(|s| s.name)
+    }
+    pub(super) fn connections_active(&self) -> bool {
+        let state = self.network_state.borrow();
+        let tunnel = |r: &Row| r.running && !r.profile.spec.kind.is_vpn();
+        self.active_vpn().is_some() || state.items.iter().any(tunnel)
+    }
+
+    fn vpn_changed(&self, ui: &MainWindow, status: Option<&VpnStatus>) {
+        self.show_network(ui);
+        if let Some(status) = status {
+            self.vpn_notices(ui, status);
+        }
+        self.connections_changed(ui);
+    }
+
+    fn network_row(&self, state: &State, row: &Row, now: i64) -> NetRow {
+        let spec = &row.profile.spec;
+        let (id, name) = (row.profile.id.as_str(), spec.name.as_str());
+        if !spec.kind.is_vpn() {
+            let word = text::tunnel(row);
+            let failed =
+                matches!(row.state.as_str(), "failed" | "needs-login") && word != "Cancelled";
+            let blocked = !row.running && !row.can_start;
+            let mut parts = vec![word.to_owned()];
+            // Without a problem the detail only describes the tunnel once more.
+            if !row.review.starts_with(&row.detail) {
+                parts.push(row.detail.clone());
+            }
+            parts.extend(text::traffic(row).filter(|_| row.running));
+            let (button, act) = match row.state.as_str() {
+                _ if row.host_key.is_some() => ("", ""),
+                _ if blocked => ("Edit", "network-edit"),
+                "needs-login" => ("Sign in", "network-tunnel-switch"),
+                "failed" => ("Try again", "network-tunnel-switch"),
+                _ => ("", ""),
+            };
+            return NetRow {
+                id: id.into(),
+                name: name.into(),
+                vpn: false,
+                dot: match row.state.as_str() {
+                    "running" => DotState::On,
+                    "needs-login" => DotState::Warn,
+                    "failed" if failed => DotState::Bad,
+                    _ if row.running => DotState::Busy,
+                    _ => DotState::Off,
+                },
+                on: row.state == "running",
+                busy: row.running && row.state != "running",
+                state: word.into(),
+                caption: text::route(row, &state.hosts).into(),
+                text: parts.join(" · ").into(),
+                bad: failed,
+                button: button.into(),
+                act: act.into(),
+                key_changed: row.host_key.is_some(),
+                blocked: if blocked { row.detail.as_str() } else { "" }.into(),
+                ..Default::default()
+            };
+        }
+        let status = self.vpn().filter(|s| s.id == id);
+        let status = status.unwrap_or_else(|| VpnStatus::off(id, name));
+        let desktop = state.desktop_sign_in && spec.kind == NetworkKind::Openconnect;
+        let missing = !row.missing.is_empty() && !status.active();
+        let ended = matches!(status.stage, Stage::Failed | Stage::NeedsSignIn);
+        let code = match &status.error {
+            Some(error) if ended => Some(error.code),
+            _ if missing => Some("material-missing"),
+            _ => None,
+        };
+        let button = code.and_then(|code| text::button(code, spec.kind, desktop));
+        let (button, act) = button.unwrap_or_default();
+        let options = row.options;
+        NetRow {
+            id: id.into(),
+            name: name.into(),
+            vpn: true,
+            dot: dot(&status),
+            on: status.stage == Stage::Connected,
+            busy: status.active() && status.stage != Stage::Connected,
+            state: text::state(&status).into(),
+            caption: text::caption(spec).into(),
+            text: if missing && status.stage == Stage::Off {
+                "The certificate or key for this VPN is not on this device.".into()
+            } else {
+                text::vpn(&status, now).into()
+            },
+            bad: ended && code != Some("cancelled"),
+            note: status.notice.as_deref().unwrap_or_default().into(),
+            button: button.into(),
+            act: act.into(),
+            reconnect: options.is_some_and(|o| o.reconnect),
+            launch: options.is_some_and(|o| o.on_launch),
+            saved: row.saved_password || row.saved_passphrase || row.saved_pins > 0,
+            desktop,
+            key_changed: false,
+            blocked: state.setup(spec.kind).unwrap_or_default().into(),
+        }
+    }
+
+    /// Bring the rows, the chip and the tray up to date.
+    fn show_network(&self, ui: &MainWindow) {
+        let now = now();
+        let state = self.network_state.borrow();
+        let row = |row| self.network_row(&state, row, now);
+        let is_vpn = |row: &&Row| row.profile.spec.kind.is_vpn();
+        let vpns: Vec<_> = state.items.iter().filter(is_vpn).map(row).collect();
+        let tunnels = state.items.iter().filter(|r| !is_vpn(r));
+        let tunnels: Vec<_> = tunnels.map(row).collect();
+        drop(state);
+        self.show_chip(ui, &vpns);
+        self.show_tray(&vpns);
+        let page = ui.global::<NetworkUi>();
+        if let Some(model) = update(page.get_vpns(), vpns) {
+            page.set_vpns(model);
+        }
+        if let Some(model) = update(page.get_tunnels(), tunnels) {
+            page.set_tunnels(model);
+        }
+        self.count_minutes(now);
+    }
+
+    fn show_chip(&self, ui: &MainWindow, vpns: &[NetRow]) {
+        let page = ui.global::<NetworkUi>();
+        if vpns.is_empty() {
+            page.set_chip("".into());
+            return;
+        }
+        let status = self.vpn().unwrap_or_else(|| VpnStatus::off("", ""));
+        let word = match status.stage {
+            Stage::Off | Stage::Failed => "VPN off",
+            Stage::Connected => &status.name,
+            Stage::Reconnecting => "Reconnecting…",
+            Stage::Disconnecting => "Disconnecting…",
+            Stage::NeedsSignIn => "VPN: sign in",
+            _ => "Connecting…",
+        };
+        page.set_chip(word.into());
+        page.set_chip_dot(dot(&status));
+        let label = match status.stage {
+            Stage::Off => "VPN off".to_owned(),
+            _ => format!("VPN, {}: {}", status.name, text::state(&status)),
+        };
+        page.set_chip_label(label.into());
+    }
+
+    /// Wake up when the shown duration changes, and only then.
+    fn count_minutes(&self, now: i64) {
+        let since = self.vpn().filter(|s| s.stage == Stage::Connected);
+        let since = since.and_then(|s| s.since);
+        let state = self.network_state.borrow();
+        let Some(since) = since.filter(|_| state.shown) else {
+            state.minute.stop();
+            return;
+        };
+        let wait = 60_000 - (now - since).rem_euclid(60_000);
+        let client = self.clone();
+        let wait = Duration::from_millis(wait.unsigned_abs() + 50);
+        state.minute.start(TimerMode::SingleShot, wait, move || {
+            if let Some(ui) = client.ui.upgrade() {
+                client.show_network(&ui);
+            }
+        });
+    }
+
+    pub(super) fn watch_tunnels(&self) {
+        // A hidden window only has to notice the end if it then quits.
+        let unseen = self.background.hidden() && !self.ends_unseen();
+        let idle = !unseen && self.active_vpn().is_none();
+        let state = self.network_state.borrow();
+        let active = |r: &Row| r.running && !r.profile.spec.kind.is_vpn();
+        let wait = if !state.items.iter().any(active) {
+            None
+        } else if state.shown {
+            Some(TUNNEL_SHOWN)
+        } else {
+            idle.then_some(TUNNEL_HIDDEN)
+        };
+        let Some(wait) = wait else {
+            state.tunnels.stop();
+            return;
+        };
+        // Every change of the VPN comes here, which must not put the next look off.
+        if state.tunnels.running() && state.tunnels.interval() == wait {
+            return;
+        }
+        let client = self.clone();
+        state.tunnels.start(TimerMode::SingleShot, wait, move || {
+            if let Some(ui) = client.ui.upgrade() {
+                client.network_action(&ui, "network-refresh", "");
+            }
+        });
+    }
+
+    fn notice(&self, ui: &MainWindow, text: &str, bad: bool) {
+        let page = ui.global::<NetworkUi>();
+        page.set_notice_bad(bad);
+        page.set_notice(text.into());
     }
 
     /// Raise the warning once, when a tunnel is first refused. Its row offers it
@@ -101,357 +489,235 @@ impl Client {
             self.show_changed_key(ui, key);
         }
     }
-    pub(super) fn network_action(&self, ui: &MainWindow, action: &str, id: &str) {
-        if action == "network-host-key" {
-            let key = changed_key(&self.network_state.borrow().items, id);
-            if let Some(key) = key {
-                self.show_changed_key(ui, key);
-            }
-            return;
+
+    /// An on/off switch. What it does depends on what the VPN does now, not on the row
+    /// that was drawn.
+    pub(super) fn switch_vpn(&self, ui: &MainWindow, id: &str) {
+        if self.vpn().is_some_and(|s| s.id == id && s.active()) {
+            self.stop_vpn(id);
+        } else {
+            self.start_vpn(ui, Want::connect(id));
         }
-        // The next listing is due soon anyway.
-        if action == "network-refresh" && self.network_state.borrow().busy() {
-            return;
+    }
+    /// Cancelling does not wait for the requests before it.
+    fn stop_vpn(&self, id: &str) {
+        self.network_state
+            .borrow_mut()
+            .queue
+            .retain(|job| !matches!(&job.work, Work::Want(want) if want.id == id));
+        let (manager, id) = (self.network.clone(), id.to_owned());
+        self.task(
+            async move { manager.vpn_disconnect(&id).await },
+            |this, ui, result| {
+                if let Err(error) = result {
+                    this.notice(ui, &error.to_string(), true);
+                }
+            },
+        );
+    }
+    fn start_vpn(&self, ui: &MainWindow, want: Want) {
+        if self.vpn().is_none_or(|s| s.id != want.id || !s.active()) {
+            self.background.clicked(&want.id);
         }
-        let selected = self
-            .network_state
-            .borrow()
-            .items
-            .iter()
-            .find(|r| r.profile.id == id)
-            .cloned();
-        let mut name = action;
-        let mut key = selected
-            .as_ref()
-            .map_or(String::new(), |r| r.profile.id.clone());
-        let request = match action {
-            "network-open" => {
-                ui.invoke_navigate("network".into());
-                ui.set_network_confirm("".into());
-                self.network_state.borrow_mut().pending = None;
-                let hosts = self.hosts.borrow().clone();
-                ui.set_network_hosts(rows(
-                    hosts
-                        .iter()
-                        .map(|h| {
-                            format!("{} · {}@{}:{}", h.name, h.username, h.address, h.port).into()
-                        })
-                        .collect(),
-                ));
-                self.network_state.borrow_mut().hosts = hosts;
-                Action::List
-            }
-            "network-refresh" => Action::List,
-            // This form has no OpenVPN fields. scaffold: removed by desktop-ui
-            "network-edit"
-                if selected
-                    .as_ref()
-                    .is_some_and(|r| r.profile.spec.kind == NetworkKind::Openvpn) =>
-            {
-                ui.set_network_notice("This version cannot edit OpenVPN profiles yet.".into());
-                return;
-            }
-            "network-new" | "network-vpn" | "network-edit" => {
-                ui.set_network_password("".into());
-                ui.set_network_remember(false);
-                ui.set_network_confirm("".into());
-                {
-                    let mut state = self.network_state.borrow_mut();
-                    state.form += 1;
-                    state.edit = selected.as_ref().map(|r| r.profile.clone());
-                }
-                let spec = selected.map(|r| r.profile.spec);
-                ui.set_network_name(spec.as_ref().map_or("", |s| s.name.as_str()).into());
-                let default_kind =
-                    if action == "network-vpn" || self.network_state.borrow().hosts.is_empty() {
-                        3
-                    } else {
-                        0
-                    };
-                ui.set_network_kind(spec.as_ref().map_or(default_kind, |s| match s.kind {
-                    NetworkKind::Local => 0,
-                    NetworkKind::Remote => 1,
-                    NetworkKind::Dynamic => 2,
-                    NetworkKind::Openconnect | NetworkKind::Openvpn => 3,
-                }));
-                ui.set_network_port(
-                    spec.as_ref()
-                        .filter(|s| s.listen_port > 0)
-                        .map_or("8080".to_owned(), |s| s.listen_port.to_string())
-                        .into(),
-                );
-                ui.set_network_target(spec.as_ref().map_or("", |s| s.target.as_str()).into());
-                ui.set_network_target_port(
-                    spec.as_ref()
-                        .filter(|s| s.target_port > 0)
-                        .map_or("80".to_owned(), |s| s.target_port.to_string())
-                        .into(),
-                );
-                ui.set_network_gateway(spec.as_ref().map_or("", |s| s.gateway.as_str()).into());
-                ui.set_network_user(spec.as_ref().map_or("", |s| s.username.as_str()).into());
-                ui.set_network_protocol(
-                    spec.as_ref()
-                        .and_then(|s| PROTOCOLS.iter().position(|p| *p == s.protocol))
-                        .unwrap_or(1) as i32,
-                );
-                let state = self.network_state.borrow();
-                ui.set_network_host_index(spec.as_ref().and_then(|s| s.host.as_ref()).map_or(
-                    0,
-                    |e| {
-                        state
-                            .hosts
-                            .iter()
-                            .position(|h| Endpoint::from(h) == *e)
-                            .map_or(-1, |i| i as i32)
-                    },
-                ));
-                ui.set_network_editing(true);
-                return;
-            }
-            "network-save" | "network-connect" => {
-                // Save and Save & connect send the same form, once.
-                name = FORM;
-                key = self.network_state.borrow().form.to_string();
-                if self.network_state.borrow().repeated(name, &key) {
-                    return;
-                }
-                let kind = match ui.get_network_kind() {
-                    1 => NetworkKind::Remote,
-                    2 => NetworkKind::Dynamic,
-                    3 => NetworkKind::Openconnect,
-                    _ => NetworkKind::Local,
-                };
-                let vpn = kind.is_vpn();
-                let edit = self.network_state.borrow().edit.clone();
-                // Not in this form, so an edit must not lose them.
-                let kept = edit.as_ref().map(|p| &p.spec).filter(|s| s.kind == kind);
-                let host = if vpn {
-                    None
-                } else {
-                    self.network_state
-                        .borrow()
-                        .hosts
-                        .get(ui.get_network_host_index() as usize)
-                        .map(Endpoint::from)
-                };
-                if !vpn && host.is_none() {
-                    ui.set_network_notice(
-                        "Save an SSH host first, or choose OpenConnect VPN.".into(),
-                    );
-                    return;
-                }
-                let port = if vpn {
-                    0
-                } else {
-                    match ui.get_network_port().parse::<u16>() {
-                        Ok(p) if p > 0 => p,
-                        _ => {
-                            ui.set_network_notice("Enter a listen port from 1 to 65535.".into());
-                            return;
-                        }
-                    }
-                };
-                let target_needed = matches!(kind, NetworkKind::Local | NetworkKind::Remote);
-                let target_port = if target_needed {
-                    match ui.get_network_target_port().parse::<u16>() {
-                        Ok(p) if p > 0 => p,
-                        _ => {
-                            ui.set_network_notice("Enter a target port from 1 to 65535.".into());
-                            return;
-                        }
-                    }
-                } else {
-                    0
-                };
-                let spec = NetworkSpec {
-                    name: ui.get_network_name().to_string(),
-                    kind,
-                    host,
-                    listen_port: port,
-                    target: if target_needed {
-                        ui.get_network_target().to_string()
-                    } else {
-                        String::new()
-                    },
-                    target_port,
-                    gateway: if vpn {
-                        ui.get_network_gateway().trim().to_owned()
-                    } else {
-                        String::new()
-                    },
-                    protocol: if vpn {
-                        PROTOCOLS
-                            .get(ui.get_network_protocol() as usize)
-                            .unwrap_or(&"anyconnect")
-                            .to_string()
-                    } else {
-                        String::new()
-                    },
-                    username: if vpn {
-                        ui.get_network_user().trim().to_owned()
-                    } else {
-                        String::new()
-                    },
-                    group: kept.map_or(String::new(), |s| s.group.clone()),
-                    os: kept.map_or(String::new(), |s| s.os.clone()),
-                    needs: kept.map_or(vec![], |s| s.needs.clone()),
-                    openvpn: None,
-                };
-                let (id, revision) = edit.map(|p| (p.id, p.revision)).unzip();
-                let password = Password(ui.get_network_password().to_string());
-                ui.set_network_password("".into());
-                if action == "network-connect" {
-                    Action::ConnectVpn {
-                        id,
-                        revision,
-                        spec,
-                        password,
-                        remember: ui.get_network_remember(),
-                    }
-                } else {
-                    Action::Save { id, revision, spec }
-                }
-            }
-            "network-reconnect" => {
-                let Some(row) = selected else {
-                    return;
-                };
-                ui.set_network_password("".into());
-                ui.set_network_editing(false);
-                ui.set_network_confirm("".into());
-                Action::ConnectSavedVpn {
-                    id: row.profile.id,
-                    revision: row.profile.revision,
-                }
-            }
-            "network-trust" | "network-remember-pin" => {
-                let state = self.network_state.borrow();
-                let Some(row) = state
-                    .items
-                    .iter()
-                    .find(|r| r.certificate.as_ref().is_some_and(|c| c.token == id))
-                else {
-                    return;
-                };
-                key = row.profile.id.clone();
-                Action::Trust {
-                    id: row.profile.id.clone(),
-                    revision: row.profile.revision.clone(),
-                    challenge: id.to_owned(),
-                    remember: action == "network-remember-pin",
-                }
-            }
-            // The same reviewed tunnel, as long as its profile did not change.
-            "network-sign-in" => {
-                let Some(row) = selected.filter(|r| r.state == "needs-login" && r.can_start) else {
-                    return;
-                };
-                ui.set_network_confirm("".into());
-                self.network_state.borrow_mut().pending = None;
-                Action::Start {
-                    id: row.profile.id,
-                    revision: row.profile.revision,
-                    review: row.review,
-                }
-            }
-            "network-start" | "network-remove" | "network-forget" => {
-                let Some(row) = selected else {
-                    return;
-                };
-                ui.set_network_password("".into());
-                ui.set_network_editing(false);
-                ui.set_network_review(
-                    if action == "network-forget" {
-                        format!(
-                            "Forget the password and trusted certificates for “{}” on this device? Your VPN profile will stay saved.",
-                            row.profile.spec.name
-                        )
-                    } else if action == "network-remove" && (row.saved_password || row.saved_pins > 0) {
-                        format!(
-                            "Remove “{}” and forget its saved login on this device?",
-                            row.profile.spec.name
-                        )
-                    } else if action == "network-remove" {
-                        format!(
-                            "Remove profile “{}”? This cannot be undone.",
-                            row.profile.spec.name
-                        )
-                    } else {
-                        row.review.clone()
-                    }
-                    .into(),
-                );
-                ui.set_network_confirm(
-                    if action == "network-forget" {
-                        "forget"
-                    } else if action == "network-remove" {
-                        "remove"
-                    } else {
-                        "start"
-                    }
-                    .into(),
-                );
-                self.network_state.borrow_mut().pending = Some(row);
-                return;
-            }
-            "network-confirm" => {
-                let Some(row) = self.network_state.borrow_mut().pending.take() else {
-                    return;
-                };
-                key = row.profile.id.clone();
-                let confirmation = ui.get_network_confirm();
-                ui.set_network_confirm("".into());
-                if confirmation == "forget" {
-                    name = "network-forget";
-                    Action::ForgetVpn {
-                        id: row.profile.id,
-                        revision: row.profile.revision,
-                    }
-                } else if confirmation == "remove" {
-                    name = "network-remove";
-                    Action::Remove {
-                        id: row.profile.id,
-                        revision: row.profile.revision,
-                    }
-                } else if confirmation == "start" {
-                    name = "network-start";
-                    Action::Start {
-                        id: row.profile.id,
-                        revision: row.profile.revision,
-                        review: row.review,
-                    }
-                } else {
-                    return;
-                }
-            }
-            "network-stop" => {
-                let Some(row) = selected else {
-                    return;
-                };
-                Action::Stop {
-                    id: row.profile.id,
-                    revision: row.profile.revision,
-                }
-            }
-            _ => return,
-        };
+        self.notice(ui, "", false);
+        let key = want.id.clone();
+        self.enqueue("start", key, Work::Want(want));
+    }
+
+    /// List again, after another look for the VPN clients of this computer.
+    fn look_again(&self) {
+        let refresh = Work::action(Action::Refresh);
+        self.enqueue("network-check", String::new(), refresh);
+    }
+
+    fn enqueue(&self, name: &str, key: String, work: Work) {
         {
             let mut state = self.network_state.borrow_mut();
+            // The next listing is due soon anyway.
+            if name == "network-refresh" && key.is_empty() && state.repeated(name, &key) {
+                return;
+            }
             if state.repeated(name, &key) {
                 return;
             }
-            state.queue.push_back(Job {
-                name: name.into(),
-                key,
-                action: request,
-            });
+            let name = name.to_owned();
+            state.queue.push_back(Job { name, key, work });
         }
         self.network_next();
     }
 
+    /// Ask before `asked` goes on. Only the user starts what leads here, so a window that
+    /// was hidden opens at the question.
+    fn question(&self, ui: &MainWindow, asked: Asked, kind: &str, texts: [&str; 3], danger: bool) {
+        let [title, body, action] = texts;
+        self.network_state.borrow_mut().asked = Some(asked);
+        let page = ui.global::<NetworkUi>();
+        page.set_ask_title(title.into());
+        page.set_ask_text(body.into());
+        page.set_ask_action(action.into());
+        page.set_ask_cancel(
+            match kind {
+                "quit" => "Keep running in background",
+                "help" => "Close",
+                _ => "Cancel",
+            }
+            .into(),
+        );
+        page.set_ask_danger(danger);
+        page.set_ask(kind.into());
+        self.open_window(ui);
+    }
+    pub(super) fn ask_quit(&self, ui: &MainWindow, name: &str) {
+        ui.global::<NetworkUi>().set_ask_row("quit".into());
+        let title = format!("Quit and disconnect {name}?");
+        self.question(ui, Asked::Quit, "quit", [&title, "", "Quit"], false);
+    }
+
+    pub(super) fn network_action(&self, ui: &MainWindow, action: &str, arg: &str) {
+        let page = ui.global::<NetworkUi>();
+        let row = self.network_state.borrow().row(arg).cloned();
+        match action {
+            "network-host-key" => {
+                let key = changed_key(&self.network_state.borrow().items, arg);
+                if let Some(key) = key {
+                    self.show_changed_key(ui, key);
+                }
+            }
+            "network-open" => {
+                ui.invoke_navigate("network".into());
+                self.look_again();
+            }
+            "network-refresh" => {
+                self.enqueue(action, String::new(), Work::action(Action::List));
+            }
+            "network-vpn-switch" => self.switch_vpn(ui, arg),
+            "network-vpn-connect" => self.start_vpn(ui, Want::connect(arg)),
+            "network-vpn-desktop-sign-in" => self.start_vpn(ui, Want::new(arg, How::Desktop)),
+            "network-tunnel-switch" => {
+                let Some(row) = row else {
+                    return;
+                };
+                self.notice(ui, "", false);
+                if row.running {
+                    let (id, revision) = (row.profile.id, row.profile.revision);
+                    let stop = Action::Stop { id, revision };
+                    self.enqueue("stop", arg.into(), Work::action(stop));
+                } else {
+                    let want = Want::new(arg, How::Tunnel);
+                    self.enqueue("start", arg.into(), Work::Want(want));
+                }
+            }
+            "network-vpn-reconnect" | "network-vpn-launch" => {
+                let Some((row, options)) = row.and_then(|r| r.options.map(|o| (r, o))) else {
+                    return;
+                };
+                let launch = action == "network-vpn-launch";
+                if launch && !options.on_launch {
+                    let other = self.launches(arg);
+                    self.notice(ui, &other.map_or_else(String::new, replaces), false);
+                }
+                let options = Action::VpnOptions {
+                    id: row.profile.id,
+                    reconnect: options.reconnect ^ !launch,
+                    on_launch: options.on_launch ^ launch,
+                };
+                self.enqueue(action, arg.into(), Work::action(options));
+            }
+            "network-vpn-help" => {
+                let status = self.vpn().filter(|s| s.id == arg);
+                let Some(error) = status.and_then(|s| s.error) else {
+                    return;
+                };
+                let help = text::help(error.code);
+                let body = format!("{} {help}", error.message);
+                page.set_ask_row(arg.into());
+                let texts = ["Setup help", body.trim_end(), "Check again"];
+                self.question(ui, Asked::Help, "help", texts, false);
+            }
+            "network-vpn-forget" | "network-vpn-remove" | "network-remove" => {
+                let Some(row) = row else {
+                    return;
+                };
+                let name = &row.profile.spec.name;
+                let vpn = row.profile.spec.kind.is_vpn();
+                let (title, body, verb) = if action == "network-vpn-forget" {
+                    let body = "The saved password, passphrase and trusted server certificates are deleted from this device. The VPN stays in the list.";
+                    (
+                        format!("Forget the sign-in of {name}?"),
+                        body,
+                        "Forget sign-in",
+                    )
+                } else if vpn {
+                    let body = "Its saved sign-in and certificates are deleted from this device too. This cannot be undone.";
+                    (format!("Remove {name}?"), body, "Remove")
+                } else {
+                    let body = "The tunnel is deleted. Its SSH host stays. This cannot be undone.";
+                    (format!("Remove {name}?"), body, "Remove")
+                };
+                let name = if verb == "Remove" { "remove" } else { "forget" };
+                let id = arg.to_owned();
+                page.set_ask_row(arg.into());
+                self.question(ui, Asked::Do { name, id }, name, [&title, body, verb], true);
+            }
+            "network-confirm" => self.confirmed(ui),
+            "network-dismiss" => {
+                let asked = self.network_state.borrow_mut().asked.take();
+                page.set_ask("".into());
+                if arg == "button" && matches!(asked, Some(Asked::Quit)) {
+                    self.hide_window(ui);
+                }
+            }
+            "network-on-close" | "network-notify" => self.desktop_setting(ui, action, arg),
+            _ => self.form_action(ui, action, arg),
+        }
+    }
+
+    /// The VPN that connects on launch, unless it is this one.
+    fn launches(&self, id: &str) -> Option<String> {
+        let state = self.network_state.borrow();
+        let other = state
+            .items
+            .iter()
+            .find(|r| r.profile.id != id && r.options.is_some_and(|options| options.on_launch));
+        other.map(|r| r.profile.spec.name.clone())
+    }
+
+    fn confirmed(&self, ui: &MainWindow) {
+        let asked = self.network_state.borrow_mut().asked.take();
+        ui.global::<NetworkUi>().set_ask("".into());
+        match asked {
+            Some(Asked::Start(want)) => {
+                if matches!(want.how, How::Tunnel) {
+                    self.enqueue("approved", want.id.clone(), Work::Want(want));
+                } else {
+                    self.start_vpn(ui, want);
+                }
+            }
+            Some(Asked::Do { name, id }) => {
+                let row = self.network_state.borrow().row(&id).cloned();
+                let Some(row) = row else {
+                    return;
+                };
+                let action = if name == "forget" {
+                    Action::ForgetVpnLogin { id: id.clone() }
+                } else {
+                    // Its row goes, so the focus goes to the first button of the page.
+                    ui.global::<NetworkUi>().set_ask_row("".into());
+                    let revision = row.profile.revision;
+                    let id = id.clone();
+                    Action::Remove { id, revision }
+                };
+                self.enqueue(name, id, Work::action(action));
+            }
+            Some(Asked::Quit) => self.quit_now(),
+            Some(Asked::Help) => self.look_again(),
+            None => {}
+        }
+    }
+
     /// Send the oldest request, unless one is on its way.
     fn network_next(&self) {
-        let (request, form) = {
+        let (job, action, want) = {
             let mut state = self.network_state.borrow_mut();
             if state.busy() {
                 return;
@@ -459,15 +725,25 @@ impl Client {
             let Some(job) = state.queue.pop_front() else {
                 return;
             };
-            let form = (job.name == FORM).then(|| job.key.clone());
-            state.running = Some((job.name, job.key));
-            (job.action, form)
+            state.running = Some((job.name.clone(), job.key.clone()));
+            match job.work {
+                Work::Action(action) => ((job.name, job.key), *action, None),
+                Work::Want(want) => {
+                    // The review of the supervisor covers a profile that changed since.
+                    let revision = state.row(&want.id).map(|r| r.profile.revision.clone());
+                    let action = want.clone().action(revision.unwrap_or_default());
+                    ((job.name, job.key), action, Some(want))
+                }
+            }
         };
-        let manager = self.network.clone();
-        let store = self.store.clone();
+        let (manager, store) = (self.network.clone(), self.store.clone());
         self.task(
-            async move { manager.apply(&store, request).await },
-            move |this, ui, result| {
+            async move {
+                let result = manager.apply(&store, action).await;
+                (result, crate::credentials::available().await)
+            },
+            move |this, ui, (result, keyring)| {
+                let saves = job.0 == form::SAVE;
                 let (last, refused) = {
                     let mut state = this.network_state.borrow_mut();
                     state.running = None;
@@ -476,105 +752,140 @@ impl Client {
                 };
                 match result {
                     Ok(list) => {
-                        ui.set_network_rows(rows(
-                            list.rows
-                                .iter()
-                                .map(|r| NetworkRow {
-                                    id: r.profile.id.as_str().into(),
-                                    name: r.profile.spec.name.as_str().into(),
-                                    state: r.state.as_str().into(),
-                                    detail: r.detail.as_str().into(),
-                                    active: r.running,
-                                    can_start: r.can_start,
-                                    vpn: r.profile.spec.kind.is_vpn(),
-                                    saved_password: r.saved_password,
-                                    saved_pins: r.saved_pins.into(),
-                                    key_changed: r.host_key.is_some(),
-                                    label: label(r).into(),
-                                    traffic: traffic(r).into(),
-                                })
-                                .collect(),
-                        ));
-                        ui.set_network_unreadable(list.unreadable.try_into().unwrap_or(i32::MAX));
-                        ui.set_network_active(list.rows.iter().any(|row| row.running));
-                        ui.set_network_password_available(list.vpn_password_available);
-                        ui.set_network_keyring(list.keyring_available);
-                        ui.set_network_os_login(list.vpn_os_login);
-                        ui.set_network_keyring_label(list.keyring_label.into());
-                        let pending = list
-                            .rows
-                            .iter()
-                            .find_map(|r| r.certificate.as_ref().map(|c| (&r.profile.id, c)));
-                        ui.set_network_challenge(
-                            pending.map_or("", |(_, c)| c.token.as_str()).into(),
-                        );
-                        if let Some((id, certificate)) = pending {
-                            ui.set_network_challenge_id(id.as_str().into());
-                            ui.set_network_server(
-                                certificate
-                                    .port
-                                    .map_or_else(
-                                        || certificate.server.clone(),
-                                        |port| format!("{}:{port}", certificate.server),
-                                    )
-                                    .into(),
-                            );
-                            ui.set_network_can_pin(
-                                list.keyring_available && certificate.port.is_some(),
-                            );
-                            ui.set_network_changed_pin(certificate.changed);
-                            ui.set_network_cert_reason(certificate.reason.into());
-                            ui.set_network_pin(certificate.fingerprint.as_str().into());
+                        this.listed(ui, list, keyring);
+                        if saves {
+                            this.form_saved(ui, &job.1, None);
                         }
-                        let notice = list.rows.iter().find(|row| {
-                            row.profile.spec.kind.is_vpn()
-                                && (row.state == "failed"
-                                    || row.detail.starts_with("Connected. Could not save"))
-                        });
-                        ui.set_network_notice(
-                            refused
-                                .as_deref()
-                                .unwrap_or(notice.map_or(list.vpn_note.as_str(), |r| &r.detail))
-                                .into(),
-                        );
-                        let old = std::mem::replace(
-                            &mut this.network_state.borrow_mut().items,
-                            list.rows,
-                        );
-                        this.warn_new_changed_key(ui, &old);
-                        let open = this.network_state.borrow().form.to_string();
-                        if form.is_some_and(|form| form == open) {
-                            ui.set_network_editing(false);
+                        if let Some(text) = refused {
+                            this.notice(ui, &text, true);
                         }
                     }
-                    Err(e) => {
-                        let text = e.to_string();
-                        ui.set_network_notice(text.as_str().into());
-                        this.network_state.borrow_mut().refused = (!last).then_some(text);
+                    Err(error) => {
+                        let started = want.is_some();
+                        let text = this.refused(ui, error, want, saves.then_some(&job.1));
+                        if started {
+                            this.show_refusal(ui);
+                        }
+                        if let Some(text) = text.filter(|_| !last) {
+                            this.network_state.borrow_mut().refused = Some(text);
+                        }
                     }
                 }
                 this.network_next();
             },
         );
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::size;
-
-    #[test]
-    fn sizes_are_short() {
-        for (bytes, text) in [
-            (0, "0 B"),
-            (1023, "1023 B"),
-            (1024, "1.0 KiB"),
-            (1536, "1.5 KiB"),
-            (1024 * 1024 - 1, "1.0 MiB"),
-            (5 << 30, "5.0 GiB"),
-            (u64::MAX, "16777216.0 TiB"),
-        ] {
-            assert_eq!(size(bytes), text);
+    /// Returns the text that has to stay visible while other requests go on.
+    fn refused(
+        &self,
+        ui: &MainWindow,
+        error: anyhow::Error,
+        want: Option<Want>,
+        form: Option<&String>,
+    ) -> Option<String> {
+        let refusal = match error.downcast::<Refusal>() {
+            Ok(refusal) => refusal,
+            Err(error) => {
+                let text = error.to_string();
+                if let Some(form) = form {
+                    self.form_refused(ui, form, &text);
+                    return None;
+                }
+                self.notice(ui, &text, true);
+                return Some(text);
+            }
+        };
+        // The profile is stored, and only the connection has to be decided.
+        let mut want = want;
+        if let (Some(form), Some(id)) = (form, &refusal.saved) {
+            want = Some(self.form_saved(ui, form, Some(id)));
+        } else if let Some(form) = form {
+            self.form_refused(ui, form, &refusal.to_string());
+            return None;
+        }
+        let text = refusal.to_string();
+        let page = ui.global::<NetworkUi>();
+        let name = |id: &str| {
+            let state = self.network_state.borrow();
+            let row = state.row(id).map(|r| r.profile.spec.name.clone());
+            drop(state);
+            row.or_else(|| self.form_name()).unwrap_or_default()
+        };
+        match (refusal.reason, want) {
+            (ConnectRefusal::VpnActive { name: active, .. }, Some(mut want))
+                if matches!(want.how, How::Connect { .. }) =>
+            {
+                let button = format!("Switch to {}", name(&want.id));
+                let title = format!("{button}?");
+                let body = format!(
+                    "{active} is active, and only one VPN can be on at a time. It is disconnected first."
+                );
+                page.set_ask_row(want.id.as_str().into());
+                want.replace = true;
+                let texts = [title.as_str(), &body, &button];
+                self.question(ui, Asked::Start(want), "switch", texts, false);
+                None
+            }
+            (ConnectRefusal::ReviewNeeded { review }, Some(mut want)) => {
+                let title = format!("Review {}", name(&want.id));
+                let button = match want.how {
+                    How::Tunnel => "Start tunnel",
+                    How::Files(_) => "Add files",
+                    _ => "Connect",
+                };
+                page.set_ask_row(want.id.as_str().into());
+                let body =
+                    format!("Check this once. You are asked again only if it changes.\n\n{review}");
+                want.review = Some(review);
+                let texts = [title.as_str(), &body, button];
+                self.question(ui, Asked::Start(want), "review", texts, false);
+                None
+            }
+            (reason, _) => {
+                self.notice(ui, &text, true);
+                if matches!(reason, ConnectRefusal::Changed) {
+                    self.enqueue("network-refresh", String::new(), Work::action(Action::List));
+                }
+                Some(text)
+            }
         }
     }
+
+    fn listed(&self, ui: &MainWindow, list: Listing, keyring: bool) {
+        let page = ui.global::<NetworkUi>();
+        page.set_unreadable(list.unreadable.try_into().unwrap_or(i32::MAX));
+        page.set_no_keyring(if keyring { "" } else { form::NO_KEYRING }.into());
+        let old = {
+            let mut state = self.network_state.borrow_mut();
+            state.hosts = self.hosts.borrow().clone();
+            state.desktop_sign_in = list.desktop_sign_in;
+            state.setup = [list.setup.openvpn, list.setup.openconnect];
+            std::mem::replace(&mut state.items, list.rows)
+        };
+        let setup = {
+            let state = self.network_state.borrow();
+            let kinds = state.items.iter().map(|r| r.profile.spec.kind);
+            let mut texts: Vec<_> = kinds
+                .filter(|kind| kind.is_vpn())
+                .filter_map(|kind| state.setup(kind))
+                .collect();
+            texts.sort_unstable();
+            texts.dedup();
+            texts.join("\n")
+        };
+        page.set_setup(setup.into());
+        page.set_loaded(true);
+        self.show_network(ui);
+        self.warn_new_changed_key(ui, &old);
+        self.connections_changed(ui);
+    }
+}
+
+fn replaces(name: String) -> String {
+    format!("Replaces {name}.")
+}
+/// A list of texts for the page.
+fn strings(items: impl IntoIterator<Item = String>) -> ModelRc<slint::SharedString> {
+    rows(items.into_iter().map(Into::into).collect())
 }

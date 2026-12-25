@@ -55,12 +55,10 @@ pub(crate) async fn check_passphrase(bundle: &Bundle, passphrase: &Password) -> 
 }
 
 /// Files that only this user can read. Dropping it deletes them.
-#[allow(dead_code)] // scaffold: removed by vpn-openconnect and vpn-openvpn
 pub(super) struct PrivateFiles {
     folder: PathBuf,
     paths: BTreeMap<Material, PathBuf>,
 }
-#[allow(dead_code)] // scaffold: removed by vpn-openconnect and vpn-openvpn
 impl PrivateFiles {
     /// In a new folder that belongs to this database.
     pub(super) fn create(db: &Path, bundle: &Bundle) -> Result<Self, VpnError> {

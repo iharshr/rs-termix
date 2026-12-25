@@ -20,6 +20,7 @@
     "test:files": "node tests/files.mjs",
     "test:scripts": "node tests/scripts.mjs",
     "test:network": "node tests/network.mjs",
+    "test:vpn": "node tests/vpn.mjs",
     "test:docker": "node tests/docker.mjs",
     "test:account": "node tests/account.mjs",
     "test:account-live": "node tests/account-live.mjs",

@@ -49,7 +49,6 @@ pub(super) fn executable() -> Option<PathBuf> {
 }
 /// The bundled OpenVPN, and the program that it runs to change DNS. Only the installed
 /// application has them.
-#[allow(dead_code)] // For `openvpn::helper`, which does not start it yet.
 pub(super) fn openvpn() -> Option<(PathBuf, PathBuf)> {
     let files = [broker::OPENVPN, broker::DNS_UPDOWN].map(Path::new);
     (installed() && settings().is_some() && files.iter().all(|p| trusted(p)))

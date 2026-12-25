@@ -81,8 +81,11 @@ try {
       if (data.action === 'remove')
         bookmarks = bookmarks.filter((p) => p !== data.path);
       body = { paths: bookmarks };
-    } else if (url.pathname === '/api/ssh') {
-      body = { generation: 0, prompts: [] };
+    } else if (url.pathname === '/api/status') {
+      body = { generation: 0, prompts: [], vpn: null };
+    } else if (url.pathname === '/api/network') {
+      // The top bar asks once whether there is a VPN.
+      body = { rows: [] };
     } else if (url.pathname === '/api/scripts') {
       const input = route.request().postDataJSON();
       assert.equal(input.action, 'list');

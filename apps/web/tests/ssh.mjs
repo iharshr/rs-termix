@@ -34,6 +34,7 @@ try {
     prompts = [],
     generation = 0,
     networkRows = [],
+    networkActions = [],
     filesReply = null,
     dockerFailure = null,
     dockerCalls = 0,
@@ -110,8 +111,9 @@ try {
       hosts = [host];
       return reply(host);
     }
+    if (path === '/api/status')
+      return reply({ generation, prompts, vpn: null });
     if (path === '/api/ssh') {
-      if (body.action === 'prompts') return reply({ generation, prompts });
       actions.push(body);
       if (body.action === 'answer') {
         answers.push(body.answer);
@@ -131,17 +133,18 @@ try {
     }
     if (path === '/api/bookmarks') return reply({ paths: [] });
     if (path === '/api/scripts') return reply({ scripts: [] });
-    if (path === '/api/network')
+    if (path === '/api/network') {
+      networkActions.push(body);
       return reply({
         rows: networkRows,
-        vpnAvailable: false,
-        vpnPasswordAvailable: false,
-        vpnOsLogin: false,
         keyringLabel: 'OS keyring',
         keyringAvailable: false,
         tunnelsEnabled: true,
-        vpnNote: '',
+        unreadable: 0,
+        desktopSignIn: false,
+        setup: { openvpn: null, openconnect: null },
       });
+    }
     if (path === '/api/files') return filesReply(route);
     if (path === '/api/docker') {
       dockerCalls++;
@@ -985,19 +988,23 @@ try {
     .getByRole('button', { name: 'Network', exact: true })
     .click();
   const network = page.locator('.network-view');
-  await network.getByRole('button', { name: /^again.*reconnecting/ }).waitFor();
-  await network.getByRole('button', { name: /^login.*needs sign-in/ }).click();
-  await button(network, 'Sign in').click();
-  // Signing in goes through the same review as any other start.
-  await button(network, 'Sign in').waitFor({ state: 'hidden' });
-  await network.getByRole('button', { name: /^down/ }).click();
-  await button(network, 'Retry').waitFor();
-  await network.getByRole('button', { name: /^denied/ }).click();
-  await network.getByText(/Synthetic rejection/).waitFor();
+  const tunnelRow = (name) =>
+    network.getByRole('listitem', { name, exact: true });
+  await tunnelRow('again').getByText('Reconnecting…').waitFor();
+  await tunnelRow('login').getByText('Needs sign-in').waitFor();
+  // Signing in is a start like any other.
+  await button(tunnelRow('login'), 'Sign in').click();
+  await until(
+    () => networkActions.some((a) => a.action === 'start' && a.id === 'login'),
+    'tunnel sign-in',
+  );
+  await button(tunnelRow('down'), 'Retry').waitFor();
+  await tunnelRow('denied')
+    .getByText(/Synthetic rejection/)
+    .waitFor();
   for (const name of ['Retry', 'Sign in', 'Forget old key…'])
-    assert.equal(await button(network, name).count(), 0, name);
-  await network.getByRole('button', { name: /^changed/ }).click();
-  await button(network, 'Forget old key…').click();
+    assert.equal(await button(tunnelRow('denied'), name).count(), 0, name);
+  await button(tunnelRow('changed'), 'Forget old key…').click();
   await warning.waitFor();
   await button(warning, 'Cancel').click();
 
@@ -1043,11 +1050,9 @@ try {
     .getByRole('navigation', { name: 'Workspace navigation' })
     .getByRole('button', { name: 'Network', exact: true })
     .click();
-  const changedRow = network.getByRole('button', { name: /^changed/ });
-  // The row may still be open from before the reload.
-  if ((await network.getByText(/--known-hosts/).count()) === 0)
-    await changedRow.click();
-  await network.getByText(/Update that file/).waitFor();
+  await tunnelRow('changed')
+    .getByText(/Update that file/)
+    .waitFor();
   assert.equal(await button(network, 'Forget old key…').count(), 0);
   // Docker offers the same next steps. With --known-hosts, no forgetting.
   await page

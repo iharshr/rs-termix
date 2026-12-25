@@ -86,3 +86,131 @@ export type ScriptRun = {
   values: string[];
   preview: string;
 };
+
+/** What the VPN supervisor of the runtime shows. */
+export type VpnStage =
+  | 'off'
+  | 'resolving'
+  | 'signing-in'
+  | 'approval'
+  | 'configuring'
+  | 'connected'
+  | 'reconnecting'
+  | 'disconnecting'
+  | 'needs-sign-in'
+  | 'failed';
+export type VpnStatus = {
+  id: string;
+  name: string;
+  stage: VpnStage;
+  /** Connected since, Unix ms. */
+  since?: number;
+  address?: string;
+  server?: string;
+  /** From the actual routes. Missing when they are not known. */
+  routing?: 'all' | 'all-ipv4' | 'vpn-only';
+  bytesIn?: number;
+  bytesOut?: number;
+  attempt: number;
+  retryInMs?: number;
+  asking: boolean;
+  error?: { code: string; message: string };
+  notice?: string;
+};
+export type VpnRouting = 'all' | 'vpn-only' | 'server';
+/** Only what the page reads. The rest goes back to the server as it came. */
+export type OpenVpnSpec = {
+  remotes: { host: string; port: number; proto: string }[];
+  needs: string[];
+  password: boolean;
+  routing: VpnRouting;
+  unchecked?: boolean;
+};
+export type NetworkSpec = {
+  name: string;
+  kind: 'local' | 'remote' | 'dynamic' | 'openconnect' | 'openvpn';
+  host?: Pick<Host, 'id' | 'address' | 'username' | 'port'> | null;
+  listenPort?: number;
+  target?: string;
+  targetPort?: number;
+  gateway?: string;
+  protocol?: string;
+  username?: string;
+  group?: string;
+  os?: string;
+  needs?: string[];
+  openvpn?: OpenVpnSpec;
+};
+export type NetworkRow = {
+  profile: { id: string; revision: string; spec: NetworkSpec };
+  review: string;
+  state: string;
+  detail: string;
+  canStart: boolean;
+  running: boolean;
+  savedPassword: boolean;
+  savedPins: number;
+  code?: string;
+  hostKey?: unknown;
+  traffic?: {
+    connections: number;
+    total: number;
+    sent: number;
+    received: number;
+    lastError?: string;
+  };
+  vpn?: VpnStatus;
+  options?: { reconnect: boolean; onLaunch: boolean };
+  savedPassphrase?: boolean;
+  missing?: string[];
+};
+export type NetworkListing = {
+  rows: NetworkRow[];
+  keyringLabel: string;
+  keyringAvailable: boolean;
+  tunnelsEnabled: boolean;
+  /** Saved profiles of a newer version. */
+  unreadable: number;
+  desktopSignIn: boolean;
+  /** What to do before a kind of VPN works here, or null. */
+  setup: { openvpn: string | null; openconnect: string | null };
+};
+export type ImportLine = { line: number; directive: string; text: string };
+export type VpnImport = {
+  name: string;
+  username?: string;
+  hasPassword: boolean;
+  openvpn: OpenVpnSpec;
+  review: {
+    servers: string[];
+    signIn: string[];
+    routing: string[];
+    included: string[];
+    missing: { material: string; fileName: string }[];
+    warnings: string[];
+    refused: ImportLine[];
+    ignored: ImportLine[];
+    unknown: ImportLine[];
+    problems: ImportLine[];
+    signInFile: string | null;
+  };
+};
+/** `data` is base64. */
+export type DataFile = { name: string; data: string };
+export type ImportFiles = {
+  file: { name: string; text: string };
+  files: DataFile[];
+  skipUnknown?: boolean;
+};
+export type SaveVpn = {
+  id?: string;
+  revision?: string;
+  spec: NetworkSpec;
+  import?: ImportFiles;
+  certificate?: { files: DataFile[] };
+  removeCertificate?: boolean;
+  password?: string;
+  passphrase?: string;
+  remember: boolean;
+  connect: boolean;
+};

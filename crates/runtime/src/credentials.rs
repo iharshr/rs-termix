@@ -335,7 +335,32 @@ mod platform {
     pub(in super::super) const HANGS: &str = "fixture-hangs-in-the-keyring";
     static ENTRIES: LazyLock<Mutex<BTreeMap<String, Zeroizing<String>>>> =
         LazyLock::new(Default::default);
+    /// Texts that are held, and whether an entry with one arrived.
+    static HELD: LazyLock<Mutex<BTreeMap<String, bool>>> = LazyLock::new(Default::default);
+    /// Storing a value with this text waits until [`release`].
+    pub(in super::super) fn hold(text: &str) {
+        HELD.lock().unwrap().insert(text.into(), false);
+    }
+    pub(in super::super) fn arrived(text: &str) -> bool {
+        HELD.lock().unwrap().get(text) == Some(&true)
+    }
+    pub(in super::super) fn release(text: &str) {
+        HELD.lock().unwrap().remove(text);
+    }
+    /// Whether any entry has this text.
+    pub(in super::super) fn stored(text: &str) -> bool {
+        let entries = ENTRIES.lock().unwrap();
+        entries.values().any(|value| value.contains(text))
+    }
+    fn held(value: &str) -> bool {
+        let mut held = HELD.lock().unwrap();
+        let found = held.iter_mut().find(|(text, _)| value.contains(&***text));
+        found.map(|(_, arrived)| *arrived = true).is_some()
+    }
     pub(super) async fn set(key: &str, value: &str, _: &str) -> Result<()> {
+        while held(value) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
         if value.contains(REFUSED) {
             bail!("Test credential store refused the entry");
         }
@@ -370,7 +395,7 @@ mod platform {
 }
 
 #[cfg(test)]
-pub(super) use platform::{HANGS, LOCKED, REFUSED};
+pub(super) use platform::{HANGS, LOCKED, REFUSED, arrived, hold, release, stored};
 
 #[cfg(test)]
 mod tests {

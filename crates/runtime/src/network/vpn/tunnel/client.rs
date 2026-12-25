@@ -1,6 +1,8 @@
 //! The unprivileged side of the broker protocol: what `nm::activate` is on Linux.
+#[cfg(any(windows, target_os = "macos", test))]
+use super::super::{Asker, Need};
 #[cfg(any(windows, target_os = "macos"))]
-use super::super::{Asker, Interaction, Need, platform, status::setup};
+use super::super::{Interaction, platform, status::setup};
 use super::{
     super::{
         BoxFuture, Duration, Session, Stage, StageSender, Tunnel, TunnelEvent, TunnelInfo,
@@ -8,6 +10,8 @@ use super::{
     },
     protocol::{FromBroker, ToBroker, read, write},
 };
+#[cfg(any(windows, target_os = "macos", test))]
+use crate::ssh::{Answer, PromptKind};
 use tokio::{
     io::{AsyncRead, AsyncWrite, WriteHalf},
     sync::mpsc,
@@ -357,15 +361,32 @@ pub(super) async fn open(
     Ok(Box::new(tunnel))
 }
 
+/// The answer to a question of the client. The broker accepts no empty one and no line end,
+/// so such an answer is asked for again.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(super) async fn one_line(ask: &Asker, kind: PromptKind) -> Result<Zeroizing<String>, VpnError> {
+    loop {
+        let Answer::Fields { mut values } = ask.ask(Need::Code, kind.clone()).await? else {
+            return Err(VpnError::Internal);
+        };
+        if values.len() != 1 {
+            return Err(VpnError::Internal);
+        }
+        let value = values.remove(0).0;
+        if !value.is_empty() && !value.chars().any(char::is_control) {
+            return Ok(value);
+        }
+    }
+}
+
 /// Start a client through the broker. Dropping the future stops it again.
 #[cfg(any(windows, target_os = "macos"))]
-#[allow(dead_code)] // For `openconnect` and `openvpn`, which do not call it yet.
 pub(in crate::network::vpn) async fn start(
     request: ToBroker,
     ask: Asker,
     stage: &StageSender,
 ) -> Result<Box<dyn Tunnel>, VpnError> {
-    use crate::ssh::{Answer, Field, PromptKind};
+    use crate::ssh::Field;
     let silent = ask.interaction == Interaction::Silent;
     let question: Question = Box::new(move |text, echo| {
         let ask = ask.clone();
@@ -378,10 +399,7 @@ pub(in crate::network::vpn) async fn start(
                     echo,
                 }],
             };
-            match ask.ask(Need::Code, kind).await? {
-                Answer::Fields { mut values } if values.len() == 1 => Ok(values.remove(0).0),
-                _ => Err(VpnError::Internal),
-            }
+            one_line(&ask, kind).await
         })
     });
     open(request, silent, question, stage).await
