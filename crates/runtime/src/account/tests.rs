@@ -325,7 +325,13 @@ async fn oauth_provisions_once_and_syncs_encrypted_data_with_restricted_devices(
         "echo private"
     );
     assert_eq!(
-        b.inner.store.list_network_profiles().await.unwrap().len(),
+        b.inner
+            .store
+            .list_network_profiles()
+            .await
+            .unwrap()
+            .profiles
+            .len(),
         2
     );
     let m = server.lock().unwrap();
@@ -751,7 +757,13 @@ async fn encrypted_workspace_on_two_devices_auto_push_pull_restore_and_logout() 
         store.sync_state(REPO).await.unwrap()
     );
     assert_eq!(
-        b.inner.store.list_network_profiles().await.unwrap().len(),
+        b.inner
+            .store
+            .list_network_profiles()
+            .await
+            .unwrap()
+            .profiles
+            .len(),
         2
     );
     assert_eq!(

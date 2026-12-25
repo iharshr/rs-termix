@@ -14,7 +14,12 @@ mod docker;
 mod files;
 mod github_sync;
 mod identity;
+// Without a window there is nothing to raise.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+mod instance;
 mod network;
+#[allow(dead_code)] // scaffold: removed by desktop-ui
+mod notify;
 mod projects;
 mod scripts;
 mod ssh;
@@ -151,6 +156,15 @@ enum Command {
     },
 }
 impl Command {
+    /// For the commands that need the database for themselves.
+    fn role(&self) -> Option<instance::Role> {
+        match self {
+            #[cfg(feature = "desktop")]
+            Self::Desktop => Some(instance::Role::Desktop),
+            Self::Serve { .. } => Some(instance::Role::Serve),
+            _ => None,
+        }
+    }
     /// The name for the log, without arguments.
     fn name(&self) -> &'static str {
         match self {
@@ -378,18 +392,30 @@ async fn execute(cli: Cli, path: PathBuf) -> Result<()> {
     let known_hosts_file = cli.known_hosts.is_some();
     ssh::configure(cli.identity_file.clone(), cli.known_hosts.clone(), engine)?;
     terminal::configure(cli.identity_file, cli.known_hosts)?;
-    let store = if matches!(command, Command::Mcp { .. }) && path.try_exists()? {
+    let read_only = matches!(command, Command::Mcp { .. }) && path.try_exists()?;
+    if !read_only && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    // Held until this process ends.
+    let instance = match command.role() {
+        None => None,
+        Some(role) => match lock(&path, role).await? {
+            Some(instance) => Some(instance),
+            None => return Ok(()),
+        },
+    };
+    let store = if read_only {
         Store::open_read_only(&path).await?
     } else {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            tokio::fs::create_dir_all(parent).await?;
-        }
         Store::open(&path).await?
     };
     log::info!("catalog opened");
     match command {
         #[cfg(feature = "desktop")]
-        Command::Desktop => desktop::run(store, path).await?,
+        Command::Desktop => {
+            let instance = instance.expect("a desktop has the lock");
+            desktop::run(store, path, instance).await?;
+        }
         Command::Serve {
             port,
             enable_terminal,
@@ -431,6 +457,9 @@ async fn execute(cli: Cli, path: PathBuf) -> Result<()> {
                 "rs-termix listening at http://127.0.0.1:{port}{}",
                 app.terminal.fragment()
             );
+            network.watch_sleep();
+            let launch = (network.clone(), app.store.clone());
+            tokio::spawn(async move { launch.0.vpn_launch(&launch.1).await });
             let sessions = network.clone();
             let connections = engine.clone();
             let result = axum::serve(listener, router(app))
@@ -445,6 +474,7 @@ async fn execute(cli: Cli, path: PathBuf) -> Result<()> {
                 .await;
             network.shutdown().await;
             engine.shutdown().await;
+            drop(instance);
             result?;
         }
         Command::Hosts => println!(
@@ -477,6 +507,30 @@ async fn execute(cli: Cli, path: PathBuf) -> Result<()> {
     }
     Ok(())
 }
+/// One runtime per database. None: another desktop showed its window instead.
+async fn lock(db: &std::path::Path, role: instance::Role) -> Result<Option<instance::Instance>> {
+    let held = match instance::acquire(db, role).await {
+        Ok(Ok(instance)) => {
+            // What a killed process left behind, now that no other one can use it.
+            network::sweep(db);
+            return Ok(Some(instance));
+        }
+        Ok(Err(held)) => held,
+        Err(error) => {
+            return Err(error).with_context(|| format!("Could not lock {}", db.display()));
+        }
+    };
+    let Some(text) = held.message(role) else {
+        log::info!("the window of the running rs-termix was shown");
+        return Ok(None);
+    };
+    // Windows shows the error of `main` in a dialog.
+    #[cfg(all(feature = "desktop", not(windows)))]
+    if role == instance::Role::Desktop {
+        desktop::show_error(text);
+    }
+    bail!(text)
+}
 async fn shutdown_signal() {
     #[cfg(unix)]
     if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -493,6 +547,7 @@ async fn shutdown_signal() {
 fn router(app: App) -> Router {
     let router = Router::new()
         .route("/api/runtime", get(runtime_info))
+        .route("/api/status", get(status))
         .route("/api/diagnostics", get(diagnostics_bundle))
         .route(
             "/api/hosts",
@@ -517,7 +572,8 @@ fn router(app: App) -> Router {
         .route("/api/terminal/{id}", get(terminal_gateway::upgrade))
         .route(
             "/api/network",
-            post(network::handle).layer(DefaultBodyLimit::max(16 * 1024)),
+            // An imported VPN profile comes with its certificates and keys.
+            post(network::handle).layer(DefaultBodyLimit::max(512 * 1024)),
         )
         .route("/api/import/termix", post(import))
         .route(
@@ -672,6 +728,13 @@ async fn runtime_info(State(app): State<App>) -> Response {
 /// The same redacted text as `rs-termix diagnostics`.
 async fn diagnostics_bundle(State(app): State<App>) -> String {
     diagnostics::report(&app.db).await
+}
+/// What the page polls: open questions and the active VPN. Reads no database.
+async fn status(State(app): State<App>) -> Response {
+    let mut status = ssh::http::questions(&app.ssh);
+    app.network.vpn_polled();
+    status["vpn"] = json!(*app.network.vpn_status().borrow());
+    Json(status).into_response()
 }
 async fn ssh_request(State(app): State<App>, body: Bytes) -> Response {
     let access = ssh::http::Access {
@@ -988,27 +1051,30 @@ mod tests {
         app_at(path, enabled).await
     }
     async fn app_at(path: PathBuf, enabled: bool) -> (Router, String, PathBuf) {
-        let store = Store::open(&path).await.unwrap();
-        let ssh = ssh::Engine::with_options(store.clone(), &path, ssh::testing::options());
+        let (state, token) = state_at(&path, enabled).await;
+        (router(state), token, path)
+    }
+    async fn state_at(path: &std::path::Path, enabled: bool) -> (App, String) {
+        let store = Store::open(path).await.unwrap();
+        let ssh = ssh::Engine::with_options(store.clone(), path, ssh::testing::options());
         let terminal = Arc::new(terminal_gateway::TerminalState::new(enabled, ssh.clone()));
         let token = terminal.fragment().trim_start_matches("#token=").to_owned();
         (
-            router(App {
+            App {
                 known_hosts_file: false,
-                account: account::Manager::new(store.clone(), &path, false),
-                projects: projects::Manager::new(&path, store.clone(), false),
+                account: account::Manager::new(store.clone(), path, false),
+                projects: projects::Manager::new(path, store.clone(), false),
                 store,
                 authority: "127.0.0.1:4317".into(),
                 started: std::time::Instant::now(),
-                db: path.clone(),
-                ai: Arc::new(ai::Manager::disabled(&path)),
-                network: network::Manager::new(&path, enabled, false).with_engine(ssh.clone()),
-                docker: docker::Manager::new(&path, false).with_engine(ssh.clone()),
+                db: path.to_owned(),
+                ai: Arc::new(ai::Manager::disabled(path)),
+                network: network::Manager::new(path, enabled, false).with_engine(ssh.clone()),
+                docker: docker::Manager::new(path, false).with_engine(ssh.clone()),
                 terminal,
                 ssh,
-            }),
+            },
             token,
-            path,
         )
     }
     async fn call(
@@ -1373,6 +1439,166 @@ mod tests {
         })).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(error["error"].as_str().unwrap().contains("--enable-vpn"));
+        drop(app);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn only_a_desktop_and_a_server_need_the_database_for_themselves() {
+        let role = |args: &[&str]| {
+            let args = std::iter::once("rs-termix").chain(args.iter().copied());
+            Cli::parse_from(args).command.and_then(|c| c.role())
+        };
+        #[cfg(feature = "desktop")]
+        assert_eq!(role(&["desktop"]), Some(instance::Role::Desktop));
+        assert_eq!(
+            role(&["serve", "--enable-vpn"]),
+            Some(instance::Role::Serve)
+        );
+        for other in [
+            &["mcp"][..],
+            &["hosts"],
+            &["diagnostics"],
+            &["import", "file.json"],
+            &["sync", "owner/repo"],
+        ] {
+            assert_eq!(role(other), None, "{other:?}");
+        }
+    }
+    #[tokio::test]
+    async fn a_second_server_does_not_open_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("new/hosts.sqlite3");
+        std::fs::create_dir(dir.path().join("new")).unwrap();
+        let first = lock(&db, instance::Role::Serve).await.unwrap();
+        assert!(first.is_some());
+        let error = lock(&db, instance::Role::Serve).await.err().unwrap();
+        let text = instance::Held::Unresponsive.message(instance::Role::Serve);
+        assert_eq!(Some(error.to_string().as_str()), text);
+        assert!(!db.exists());
+        drop(first);
+        assert!(lock(&db, instance::Role::Serve).await.unwrap().is_some());
+        let missing = lock(&dir.path().join("no/db"), instance::Role::Serve).await;
+        assert!(
+            missing
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Could not lock")
+        );
+    }
+    #[tokio::test]
+    async fn the_status_names_the_vpn_that_connects_on_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite");
+        let (mut state, token) = state_at(&path, false).await;
+        state.network = network::Manager::new(&path, false, true).with_engine(state.ssh.clone());
+        let (network, store) = (state.network.clone(), state.store.clone());
+        let app = router(state);
+        network.vpn_launch(&store).await;
+        let read = async || {
+            let (status, body) = call(&app, &token, "GET", "/api/status", Value::Null).await;
+            assert_eq!(status, StatusCode::OK);
+            body["vpn"].clone()
+        };
+        assert_eq!(read().await, Value::Null);
+        let spec = serde_json::from_value(json!({
+            "name": "Office", "kind": "openconnect", "gateway": "192.0.2.1:443",
+            "protocol": "anyconnect", "username": "tester"
+        }));
+        let profile = store.save_network_profile(None, spec.unwrap()).await;
+        let id = profile.unwrap().id;
+        store.set_vpn_options(&id, true, true).await.unwrap();
+        // Silent: without a saved password it does not contact the server.
+        network.vpn_launch(&store).await;
+        let ended = network.vpn_status();
+        let ended = async move {
+            let mut status = ended;
+            let _ = status
+                .wait_for(|s| s.as_ref().is_some_and(|s| !s.active()))
+                .await;
+        };
+        let limit = std::time::Duration::from_secs(10);
+        tokio::time::timeout(limit, ended).await.unwrap();
+        let vpn = read().await;
+        assert_eq!(
+            (&vpn["id"], &vpn["name"], &vpn["stage"]),
+            (&json!(id), &json!("Office"), &json!("needs-sign-in"))
+        );
+        assert_eq!(vpn["error"]["code"], "needs-sign-in");
+        assert_eq!(
+            (&vpn["asking"], &vpn["bytesIn"]),
+            (&json!(false), &Value::Null)
+        );
+        network.shutdown().await;
+    }
+    #[tokio::test]
+    async fn status_is_authorized_and_lists_open_questions() {
+        let (app, token, path) = app().await;
+        let url = "/api/status";
+        let (status, _) = call(&app, "wrong", "GET", url, Value::Null).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, body) = call(&app, &token, "GET", url, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"generation": 0, "prompts": [], "vpn": null}));
+        drop(app);
+        let _ = std::fs::remove_file(path);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, token) = state_at(&dir.path().join("test.sqlite"), true).await;
+        let ssh = state.ssh.clone();
+        let app = router(state);
+        let subject = ssh::Subject {
+            host_id: None,
+            profile_id: Some("office".into()),
+            target: "Office".into(),
+        };
+        let kind = ssh::PromptKind::Password {
+            retry: false,
+            can_remember: true,
+        };
+        let question = ssh
+            .prompts()
+            .ask_about(subject, ssh::Purpose::Vpn, kind, None);
+        let page = async {
+            let (_, open) = call(&app, &token, "GET", url, Value::Null).await;
+            let prompts = open["prompts"].as_array().unwrap();
+            assert_eq!(prompts.len(), 1);
+            assert_eq!(prompts[0]["profileId"], "office");
+            assert_eq!(prompts[0]["purpose"], "vpn");
+            assert_eq!(prompts[0]["kind"], "password");
+            assert_ne!(open["generation"], 0);
+            let answer = json!({"action": "answer", "id": prompts[0]["id"],
+                "answer": {"type": "secret", "value": "do-not-reflect"}});
+            let (status, _) = call(&app, &token, "POST", "/api/ssh", answer).await;
+            assert_eq!(status, StatusCode::OK);
+            let (_, after) = call(&app, &token, "GET", url, Value::Null).await;
+            assert_eq!(after["prompts"], json!([]));
+            assert_ne!(after["generation"], open["generation"]);
+            assert!(!after.to_string().contains("do-not-reflect"));
+        };
+        // The question is asked first: join polls in this order.
+        let (answer, ()) = tokio::join!(question, page);
+        assert!(matches!(answer, Ok(ssh::Answer::Secret { .. })));
+    }
+
+    #[tokio::test]
+    async fn only_network_requests_may_carry_certificates() {
+        let (app, token, path) = app().await;
+        let padded = |size: usize| {
+            let empty = json!({"action": "list", "pad": ""}).to_string().len();
+            json!({"action": "list", "pad": "x".repeat(size - empty)})
+        };
+        let limit = 512 * 1024;
+        for (url, size, expected) in [
+            ("/api/network", limit, StatusCode::OK),
+            ("/api/network", limit + 1, StatusCode::PAYLOAD_TOO_LARGE),
+            ("/api/ssh", 16 * 1024 + 1, StatusCode::PAYLOAD_TOO_LARGE),
+            ("/api/docker", 16 * 1024 + 1, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let (status, _) = call(&app, &token, "POST", url, padded(size)).await;
+            assert_eq!(status, expected, "{url} {size}");
+        }
         drop(app);
         let _ = std::fs::remove_file(path);
     }

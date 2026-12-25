@@ -1,0 +1,657 @@
+// Every kit component in every state. Not part of the product: the crate
+// `crates/ui-kit-tests` compiles it, tests it and can show it in a window.
+import "../fonts/JetBrainsMono-Regular.ttf";
+import {
+    Badge, Banner, BusyBar, Button, ButtonSize, ButtonVariant, Checkbox, ConfirmDialog, ContextMenu, Dialog, DialogSize, DotState,
+    EmptyState, Field, IconButton, KitIcons, Label, List, ListKind, ListRow, Menu, MenuAction, MenuButton, Metrics, Micro, Muted, OutputLog,
+    Prose, RadioGroup, RadioOption, ScrollView, Segment, Select, Skeleton, Spinner, SplitHandle, StatusDot, Strong, Switch, TabItem, TabRow,
+    TextArea, TextField, Theme, TipHost, TipLayer, Title, Toast, ToastHost, ToastItem, Tone, ToolPane
+} from "widgets.slint";
+import { ComboBox, LineEdit, Palette, TextEdit } from "std-widgets.slint";
+
+export { Theme, TipLayer }
+
+component Group inherits Rectangle {
+    in property <string> title;
+    background: Theme.panel;
+    border-radius: Theme.r-2;
+    vertical-stretch: 0;
+    VerticalLayout {
+        padding: Theme.s-6;
+        spacing: Theme.s-5;
+        alignment: start;
+        Strong { text: root.title; }
+        @children
+    }
+}
+component Line inherits HorizontalLayout {
+    spacing: Theme.s-5;
+    alignment: start;
+}
+
+component Buttons inherits Group {
+    callback log(string);
+    title: "Buttons";
+    Line {
+        Button { text: "Primary"; variant: primary; clicked => { root.log("primary"); } }
+        Button { text: "Secondary"; clicked => { root.log("secondary"); } }
+        Button { text: "Ghost"; variant: ghost; clicked => { root.log("ghost"); } }
+        Button { text: "Danger"; variant: danger; clicked => { root.log("danger"); } }
+    }
+    Line {
+        Button { text: "Primary disabled"; variant: primary; enabled: false; clicked => { root.log("wrong"); } }
+        Button { text: "Disabled"; enabled: false; clicked => { root.log("wrong"); } }
+        Button { text: "With reason"; enabled: false; reason: "Choose an inventory file first."; clicked => { root.log("wrong"); } }
+    }
+    Line {
+        Button { text: "Busy"; busy: true; busy-label: "Connecting"; clicked => { root.log("wrong"); } }
+        Button { text: "Busy with icon"; icon: KitIcons.info; variant: primary; busy: true; clicked => { root.log("wrong"); } }
+        Button { text: "Pressed"; toggle: true; pressed: true; clicked => { root.log("pressed"); } }
+        Button { text: "Expanded"; expandable: true; expanded: true; clicked => { root.log("expanded"); } }
+    }
+    Line {
+        Button { text: "Small"; size: sm; icon: KitIcons.ok; tip: "A small button"; clicked => { root.log("small"); } }
+        Button { text: "Large"; size: lg; variant: primary; clicked => { root.log("large"); } }
+        IconButton { label: "Icon button"; icon: KitIcons.info; clicked => { root.log("icon"); } }
+        IconButton { label: "Icon disabled"; icon: KitIcons.info; enabled: false; clicked => { root.log("wrong"); } }
+        IconButton { label: "Icon reason"; icon: KitIcons.info; enabled: false; reason: "Nothing to show."; }
+        IconButton { label: "Icon busy"; icon: KitIcons.info; busy: true; }
+        IconButton { label: "Icon pressed"; icon: KitIcons.info; toggle: true; pressed: true; }
+        IconButton { label: "Icon expanded"; icon: KitIcons.info; expandable: true; expanded: true; }
+    }
+}
+
+component Fields inherits Group {
+    callback log(string);
+    title: "Fields";
+    TextField { label: "Text"; hint: "A name you will recognise."; value: "web-1"; accepted(text) => { root.log("accepted " + text); } edited(text) => { root.log("edited " + text); } }
+    TextField { label: "Empty"; placeholder: "example.org"; optional: true; }
+    TextField { label: "Clearable"; value: "query"; clearable: true; icon: KitIcons.info; }
+    TextField { label: "Secret"; value: "synthetic"; secret: true; }
+    TextField { label: "Prompt secret"; value: "synthetic"; secret: true; revealable: false; }
+    TextField { label: "Text invalid"; value: "a b"; error: "Remove the space."; }
+    TextField { label: "Text disabled"; value: "fixed"; enabled: false; }
+    TextField { label: "Text read-only"; value: "read"; read-only: true; }
+    TextField { label: "Text required"; required: true; }
+    TextField { label: "Hidden label"; hide-label: true; placeholder: "Filter"; size: sm; }
+}
+
+component Areas inherits Group {
+    callback log(string);
+    title: "Areas and selects";
+    TextArea { label: "Area"; value: "one\ntwo"; rows: 2; edited(text) => { root.log("area"); } }
+    TextArea { label: "Area invalid"; rows: 2; error: "Enter at least one line."; placeholder: "Lines"; }
+    TextArea { label: "Area disabled"; rows: 2; value: "fixed"; enabled: false; }
+    TextArea { label: "Area read-only"; rows: 2; value: "read"; read-only: true; }
+    TextArea { label: "Area required"; rows: 2; required: true; }
+    Select {
+        label: "Select";
+        options: ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Kappa"];
+        current: 1;
+        selected(index) => { root.log("select " + index); }
+    }
+    Select { label: "Select empty"; options: ["Alpha", "Beta"]; hint: "Nothing is chosen yet."; }
+    Select { label: "Select invalid"; options: ["Alpha"]; error: "Choose one."; }
+    Select { label: "Select disabled"; options: ["Alpha"]; current: 0; enabled: false; }
+    Field {
+        label: "Field";
+        hint: "Several controls under one label.";
+        Line {
+            Button { text: "Left"; }
+            Button { text: "Right"; }
+        }
+    }
+}
+
+component Choices inherits Group {
+    callback log(string);
+    in-out property <bool> vpn;
+    title: "Choices";
+    Line {
+        Checkbox { label: "Check"; toggled(on) => { root.log(on ? "check on" : "check off"); } }
+        Checkbox { label: "Checked"; checked: true; }
+        Checkbox { label: "Mixed"; indeterminate: true; }
+        Checkbox { label: "Check invalid"; invalid: true; }
+    }
+    Line {
+        Checkbox { label: "Check disabled"; enabled: false; toggled => { root.log("wrong"); } }
+        Checkbox { label: "Checked disabled"; checked: true; enabled: false; }
+        Checkbox { label: "Check bare"; hide-label: true; on-tint: true; }
+        Checkbox { label: "Check hint"; hint: "Kept on this device."; }
+    }
+    Line {
+        // Controlled: it moves only when the owner says so.
+        Switch { label: "Office VPN"; show-label: true; checked: root.vpn; tip: "Connect"; toggled(on) => { root.log(on ? "switch on" : "switch off"); } }
+        Switch { label: "Switch on"; checked: true; show-label: true; }
+        Switch { label: "Switch busy"; busy: true; state-text: "Connecting"; show-label: true; toggled(on) => { root.log(on ? "wrong" : "cancel"); } }
+    }
+    Line {
+        Switch { label: "Switch error"; checked: true; error: "The server refused."; show-label: true; toggled(on) => { root.log(on ? "retry" : "wrong"); } }
+        Switch { label: "Switch disabled"; enabled: false; show-label: true; toggled => { root.log("wrong"); } }
+        Switch { label: "Switch reason"; enabled: false; reason: "Import a profile first."; show-label: true; toggled => { root.log("wrong"); } }
+    }
+    RadioGroup {
+        label: "Radio";
+        current: 0;
+        options: [
+            { label: "Radio one" }, { label: "Radio off", disabled: true }, { label: "Radio two", hint: "With a second line." }
+        ];
+        selected(index) => { root.log("radio " + index); }
+    }
+    Line {
+        RadioGroup { label: "Radio disabled"; horizontal: true; current: 0; enabled: false; options: [{ label: "Yes" }, { label: "No" }]; }
+        RadioGroup { label: "Radio invalid"; horizontal: true; error: "Choose one."; options: [{ label: "Left" }, { label: "Right" }]; }
+    }
+    Line {
+        Segment { label: "Segment"; current: 0; options: [{ label: "Pull" }, { label: "Push" }, { label: "Never", disabled: true }]; selected(index) => { root.log("segment " + index); } }
+        Segment { label: "Segment disabled"; current: 1; enabled: false; options: [{ label: "Off" }, { label: "On" }]; }
+    }
+}
+
+component States inherits Group {
+    callback log(string);
+    title: "States";
+    Line {
+        StatusDot { state: on; label: "Connected"; }
+        StatusDot { state: busy; label: "Connecting"; }
+        StatusDot { state: warn; label: "Degraded"; }
+        StatusDot { state: bad; label: "Failed"; }
+        StatusDot { state: off; label: "Off"; }
+        StatusDot { state: on; label: "Dot alone"; hide-label: true; }
+    }
+    Line {
+        Badge { text: "12"; }
+        Badge { text: "accent"; tone: accent; }
+        Badge { text: "ok"; tone: ok; }
+        Badge { text: "warn"; tone: warn; }
+        Badge { text: "bad"; tone: bad; }
+        Badge { text: "info"; tone: info; }
+        Spinner { size: Theme.icon-sm; label: "Spinner small"; }
+        Spinner { label: "Spinner"; }
+        Spinner { size: Theme.icon-lg; label: "Spinner large"; }
+    }
+    BusyBar { height: Theme.s-1; }
+    TabRow {
+        label: "Tabs";
+        tabs: [{ label: "Containers", count: 4 }, { label: "Images", busy: true }, { label: "Nothing", disabled: true }, { label: "Volumes" }];
+        selected(index) => { root.log("tab " + index); }
+    }
+    Banner { tone: info; text: "A host was imported."; dismissable: true; dismissed => { root.log("banner dismissed"); } }
+    Banner { tone: ok; text: "The backup is complete."; }
+    Banner { tone: warn; title: "Not encrypted"; text: "FTP sends the password in clear text."; }
+    Banner { tone: bad; title: "Could not connect to web-1"; text: "The server refused the password."; action: "Edit host"; acted => { root.log("banner acted"); } }
+    Skeleton { label: "Loading hosts"; rows: 2; }
+    EmptyState { title: "No hosts yet"; text: "Add one, or import a list."; }
+    EmptyState {
+        compact: true;
+        icon: KitIcons.info;
+        title: "No tunnels yet";
+        text: "A tunnel forwards a port of this device.";
+        Button { text: "Add tunnel"; clicked => { root.log("empty"); } }
+    }
+}
+
+component Words inherits Group {
+    title: "Text";
+    Title { text: "Title"; }
+    Label { text: "Label"; }
+    Muted { text: "Muted"; }
+    Micro { text: "Micro"; }
+    Prose { text: "Prose is for sentences. It wraps where the column ends and uses the other face."; }
+    Rectangle {
+        height: 6 * Theme.lh-body;
+        OutputLog { text: "line 1\nline 2\nline 3"; }
+    }
+}
+
+export component Gallery inherits Window {
+    in property <string> page;
+    in-out property <string> log;
+    in-out property <bool> vpn;
+    // The name of the dialog to show, see below.
+    in-out property <string> overlay;
+    in-out property <bool> dirty;
+    in-out property <string> confirm-error;
+    in property <[ToastItem]> toasts;
+    in property <string> polite;
+    in property <string> assertive;
+    in property <bool> program-guard;
+    out property <bool> opener-focused: opener.has-focus;
+    out property <bool> second-focused: second.has-focus;
+    in-out property <bool> opener-there: true;
+    // What is right of or below the split line.
+    in-out property <float> split: 50;
+    in property <[MenuAction]> actions: [
+        { label: "Open", keys: "Enter" },
+        { label: "Pinned", checkable: true, checked: true },
+        { label: "Move up", disabled: true, reason: "It is the first one." },
+        { label: "Copy name", icon: KitIcons.info },
+        { label: "Paste", disabled: true },
+        { label: "Delete…", danger: true, separator: true }
+    ];
+    function add(text: string) { root.log += text + ";"; }
+    public function focus-opener() { opener.focus(); }
+    public function show-toast-focus() { toast-host.focus-first-toast(); }
+    // The order of the contract: the opener, else the next thing that is there.
+    function give-back() {
+        root.add("restore");
+        if root.opener-there { opener.focus(); } else { second.focus(); }
+    }
+
+    // The program does the same: `TextArea` and the scroll bars are the toolkit's.
+    init => { Palette.color-scheme = ColorScheme.dark; }
+    title: "UI kit";
+    default-font-family: Theme.font-mono;
+    default-font-size: Theme.fs-body;
+    background: Theme.bg;
+    preferred-width: 1280px;
+    preferred-height: 1000px;
+
+    ScrollView {
+        page-body := VerticalLayout {
+            width: parent.visible-width;
+            padding: Theme.inset;
+            spacing: Theme.s-6;
+            alignment: start;
+            if root.page == "" || root.page == "buttons": Buttons { log(text) => { root.add(text); } }
+            if root.page == "" || root.page == "fields": Fields { log(text) => { root.add(text); } }
+            if root.page == "" || root.page == "areas": Areas { log(text) => { root.add(text); } }
+            if root.page == "" || root.page == "choices": Choices { vpn: root.vpn; log(text) => { root.add(text); } }
+            if root.page == "" || root.page == "states": States { log(text) => { root.add(text); } }
+            if root.page == "" || root.page == "text": Words { }
+            Group {
+                title: "Overlays";
+                Line {
+                    opener := Button { text: "Opener"; visible: root.opener-there; clicked => { root.overlay = "dialog"; } }
+                    second := Button { text: "Second"; clicked => { root.overlay = "confirm"; } }
+                    MenuButton { text: "Actions"; items: root.actions; selected(index) => { root.add("menu " + index); } }
+                    MenuButton { label: "More"; icon-only: true; items: root.actions; }
+                }
+                ContextMenu {
+                    height: Theme.h-lg;
+                    label: "Area menu";
+                    items: root.actions;
+                    selected(index) => { root.add("context " + index); }
+                    restore-focus => { root.give-back(); }
+                    Rectangle {
+                        border-width: Theme.border-width;
+                        border-color: Theme.line-strong;
+                        Button { text: "Inside"; x: Theme.s-4; width: self.min-width; }
+                    }
+                }
+                split-box := Rectangle {
+                    height: 2 * Theme.h-lg;
+                    Rectangle {
+                        x: 0px;
+                        width: handle.x;
+                        background: Theme.raised;
+                    }
+                    handle := SplitHandle {
+                        label: "Resize parts";
+                        x: (split-box.width - self.width) * self.value / 100;
+                        across: split-box.height;
+                        extent: split-box.width - self.width;
+                        value <=> root.split;
+                        released(value) => { root.add("split " + round(value)); }
+                    }
+                }
+            }
+        }
+    }
+    toast-host := ToastHost {
+        toasts: root.toasts;
+        polite: root.polite;
+        assertive: root.assertive;
+        held: root.overlay != "";
+        dismissed(id) => { root.add("dismissed " + id); }
+        acted(id) => { root.add("acted " + id); }
+        restore-focus => { root.give-back(); }
+    }
+    fields-dialog := Dialog {
+        property <bool> with-fields: root.overlay == "dialog" || root.overlay == "guard" || root.overlay == "busy";
+        open: self.with-fields;
+        title: "Edit host";
+        size: md;
+        text: "The name is shown in the list.";
+        action: "Save host";
+        guard: root.overlay == "guard";
+        busy: root.overlay == "busy";
+        dirty: root.dirty;
+        close-button: true;
+        focus-first => { host-name.focus(); }
+        typed => { return root.program-guard; }
+        closed(why) => { root.add("closed " + why); root.overlay = ""; }
+        confirmed => { root.add("confirmed"); root.overlay = ""; }
+        restore-focus => { root.give-back(); }
+        host-name := TextField { label: "Host name"; value: "web-1"; accepted => { root.add("enter"); } }
+        Checkbox { label: "Remember on this device"; }
+    }
+    Dialog {
+        open: root.overlay == "bare" || root.overlay == "long";
+        title: "Changed host key";
+        cancel-text: "Close";
+        text: root.overlay == "bare" ? "Nothing to decide here."
+            : "This text is much longer than any window is high, so the body scrolls while title and buttons stay where they are. "
+                + "This text is much longer than any window is high, so the body scrolls while title and buttons stay where they are. "
+                + "This text is much longer than any window is high, so the body scrolls while title and buttons stay where they are. "
+                + "This text is much longer than any window is high, so the body scrolls while title and buttons stay where they are. "
+                + "This text is much longer than any window is high, so the body scrolls while title and buttons stay where they are. "
+                + "This text is much longer than any window is high, so the body scrolls while title and buttons stay where they are.";
+        closed(why) => { root.add("closed " + why); root.overlay = ""; }
+        restore-focus => { root.give-back(); }
+    }
+    ConfirmDialog {
+        open: root.overlay == "confirm" || root.overlay == "confirm-busy";
+        title: "Delete notes.txt?";
+        text: "This permanently deletes the file from server. It cannot be undone.";
+        items: ["/srv/notes.txt", "/srv/notes.bak"];
+        verb: "Delete file";
+        checkbox: "Also delete the backup";
+        busy: root.overlay == "confirm-busy";
+        error: root.confirm-error;
+        closed(why) => { root.add("closed " + why); root.overlay = ""; }
+        confirmed => { root.add("confirmed"); root.opener-there = false; root.overlay = ""; }
+        restore-focus => { root.give-back(); }
+    }
+    Dialog {
+        open: root.overlay == "danger";
+        title: "The host key has changed";
+        text: "The server may be a different one.";
+        danger: true;
+        icon: KitIcons.warn;
+        action: "Forget the old key";
+        start-on-cancel: true;
+        closed(why) => { root.add("closed " + why); root.overlay = ""; }
+        confirmed => { root.add("confirmed"); root.overlay = ""; }
+        restore-focus => { root.give-back(); }
+    }
+    // No fields, and only its buttons close it.
+    Dialog {
+        open: root.overlay == "notice";
+        title: "The profile is ready";
+        text: "It was imported from a file.";
+        action: "Connect now";
+        dismissable: false;
+        close-button: true;
+        closed(why) => { root.add("closed " + why); root.overlay = ""; }
+        confirmed => { root.add("confirmed"); root.overlay = ""; }
+        restore-focus => { root.give-back(); }
+    }
+    ConfirmDialog {
+        open: root.overlay == "confirm-long";
+        title: "Delete the directory with the very long name that needs more than one line in the title?";
+        text: "Everything in it is deleted from the server, including what other people have put there since the list was last read. It cannot be undone.";
+        items: ["/srv/a-directory-with-a-name-that-is-longer-than-the-dialog-is-wide/and-another-one-below-it"];
+        verb: "Delete the directory";
+        closed(why) => { root.add("closed " + why); root.overlay = ""; }
+        restore-focus => { root.give-back(); }
+    }
+    ConfirmDialog {
+        open: root.overlay == "typed";
+        title: "Delete volume data?";
+        text: "Every file in it is lost.";
+        verb: "Delete volume";
+        type-to-confirm: "data";
+        closed(why) => { root.add("closed " + why); root.overlay = ""; }
+        confirmed => { root.add("confirmed"); root.overlay = ""; }
+        restore-focus => { root.give-back(); }
+    }
+    ConfirmDialog {
+        open: root.overlay == "plain";
+        title: "Close the tab?";
+        text: "The session ends.";
+        verb: "Close tab";
+        danger: false;
+        closed(why) => { root.add("closed " + why); root.overlay = ""; }
+        confirmed => { root.add("confirmed"); root.overlay = ""; }
+        restore-focus => { root.give-back(); }
+    }
+    TipHost { }
+}
+
+export struct SampleRow { name: string, detail: string, level: int, folder: bool, open: bool, selected: bool, busy: bool }
+
+export component Lists inherits Window {
+    in property <[SampleRow]> rows;
+    in property <ListKind> kind: grid;
+    in-out property <string> log;
+    out property <int> active: list.active;
+    out property <bool> list-focused: list.has-focus;
+    function add(text: string) { root.log += text + ";"; }
+    public function focus-list() { list.focus(); }
+    callback find(string) -> int;
+    default-font-family: Theme.font-mono;
+    default-font-size: Theme.fs-body;
+    background: Theme.bg;
+    preferred-width: 480px;
+    preferred-height: 400px;
+    VerticalLayout {
+        Button { text: "Before"; }
+        list := List {
+            label: "Files";
+            kind: root.kind;
+            count: root.rows.length;
+            multiple: true;
+            searchable: true;
+            find(text) => { return root.find(text); }
+            activated(index) => { root.add("open " + index); }
+            toggled(index) => { root.add("toggle " + index); }
+            chosen(index) => { root.add("choose " + index); }
+            extended(from, to) => { root.add("extend " + from + "-" + to); }
+            select-all => { root.add("all"); }
+            context(index) => { root.add("context " + index); }
+            for row[index] in root.rows: ListRow {
+                index: index;
+                state: list.state;
+                label: row.name;
+                description: row.detail;
+                selected: row.selected;
+                busy: row.busy;
+                level: row.level;
+                expandable: row.folder;
+                expanded: row.open;
+                clicked(shift, control) => { list.press(index, shift, control); }
+                activated => { root.add("open " + index); }
+                context(x, y) => { root.add("context " + index); }
+                expand(open) => { root.add((open ? "expand " : "collapse ") + index); }
+                focus-controls => { more.focus(); }
+                leave => { list.focus(); }
+                Label { text: row.name; horizontal-stretch: 1; overflow: elide; accessible-role: none; }
+                Muted { text: row.detail; accessible-role: none; }
+                VerticalLayout {
+                    alignment: center;
+                    more := Button {
+                        text: "Stop";
+                        label: "Stop " + row.name;
+                        size: sm;
+                        tab-stop: false;
+                        ring-inset: true;
+                        clicked => { root.add("stop " + index); }
+                    }
+                }
+            }
+        }
+        Button { text: "After"; }
+    }
+    TipHost { }
+}
+
+// The pane helper, around the toolkit controls that today's panes still use.
+// They only compile with the feature list of the runtime.
+export component Panes inherits Window {
+    default-font-family: Theme.font-mono;
+    default-font-size: Theme.fs-body;
+    background: Theme.bg;
+    out property <length> content: pane.content-width;
+    pane := ToolPane {
+        VerticalLayout {
+            alignment: start;
+            Label { text: "Pane"; }
+            LineEdit { accessible-label: "Line"; }
+            TextEdit { accessible-label: "Lines"; height: Theme.row-two; }
+            ComboBox { accessible-label: "Box"; model: ["One", "Two"]; }
+        }
+    }
+}
+
+// How large a text wants to be. The tests compare it with the room it got.
+export component Measure inherits Window {
+    in property <string> kind;
+    in property <string> text;
+    in property <length> room;
+    default-font-family: Theme.font-mono;
+    out property <length> wide: root.kind == "Title" ? title.preferred-width : root.kind == "Strong" ? strong.preferred-width
+        : root.kind == "Muted" ? muted.preferred-width : root.kind == "Micro" ? micro.preferred-width
+        : root.kind == "Prose" ? prose.preferred-width : label.preferred-width;
+    out property <length> high: root.kind == "Title" ? title.preferred-height : root.kind == "Strong" ? strong.preferred-height
+        : root.kind == "Muted" ? muted.preferred-height : root.kind == "Micro" ? micro.preferred-height
+        : root.kind == "Prose" ? prose.preferred-height : label.preferred-height;
+    title := Title { text: root.text; width: root.room; wrap: word-wrap; }
+    strong := Strong { text: root.text; width: root.room; wrap: word-wrap; }
+    muted := Muted { text: root.text; width: root.room; wrap: word-wrap; }
+    micro := Micro { text: root.text; width: root.room; wrap: word-wrap; }
+    prose := Prose { text: root.text; width: root.room; }
+    label := Label { text: root.text; width: root.room; wrap: word-wrap; }
+}
+
+// One component, alone, with the same words and size in every state. What
+// differs in two pictures of it is what the state itself draws.
+export component Specimen inherits Window {
+    in property <string> kind;
+    // As in `states.json`. An unknown name looks like the default.
+    in property <string> state;
+    property <bool> disabled: root.state == "disabled" || root.state == "reason";
+    property <string> why: root.state == "reason" ? "Why" : "";
+    property <bool> busy: root.state == "busy";
+    property <bool> invalid: root.state == "invalid";
+    property <Tone> tone: root.state == "ok" ? Tone.ok : root.state == "warn" ? Tone.warn : root.state == "bad" ? Tone.bad
+        : root.state == "accent" ? Tone.accent : root.state == "info" || root.kind == "Banner" || root.kind == "Toast" ? Tone.info : Tone.neutral;
+    public function open-menu() { menu.open-at(0px, 0px); }
+    default-font-family: Theme.font-mono;
+    default-font-size: Theme.fs-body;
+    background: Theme.bg;
+    preferred-width: 480px;
+    preferred-height: 400px;
+    VerticalLayout {
+        padding: Theme.s-6;
+        alignment: start;
+        if root.kind == "Button" || root.kind == "IconButton": Button {
+            text: "Text";
+            icon-only: root.kind == "IconButton";
+            icon: self.icon-only ? KitIcons.info : @image-url("");
+            enabled: !root.disabled;
+            reason: root.why;
+            busy: root.busy;
+            toggle: true;
+            pressed: root.state == "toggled";
+            expandable: true;
+            expanded: root.state == "expanded";
+        }
+        if root.kind == "TextInput": TextField {
+            label: "Label";
+            value: "text";
+            enabled: !root.disabled;
+            invalid: root.invalid;
+            read-only: root.state == "readonly";
+            required: root.state == "required";
+        }
+        if root.kind == "TextArea": TextArea {
+            label: "Label";
+            value: "text";
+            enabled: !root.disabled;
+            invalid: root.invalid;
+            read-only: root.state == "readonly";
+            required: root.state == "required";
+        }
+        if root.kind == "Select": Select {
+            label: "Label";
+            options: ["text"];
+            current: 0;
+            enabled: !root.disabled;
+            invalid: root.invalid;
+        }
+        if root.kind == "Checkbox": Checkbox {
+            label: "Label";
+            enabled: !root.disabled;
+            invalid: root.invalid;
+            checked: root.state == "checked";
+            indeterminate: root.state == "mixed";
+        }
+        if root.kind == "RadioGroup": RadioGroup {
+            label: "Label";
+            options: [{ label: "One", disabled: root.state == "disabled-option" }, { label: "Two" }];
+            current: root.state == "checked" ? 0 : -1;
+            enabled: !root.disabled;
+            invalid: root.invalid;
+        }
+        if root.kind == "Switch": Switch {
+            label: "Label";
+            show-label: true;
+            enabled: !root.disabled;
+            reason: root.why;
+            busy: root.busy;
+            error: root.state == "error" ? "Failed" : "";
+            checked: root.state == "on";
+        }
+        if root.kind == "Tabs": TabRow {
+            label: "Label";
+            tabs: [{ label: "Text", busy: root.busy, disabled: root.disabled }, { label: "Other" }];
+            current: root.state == "selected" ? 0 : -1;
+        }
+        if root.kind == "ListRow": ListRow {
+            state: { active: root.state == "active" ? 0 : 1, ring: true, count: 2 };
+            label: "Text";
+            busy: root.busy;
+            selected: root.state == "selected";
+            Label { text: "Text"; horizontal-stretch: 1; }
+        }
+        if root.kind == "Banner": Banner {
+            tone: root.tone;
+            text: "Text";
+        }
+        if root.kind == "Toast": Toast { item: { text: "Text", tone: root.tone }; }
+        if root.kind == "Badge": HorizontalLayout {
+            alignment: start;
+            Badge { text: "Text"; tone: root.tone; }
+        }
+        if root.kind == "StatusDot": StatusDot {
+            label: "Text";
+            hide-label: true;
+            state: root.busy ? DotState.busy : root.state == "warn" ? DotState.warn : root.state == "bad" ? DotState.bad
+                : root.state == "off" ? DotState.off : DotState.on;
+        }
+        if root.kind == "EmptyState": EmptyState {
+            title: "Title";
+            text: "Text";
+            compact: root.state == "compact";
+        }
+        if root.kind == "Spinner": Spinner { label: root.state == "labelled" ? "Text" : ""; }
+    }
+    menu := Menu {
+        x: 40px;
+        y: 40px;
+        label: "Label";
+        items: [
+            { label: "Other" },
+            { label: "Text", disabled: root.disabled, reason: root.why, checkable: root.state == "checked", checked: root.state == "checked" }
+        ];
+    }
+    Dialog {
+        open: root.kind == "Dialog";
+        title: "Title";
+        text: "Text";
+        action: "Action";
+        busy: root.busy;
+        danger: root.state == "danger";
+        guard: root.state == "guard";
+    }
+    ConfirmDialog {
+        open: root.kind == "ConfirmDialog";
+        title: "Title";
+        text: "Text";
+        verb: "Action";
+        busy: root.busy;
+        danger: root.state == "danger";
+        error: root.state == "error" ? "Failed" : "";
+    }
+}

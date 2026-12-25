@@ -18,10 +18,15 @@ import subprocess
 import tarfile
 import tempfile
 
+import check_sso
+import vpn_bundle
+
 APP = Path('Library/rs-termix/rs-termix.app/Contents')
 LABEL = 'io.github.rs-termix.vpn'
 SOCKET = f'/var/run/{LABEL}.sock'
 ROOT = Path(__file__).resolve().parent.parent
+# The exact release bundled; keep equal to windows/dependencies.json.
+OPENVPN_VERSION = '2.7.10'
 
 
 def run(*args):
@@ -134,12 +139,50 @@ def verify_relocated(images):
             raise RuntimeError(f'External rpath after relocation: {image}')
 
 
+def require_formula(info):
+    """Homebrew must offer exactly the pinned OpenVPN release."""
+    version = json.loads(info)['formulae'][0]['versions']['stable']
+    vpn_bundle.require_openvpn(version)
+    if version != OPENVPN_VERSION:
+        raise ValueError(f'Homebrew has OpenVPN {version}; this package pins {OPENVPN_VERSION}. '
+                         'Review the new release, then update the pin.')
+
+
+def dns_updown(keg):
+    """The DNS hook installed by the verified bottle, never an edited etc copy."""
+    keg = keg.resolve(strict=True)
+    found = {p.resolve() for p in keg.rglob('dns-updown') if p.is_file()}
+    if len(found) != 1 or not next(iter(found)).is_relative_to(keg):
+        raise RuntimeError('Expected exactly one dns-updown script in the OpenVPN keg')
+    script = found.pop()
+    if any(path in script.read_text() for path in ('/opt/homebrew', '/usr/local')):
+        raise RuntimeError('dns-updown contains an external Homebrew path')
+    return script
+
+
+def is_notice(name):
+    """Whether a collected source file is installed beside the app."""
+    return (Path(name).suffix in ('.json', '.txt', '.md') or 'LICENSE' in name or 'COPYING' in name
+            or re.match(r'(?:licen[cs]e|copying|copyright|notice)', name, re.I) is not None)
+
+
+def install_notices(sources, notices):
+    for file in sources.rglob('*'):
+        if file.is_file() and is_notice(file.name):
+            copy(file, notices / file.relative_to(sources), 0o644)
+
+
 def launch_plist():
     return {'Label': LABEL, 'ProgramArguments': ['/' + str(APP / 'MacOS/rs-termix'), '--vpn-service'],
             'UserName': 'root', 'GroupName': 'wheel', 'WorkingDirectory': '/',
-            'EnvironmentVariables': {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C'},
+            # A bundled OpenSSL must not read configuration from a Homebrew folder.
+            'EnvironmentVariables': {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C',
+                                     'OPENSSL_CONF': '/dev/null'},
             'Sockets': {'VPN': {'SockFamily': 'Unix', 'SockType': 'stream',
                                 'SockPathName': SOCKET, 'SockPathMode': 0o666}},
+            # The broker's slowest clean stop takes about 21 s (signal, interrupt, then kill); launchd's
+            # default limit of 20 s would kill it first and leave routes or DNS changed.
+            'ExitTimeOut': 30,
             'ProcessType': 'Interactive', 'Umask': 0o077}
 
 
@@ -153,6 +196,9 @@ def build(binary, output, version):
     output.parent.mkdir(parents=True, exist_ok=True)
     cellar = Path(run('brew', '--cellar').strip()).resolve()
     oc = Path(run('brew', '--prefix', 'openconnect').strip()) / 'bin/openconnect'
+    require_formula(run('brew', 'info', '--json=v2', '--formula', 'openvpn'))
+    openvpn_keg = Path(run('brew', '--prefix', 'openvpn').strip()).resolve(strict=True)
+    ovpn = openvpn_keg / 'sbin/openvpn'
     arch = 'arm64' if platform.machine() == 'arm64' else 'x86_64'
     with tempfile.TemporaryDirectory(prefix='rs-termix-vpn-pkg-') as temporary:
         temp = Path(temporary)
@@ -160,9 +206,12 @@ def build(binary, output, version):
         contents = payload / APP
         vpn = contents / 'Resources/vpn'
         images, formulae = bundle_images([(binary, contents / 'MacOS/rs-termix'),
-                                          (oc, vpn / 'openconnect')], vpn / 'lib', arch, cellar)
+                                          (oc, vpn / 'openconnect'),
+                                          (ovpn, vpn / 'openvpn')], vpn / 'lib', arch, cellar)
         verify_relocated(images)
-        formulae.add('openconnect')
+        formulae.update(('openconnect', 'openvpn'))
+        copy(dns_updown(openvpn_keg), vpn / 'dns-updown')
+        vpn_bundle.write_openssl_conf(vpn)
         minimum = minimum_version(images)
 
         with (contents / 'Info.plist').open('wb') as handle:
@@ -183,16 +232,17 @@ def build(binary, output, version):
         if any(path in verified_script.read_text() for path in ('/opt/homebrew', '/usr/local')):
             raise RuntimeError('vpnc-script contains an external Homebrew path')
         # Collector supplies verified exact-version source, licenses and metadata.
-        for file in sources.rglob('*'):
-            if file.is_file() and (file.suffix in ('.json', '.txt', '.md') or 'LICENSE' in file.name or 'COPYING' in file.name):
-                copy(file, notices / file.relative_to(sources), 0o644)
+        install_notices(sources, notices)
         (notices / 'README.txt').write_text('OpenConnect is an independent LGPL-2.1 executable.\n'
+            'OpenVPN is an independent GPL-2.0 executable with an OpenSSL exception.\n'
             'https://www.infradead.org/openconnect/\nhttps://gitlab.com/openconnect/vpnc-scripts\n'
+            'https://github.com/OpenVPN/openvpn\n'
             'Exact corresponding sources, Homebrew formulae/patches and dependency notices accompany this package in the -sources.tar.gz archive.\n')
         with tarfile.open(output.with_name(output.stem + '-sources.tar.gz'), 'w:gz') as archive:
             archive.add(sources, arcname='sources')
         for image in reversed(images):
             run('codesign', '--force', '--sign', '-', image)
+        check_sso.check(vpn / 'openconnect')
         manifest = [{'path': '/' + str(file.relative_to(payload)),
                      'sha256': hashlib.sha256(file.read_bytes()).hexdigest()}
                     for file in sorted(vpn.rglob('*')) if file.is_file()]

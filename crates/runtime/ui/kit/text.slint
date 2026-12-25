@@ -1,0 +1,208 @@
+// Text styles, icons, the focus ring and tips: the parts every other kit file uses.
+import { Theme } from "../tokens.slint";
+
+// Sizes that the interface contract states but the token file does not carry.
+// They follow the text size like every token.
+export global Metrics {
+    out property <length> switch-width: 40px * Theme.scale;
+    out property <length> switch-height: 22px * Theme.scale;
+    out property <length> switch-hit: 44px * Theme.scale;
+    out property <length> check-box: 16px * Theme.scale;
+    out property <length> dialog-sm: 420px * Theme.scale;
+    out property <length> dialog-md: 540px * Theme.scale;
+    out property <length> dialog-lg: 760px * Theme.scale;
+    out property <length> toast-width: 360px * Theme.scale;
+    out property <length> tip-width: 320px * Theme.scale;
+    out property <length> menu-width: 200px * Theme.scale;
+    // Below it, toasts move to the top and take the whole width.
+    out property <length> narrow-window: 700px;
+    out property <length> area-width: 120px * Theme.scale;
+    out property <length> handle: 5px * Theme.scale;
+    out property <length> handle-hit: 11px * Theme.scale;
+    out property <length> tool-width: 460px;
+    out property <length> tool-height: 350px;
+    // Disabled content. Never on the element that draws the ring.
+    out property <float> disabled: 45%;
+    out property <duration> guard: 700ms;
+    out property <duration> tip-beat: 200ms;
+    out property <duration> skeleton-delay: 150ms;
+}
+
+export global KitIcons {
+    out property <image> check: @image-url("icons/check.svg");
+    out property <image> minus: @image-url("icons/minus.svg");
+    out property <image> close: @image-url("icons/close.svg");
+    out property <image> chevron-down: @image-url("icons/chevron-down.svg");
+    out property <image> chevron-right: @image-url("icons/chevron-right.svg");
+    out property <image> eye: @image-url("icons/eye.svg");
+    out property <image> eye-off: @image-url("icons/eye-off.svg");
+    out property <image> info: @image-url("icons/info.svg");
+    out property <image> ok: @image-url("icons/ok.svg");
+    out property <image> warn: @image-url("icons/warn.svg");
+    out property <image> bad: @image-url("icons/bad.svg");
+    out property <image> dot-on: @image-url("icons/dot-on.svg");
+    out property <image> dot-off: @image-url("icons/dot-off.svg");
+    out property <image> dot-busy: @image-url("icons/dot-busy.svg");
+    out property <image> dot-warn: @image-url("icons/dot-warn.svg");
+    out property <image> dot-bad: @image-url("icons/dot-bad.svg");
+}
+
+// Slint takes the line height as a factor of the font's own, so the token is
+// divided by what the font really has. It stays right for every prose font.
+component KitText inherits Text {
+    in property <length> line: Theme.lh-body;
+    property <length> natural: self.font-metrics.ascent - self.font-metrics.descent;
+    line-height-factor: self.natural > 0px ? self.line / self.natural : 1;
+    font-family: Theme.font-mono;
+    font-size: Theme.fs-body;
+    font-weight: Theme.fw-body;
+    color: Theme.text;
+    vertical-alignment: center;
+}
+// Controls, rows, tabs and field labels.
+export component Label inherits KitText { }
+// Row names and group headings.
+export component Strong inherits KitText {
+    font-size: Theme.fs-strong;
+    line: Theme.lh-strong;
+    font-weight: Theme.fw-strong;
+}
+// Second lines and metadata. `text-2`, so it may stand on a tint.
+export component Muted inherits KitText {
+    font-size: Theme.fs-caption;
+    line: Theme.lh-caption;
+    font-weight: Theme.fw-caption;
+    color: Theme.text-2;
+}
+// Badges, counts and key caps. Never a sentence.
+export component Micro inherits KitText {
+    font-size: Theme.fs-micro;
+    line: Theme.lh-micro;
+    font-weight: Theme.fw-micro;
+    color: Theme.text-2;
+}
+// One for each page or dialog.
+export component Title inherits KitText {
+    font-size: Theme.fs-title;
+    line: Theme.lh-title;
+    font-weight: Theme.fw-title;
+}
+// Running sentences only: dialog bodies, hints, banners, empty states.
+export component Prose inherits KitText {
+    font-family: Theme.font-prose;
+    wrap: word-wrap;
+}
+
+// Lies exactly over the control and draws outside or, if `inset`, inside of its
+// edge. Put it beside the content, never inside something faded.
+export component FocusRing inherits Rectangle {
+    in property <bool> shown;
+    // Where the parent clips: rows, tabs, menu items.
+    in property <bool> inset;
+    in property <length> radius: Theme.r-2;
+    property <length> reach: (root.inset ? Theme.ring-inset : Theme.ring-offset) + Theme.ring-width;
+    if root.shown: Rectangle {
+        x: -root.reach;
+        y: -root.reach;
+        width: root.width + 2 * root.reach;
+        height: root.height + 2 * root.reach;
+        border-width: Theme.ring-width;
+        border-color: Theme.ring;
+        border-radius: root.radius + root.reach;
+    }
+}
+
+// The tip of the control that has the keyboard focus. A popup would take that
+// focus away, so the window draws it with one `TipHost` above everything else.
+export global TipLayer {
+    out property <string> text;
+    out property <length> x;
+    out property <length> y;
+    out property <length> anchor;
+    // Grows as long as the control is there. One that is removed cannot say so.
+    out property <int> beat;
+    public function keep() { root.beat += 1; }
+    public function show(text: string, x: length, y: length, anchor: length) {
+        root.text = text;
+        root.x = x;
+        root.y = y;
+        root.anchor = anchor;
+        root.keep();
+    }
+    public function clear() {
+        root.text = "";
+    }
+}
+
+component TipBubble inherits Rectangle {
+    in property <string> text;
+    width: min(Metrics.tip-width, words.preferred-width + 2 * Theme.s-4);
+    height: words.preferred-height + 2 * Theme.s-2;
+    preferred-width: self.width;
+    preferred-height: self.height;
+    background: Theme.panel;
+    border-width: Theme.border-width;
+    border-color: Theme.line-strong;
+    border-radius: Theme.r-2;
+    words := Muted {
+        x: Theme.s-4;
+        y: Theme.s-2;
+        width: parent.width - 2 * Theme.s-4;
+        text: root.text;
+        wrap: word-wrap;
+        color: Theme.text;
+        accessible-role: none;
+    }
+}
+
+// Fills the control it belongs to. Hover shows it after a moment, `focused` at once.
+// The words must not be essential: they are also the description of the control.
+export component Tip inherits Rectangle {
+    in property <string> text;
+    property <bool> showing;
+    public function focused() {
+        root.showing = root.text != "";
+        TipLayer.show(root.text, root.absolute-position.x, root.absolute-position.y + root.height, root.absolute-position.y);
+    }
+    public function blurred() {
+        if root.showing {
+            root.showing = false;
+            TipLayer.clear();
+        }
+    }
+    if root.showing: Rectangle {
+        Timer {
+            interval: Metrics.tip-beat;
+            running: true;
+            triggered => { TipLayer.keep(); }
+        }
+    }
+    if root.text != "": Tooltip {
+        // The popup takes its size from the layout of the bubble.
+        TipBubble {
+            x: 0px;
+            y: 0px;
+            text: root.text;
+        }
+    }
+}
+
+// Place one at the end of the window. It never takes a click.
+export component TipHost inherits Rectangle {
+    property <int> heard;
+    Timer {
+        interval: 2.5 * Metrics.tip-beat;
+        running: TipLayer.text != "";
+        triggered => {
+            if root.heard == TipLayer.beat { TipLayer.clear(); }
+            root.heard = TipLayer.beat;
+        }
+    }
+    if TipLayer.text != "": TipBubble {
+        property <length> below: TipLayer.y - root.absolute-position.y + Theme.s-3;
+        text: TipLayer.text;
+        x: max(0px, min(TipLayer.x - root.absolute-position.x, root.width - self.width));
+        y: self.below + self.height <= root.height ? self.below
+            : max(0px, TipLayer.anchor - root.absolute-position.y - Theme.s-3 - self.height);
+    }
+}

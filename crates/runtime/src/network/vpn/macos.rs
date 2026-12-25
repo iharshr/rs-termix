@@ -1,10 +1,15 @@
 //! Installed socket-activated broker, with portable per-connection elevation.
 #[path = "macos/broker.rs"]
 mod broker;
+#[path = "macos/lease.rs"]
+mod lease;
+use super::{BoxFuture, VpnError, tunnel::Host};
 use anyhow::{Context, ensure};
 pub(super) use broker::installed;
 pub(crate) use broker::service_main;
+pub(super) use lease::Lease;
 use std::{
+    net::IpAddr,
     os::{
         fd::AsRawFd,
         unix::{
@@ -36,13 +41,44 @@ end run"#;
 /// MacPorts uses a root-owned prefix on both Intel and Apple Silicon.
 /// Homebrew's normally user-owned prefix is unsuitable for privileged scripts.
 pub(super) fn executable() -> Option<PathBuf> {
-    [openconnect(), script()]
+    ([openconnect(), script()]
         .iter()
         .all(|p| trusted(Path::new(p)))
-        .then(|| PathBuf::from(openconnect()))
+        && settings().is_some())
+    .then(|| PathBuf::from(openconnect()))
+}
+/// The bundled OpenVPN, and the program that it runs to change DNS. Only the installed
+/// application has them.
+#[allow(dead_code)] // For `openvpn::helper`, which does not start it yet.
+pub(super) fn openvpn() -> Option<(PathBuf, PathBuf)> {
+    let files = [broker::OPENVPN, broker::DNS_UPDOWN].map(Path::new);
+    (installed() && settings().is_some() && files.iter().all(|p| trusted(p)))
+        .then(|| (files[0].into(), files[1].into()))
+}
+/// An empty file, so that a client's libraries read no settings from a folder that others
+/// can write. None: the installation is damaged.
+fn settings() -> Option<&'static str> {
+    if !installed() {
+        return Some("/dev/null");
+    }
+    let path = Path::new(broker::OPENSSL_CONF);
+    (protected(path) && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0))
+        .then_some(broker::OPENSSL_CONF)
+}
+/// Whether this portable copy may ask for administrator rights.
+pub(super) fn protected_copy() -> bool {
+    std::env::current_exe().is_ok_and(|exe| trusted(&exe))
+}
+/// launchd starts the next broker by itself, so there is nothing to wait for.
+pub(super) fn ended() -> BoxFuture<'static, Result<(), VpnError>> {
+    Box::pin(async { Ok(()) })
 }
 
 fn trusted(path: &Path) -> bool {
+    protected(path) && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+}
+/// Whether only root can change or replace what is at this path.
+fn protected(path: &Path) -> bool {
     // Check both the symlink namespace and final target so neither can be swapped
     // by an unprivileged account after capability discovery.
     let Ok(resolved) = path.canonicalize() else {
@@ -52,7 +88,7 @@ fn trusted(path: &Path) -> bool {
         p.ancestors().all(|ancestor| {
             std::fs::metadata(ancestor).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
         })
-    }) && std::fs::metadata(resolved).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+    })
 }
 
 fn openconnect() -> &'static str {
@@ -75,6 +111,11 @@ pub(super) fn prepare(command: &mut Command, tunnel: bool) {
             "/usr/bin:/bin:/usr/sbin:/sbin:/opt/local/bin:/opt/local/sbin"
         },
     );
+    // GnuTLS has a settings file too.
+    let settings = settings().unwrap_or("/dev/null");
+    command
+        .env("OPENSSL_CONF", settings)
+        .env("GNUTLS_SYSTEM_PRIORITY_FILE", settings);
     if tunnel {
         command.arg("--script").arg(script());
     }
@@ -84,6 +125,7 @@ pub(super) async fn channel() -> anyhow::Result<UnixStream> {
     if installed() {
         return broker::channel().await;
     }
+    ensure!(protected_copy(), "This copy of rs-termix is not protected");
     let directory = tempfile::Builder::new()
         .prefix("rs-termix-vpn-")
         .rand_bytes(16)
@@ -211,14 +253,22 @@ fn same_executable(stream: &UnixStream) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) async fn stop(child: &mut Child) -> bool {
+/// After SIGHUP the client keeps its session on the server, after SIGINT it logs off.
+async fn stop(child: &mut Child, keep_session: bool) -> bool {
     if let Ok(Some(_)) = child.try_wait() {
         return true;
     }
     if let Some(id) = child.id().and_then(|id| i32::try_from(id).ok()) {
         // SAFETY: the unreaped child exclusively owns this PID; no process group.
         unsafe {
-            libc::kill(id, libc::SIGINT);
+            libc::kill(
+                id,
+                if keep_session {
+                    libc::SIGHUP
+                } else {
+                    libc::SIGINT
+                },
+            );
         }
         if matches!(
             timeout(Duration::from_secs(8), child.wait()).await,
@@ -279,7 +329,7 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        assert!(stop(&mut owned).await);
+        assert!(stop(&mut owned, false).await);
         assert!(owned.try_wait().unwrap().is_some());
         assert!(unrelated.try_wait().unwrap().is_none());
         unrelated.kill().await.unwrap();

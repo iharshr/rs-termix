@@ -877,6 +877,68 @@ async fn clicks_while_listing(stage: &Stage<'_>, first: &str) {
     assert_eq!(state(first), "stopped");
     assert_eq!(ui.get_network_confirm(), "remove");
     ui.set_network_confirm("".into());
+    vpn_rows(stage).await;
+}
+
+/// The form of this page does not show every field of a VPN, and must not lose one.
+async fn vpn_rows(stage: &Stage<'_>) {
+    let (ui, store) = (stage.ui, &stage.client.store);
+    let settled = || async { stage.until(|| !stage.client.network_busy()).await };
+    let add = async |spec: serde_json::Value| {
+        let spec = serde_json::from_value(spec).unwrap();
+        store.save_network_profile(None, spec).await.unwrap()
+    };
+    let office = add(serde_json::json!({
+        "name": "Office", "kind": "openconnect", "gateway": "vpn.invalid",
+        "protocol": "anyconnect", "group": "Staff", "os": "win",
+        "needs": ["cert", "key"]
+    }))
+    .await;
+    let imported = add(serde_json::json!({
+        "name": "Imported", "kind": "openvpn",
+        "openvpn": {
+            "remotes": [{"host": "vpn.invalid", "port": 1194, "proto": "udp"}],
+            "needs": ["ca", "cert", "key"], "password": false, "routing": "all",
+            "options": {"remote-cert-tls": "server"}
+        }
+    }))
+    .await;
+    // Profiles of a newer version are not listed, so the page says how many there are.
+    use crate::network::testing::{add_unreadable, remove_unreadable};
+    assert_eq!(ui.get_network_unreadable(), 0);
+    let listed = ui.get_network_rows().row_count() + 2;
+    add_unreadable(&stage.client.db, 2).await;
+    stage.act("network-refresh", "");
+    settled().await;
+    assert_eq!(ui.get_network_unreadable(), 2);
+    assert_eq!(ui.get_network_rows().row_count(), listed);
+    remove_unreadable(&stage.client.db).await;
+    stage.act("network-refresh", "");
+    settled().await;
+    assert_eq!(ui.get_network_unreadable(), 0);
+
+    stage.act("network-edit", &imported.id);
+    assert!(!ui.get_network_editing());
+    assert!(ui.get_network_notice().contains("cannot edit OpenVPN"));
+
+    stage.act("network-edit", &office.id);
+    ui.set_network_name("Renamed".into());
+    stage.act("network-save", "");
+    settled().await;
+    let saved = store.list_network_profiles().await.unwrap().profiles;
+    let edited = saved.iter().find(|p| p.id == office.id).unwrap();
+    let mut expected = office.spec.clone();
+    expected.name = "Renamed".into();
+    assert_eq!(edited.spec, expected);
+    assert!(saved.contains(&imported));
+    for profile in [edited, &imported] {
+        store
+            .remove_network_profile(&profile.id, &profile.revision)
+            .await
+            .unwrap();
+    }
+    stage.act("network-refresh", "");
+    settled().await;
 }
 
 /// List again until the only tunnel is in `state`.
@@ -1189,6 +1251,28 @@ async fn other_questions(stage: &Stage<'_>, lab: &Lab) {
             prompts.ask(&target, Purpose::Terminal, kind).await
         })
     };
+    // Questions this window cannot show yet are refused, never answered or shown.
+    for kind in [
+        PromptKind::Certificate {
+            server: "vpn.invalid".into(),
+            port: Some(443),
+            fingerprint: "pin-sha256:synthetic".into(),
+            reason: "The certificate issuer is unknown.",
+            changed: false,
+            can_remember: true,
+        },
+        PromptKind::Choice {
+            title: "Group".into(),
+            choices: vec!["a".into(), "b".into()],
+            can_remember: false,
+        },
+    ] {
+        let question = ask(kind);
+        stage.until(|| question.is_finished()).await;
+        assert_eq!(question.await.unwrap().err(), Some(SshError::Cancelled));
+        assert_eq!(ui.get_ssh_prompt_id(), "");
+    }
+
     // A key that contradicts OpenSSH: Enter cancels.
     let conflict = ask(PromptKind::HostKey {
         algorithm: "ssh-ed25519".into(),

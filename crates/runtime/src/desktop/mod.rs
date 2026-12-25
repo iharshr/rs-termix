@@ -521,7 +521,51 @@ fn ai_base() -> String {
     std::env::var("RS_TERMIX_AI_BASE_URL").unwrap_or_else(|_| "https://api.deepseek.com".into())
 }
 
-pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
+/// Before the window system is used, so for a start that cannot go on.
+#[cfg(not(windows))]
+pub(super) fn show_error(text: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("rs-termix")
+        .set_description(text)
+        .show();
+}
+
+/// Shows the window for every second start, until the window has closed. Owns the lock of the
+/// database until the process ends, because connections are still closed after the window.
+async fn raises(
+    mut instance: crate::instance::Instance,
+    window: slint::Weak<MainWindow>,
+    mut closed: tokio::sync::oneshot::Receiver<()>,
+) {
+    loop {
+        // Winit cannot use the activation token for a window that already exists.
+        let _token = tokio::select! {
+            token = instance.raised() => token,
+            _ = &mut closed => break,
+        };
+        let _ = window.upgrade_in_event_loop(|ui| raise(&ui));
+    }
+    instance.close();
+    std::future::pending::<()>().await;
+}
+fn raise(ui: &MainWindow) {
+    use slint::winit_030::winit::window::UserAttentionType;
+    let _ = ui.show();
+    ui.window().with_winit_window(|window| {
+        window.set_minimized(false);
+        window.focus_window();
+        if !window.has_focus() {
+            window.request_user_attention(Some(UserAttentionType::Informational));
+        }
+    });
+}
+
+pub(super) async fn run(
+    store: Store,
+    db: PathBuf,
+    instance: crate::instance::Instance,
+) -> anyhow::Result<()> {
     let hosts = store.list_hosts().await?;
     let startup = store.desktop_startup().await;
     slint::BackendSelector::new()
@@ -637,6 +681,14 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
         }
         EventResult::Propagate
     });
+    let (closed, closing) = tokio::sync::oneshot::channel();
+    tokio::spawn(raises(instance, ui.as_weak(), closing));
+    client.network.watch_sleep();
+    let (network, catalog) = (client.network.clone(), store.clone());
+    // The event loop starts it, so the window is there first.
+    slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+        tokio::spawn(async move { network.vpn_launch(&catalog).await });
+    });
     // Route normal process termination through the same cleanup as window close.
     let shutdown = tokio::spawn(async {
         super::shutdown_signal().await;
@@ -646,6 +698,7 @@ pub(super) async fn run(store: Store, db: PathBuf) -> anyhow::Result<()> {
     // before the process exits instead of leaving a dead window and its children.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ui.run()));
     shutdown.abort();
+    drop(closed);
     let Ok(result) = result else {
         // Not stop_ai: leave the failed window alone.
         if let Some(cancel) = client.chat_cancel.borrow_mut().take() {

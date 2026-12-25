@@ -7,6 +7,11 @@ pub(super) const OPENCONNECT: &str =
     "/Library/rs-termix/rs-termix.app/Contents/Resources/vpn/openconnect";
 pub(super) const SCRIPT: &str =
     "/Library/rs-termix/rs-termix.app/Contents/Resources/vpn/vpnc-script";
+pub(super) const OPENVPN: &str = "/Library/rs-termix/rs-termix.app/Contents/Resources/vpn/openvpn";
+pub(super) const DNS_UPDOWN: &str =
+    "/Library/rs-termix/rs-termix.app/Contents/Resources/vpn/dns-updown";
+pub(super) const OPENSSL_CONF: &str =
+    "/Library/rs-termix/rs-termix.app/Contents/Resources/vpn/openssl.cnf";
 const SOCKET: &str = "/private/var/run/io.github.rs-termix.vpn.sock";
 
 pub(in super::super) fn installed() -> bool {
@@ -97,18 +102,14 @@ pub(crate) async fn service_main() -> anyhow::Result<()> {
         }
         // Only one tunnel at a time. The generic supervisor handles IPC EOF,
         // graceful SIGINT and bounded forced termination before we accept again.
-        let fd = stream.as_raw_fd();
-        let session = super::super::tunnel::serve_channel(stream);
-        tokio::pin!(session);
-        tokio::select! {
-            _ = &mut session => {},
-            _ = terminate.recv() => {
-                // SAFETY: session retains ownership of fd. EOF wakes the
-                // supervisor so it sends SIGINT and waits for route cleanup.
-                unsafe { libc::shutdown(fd, libc::SHUT_RD); }
-                let _ = session.await;
-                return Ok(());
-            }
+        let mut stopping = false;
+        let shutdown = async {
+            terminate.recv().await;
+            stopping = true;
+        };
+        let _ = super::super::tunnel::serve_channel(stream, shutdown).await;
+        if stopping {
+            return Ok(());
         }
     }
 }

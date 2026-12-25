@@ -1,0 +1,503 @@
+// Structure and long data: List, ListRow, TabRow, SplitHandle.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../tokens.slint";
+import { FocusRing, KitIcons, Label, Metrics } from "text.slint";
+import { Badge, Spinner, Tone } from "status.slint";
+
+// list: nothing to choose, keys scroll. listbox: rows without controls.
+// grid: rows with buttons. tree: rows that open and close.
+export enum ListKind { list, listbox, grid, tree }
+
+// What a row needs to know. Hand it on: `state: my-list.state`.
+export struct ListState { active: int, ring: bool, count: int, into: int, back: int }
+
+// Creates only the rows in view. Its one child is a `for`, with a `ListRow`
+// of fixed height. The compiler knows a virtual list by the name of the
+// component, so inside this file it is called ListView.
+component ListView inherits Rectangle {
+    in property <string> label;
+    in property <ListKind> kind: listbox;
+    in property <int> count;
+    in property <length> row-height: Theme.row-normal;
+    in-out property <int> active;
+    // Shift and Ctrl+A extend the choice.
+    in property <bool> multiple;
+    // `find` is set.
+    in property <bool> searchable;
+    out property <bool> has-focus: scope.has-focus;
+    out property <ListState> state: {
+        active: root.kind == ListKind.list ? -1 : root.active,
+        ring: scope.has-focus && !root.by-pointer,
+        count: root.count, into: root.into, back: root.back
+    };
+    in-out property <length> content-y <=> view.content-y;
+    in-out property <length> content-width <=> view.content-width;
+    in-out property <length> content-height <=> view.content-height;
+    out property <length> visible-width <=> view.visible-width;
+    out property <length> visible-height <=> view.visible-height;
+
+    // Enter or a double click.
+    callback activated(index: int);
+    // Space, or Ctrl and a click.
+    callback toggled(index: int);
+    // Shift with an arrow or a click: everything between the two.
+    callback extended(from: int, to: int);
+    // A plain click.
+    callback chosen(index: int);
+    callback select-all();
+    callback context(index: int);
+    // The first row from `active` on whose name starts with the text, or -1.
+    callback find(text: string) -> int;
+
+    property <bool> by-pointer;
+    property <int> anchor;
+    property <int> into;
+    property <int> back;
+    property <bool> outward;
+    property <string> typed;
+    property <int> page: max(1, floor(root.visible-height / root.row-height) - 1);
+
+    // The compiler fills this in.
+    public function ensure-row-visible(row: int, behavior: ScrollBehavior) { }
+    public function reveal(index: int) {
+        if index >= 0 && index < root.count { root.ensure-row-visible(index, ScrollBehavior.instant); }
+    }
+    function scroll(by: length) {
+        root.content-y = max(min(0px, root.visible-height - root.content-height), min(0px, root.content-y - by));
+    }
+    function go(to: int, extend: bool) {
+        if root.count > 0 {
+            root.active = max(0, min(root.count - 1, to));
+            root.reveal(root.active);
+            if extend && root.multiple {
+                root.extended(root.anchor, root.active);
+            } else {
+                root.anchor = root.active;
+            }
+        }
+    }
+    // Rows call it on a click.
+    public function press(index: int, shift: bool, control: bool) {
+        root.by-pointer = true;
+        scope.focus();
+        if root.kind != ListKind.list {
+            root.active = index;
+            if shift && root.multiple {
+                root.extended(root.anchor, index);
+            } else {
+                root.anchor = index;
+                if control && root.multiple { root.toggled(index); } else { root.chosen(index); }
+            }
+        }
+    }
+    function open-context() {
+        root.reveal(root.active);
+        root.context(root.active);
+    }
+    // Scrolled out of view, the row does not exist yet. It has to be there
+    // before the number changes, or it would not notice.
+    function ask-row(outward: bool) {
+        root.reveal(root.active);
+        root.outward = outward;
+        ask.start();
+    }
+    ask := Timer {
+        interval: 0ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if root.outward { root.back += 1; } else { root.into += 1; }
+        }
+    }
+    changed count => { if root.active >= root.count { root.active = max(0, root.count - 1); } }
+
+    forward-focus: scope;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    accessible-role: list;
+    accessible-label: root.label;
+    accessible-item-count: root.count;
+    accessible-delegate-focus: root.kind == ListKind.list ? -1 : root.active;
+
+    Timer {
+        interval: 700ms;
+        running: root.typed != "";
+        triggered => { root.typed = ""; }
+    }
+    scope := FocusScope {
+        focus-on-click: false;
+        focus-lost => { root.by-pointer = false; }
+        key-pressed(event) => {
+            root.by-pointer = false;
+            if root.kind == ListKind.list {
+                if event.text == Key.DownArrow { root.scroll(root.row-height); return accept; }
+                if event.text == Key.UpArrow { root.scroll(-root.row-height); return accept; }
+                if event.text == Key.PageDown { root.scroll(root.page * root.row-height); return accept; }
+                if event.text == Key.PageUp { root.scroll(-root.page * root.row-height); return accept; }
+                if event.text == Key.Home { root.scroll(-root.content-height); return accept; }
+                if event.text == Key.End { root.scroll(root.content-height); return accept; }
+                return reject;
+            }
+            if event.text == Key.DownArrow { root.go(root.active + 1, event.modifiers.shift); return accept; }
+            if event.text == Key.UpArrow { root.go(root.active - 1, event.modifiers.shift); return accept; }
+            if event.text == Key.PageDown { root.go(root.active + root.page, event.modifiers.shift); return accept; }
+            if event.text == Key.PageUp { root.go(root.active - root.page, event.modifiers.shift); return accept; }
+            if event.text == Key.Home { root.go(0, event.modifiers.shift); return accept; }
+            if event.text == Key.End { root.go(root.count - 1, event.modifiers.shift); return accept; }
+            if root.count == 0 { return reject; }
+            if event.text == Key.Return {
+                if !event.repeat { root.activated(root.active); }
+                return accept;
+            }
+            if event.text == Key.Space && root.typed == "" {
+                if !event.repeat { root.toggled(root.active); }
+                return accept;
+            }
+            if event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift) {
+                root.open-context();
+                return accept;
+            }
+            // The active row knows whether it can open and what it holds.
+            if event.text == Key.RightArrow && (root.kind == ListKind.grid || root.kind == ListKind.tree) {
+                root.ask-row(false);
+                return accept;
+            }
+            if event.text == Key.LeftArrow && root.kind == ListKind.tree {
+                root.ask-row(true);
+                return accept;
+            }
+            if event.modifiers.control && root.multiple && event.text.to-lowercase() == "a" {
+                root.select-all();
+                return accept;
+            }
+            // Function keys and the like are private characters, `/` belongs to the search field.
+            if root.searchable && event.text.character-count == 1 && event.text != "/" && event.text != Key.Escape
+                && event.text != Key.Tab && event.text != Key.Backtab && event.text != Key.LeftArrow && event.text != Key.RightArrow
+                && event.text != Key.Backspace && event.text != Key.Delete && event.text != Key.Shift && event.text != Key.ShiftR
+                && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+                root.typed += event.text;
+                let found = root.find(root.typed);
+                if found >= 0 { root.go(found, false); }
+                return accept;
+            }
+            return reject;
+        }
+        view := ScrollView {
+            @children
+        }
+    }
+    FocusRing {
+        // Without an active row the list itself shows where the focus is.
+        shown: scope.has-focus && !root.by-pointer && (root.kind == ListKind.list || root.count == 0);
+        inset: true;
+        radius: Theme.r-1;
+    }
+}
+export { ListView as List }
+
+// The children are the content, in one line. Buttons among them set
+// `tab-stop: false` and `size: sm`: Right leads to them, Left and Escape back.
+export component ListRow inherits Rectangle {
+    in property <int> index;
+    in property <ListState> state;
+    // Name and state in words, as the children have no names of their own.
+    in property <string> label;
+    in property <string> description;
+    in property <bool> selected;
+    in property <bool> busy;
+    in property <int> level;
+    in property <bool> expandable;
+    in property <bool> expanded;
+    out property <bool> active: root.index == root.state.active;
+    out property <bool> has-hover: touch.has-hover;
+    callback clicked(shift: bool, control: bool);
+    callback activated();
+    callback context(x: length, y: length);
+    callback expand(open: bool);
+    // Right: give the focus to the first control. Leave it out if there is none.
+    callback focus-controls();
+    // Left or Escape in a control: give the focus back to the list.
+    callback leave();
+
+    property <int> into: root.state.into;
+    property <int> back: root.state.back;
+    property <bool> shift;
+    property <bool> control;
+    changed into => {
+        if root.active {
+            if root.expandable && !root.expanded { root.expand(true); } else { root.focus-controls(); }
+        }
+    }
+    changed back => { if root.active && root.expandable && root.expanded { root.expand(false); } }
+
+    height: Theme.row-normal;
+    accessible-role: list-item;
+    accessible-label: root.label;
+    accessible-description: root.description;
+    accessible-item-index: root.index;
+    accessible-item-count: root.state.count;
+    accessible-item-selectable: root.state.active >= 0;
+    accessible-item-selected: root.selected;
+    accessible-expandable: root.expandable;
+    accessible-expanded: root.expanded;
+    accessible-action-default => { root.activated(); }
+    accessible-action-expand => { if root.expandable { root.expand(!root.expanded); } }
+
+    background: root.selected ? (touch.has-hover ? Theme.selected-hover : Theme.selected)
+        : touch.pressed ? Theme.line-strong : touch.has-hover ? Theme.hover : transparent;
+    if root.selected: Rectangle {
+        x: 0px;
+        width: Theme.s-1;
+        background: Theme.accent;
+    }
+    touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                root.shift = event.modifiers.shift;
+                root.control = event.modifiers.control;
+                if event.button == PointerEventButton.right { root.context(self.mouse-x, self.mouse-y); }
+            }
+        }
+        clicked => { root.clicked(root.shift, root.control); }
+        double-clicked => { root.activated(); }
+    }
+    HorizontalLayout {
+        padding-left: Theme.s-5 + root.level * Theme.s-6;
+        padding-right: Theme.s-5;
+        spacing: Theme.s-4;
+        if root.expandable: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: Theme.icon-sm;
+                height: Theme.icon-sm;
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.expanded ? KitIcons.chevron-down : KitIcons.chevron-right;
+                    colorize: Theme.text-2;
+                    accessible-role: none;
+                }
+                // Larger than the icon and still short of what follows it.
+                TouchArea {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: Theme.hit;
+                    height: Theme.hit;
+                    clicked => { root.expand(!root.expanded); }
+                }
+            }
+        }
+        inner := FocusScope {
+            focus-on-tab-navigation: false;
+            focus-on-click: false;
+            horizontal-stretch: 1;
+            key-pressed(event) => {
+                if event.text == Key.LeftArrow || event.text == Key.Escape {
+                    root.leave();
+                    return accept;
+                }
+                return reject;
+            }
+            HorizontalLayout {
+                spacing: Theme.s-4;
+                @children
+                if root.busy: VerticalLayout {
+                    alignment: center;
+                    Spinner { size: Theme.icon-sm; }
+                }
+            }
+        }
+    }
+    FocusRing {
+        shown: root.active && root.state.ring;
+        inset: true;
+        radius: Theme.r-1;
+    }
+}
+
+export struct TabItem { label: string, count: int, busy: bool, disabled: bool }
+
+// Tabs inside a page. One tab stop; arrows choose and pass over what is disabled.
+export component TabRow inherits Rectangle {
+    in property <string> label;
+    in property <[TabItem]> tabs;
+    in-out property <int> current;
+    out property <bool> has-focus: scope.has-focus;
+    callback selected(index: int);
+    property <bool> by-pointer;
+
+    pure function next(from: int, by: int) -> int {
+        let n = max(1, root.tabs.length);
+        let a = mod(from + by + n, n);
+        if !root.tabs[a].disabled { return a; }
+        let b = mod(a + by + n, n);
+        if !root.tabs[b].disabled { return b; }
+        let c = mod(b + by + n, n);
+        if !root.tabs[c].disabled { return c; }
+        let d = mod(c + by + n, n);
+        return root.tabs[d].disabled ? from : d;
+    }
+    function choose(index: int) {
+        if index >= 0 && index < root.tabs.length && !root.tabs[index].disabled && index != root.current {
+            root.current = index;
+            root.selected(index);
+        }
+    }
+
+    height: Theme.h-md;
+    min-width: line.min-width;
+    vertical-stretch: 0;
+    forward-focus: scope;
+    accessible-role: tab-list;
+    accessible-delegate-focus: root.current;
+    accessible-label: root.label;
+    accessible-item-count: root.tabs.length;
+    accessible-orientation: horizontal;
+    scope := FocusScope {
+        focus-lost => { root.by-pointer = false; }
+        key-pressed(event) => {
+            root.by-pointer = false;
+            if event.text == Key.RightArrow { root.choose(root.next(root.current, 1)); return accept; }
+            if event.text == Key.LeftArrow { root.choose(root.next(root.current, -1)); return accept; }
+            if event.text == Key.Home { root.choose(root.next(-1, 1)); return accept; }
+            if event.text == Key.End { root.choose(root.next(root.tabs.length, -1)); return accept; }
+            return reject;
+        }
+        line := HorizontalLayout {
+            alignment: start;
+            for tab[index] in root.tabs: cell := Rectangle {
+                property <bool> chosen: index == root.current;
+                min-width: words.min-width;
+                accessible-role: AccessibleRole.tab;
+                accessible-label: tab.label;
+                accessible-description: tab.busy ? "Working" : tab.count > 0 ? "" + tab.count : "";
+                accessible-enabled: !tab.disabled;
+                accessible-item-index: index;
+                accessible-item-selectable: true;
+                accessible-item-selected: self.chosen;
+                accessible-action-default => { root.choose(index); }
+                background: self.chosen ? (touch.has-hover ? Theme.selected-hover : Theme.selected)
+                    : touch.pressed ? Theme.line-strong : touch.has-hover ? Theme.hover : transparent;
+                if self.chosen: Rectangle {
+                    y: 0px;
+                    height: Theme.s-1;
+                    background: Theme.accent;
+                }
+                words := HorizontalLayout {
+                    padding-left: Theme.s-5;
+                    padding-right: Theme.s-5;
+                    spacing: Theme.s-3;
+                    opacity: tab.disabled ? Metrics.disabled : 1;
+                    Label {
+                        text: tab.label;
+                        color: cell.chosen ? Theme.text : Theme.text-2;
+                        accessible-role: none;
+                    }
+                    if tab.count > 0: VerticalLayout {
+                        alignment: center;
+                        Badge { text: tab.count; }
+                    }
+                    if tab.busy: VerticalLayout {
+                        alignment: center;
+                        Spinner { size: Theme.icon-sm; }
+                    }
+                }
+                touch := TouchArea {
+                    enabled: !tab.disabled;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.by-pointer = true;
+                        scope.focus();
+                        root.choose(index);
+                    }
+                }
+                FocusRing {
+                    shown: cell.chosen && scope.has-focus && !root.by-pointer;
+                    inset: true;
+                }
+            }
+        }
+    }
+}
+
+// The line between two parts. Declare it after both, so its wider hit area
+// lies above them. `value` is the share of the first part in percent.
+export component SplitHandle inherits Rectangle {
+    in property <string> label;
+    // The line runs from top to bottom and moves sideways.
+    in property <bool> upright: true;
+    in-out property <float> value: 50;
+    in property <float> lowest: 20;
+    in property <float> highest: 80;
+    // Width or height of both parts together.
+    in property <length> extent;
+    // How long the line is.
+    in property <length> across;
+    out property <bool> has-focus: scope.has-focus;
+    callback moved(value: float);
+    // Now it is worth saving.
+    callback released(value: float);
+    property <bool> by-pointer;
+
+    function set(to: float) {
+        let next = max(root.lowest, min(root.highest, to));
+        if next != root.value {
+            root.value = next;
+            root.moved(next);
+        }
+    }
+    function step(to: float) {
+        root.set(to);
+        root.released(root.value);
+    }
+
+    width: root.upright ? Metrics.handle : root.across;
+    height: root.upright ? root.across : Metrics.handle;
+    background: touch.pressed || touch.has-hover ? Theme.control : Theme.line;
+    forward-focus: scope;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: round(root.value);
+    accessible-value-minimum: root.lowest;
+    accessible-value-maximum: root.highest;
+    accessible-value-step: 5;
+    accessible-action-increment => { root.step(root.value + 5); }
+    accessible-action-decrement => { root.step(root.value - 5); }
+    accessible-action-set-value(text) => { if text.is-float() { root.step(text.to-float()); } }
+    scope := FocusScope {
+        focus-lost => { root.by-pointer = false; }
+        key-pressed(event) => {
+            root.by-pointer = false;
+            if event.text == (root.upright ? Key.RightArrow : Key.DownArrow) { root.step(root.value + 5); return accept; }
+            if event.text == (root.upright ? Key.LeftArrow : Key.UpArrow) { root.step(root.value - 5); return accept; }
+            if event.text == Key.Home { root.step(root.lowest); return accept; }
+            if event.text == Key.End { root.step(root.highest); return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        x: root.upright ? (parent.width - self.width) / 2 : 0px;
+        y: root.upright ? 0px : (parent.height - self.height) / 2;
+        width: root.upright ? Metrics.handle-hit : root.across;
+        height: root.upright ? root.across : Metrics.handle-hit;
+        mouse-cursor: root.upright ? col-resize : row-resize;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left {
+                if event.kind == PointerEventKind.down {
+                    root.by-pointer = true;
+                    scope.focus();
+                } else if event.kind == PointerEventKind.up {
+                    root.released(root.value);
+                }
+            }
+        }
+        moved => {
+            // The handle follows the pointer, so this is always the rest of the way.
+            if self.pressed && root.extent > 0px {
+                root.set(root.value + 100 * (root.upright ? self.mouse-x - self.pressed-x : self.mouse-y - self.pressed-y) / root.extent);
+            }
+        }
+        double-clicked => { root.step(50); }
+    }
+    FocusRing { shown: scope.has-focus && !root.by-pointer; }
+}

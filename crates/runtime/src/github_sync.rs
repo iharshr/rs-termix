@@ -424,7 +424,8 @@ impl std::fmt::Display for HoldNotice<'_> {
 async fn device_data(store: &Store, local: &Snapshot) -> Result<DeviceData> {
     let mut data = DeviceData {
         host_keys: store.private_key_hosts().await?.into_iter().collect(),
-        network_logins: store.vpn_logins().await?.into_keys().collect(),
+        // Sealed certificates and passphrases too, not only saved sign-ins.
+        network_logins: store.vpn_device_profiles().await?,
         ..Default::default()
     };
     for script in local.scripts() {
@@ -597,7 +598,7 @@ async fn plan(
         let vpn = merged
             .networks()
             .iter()
-            .filter(|n| n.spec.kind == rs_termix_sync::NetworkKind::Openconnect)
+            .filter(|n| n.spec.kind.is_vpn())
             .count();
         summary.push_str(&format!(
             " {} scripts, {} tunnels, {} VPN profiles, {} saved layouts.",
@@ -1088,6 +1089,87 @@ mod tests {
             .bytes
             .clone();
         rs_termix_sync::decrypt(&bytes, pass()).unwrap()
+    }
+    #[tokio::test]
+    async fn first_sync_with_an_equal_vpn_never_drops_sealed_certificates() {
+        let repo = "owner/config";
+        let remote = Mock {
+            private: true,
+            ..Default::default()
+        };
+        let spec: rs_termix_core::NetworkSpec = serde_json::from_value(serde_json::json!({
+            "name": "Office", "kind": "openvpn",
+            "openvpn": {
+                "remotes": [{"host": "vpn.example.test", "port": 1194, "proto": "udp"}],
+                "needs": ["ca", "cert", "key"],
+                "password": false,
+                "routing": "all",
+                "options": {"remote-cert-tls": "server"}
+            }
+        }))
+        .unwrap();
+        // The same VPN, saved on both devices before either of them synced.
+        let (other, other_path) = store().await;
+        let theirs = other
+            .save_network_profile(None, spec.clone())
+            .await
+            .unwrap();
+        synchronize(&other, repo, true, pass(), &remote)
+            .await
+            .unwrap();
+        let (store, path) = store().await;
+        let sealed = vec![7; 80];
+        let ours = store
+            .save_vpn(None, spec.clone(), |_| {
+                Ok(rs_termix_core::MaterialChange::Replace {
+                    kinds: ["ca", "cert", "key"].map(String::from).to_vec(),
+                    ciphertext: sealed.clone(),
+                })
+            })
+            .await
+            .unwrap();
+        let entry = rs_termix_core::VpnPassphrase {
+            marker: uuid::Uuid::new_v4().to_string(),
+            binding: "0".repeat(64),
+        };
+        store
+            .set_vpn_passphrase(&ours.id, Some(&entry))
+            .await
+            .unwrap();
+        assert_ne!(ours.id, theirs.id);
+
+        // Joining the two would give our profile their ID, to which nothing here is sealed.
+        let puts = *remote.puts.lock().unwrap();
+        for apply in [false, true] {
+            let refused = synchronize(&store, repo, apply, pass(), &remote).await;
+            let text = refused.unwrap_err().to_string();
+            assert!(text.contains("saved separately under one name"), "{text}");
+        }
+        assert_eq!(*remote.puts.lock().unwrap(), puts);
+        let listed = store.list_network_profiles().await.unwrap().profiles;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, ours.id);
+        let (_, kept) = store.vpn_material(&ours.id).await.unwrap().unwrap();
+        assert_eq!(kept, sealed);
+        assert!(store.vpn_passphrase(&ours.id).await.unwrap().is_some());
+        assert!(store.retired_vpn_passphrases().await.unwrap().is_empty());
+
+        // Without local data the two are joined, and counted as a VPN.
+        store
+            .remove_network_profile(&ours.id, &ours.revision)
+            .await
+            .unwrap();
+        store.save_network_profile(None, spec).await.unwrap();
+        let done = sync(&store, repo, &remote).await;
+        assert!(done.summary.contains("0 tunnels, 1 VPN profiles"));
+        let listed = store.list_network_profiles().await.unwrap().profiles;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, theirs.id);
+
+        drop((store, other));
+        for path in [path, other_path] {
+            let _ = tokio::fs::remove_file(path).await;
+        }
     }
     #[tokio::test]
     async fn remote_deletion_or_retarget_never_drops_an_attached_key() {

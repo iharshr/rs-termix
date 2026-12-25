@@ -1,0 +1,194 @@
+// What a thing is doing: spinner, skeleton, dot, badge and the empty page.
+import { Theme } from "../tokens.slint";
+import { KitIcons, Label, Micro, Metrics, Muted, Prose, Strong } from "text.slint";
+
+export enum Tone { neutral, accent, info, ok, warn, bad }
+export enum DotState { on, busy, warn, bad, off }
+
+export global Tones {
+    public pure function color(tone: Tone) -> color {
+        return tone == Tone.accent ? Theme.accent-text : tone == Tone.info ? Theme.info
+            : tone == Tone.ok ? Theme.ok : tone == Tone.warn ? Theme.warn
+            : tone == Tone.bad ? Theme.bad : Theme.text-2;
+    }
+    public pure function soft(tone: Tone) -> color {
+        return tone == Tone.accent ? Theme.selected : tone == Tone.info ? Theme.info-soft
+            : tone == Tone.ok ? Theme.ok-soft : tone == Tone.warn ? Theme.warn-soft
+            : tone == Tone.bad ? Theme.bad-soft : Theme.raised;
+    }
+    public pure function icon(tone: Tone) -> image {
+        return tone == Tone.ok ? KitIcons.ok : tone == Tone.warn ? KitIcons.warn
+            : tone == Tone.bad ? KitIcons.bad : KitIcons.info;
+    }
+}
+
+// Eight dots. A timer moves the bright one, not `animation-tick()`, which
+// would repaint at every frame. Reduced motion shows them still.
+component Dots inherits Rectangle {
+    in property <color> ink: Theme.info;
+    property <int> step;
+    property <length> dot: self.width / 6;
+    Timer {
+        interval: 100ms;
+        running: !Theme.reduced-motion;
+        triggered => { root.step = mod(root.step + 1, 8); }
+    }
+    for i in 8: Rectangle {
+        width: root.dot;
+        height: root.dot;
+        border-radius: root.dot / 2;
+        x: (root.width - self.width) * (1 + sin(i * 45deg)) / 2;
+        y: (root.height - self.height) * (1 - cos(i * 45deg)) / 2;
+        background: root.ink;
+        opacity: 1 - mod(root.step - i + 8, 8) * 0.11;
+    }
+}
+
+// Without a label it is decoration of something that says what it waits for.
+export component Spinner inherits Rectangle {
+    in property <length> size: Theme.icon-md;
+    in property <string> label;
+    in property <color> ink: Theme.info;
+    width: root.size;
+    height: root.size;
+    Dots {
+        width: 100%;
+        height: 100%;
+        ink: root.ink;
+    }
+    if root.label != "": Rectangle {
+        accessible-role: progress-indicator;
+        accessible-label: root.label;
+    }
+}
+
+// Appears by itself after a moment, so a quick answer never flashes.
+export component Skeleton inherits Rectangle {
+    in property <int> rows: 5;
+    in property <length> row-height: Theme.row-normal;
+    in property <string> label;
+    out property <bool> shown;
+    property <bool> dim;
+    min-height: root.rows * root.row-height;
+    accessible-role: progress-indicator;
+    accessible-label: root.label;
+    Timer {
+        interval: root.shown ? 700ms : Metrics.skeleton-delay;
+        running: !root.shown || !Theme.reduced-motion;
+        triggered => {
+            if root.shown { root.dim = !root.dim; } else { root.shown = true; }
+        }
+    }
+    if root.shown: Rectangle {
+        for i in root.rows: Rectangle {
+            x: Theme.s-5;
+            y: i * root.row-height + (root.row-height - self.height) / 2;
+            width: (root.width - 2 * Theme.s-5) * (mod(i, 3) == 0 ? 0.7 : mod(i, 3) == 1 ? 0.5 : 0.6);
+            height: Theme.fs-body;
+            border-radius: Theme.r-1;
+            background: Theme.line;
+            opacity: root.dim ? 0.6 : 1;
+        }
+        // Without motion the form alone does not say that something happens.
+        if Theme.reduced-motion: Muted {
+            x: root.width - self.width - Theme.s-5;
+            y: 0px;
+            height: root.row-height;
+            text: root.label;
+            accessible-role: none;
+        }
+    }
+}
+
+// The shape differs as well as the colour.
+export component StatusDot inherits Rectangle {
+    in property <DotState> state: off;
+    in property <string> label;
+    in property <bool> hide-label;
+    min-width: line.min-width;
+    min-height: line.min-height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.label;
+    line := HorizontalLayout {
+        spacing: Theme.s-3;
+        VerticalLayout {
+            alignment: center;
+            Image {
+                width: Theme.s-5;
+                height: Theme.s-5;
+                accessible-role: none;
+                source: root.state == DotState.on ? KitIcons.dot-on : root.state == DotState.busy ? KitIcons.dot-busy
+                    : root.state == DotState.warn ? KitIcons.dot-warn : root.state == DotState.bad ? KitIcons.dot-bad
+                    : KitIcons.dot-off;
+                colorize: root.state == DotState.on ? Theme.ok : root.state == DotState.busy ? Theme.info
+                    : root.state == DotState.warn ? Theme.warn : root.state == DotState.bad ? Theme.bad : Theme.text-3;
+            }
+        }
+        if !root.hide-label: Muted {
+            text: root.label;
+            accessible-role: none;
+        }
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <Tone> tone;
+    in property <string> text;
+    min-width: max(words.min-width + 2 * Theme.s-3, self.height);
+    height: Theme.lh-micro + 2 * Theme.s-1;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: Theme.r-1;
+    background: Tones.soft(root.tone);
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    words := Micro {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: Tones.color(root.tone);
+        horizontal-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// What belongs here and the first step. The children are the actions.
+export component EmptyState inherits Rectangle {
+    in property <image> icon;
+    in property <string> title;
+    in property <string> text;
+    in property <bool> compact;
+    min-height: body.min-height;
+    body := VerticalLayout {
+        alignment: center;
+        padding: root.compact ? Theme.s-5 : Theme.s-7;
+        spacing: root.compact ? Theme.s-3 : Theme.s-4;
+        if root.icon.width > 0: HorizontalLayout {
+            alignment: center;
+            Image {
+                source: root.icon;
+                width: Theme.icon-lg;
+                height: Theme.icon-lg;
+                colorize: Theme.text-3;
+                accessible-role: none;
+            }
+        }
+        Strong {
+            text: root.title;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if root.text != "": Prose {
+            text: root.text;
+            color: Theme.text-2;
+            horizontal-alignment: center;
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: Theme.s-4;
+            @children
+        }
+    }
+}

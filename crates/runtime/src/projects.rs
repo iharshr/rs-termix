@@ -619,6 +619,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     /// Prints its own and a worker's pid, then records the interrupt it gets.
     const SLOW: &str = r#"
 trap 'echo released > lock-released; exit 1' INT
@@ -653,6 +654,7 @@ while :; do sleep 0.1; done
         assert!(gone(&std::fs::read_to_string(project.join("pid")).unwrap()));
     }
 
+    #[cfg(target_os = "linux")]
     fn gone(pid: &str) -> bool {
         // A zombie awaiting a reaper has already exited.
         std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))

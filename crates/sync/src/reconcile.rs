@@ -17,7 +17,8 @@ pub struct DeviceData {
     pub host_keys: BTreeSet<String>,
     /// Saved scripts per host, including any that are excluded from the snapshot.
     pub host_scripts: BTreeMap<String, usize>,
-    /// Network profiles with a saved login.
+    /// Network profiles with a saved login, passphrase, certificate or key. These are bound
+    /// to the profile ID, so such a profile never takes over the ID of an equal remote one.
     pub network_logins: BTreeSet<String>,
 }
 impl fmt::Debug for DeviceData {
@@ -605,6 +606,10 @@ mod tests {
                 gateway: String::new(),
                 protocol: String::new(),
                 username: String::new(),
+                group: String::new(),
+                os: String::new(),
+                needs: vec![],
+                openvpn: None,
             },
         }
     }

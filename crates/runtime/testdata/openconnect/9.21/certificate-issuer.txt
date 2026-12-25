@@ -1,0 +1,16 @@
+POST https://vpn-server:4431/
+Connected to 198.18.3.10:4431
+SSL negotiation with vpn-server
+Server certificate verify failed: signer not found
+
+Certificate from VPN server "vpn-server" failed verification.
+Reason: signer not found
+To trust this server in future, perhaps add this to your command line:
+    --servercert pin-sha256:2PRB8DVqF7MfosfovmINe7f3mxDBwFZMeXdwNlnIOKo=
+Enter 'yes' to accept, 'no' to abort; anything else to view: {idle}Connected to HTTPS on vpn-server with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+XML POST enabled
+Please enter your username.
+POST https://vpn-server:4431/auth
+Please enter your password.
+Password:{idle}
+POST https://vpn-server:4431/auth

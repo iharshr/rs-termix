@@ -1,0 +1,7 @@
+# written-from-notes
+POST https://vpn.invalid/global-protect/prelogin.esp?tmp=tmp&clientVer=4100&clientos=Linux
+Connected to 192.0.2.10:443
+SSL negotiation with vpn.invalid
+Connected to HTTPS on vpn.invalid with ciphersuite (TLS1.3)-(ECDHE-X25519)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+SAML POST authentication is required via https://vpn.invalid/saml
+Failed to complete authentication

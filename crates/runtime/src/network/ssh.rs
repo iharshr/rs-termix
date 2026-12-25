@@ -15,7 +15,7 @@ fn command(spec: &NetworkSpec, identity: Option<&crate::identity::Identity>) -> 
         NetworkKind::Local => "-L",
         NetworkKind::Remote => "-R",
         NetworkKind::Dynamic => "-D",
-        NetworkKind::Openconnect => unreachable!("not an SSH profile"),
+        NetworkKind::Openconnect | NetworkKind::Openvpn => unreachable!("not an SSH profile"),
     };
     if spec.kind != NetworkKind::Dynamic {
         bind.push_str(&format!(":{}:{}", address(&spec.target), spec.target_port));

@@ -24,5 +24,42 @@
     "list-system-keys.exe": "f51e3c967fb759482384a802fa28424dea6c32aab3d59846d0df08b16ac54b0d",
     "libopenconnect-5.dll": "370496877241a35f6883c316203ca8e1f0d02e31994d6315aef8138317e5d6c1"
   },
+  "openvpn": {
+    "version": "2.7.10",
+    "artifact_url": "https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.10-I001-amd64.msi",
+    "artifact_sha256": "OWNER_MUST_PIN_OPENVPN_MSI_SHA256",
+    "source_url": "https://swupdate.openvpn.org/community/releases/openvpn-2.7.10.tar.gz",
+    "source_sha256": "OWNER_MUST_PIN_OPENVPN_SOURCE_SHA256",
+    "files": {
+      "openvpn.exe": "OWNER_MUST_PIN_OPENVPN_EXE_SHA256",
+      "OWNER_MUST_LIST_OPENVPN_LIBRARIES": "OWNER_MUST_PIN_EACH_DLL_SHA256"
+    }
+  },
+  "drivers": {
+    "ovpn-dco": {
+      "version": "OWNER_MUST_PIN_OVPN_DCO_VERSION",
+      "url": "OWNER_MUST_PIN_OVPN_DCO_PACKAGE_URL",
+      "sha256": "OWNER_MUST_PIN_OVPN_DCO_PACKAGE_SHA256",
+      "source_url": "OWNER_MUST_PIN_OVPN_DCO_SOURCE_URL",
+      "source_sha256": "OWNER_MUST_PIN_OVPN_DCO_SOURCE_SHA256",
+      "publisher": "OWNER_MUST_CONFIRM_OVPN_DCO_SIGNER",
+      "inf": "OWNER_MUST_NAME_OVPN_DCO_INF",
+      "files": {
+        "OWNER_MUST_LIST_OVPN_DCO_FILES": "OWNER_MUST_PIN_OVPN_DCO_FILE_SHA256"
+      }
+    },
+    "tap-windows6": {
+      "version": "OWNER_MUST_PIN_TAP_WINDOWS6_VERSION",
+      "url": "OWNER_MUST_PIN_TAP_WINDOWS6_PACKAGE_URL",
+      "sha256": "OWNER_MUST_PIN_TAP_WINDOWS6_PACKAGE_SHA256",
+      "source_url": "OWNER_MUST_PIN_TAP_WINDOWS6_SOURCE_URL",
+      "source_sha256": "OWNER_MUST_PIN_TAP_WINDOWS6_SOURCE_SHA256",
+      "publisher": "OWNER_MUST_CONFIRM_TAP_WINDOWS6_SIGNER",
+      "inf": "OWNER_MUST_NAME_TAP_WINDOWS6_INF",
+      "files": {
+        "OWNER_MUST_LIST_TAP_WINDOWS6_FILES": "OWNER_MUST_PIN_TAP_WINDOWS6_FILE_SHA256"
+      }
+    }
+  },
   "redistribution_approved": false
 }

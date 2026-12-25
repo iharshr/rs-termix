@@ -1,0 +1,14 @@
+# A desktop-like client: NetworkManager and both VPN plugins, without systemd.
+# RELEASE is bookworm or trixie. They fail differently, so both are required.
+# procps, gnome-keyring, libsecret and the font libraries are for the product.
+ARG RELEASE
+FROM docker.io/library/debian:${RELEASE}-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends openconnect vpnc-scripts openvpn \
+    network-manager network-manager-openconnect network-manager-openvpn \
+    dbus polkitd python3 iproute2 procps ca-certificates \
+    libsecret-tools gnome-keyring libfontconfig1 libfreetype6 \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home lab
+COPY lab.py /lab/lab.py
+CMD ["sleep", "infinity"]

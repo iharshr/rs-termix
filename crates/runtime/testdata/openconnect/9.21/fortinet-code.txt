@@ -1,0 +1,9 @@
+GET https://vpn-fakes:4502/
+Connected to 198.18.3.30:4502
+SSL negotiation with vpn-fakes
+Connected to HTTPS on vpn-fakes with ciphersuite (TLS1.3)-(HYBRID-X25519-MLKEM768)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+POST https://vpn-fakes:4502/remote/logincheck
+SSL negotiation with vpn-fakes
+Connected to HTTPS on vpn-fakes with ciphersuite (TLS1.3)-(HYBRID-X25519-MLKEM768)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+Please enter your tokeninfo code (1 remaining)
+Code: {idle}

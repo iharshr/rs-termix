@@ -1,0 +1,1275 @@
+//! A synthetic NetworkManager on a private bus. The buses of this computer are never used.
+use super::*;
+use std::{
+    io::{BufRead, BufReader},
+    process::{Child, Command, Stdio},
+};
+use zbus::{object_server::SignalEmitter, zvariant::Value};
+
+const PASSWORD: &str = "synthetic-password";
+const CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>custom</type><listen>unix:dir=DIR</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/>
+<allow own="*"/></policy></busconfig>"#;
+const ACTIVE_PATH: &str = "/org/freedesktop/NetworkManager/ActiveConnection/7";
+
+struct Bus {
+    process: Child,
+    address: String,
+    folder: tempfile::TempDir,
+}
+impl Drop for Bus {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+impl Bus {
+    /// None where no dbus-daemon is installed.
+    fn start() -> Option<Self> {
+        let program = "/usr/bin/dbus-daemon";
+        if !Path::new(program).is_file() {
+            eprintln!("skipped: no dbus-daemon");
+            return None;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let config = folder.path().join("bus.conf");
+        let text = CONFIG.replace("DIR", folder.path().to_str().unwrap());
+        std::fs::write(&config, text).unwrap();
+        let mut process = Command::new(program)
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--print-address", "--nofork", "--nosyslog"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut address = String::new();
+        BufReader::new(process.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        std::fs::write(
+            folder.path().join("nm-openvpn-service.name"),
+            format!(
+                "[VPN Connection]\nname=openvpn\nservice={OPENVPN}\nprogram={}\n",
+                folder.path().join("plugin").display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(folder.path().join("plugin"), b"\0data-ciphers\0").unwrap();
+        Some(Self {
+            process,
+            address: address.trim().to_owned(),
+            folder,
+        })
+    }
+    fn system(&self) -> System {
+        System {
+            address: Some(self.address.clone()),
+            plugins: vec![self.folder.path().into()],
+        }
+    }
+    async fn connect(&self) -> Connection {
+        self.system().open().await.unwrap()
+    }
+}
+
+/// What the synthetic NetworkManager does with an activation.
+#[derive(Clone, Copy, PartialEq)]
+enum Play {
+    /// Asks once, then reports the tunnel.
+    Up,
+    /// Asks a second time for the password.
+    Reject,
+    /// The same, and then NetworkManager goes away without another word.
+    Vanish,
+    /// Reports the tunnel at once and never answers another property read.
+    Slow,
+    /// Ends with this reason.
+    Reason(u32),
+    /// Refuses the call.
+    Refuse,
+    /// Never reports anything.
+    Nothing,
+}
+#[derive(Default)]
+struct Seen {
+    activations: u32,
+    deactivations: u32,
+    agent: Option<String>,
+    uuid: String,
+    settings: String,
+    options: String,
+    secrets: Vec<Result<HashMap<String, String>, String>>,
+    foreign: Option<String>,
+    cancelled: Option<String>,
+}
+type Log = Arc<Mutex<Seen>>;
+type Settings = HashMap<String, HashMap<String, OwnedValue>>;
+
+struct Manager {
+    play: Play,
+    permissions: [&'static str; 2],
+    seen: Log,
+    /// The system's dialog: with `auth` no answer before the user approved.
+    approved: Arc<Notify>,
+}
+async fn ask(
+    bus: &Connection,
+    agent: &str,
+    uuid: &str,
+    setting: &str,
+    hints: &[&str],
+) -> Result<HashMap<String, String>, String> {
+    let connection = HashMap::from([(
+        "connection",
+        HashMap::from([("uuid", Value::from(uuid.to_owned()))]),
+    )]);
+    let path = ObjectPath::from_static_str_unchecked("/org/freedesktop/NetworkManager/Settings/7");
+    let body = (connection, path, setting, hints, 5u32);
+    let interface = "org.freedesktop.NetworkManager.SecretAgent";
+    match bus
+        .call_method(Some(agent), AGENT, Some(interface), "GetSecrets", &body)
+        .await
+    {
+        Ok(reply) => {
+            let body = reply.body();
+            let mut all: Settings = body.deserialize().unwrap();
+            let secrets = all.remove("vpn").unwrap().remove("secrets").unwrap();
+            Ok(HashMap::try_from(secrets).unwrap())
+        }
+        Err(zbus::Error::MethodError(name, ..)) => Err(name.to_string()),
+        Err(error) => panic!("{error}"),
+    }
+}
+#[zbus::interface(name = "org.freedesktop.NetworkManager")]
+impl Manager {
+    async fn get_permissions(&self) -> HashMap<String, String> {
+        ["network-control", "settings.modify.own"]
+            .into_iter()
+            .zip(self.permissions)
+            .filter(|(_, answer)| !answer.is_empty())
+            .map(|(name, answer)| (format!("{NM}.{name}"), answer.to_owned()))
+            .collect()
+    }
+    #[zbus(name = "AddAndActivateConnection2")]
+    async fn activate(
+        &self,
+        #[zbus(connection)] bus: &Connection,
+        settings: Settings,
+        _device: OwnedObjectPath,
+        _object: OwnedObjectPath,
+        options: HashMap<String, OwnedValue>,
+    ) -> zbus::fdo::Result<(
+        OwnedObjectPath,
+        OwnedObjectPath,
+        HashMap<String, OwnedValue>,
+    )> {
+        let agent = {
+            let mut seen = lock(&self.seen);
+            seen.activations += 1;
+            seen.settings = format!("{settings:?}");
+            seen.options = format!("{options:?}");
+            seen.agent.clone().expect("the agent registers first")
+        };
+        if self.play == Play::Refuse {
+            return Err(zbus::fdo::Error::AccessDenied("no".into()));
+        }
+        let uuid = settings["connection"]["uuid"].downcast_ref::<&str>();
+        let uuid = uuid.unwrap().to_owned();
+        lock(&self.seen).uuid.clone_from(&uuid);
+        if self.permissions.contains(&"auth") {
+            self.approved.notified().await;
+        }
+        let (bus, seen, play) = (bus.clone(), self.seen.clone(), self.play);
+        // Before the caller can know the path of the connection.
+        if play == Play::Slow {
+            state(&bus, 5, 1).await;
+        }
+        tokio_free(&bus.clone(), async move {
+            let password = ["password"];
+            match play {
+                Play::Up | Play::Reject | Play::Vanish => {
+                    let first = ask(&bus, &agent, &uuid, "vpn", &[]).await;
+                    lock(&seen).secrets.push(first);
+                    if play != Play::Up {
+                        let again = ask(&bus, &agent, &uuid, "vpn", &password).await;
+                        lock(&seen).secrets.push(again);
+                        if play == Play::Vanish {
+                            bus.release_name(NM).await.unwrap();
+                            return;
+                        }
+                        return state(&bus, 6, 9).await;
+                    }
+                    let foreign = ask(&bus, &agent, "another", "vpn", &password).await;
+                    let setting = ask(&bus, &agent, &uuid, "802-1x", &password).await;
+                    {
+                        let mut seen = lock(&seen);
+                        seen.foreign = foreign.err();
+                        seen.cancelled = setting.err();
+                    }
+                    // Another connection, which must not matter.
+                    signal(
+                        &bus,
+                        "/org/freedesktop/NetworkManager/ActiveConnection/8",
+                        7,
+                        2,
+                    )
+                    .await;
+                    state(&bus, 3, 0).await;
+                    state(&bus, 5, 1).await;
+                }
+                Play::Reason(code) => state(&bus, 6, code).await,
+                Play::Slow | Play::Refuse | Play::Nothing => (),
+            }
+        });
+        let root = OwnedObjectPath::try_from("/org/freedesktop/NetworkManager/Settings/7");
+        let active = OwnedObjectPath::try_from(ACTIVE_PATH);
+        Ok((root.unwrap(), active.unwrap(), HashMap::new()))
+    }
+    async fn deactivate_connection(
+        &self,
+        #[zbus(connection)] bus: &Connection,
+        active: OwnedObjectPath,
+    ) {
+        assert_eq!(active.as_str(), ACTIVE_PATH);
+        lock(&self.seen).deactivations += 1;
+        state(bus, 7, 2).await;
+    }
+}
+fn tokio_free(bus: &Connection, task: impl Future<Output = ()> + Send + 'static) {
+    bus.executor().spawn(task, "play").detach();
+}
+async fn signal(bus: &Connection, path: &str, state: u32, reason: u32) {
+    SignalEmitter::new(bus, path.to_owned())
+        .unwrap()
+        .emit(VPN, "VpnStateChanged", &(state, reason))
+        .await
+        .unwrap();
+}
+async fn state(bus: &Connection, state: u32, reason: u32) {
+    signal(bus, ACTIVE_PATH, state, reason).await;
+}
+
+struct Agents(Log);
+#[zbus::interface(name = "org.freedesktop.NetworkManager.AgentManager")]
+impl Agents {
+    async fn register_with_capabilities(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        identifier: String,
+        capabilities: u32,
+    ) {
+        assert!((3..=255).contains(&identifier.len()) && !identifier.contains(".."));
+        assert_eq!(capabilities, 1);
+        lock(&self.0).agent = header.sender().map(ToString::to_string);
+    }
+}
+struct Tree {
+    slow: bool,
+}
+#[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
+impl Tree {
+    async fn get_managed_objects(&self) -> Objects {
+        if self.slow {
+            std::future::pending::<()>().await;
+        }
+        tree("tun-test")
+    }
+}
+fn tree(interface: &str) -> Objects {
+    let path = |text: &str| OwnedObjectPath::try_from(text).unwrap();
+    let value = |value: Value<'static>| OwnedValue::try_from(value).unwrap();
+    let data = |ip: &str| {
+        let entry = HashMap::from([("address", Value::from(ip.to_owned()))]);
+        HashMap::from([("AddressData".to_owned(), value(Value::from(vec![entry])))])
+    };
+    let object = |text: &'static str| value(Value::from(ObjectPath::try_from(text).unwrap()));
+    let (ip4, other) = ("/org/freedesktop/a/4", "/org/freedesktop/a/5");
+    let ip6 = "/org/freedesktop/a/6";
+    let kind4 = "org.freedesktop.NetworkManager.IP4Config";
+    let device = "org.freedesktop.NetworkManager.Device";
+    HashMap::from([
+        (
+            path(ip4),
+            HashMap::from([(kind4.into(), data("198.51.100.9"))]),
+        ),
+        (
+            path(other),
+            HashMap::from([(kind4.into(), data("192.0.2.4"))]),
+        ),
+        (
+            path(ip6),
+            HashMap::from([(
+                "org.freedesktop.NetworkManager.IP6Config".into(),
+                data("fe80::1"),
+            )]),
+        ),
+        (
+            path(ACTIVE_PATH),
+            HashMap::from([(
+                ACTIVE.into(),
+                HashMap::from([
+                    ("Ip4Config".into(), object(ip4)),
+                    ("Ip6Config".into(), object(ip6)),
+                    ("Type".into(), value(Value::from("vpn"))),
+                    ("Id".into(), value(Value::from("Other office"))),
+                    ("State".into(), value(Value::from(2u32))),
+                ]),
+            )]),
+        ),
+        (
+            path("/org/freedesktop/a/eth"),
+            HashMap::from([(
+                device.into(),
+                HashMap::from([
+                    ("Ip4Config".into(), object(other)),
+                    ("Interface".into(), value(Value::from("eth-test"))),
+                ]),
+            )]),
+        ),
+        (
+            path("/org/freedesktop/a/tun"),
+            HashMap::from([(
+                device.into(),
+                HashMap::from([
+                    ("Ip4Config".into(), object(ip4)),
+                    ("Interface".into(), value(Value::from(interface.to_owned()))),
+                ]),
+            )]),
+        ),
+    ])
+}
+
+struct Login1;
+#[zbus::interface(name = "org.freedesktop.login1.Manager")]
+impl Login1 {
+    #[zbus(name = "GetSessionByPID")]
+    async fn session(&self, pid: u32) -> OwnedObjectPath {
+        assert_eq!(pid, std::process::id());
+        OwnedObjectPath::try_from("/org/freedesktop/login1/session/1").unwrap()
+    }
+}
+struct Seat {
+    remote: bool,
+    active: bool,
+    kind: &'static str,
+}
+#[zbus::interface(name = "org.freedesktop.login1.Session")]
+impl Seat {
+    #[zbus(property)]
+    fn remote(&self) -> bool {
+        self.remote
+    }
+    #[zbus(property)]
+    fn active(&self) -> bool {
+        self.active
+    }
+    #[zbus(property, name = "Type")]
+    fn kind(&self) -> &str {
+        self.kind
+    }
+}
+
+struct Fake {
+    bus: Bus,
+    nm: Connection,
+    seen: Log,
+    approved: Arc<Notify>,
+}
+async fn fake(play: Play, permissions: [&'static str; 2]) -> Option<Fake> {
+    let bus = Bus::start()?;
+    let nm = bus.connect().await;
+    let (seen, approved) = (Log::default(), Arc::new(Notify::new()));
+    let server = nm.object_server();
+    let manager = Manager {
+        play,
+        permissions,
+        seen: seen.clone(),
+        approved: approved.clone(),
+    };
+    server.at(ROOT, manager).await.unwrap();
+    server.at(AGENTS, Agents(seen.clone())).await.unwrap();
+    let slow = play == Play::Slow;
+    server.at("/org/freedesktop", Tree { slow }).await.unwrap();
+    nm.request_name(NM).await.unwrap();
+    Some(Fake {
+        bus,
+        nm,
+        seen,
+        approved,
+    })
+}
+impl Fake {
+    async fn seat(&self, remote: bool, active: bool, kind: &'static str) {
+        let server = self.nm.object_server();
+        server.at("/org/freedesktop/login1", Login1).await.unwrap();
+        let seat = Seat {
+            remote,
+            active,
+            kind,
+        };
+        let path = "/org/freedesktop/login1/session/1";
+        server.at(path, seat).await.unwrap();
+        self.nm.request_name(LOGIND).await.unwrap();
+    }
+    async fn start(&self, silent: bool) -> (Result<NmTunnel, VpnError>, Vec<Stage>) {
+        self.start_with(Box::new(Given::default()), silent).await
+    }
+    async fn start_with(
+        &self,
+        secrets: Box<dyn Secrets>,
+        silent: bool,
+    ) -> (Result<NmTunnel, VpnError>, Vec<Stage>) {
+        let stage = StageSender::new(Stage::SigningIn);
+        let mut seen = stage.subscribe();
+        let watch = async {
+            let mut stages = Vec::new();
+            while seen.changed().await.is_ok() {
+                let stage = *seen.borrow_and_update();
+                stages.push(stage);
+                if stage == Stage::Approval {
+                    // The user was told about the dialog before it is answered.
+                    self.approved.notify_one();
+                }
+            }
+            stages
+        };
+        let run = async {
+            let result = activate_on(self.bus.system(), request(), secrets, silent, &stage).await;
+            drop(stage);
+            result
+        };
+        let both = async { tokio::join!(run, watch) };
+        timeout(Duration::from_secs(20), both).await.unwrap()
+    }
+    /// Waits until a bus connection has ended.
+    async fn gone(&self, name: &str) {
+        let bus = "org.freedesktop.DBus";
+        let path = "/org/freedesktop/DBus";
+        let wait = async {
+            loop {
+                let reply = call(&self.nm, bus, path, bus, "NameHasOwner", &name).await;
+                let reply = reply.unwrap().unwrap();
+                if !reply.body().deserialize::<bool>().unwrap() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), wait).await.unwrap();
+    }
+}
+
+/// The connection's object, for the check after a stop.
+struct Active;
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Connection.Active")]
+impl Active {
+    #[zbus(property)]
+    fn state(&self) -> u32 {
+        2
+    }
+}
+fn request() -> Request {
+    Request {
+        service: OPENVPN,
+        data: HashMap::from([
+            ("remote".into(), "vpn.example.invalid:1194:udp".into()),
+            ("password-flags".into(), "2".into()),
+        ]),
+        ip: IpOptions::default(),
+    }
+}
+#[derive(Default)]
+struct Given {
+    code: bool,
+    unchecked: bool,
+    waits: bool,
+}
+impl Secrets for Given {
+    fn answer<'a>(&'a mut self, _: &'a [String]) -> BoxFuture<'a, Result<Answers, VpnError>> {
+        Box::pin(async {
+            if self.waits {
+                std::future::pending::<()>().await;
+            }
+            Ok(Answers::from([(
+                "password".into(),
+                Zeroizing::new(PASSWORD.into()),
+            )]))
+        })
+    }
+    fn has_code(&self) -> bool {
+        self.code
+    }
+    fn unchecked_passphrase(&self) -> bool {
+        self.unchecked
+    }
+}
+
+#[tokio::test]
+async fn a_tunnel_comes_up_with_its_secret_only_through_the_agent() {
+    let Some(fake) = fake(Play::Up, ["yes", "yes"]).await else {
+        return;
+    };
+    let (tunnel, stages) = fake.start(false).await;
+    let tunnel = tunnel.unwrap();
+    assert!(!stages.contains(&Stage::Approval));
+    let info = tunnel.info();
+    assert_eq!(info.address, "198.51.100.9".parse().ok());
+    // Link-local addresses say nothing to the user.
+    assert_eq!(info.address6, None);
+    assert_eq!(info.server, "vpn.example.invalid");
+    assert_eq!(info.interface.as_deref(), Some("tun-test"));
+    // This interface does not exist: no counts, and no error.
+    assert_eq!(tunnel.traffic(), None);
+    {
+        let seen = lock(&fake.seen);
+        assert!(!seen.settings.contains(PASSWORD) && !seen.settings.contains("\"secrets\""));
+        for part in ["password-flags", "permissions", "user:", "autoconnect"] {
+            assert!(seen.settings.contains(part), "{part}");
+        }
+        assert!(seen.options.contains("volatile") && seen.options.contains("dbus-client"));
+        assert_eq!(seen.secrets.len(), 1);
+        assert_eq!(seen.secrets[0].as_ref().unwrap()["password"], PASSWORD);
+        let error = "org.freedesktop.NetworkManager.SecretAgent";
+        assert_eq!(seen.foreign, Some(format!("{error}.NoSecrets")));
+        // For our own connection never `NoSecrets`.
+        assert_eq!(seen.cancelled, Some(format!("{error}.UserCanceled")));
+    }
+    Box::new(tunnel).stop(false).await.unwrap();
+    assert_eq!(lock(&fake.seen).deactivations, 1);
+}
+
+#[tokio::test]
+async fn another_program_gets_nothing_from_the_agent() {
+    let Some(fake) = fake(Play::Up, ["yes", "yes"]).await else {
+        return;
+    };
+    let tunnel = fake.start(false).await.0.unwrap();
+    let agent = lock(&fake.seen).agent.clone().unwrap();
+    let stranger = fake.bus.connect().await;
+    let answer = ask(&stranger, &agent, "any", "vpn", &["password"]).await;
+    let error = "org.freedesktop.NetworkManager.SecretAgent.NotAuthorized";
+    assert_eq!(answer, Err(error.into()));
+    // Saving and deleting succeed and do nothing.
+    let path = ObjectPath::from_static_str_unchecked("/");
+    let interface = "org.freedesktop.NetworkManager.SecretAgent";
+    for method in ["SaveSecrets", "DeleteSecrets"] {
+        let body = (Settings::new(), &path);
+        fake.nm
+            .call_method(Some(agent.as_str()), AGENT, Some(interface), method, &body)
+            .await
+            .unwrap();
+    }
+    drop(tunnel);
+}
+
+#[tokio::test]
+async fn a_second_request_is_the_rejection() {
+    let Some(fake) = fake(Play::Reject, ["yes", "yes"]).await else {
+        return;
+    };
+    let (result, _) = fake.start(false).await;
+    // NetworkManager itself says "no secrets".
+    assert!(matches!(result, Err(VpnError::Rejected)));
+    let seen = lock(&fake.seen);
+    assert_eq!(seen.secrets.len(), 2);
+    let error = "org.freedesktop.NetworkManager.SecretAgent.UserCanceled";
+    assert_eq!(seen.secrets[1], Err(error.into()));
+}
+
+#[tokio::test]
+async fn a_rejection_counts_even_if_the_service_goes_away() {
+    let Some(fake) = fake(Play::Vanish, ["yes", "yes"]).await else {
+        return;
+    };
+    // Not `lost`, which would be tried again with the same password.
+    let (result, _) = fake.start(false).await;
+    assert_eq!(result.err(), Some(VpnError::Rejected));
+}
+
+#[tokio::test]
+async fn only_the_service_withdraws_a_question_and_can_ask_again() {
+    /// The user does not answer the first question.
+    struct Slow {
+        asked: Arc<Notify>,
+        first: bool,
+    }
+    impl Secrets for Slow {
+        fn answer<'a>(&'a mut self, _: &'a [String]) -> BoxFuture<'a, Result<Answers, VpnError>> {
+            Box::pin(async {
+                if std::mem::take(&mut self.first) {
+                    self.asked.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Given::default().answer(&[]).await
+            })
+        }
+    }
+    let Some(fake) = fake(Play::Nothing, ["yes", "yes"]).await else {
+        return;
+    };
+    let asked = Arc::new(Notify::new());
+    let secrets = Box::new(Slow {
+        asked: asked.clone(),
+        first: true,
+    });
+    let service = async {
+        while lock(&fake.seen).uuid.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (agent, uuid) = {
+            let seen = lock(&fake.seen);
+            (seen.agent.clone().unwrap(), seen.uuid.clone())
+        };
+        let stranger = fake.bus.connect().await;
+        let interface = "org.freedesktop.NetworkManager.SecretAgent";
+        let cancel = async |bus: &Connection| {
+            let path = "/org/freedesktop/NetworkManager/Settings/7";
+            let body = (ObjectPath::from_static_str_unchecked(path), "vpn");
+            let method = "CancelGetSecrets";
+            match bus
+                .call_method(Some(agent.as_str()), AGENT, Some(interface), method, &body)
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(zbus::Error::MethodError(name, ..)) => Err(name.to_string()),
+                Err(error) => panic!("{error}"),
+            }
+        };
+        let mut question = std::pin::pin!(ask(&fake.nm, &agent, &uuid, "vpn", &["password"]));
+        tokio::select! {
+            _ = &mut question => panic!("nobody answered"),
+            () = asked.notified() => (),
+        }
+        let refused = cancel(&stranger).await;
+        assert_eq!(refused, Err(format!("{interface}.NotAuthorized")));
+        let still = timeout(Duration::from_millis(200), &mut question).await;
+        assert!(still.is_err());
+        assert_eq!(cancel(&fake.nm).await, Ok(()));
+        assert_eq!(question.await, Err(format!("{interface}.AgentCanceled")));
+        // Withdrawn is not refused: nothing was given, so the password still counts.
+        let again = ask(&fake.nm, &agent, &uuid, "vpn", &["password"]).await;
+        assert_eq!(again.unwrap()["password"], PASSWORD);
+        state(&fake.nm, 5, 1).await;
+    };
+    let ((result, _), ()) = tokio::join!(fake.start_with(secrets, false), service);
+    Box::new(result.unwrap()).stop(false).await.unwrap();
+}
+
+#[tokio::test]
+async fn permission_is_read_before_any_call() {
+    let cases = [
+        // answers, desktop, silent, result, activations, approval shown
+        (["yes", "yes"], false, true, None, 1, false),
+        (["auth", "yes"], true, false, None, 1, true),
+        (
+            ["auth", "yes"],
+            true,
+            true,
+            Some(VpnError::ApprovalNeeded),
+            0,
+            false,
+        ),
+        (
+            ["yes", "auth"],
+            false,
+            false,
+            Some(VpnError::Permission),
+            0,
+            false,
+        ),
+        (
+            ["no", "auth"],
+            true,
+            false,
+            Some(VpnError::Permission),
+            0,
+            false,
+        ),
+        (
+            ["yes", "no"],
+            true,
+            true,
+            Some(VpnError::Permission),
+            0,
+            false,
+        ),
+        (
+            ["yes", ""],
+            true,
+            false,
+            Some(VpnError::Permission),
+            0,
+            false,
+        ),
+    ];
+    for (answers, desktop, silent, expected, activations, approval) in cases {
+        let Some(fake) = fake(Play::Up, answers).await else {
+            return;
+        };
+        if desktop {
+            fake.seat(false, true, "wayland").await;
+        }
+        let (result, stages) = fake.start(silent).await;
+        assert_eq!(result.as_ref().err(), expected.as_ref(), "{answers:?}");
+        assert_eq!(lock(&fake.seen).activations, activations, "{answers:?}");
+        assert_eq!(approval, stages.contains(&Stage::Approval), "{answers:?}");
+        if let Ok(tunnel) = result {
+            // Who had to approve the start is not asked again for the stop.
+            let stop = timeout(Duration::from_secs(5), Box::new(tunnel).stop(false));
+            assert_eq!(stop.await, Ok(Ok(())), "{answers:?}");
+            assert_eq!(lock(&fake.seen).deactivations, u32::from(!approval));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stop_after_an_approval_waits_until_the_connection_is_gone() {
+    for removed in [true, false] {
+        let Some(fake) = fake(Play::Up, ["auth", "auth"]).await else {
+            return;
+        };
+        fake.seat(false, true, "wayland").await;
+        let tunnel = fake.start(false).await.0.unwrap();
+        let server = fake.nm.object_server();
+        assert!(server.at(ACTIVE_PATH, Active).await.unwrap());
+        let name = tunnel.link.bus.unique_name().unwrap().to_string();
+        let manager = async {
+            // The end of the bus connection is what ends the VPN.
+            fake.gone(&name).await;
+            if removed {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(server.remove::<Active, _>(ACTIVE_PATH).await.unwrap());
+            }
+            Instant::now()
+        };
+        let stop = async {
+            let result = Box::new(tunnel).stop(false).await;
+            (result, Instant::now())
+        };
+        let both = async { tokio::join!(stop, manager) };
+        let ((result, stopped), done) = timeout(GONE * 2, both).await.unwrap();
+        if removed {
+            assert_eq!(result, Ok(()));
+            assert!(stopped > done);
+        } else {
+            assert_eq!(result, Err(VpnError::Cleanup));
+        }
+        assert_eq!(lock(&fake.seen).deactivations, 0);
+    }
+}
+
+#[tokio::test]
+async fn no_dialog_could_appear_outside_a_local_desktop_session() {
+    for (remote, active, kind) in [
+        (true, true, "wayland"),
+        (false, false, "x11"),
+        (false, true, "tty"),
+    ] {
+        let Some(fake) = fake(Play::Up, ["auth", "auth"]).await else {
+            return;
+        };
+        fake.seat(remote, active, kind).await;
+        let (result, _) = fake.start(false).await;
+        assert!(matches!(result, Err(VpnError::Permission)), "{kind}");
+        assert_eq!(lock(&fake.seen).activations, 0);
+    }
+}
+
+#[tokio::test]
+async fn reasons_and_refusals_have_their_own_error() {
+    let cases = [
+        (Play::Reason(2), VpnError::Cancelled),
+        (Play::Reason(6), VpnError::Timeout),
+        (Play::Reason(8), VpnError::PluginOutdated),
+        (Play::Reason(9), VpnError::NeedsSignIn(Need::Password)),
+        (Play::Refuse, VpnError::Permission),
+    ];
+    for (play, expected) in cases {
+        let Some(fake) = fake(play, ["yes", "yes"]).await else {
+            return;
+        };
+        let (result, _) = fake.start(true).await;
+        assert_eq!(result.err(), Some(expected));
+        // A refusal is not tried again.
+        assert_eq!(lock(&fake.seen).activations, 1);
+    }
+}
+
+#[test]
+fn reason_table() {
+    let get = |code, connected, unchecked| reason(code, connected, unchecked, "missing");
+    assert_eq!(get(3, false, false), VpnError::Lost);
+    assert_eq!(get(5, false, false), VpnError::Configuration);
+    assert_eq!(get(7, false, false), VpnError::ClientMissing("missing"));
+    assert_eq!(get(10, false, false), VpnError::Rejected);
+    assert_eq!(get(0, false, true), VpnError::PassphraseWrong);
+    assert_eq!(get(0, false, false), VpnError::Activation);
+    assert_eq!(get(2, true, false), VpnError::Cancelled);
+    for code in [0, 3, 4, 7, 8] {
+        assert_eq!(get(code, true, true), VpnError::Lost);
+    }
+}
+
+#[tokio::test]
+async fn slow_reads_keep_the_tunnel_and_a_dead_service_ends_it() {
+    let Some(fake) = fake(Play::Slow, ["yes", "yes"]).await else {
+        return;
+    };
+    // Its signal came before the reply that names the connection.
+    let mut tunnel = fake.start(false).await.0.unwrap();
+    assert_eq!(tunnel.info().address, None);
+    assert!(
+        timeout(Duration::from_secs(3), tunnel.next())
+            .await
+            .is_err()
+    );
+    fake.nm.clone().close().await.unwrap();
+    let event = timeout(Duration::from_secs(5), tunnel.next()).await;
+    assert!(matches!(event, Ok(TunnelEvent::Lost(VpnError::Lost))));
+    // Reported once.
+    let more = timeout(Duration::from_millis(100), tunnel.next()).await;
+    assert!(more.is_err());
+    Box::new(tunnel).stop(false).await.unwrap();
+}
+
+#[tokio::test]
+async fn stopping_elsewhere_and_dropping_both_end_it() {
+    let Some(fake) = fake(Play::Up, ["yes", "yes"]).await else {
+        return;
+    };
+    let mut tunnel = fake.start(false).await.0.unwrap();
+    state(&fake.nm, 7, 2).await;
+    let event = timeout(Duration::from_secs(5), tunnel.next()).await;
+    assert!(matches!(event, Ok(TunnelEvent::Lost(VpnError::Cancelled))));
+
+    // The VPN is bound to this name, so the name has to go with the tunnel.
+    let name = tunnel.link.bus.unique_name().unwrap().to_string();
+    drop(tunnel);
+    fake.gone(&name).await;
+
+    // Also in the middle of an activation.
+    let Some(fake) = self::fake(Play::Nothing, ["yes", "yes"]).await else {
+        return;
+    };
+    let stage = StageSender::new(Stage::SigningIn);
+    let secrets = Box::new(Given::default());
+    let start = activate_on(fake.bus.system(), request(), secrets, false, &stage);
+    assert!(timeout(Duration::from_secs(2), start).await.is_err());
+    let name = lock(&fake.seen).agent.clone().unwrap();
+    fake.gone(&name).await;
+}
+
+/// The supervisor waits for the clone of its stage before it says "disconnected".
+#[tokio::test]
+async fn an_abandoned_activation_holds_the_stage_until_the_connection_is_gone() {
+    for removed in [true, false] {
+        let Some(fake) = fake(Play::Nothing, ["yes", "yes"]).await else {
+            return;
+        };
+        let server = fake.nm.object_server();
+        assert!(server.at(ACTIVE_PATH, Active).await.unwrap());
+        let (stage, mut stages) = watch::channel(Stage::SigningIn);
+        let secrets = Box::new(Given::default());
+        let start = activate_on(fake.bus.system(), request(), secrets, false, &stage);
+        assert!(timeout(Duration::from_secs(1), start).await.is_err());
+        drop(stage);
+        let name = lock(&fake.seen).agent.clone().unwrap();
+        fake.gone(&name).await;
+        let early = timeout(Duration::from_millis(300), async {
+            while stages.changed().await.is_ok() {}
+        });
+        assert!(early.await.is_err(), "released while the VPN was up");
+        if removed {
+            assert!(server.remove::<Active, _>(ACTIVE_PATH).await.unwrap());
+        }
+        let released = async { while stages.changed().await.is_ok() {} };
+        timeout(GONE * 2, released).await.unwrap();
+        assert_eq!(*stages.borrow() == Stage::Failed, !removed);
+    }
+}
+
+/// The session of the old sign-in, from its output to a tunnel and back.
+#[tokio::test]
+async fn the_old_sign_in_brings_its_session_up_and_down() {
+    let pin = format!("pin-sha256:{}=", "A".repeat(43));
+    let output =
+        format!("COOKIE='synthetic'\nCONNECT_URL='https://gw.invalid:443/'\nFINGERPRINT='{pin}'\n");
+    let folder = tempfile::tempdir().unwrap();
+    let db = folder.path().join("test.db");
+    let store = rs_termix_core::Store::open(&db).await.unwrap();
+    let spec = serde_json::from_value(serde_json::json!({
+        "name": "Office", "kind": "openconnect", "gateway": "vpn.example.invalid",
+        "protocol": "gp", "username": "tester"
+    }));
+    let profile = store.save_network_profile(None, spec.unwrap()).await;
+    let profile = profile.unwrap();
+    // Up, given up while it starts, and a silent attempt that would raise a dialog.
+    for (play, permission, silent) in [
+        (Play::Up, "yes", false),
+        (Play::Nothing, "yes", false),
+        (Play::Up, "auth", true),
+    ] {
+        let Some(fake) = fake(play, [permission, "yes"]).await else {
+            return;
+        };
+        let plugin = format!("[VPN Connection]\nservice={OPENCONNECT}\n");
+        std::fs::write(fake.bus.folder.path().join("openconnect.name"), plugin).unwrap();
+        let (stage, mut stages) = watch::channel(Stage::SigningIn);
+        let login = Login {
+            db: Arc::from(db.as_path()),
+            store: store.clone(),
+            profile: profile.clone(),
+            password: None,
+            passphrase: None,
+            pins: Default::default(),
+            remember: false,
+            tunnel: Some((stage, silent)),
+        };
+        let (status, mut changes) = watch::channel(Status::Starting);
+        let (stop, cancel) = oneshot::channel();
+        let session = Zeroizing::new(output.clone().into_bytes());
+        let system = fake.bus.system();
+        let run = connect_on(system, login, Secret::default(), session, &status, cancel);
+        let user = async {
+            if silent {
+                return Some(stop);
+            }
+            if play == Play::Up {
+                changes.changed().await.unwrap();
+                assert!(matches!(*changes.borrow(), Status::Running));
+            } else {
+                while *stages.borrow_and_update() != Stage::Configuring {
+                    stages.changed().await.unwrap();
+                }
+            }
+            stop.send(()).unwrap();
+            None
+        };
+        let both = async { tokio::join!(run, user) };
+        let (result, _stop) = timeout(GONE, both).await.unwrap();
+        // Everything that the attempt began is over.
+        let released = async { while stages.changed().await.is_ok() {} };
+        timeout(GONE * 2, released).await.unwrap();
+        assert_ne!(*stages.borrow(), Stage::Failed);
+        let seen = lock(&fake.seen);
+        if silent {
+            assert!(matches!(&VpnError::ApprovalNeeded.message(), text if Err(&**text) == result));
+            assert_eq!(seen.activations, 0);
+            continue;
+        }
+        assert_eq!(result, Ok(()));
+        assert!(!seen.settings.contains("synthetic"));
+        if play == Play::Up {
+            let secrets = seen.secrets[0].as_ref().unwrap();
+            assert_eq!(secrets["cookie"], "synthetic");
+            assert_eq!(secrets["gateway"], "https://gw.invalid:443/");
+            assert_eq!(secrets["gwcert"], pin);
+            assert_eq!(seen.deactivations, 1);
+        }
+    }
+}
+
+/// The dialog of the system is open, so the path of the connection is not known yet.
+#[tokio::test]
+async fn an_attempt_given_up_during_the_approval_is_looked_up_by_its_id() {
+    let Some(fake) = fake(Play::Nothing, ["auth", "auth"]).await else {
+        return;
+    };
+    fake.seat(false, true, "wayland").await;
+    let (stage, mut stages) = watch::channel(Stage::SigningIn);
+    let secrets = Box::new(Given::default());
+    let start = activate_on(fake.bus.system(), request(), secrets, false, &stage);
+    assert!(timeout(Duration::from_secs(2), start).await.is_err());
+    assert_eq!(*stages.borrow(), Stage::Approval);
+    drop(stage);
+    let released = async { while stages.changed().await.is_ok() {} };
+    timeout(GONE * 2, released).await.unwrap();
+    assert_eq!(*stages.borrow(), Stage::Approval);
+
+    let value = |value: Value<'static>| OwnedValue::try_from(value).unwrap();
+    let with = |state: u32| {
+        let properties = HashMap::from([
+            ("Uuid".to_owned(), value(Value::from("ours"))),
+            ("State".to_owned(), value(Value::from(state))),
+        ]);
+        let path = OwnedObjectPath::try_from(ACTIVE_PATH).unwrap();
+        HashMap::from([(path, HashMap::from([(ACTIVE.to_owned(), properties)]))])
+    };
+    assert!(has_uuid(&with(1), "ours") && !has_uuid(&with(1), "other"));
+    assert!(!has_uuid(&with(4), "ours"));
+}
+
+#[tokio::test]
+async fn only_the_end_of_a_sleep_counts() {
+    let Some(fake) = fake(Play::Nothing, ["yes", "yes"]).await else {
+        return;
+    };
+    fake.nm.request_name(LOGIND).await.unwrap();
+    let system = fake.bus.system();
+    let mut woken = Box::pin(woken_on(&system));
+    let sleep = async |sleeps: bool| {
+        SignalEmitter::new(&fake.nm, "/org/freedesktop/login1")
+            .unwrap()
+            .emit("org.freedesktop.login1.Manager", "PrepareForSleep", &sleeps)
+            .await
+            .unwrap();
+    };
+    let wait = Duration::from_millis(500);
+    assert!(timeout(wait, &mut woken).await.is_err());
+    sleep(true).await;
+    assert!(timeout(wait, &mut woken).await.is_err());
+    sleep(false).await;
+    assert!(timeout(GONE, woken).await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn detection_needs_the_service_and_its_plugin() {
+    let Some(bus) = Bus::start() else {
+        return;
+    };
+    let missing = |result| match result {
+        Err(VpnError::ClientMissing(text)) => text,
+        _ => panic!("something is missing"),
+    };
+    let system = bus.system();
+    assert_eq!(
+        missing(system.available(OPENVPN).await),
+        setup::NO_NETWORK_MANAGER
+    );
+    let nm = bus.connect().await;
+    nm.request_name(NM).await.unwrap();
+    system.available(OPENVPN).await.unwrap();
+    assert_eq!(
+        missing(system.available(OPENCONNECT).await),
+        setup::NO_OPENCONNECT_PLUGIN
+    );
+    let system = System {
+        address: Some("unix:path=/nonexistent/bus".into()),
+        plugins: Vec::new(),
+    };
+    assert_eq!(
+        missing(system.available(OPENVPN).await),
+        setup::NO_NETWORK_MANAGER
+    );
+}
+
+#[test]
+fn plugin_options_are_found_in_the_program() {
+    let folder = tempfile::tempdir().unwrap();
+    let program = folder.path().join("service");
+    std::fs::write(&program, b"\x7fELF\0data-ciphers-fallback\0tls-auth\0").unwrap();
+    let text = format!(
+        "[Other]\nservice={OPENVPN}\n[VPN Connection]\nservice = {OPENVPN}\nprogram={}\n",
+        program.display()
+    );
+    let plugin = Plugin::parse(&text, OPENVPN).unwrap();
+    assert!(plugin.supports("data-ciphers-fallback"));
+    // The end of a longer string is a shared one, its start is not.
+    assert!(plugin.supports("auth"));
+    assert!(!plugin.supports("data-ciphers") && !plugin.supports(""));
+    assert!(Plugin::parse(&text, OPENCONNECT).is_none());
+    assert!(Plugin::parse("service=x", "x").is_none());
+}
+
+/// A session has several secrets, and their order decides about the padding between them.
+#[test]
+fn a_reply_with_several_secrets_is_the_same_each_time() {
+    let answers = || {
+        let pairs = [("cookie", "a"), ("gateway", "bcd"), ("gwcert", "efghijk")];
+        let pairs = pairs.map(|(key, value)| (key.into(), Zeroizing::new(value.into())));
+        Reply(HashMap::from(pairs))
+    };
+    let bytes = |reply: &Reply| {
+        let context = zvariant::serialized::Context::new_dbus(zvariant::LE, 0);
+        zvariant::to_bytes(context, reply).unwrap().to_vec()
+    };
+    let first = bytes(&answers());
+    for _ in 0..50 {
+        assert!(bytes(&answers()) == first);
+    }
+}
+
+#[tokio::test]
+async fn each_secret_is_supplied_once() {
+    let limit = Duration::from_secs(5);
+    let hints = |text: &[&str]| text.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let password = hints(&["password", "x-vpn-message:A password is required."]);
+    let question = hints(&["password", "x-vpn-message:Enter your code"]);
+    for (connected, code, dynamic, again, expected) in [
+        (false, false, true, &password, VpnError::Rejected),
+        (
+            true,
+            true,
+            true,
+            &password,
+            VpnError::NeedsSignIn(Need::Code),
+        ),
+        (true, false, true, &password, VpnError::Rejected),
+        (false, false, false, &password, VpnError::Rejected),
+        (
+            false,
+            false,
+            false,
+            &question,
+            VpnError::ChallengeUnsupported,
+        ),
+    ] {
+        let shared = Shared::default();
+        let mut secrets = Given {
+            code,
+            ..Given::default()
+        };
+        let first = supply(&mut secrets, &[], &shared, dynamic, limit).await;
+        assert_eq!(*first.unwrap()["password"], PASSWORD);
+        lock(&shared.record).connected = connected;
+        let second = supply(&mut secrets, again, &shared, dynamic, limit).await;
+        assert_eq!(second.err(), Some(expected));
+    }
+
+    // A dynamic challenge is another secret. Its second request means a wrong code.
+    struct Code;
+    impl Secrets for Code {
+        fn answer<'a>(&'a mut self, _: &'a [String]) -> BoxFuture<'a, Result<Answers, VpnError>> {
+            let code = Zeroizing::new("123456".to_owned());
+            Box::pin(async { Ok(Answers::from([("challenge-response".into(), code)])) })
+        }
+    }
+    let shared = Shared::default();
+    lock(&shared.record).given.insert("password".into());
+    let hint = hints(&[
+        "x-dynamic-challenge:challenge-response",
+        "x-vpn-message:Code?",
+    ]);
+    assert!(supply(&mut Code, &hint, &shared, true, limit).await.is_ok());
+    let again = supply(&mut Code, &hint, &shared, true, limit).await;
+    assert_eq!(again.err(), Some(VpnError::Rejected));
+}
+
+#[tokio::test]
+async fn a_late_answer_ends_the_attempt_and_a_withdrawn_question_does_not() {
+    let shared = Shared::default();
+    let mut secrets = Given {
+        waits: true,
+        ..Given::default()
+    };
+    let late = supply(&mut secrets, &[], &shared, true, Duration::from_millis(20)).await;
+    assert_eq!(late.err(), Some(VpnError::PromptTimeout));
+
+    let shared = Arc::new(Shared::default());
+    let (questions, waiting) = mpsc::channel(4);
+    let keeper = tokio::spawn(keep(Box::new(secrets), waiting, shared.clone(), true));
+    let (reply, answer) = oneshot::channel();
+    let hints = Vec::new();
+    questions
+        .send(Question { hints, reply })
+        .await
+        .ok()
+        .unwrap();
+    drop(answer);
+    drop(questions);
+    timeout(Duration::from_secs(5), keeper)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(shared.cause().is_none());
+}
+
+#[test]
+fn silence_is_an_interruption_until_a_byte_arrives() {
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let mut meter = Meter::default();
+    let is = |event: Option<TunnelEvent>| match event {
+        None => "",
+        Some(TunnelEvent::Interrupted) => "interrupted",
+        Some(TunnelEvent::Resumed) => "resumed",
+        _ => "other",
+    };
+    // Idle: nothing goes out, so nothing is missing.
+    for seconds in [0, 5, 100, 200] {
+        assert_eq!(is(meter.sample(at(seconds), Some((10, 10)))), "");
+    }
+    for (seconds, counts, expected) in [
+        (205, (10, 11), ""),
+        (220, (10, 12), ""),
+        (224, (10, 12), ""),
+        (225, (10, 12), "interrupted"),
+        (230, (10, 13), ""),
+        (300, (11, 14), "resumed"),
+        (305, (12, 14), ""),
+        // A byte in between starts the time again.
+        (310, (12, 15), ""),
+        (325, (13, 16), ""),
+        (330, (13, 17), ""),
+        (349, (13, 18), ""),
+        (350, (13, 18), "interrupted"),
+    ] {
+        let event = meter.sample(at(seconds), Some(counts));
+        assert_eq!(is(event), expected, "{seconds}");
+    }
+    // The interface is gone: no counts, not an error.
+    assert_eq!(is(meter.sample(at(400), None)), "");
+}
+
+#[test]
+fn counters_routes_and_names_are_read_from_the_system() {
+    let folder = tempfile::tempdir().unwrap();
+    let statistics = folder.path().join("tun0/statistics");
+    std::fs::create_dir_all(&statistics).unwrap();
+    std::fs::write(statistics.join("rx_bytes"), "12\n").unwrap();
+    std::fs::write(statistics.join("tx_bytes"), "34\n").unwrap();
+    assert_eq!(counters(folder.path(), "tun0"), Some((12, 34)));
+    for name in ["tun1", "", "..", "../x"] {
+        assert_eq!(counters(folder.path(), name), None);
+    }
+
+    let v4 = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+        eth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+        tun0\t00000000\t00000000\t0001\t0\t0\t50\t00000000\t0\t0\t0\n\
+        tun0\t0000000A\t00000000\t0001\t0\t0\t50\t000000FF\t0\t0\t0\n";
+    assert_eq!(default_interface(v4, false).as_deref(), Some("tun0"));
+    let zero = "0".repeat(32);
+    let v6 = format!(
+        "{zero} 00 {zero} 00 {zero} 00000064 00000001 00000000 00000003 eth0\n\
+         {zero} 00 {zero} 00 {zero} ffffffff 00000001 00000000 00200200 lo\n"
+    );
+    assert_eq!(default_interface(&v6, true).as_deref(), Some("eth0"));
+    for table in ["", "x", "eth0 00000000", &zero] {
+        assert_eq!(default_interface(table, false), None);
+        assert_eq!(default_interface(table, true), None);
+    }
+
+    for (remote, expected) in [
+        ("vpn.invalid:1194:udp", "vpn.invalid"),
+        ("[2001:db8::1]:1194:udp", "2001:db8::1"),
+        ("vpn.invalid", "vpn.invalid"),
+        ("a.invalid:1:udp, b.invalid:2:tcp", ""),
+    ] {
+        let mut request = request();
+        request.data.insert("remote".into(), remote.into());
+        assert_eq!(server(&request), expected);
+    }
+    assert_eq!(other_in(&tree("tun0")).as_deref(), Some("Other office"));
+}
+
+#[tokio::test]
+async fn secrets_and_control_characters_in_the_settings_are_refused() {
+    for (key, value) in [
+        ("password", PASSWORD),
+        ("cookie", "c"),
+        ("remote", "a\nb"),
+        ("x\0y", ""),
+    ] {
+        let mut request = request();
+        request.data.insert(key.into(), value.into());
+        let system = System {
+            address: Some("unix:path=/nonexistent/bus".into()),
+            plugins: Vec::new(),
+        };
+        let stage = StageSender::new(Stage::SigningIn);
+        let secrets = Box::new(Given::default());
+        let result = activate_on(system, request, secrets, false, &stage).await;
+        assert!(matches!(result, Err(VpnError::Internal)));
+    }
+}

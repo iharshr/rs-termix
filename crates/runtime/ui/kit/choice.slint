@@ -1,0 +1,475 @@
+// Checkbox, Switch, RadioGroup and Segment.
+import { Theme } from "../tokens.slint";
+import { FocusRing, KitIcons, Label, Metrics, Prose, Tip } from "text.slint";
+import { Spinner } from "status.slint";
+
+export component Checkbox inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked;
+    in property <bool> indeterminate;
+    in property <string> hint;
+    in property <bool> hide-label;
+    in property <bool> invalid;
+    in property <bool> enabled: true;
+    // In a selected row the outline needs more contrast.
+    in property <bool> on-tint;
+    in property <bool> tab-stop: true;
+    out property <bool> has-focus: scope.has-focus;
+    callback toggled(checked: bool);
+    callback key-pressed(event: KeyEvent) -> EventResult;
+
+    property <bool> by-pointer;
+    property <bool> marked: root.checked || root.indeterminate;
+    function activate() {
+        if root.enabled {
+            // A mixed box becomes a checked one.
+            root.checked = root.indeterminate || !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    min-width: root.hide-label ? Theme.hit : line.min-width;
+    min-height: max(Theme.hit, line.min-height);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    forward-focus: scope;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-description: root.indeterminate ? "Some selected" : root.hint;
+    accessible-action-default => { root.activate(); }
+
+    scope := FocusScope {
+        enabled: root.enabled;
+        focus-on-tab-navigation: root.tab-stop;
+        focus-lost => { root.by-pointer = false; }
+        key-pressed(event) => {
+            root.by-pointer = false;
+            if event.text == Key.Space {
+                if !event.repeat { root.activate(); }
+                return accept;
+            }
+            return root.key-pressed(event);
+        }
+    }
+    line := HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: Theme.s-4;
+        alignment: root.hide-label ? center : stretch;
+        opacity: root.enabled ? 1 : Metrics.disabled;
+        VerticalLayout {
+            alignment: root.hint == "" ? center : start;
+            padding-top: root.hint == "" ? 0px : (Theme.lh-body - Metrics.check-box) / 2;
+            box := Rectangle {
+                width: Metrics.check-box;
+                height: Metrics.check-box;
+                border-radius: Theme.r-1;
+                border-width: Theme.border-width;
+                border-color: root.invalid ? Theme.bad : root.marked ? Theme.accent : root.on-tint ? Theme.text-3 : Theme.control;
+                background: root.marked ? (touch.pressed ? Theme.accent-press : touch.has-hover ? Theme.accent-hover : Theme.accent)
+                    : touch.pressed ? Theme.line-strong : touch.has-hover ? Theme.hover : Theme.raised;
+                if root.marked: Image {
+                    width: Theme.icon-sm;
+                    height: Theme.icon-sm;
+                    source: root.indeterminate ? KitIcons.minus : KitIcons.check;
+                    colorize: Theme.on-accent;
+                    accessible-role: none;
+                }
+            }
+        }
+        if !root.hide-label: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Label {
+                text: root.label;
+                accessible-role: none;
+            }
+            if root.hint != "": Prose {
+                text: root.hint;
+                color: Theme.text-2;
+                accessible-role: none;
+            }
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.by-pointer = true;
+            scope.focus();
+            root.activate();
+        }
+    }
+    FocusRing {
+        x: box.absolute-position.x - root.absolute-position.x;
+        y: box.absolute-position.y - root.absolute-position.y;
+        width: box.width;
+        height: box.height;
+        radius: Theme.r-1;
+        shown: scope.has-focus && !root.by-pointer;
+    }
+}
+
+// The one control of a connection. It never changes by itself: `toggled` says
+// what the user wants and the caller sets `checked` once it is true.
+export component Switch inherits Rectangle {
+    // The name of the thing, the same in every state.
+    in property <string> label;
+    // The last confirmed value, also while busy.
+    in property <bool> checked;
+    in property <bool> busy;
+    // The word for the state, for example "Connecting".
+    in property <string> state-text;
+    in property <string> error;
+    in property <bool> enabled: true;
+    in property <string> reason;
+    in property <bool> show-label;
+    in property <string> tip;
+    in property <bool> on-tint;
+    in property <bool> tab-stop: true;
+    out property <bool> has-focus: scope.has-focus;
+    callback toggled(checked: bool);
+    callback key-pressed(event: KeyEvent) -> EventResult;
+
+    property <bool> refused: !root.enabled && root.reason != "";
+    property <bool> on: root.checked && root.error == "";
+    property <bool> by-pointer;
+    property <bool> down: root.enabled && touch.pressed;
+    property <bool> over: root.enabled && touch.has-hover;
+    function activate() {
+        if root.enabled {
+            // What follows may remove the switch, and its tip would stay.
+            tip.blurred();
+            // While something starts, the same control stops it.
+            root.toggled(root.busy ? false : !root.on);
+        }
+    }
+
+    min-width: root.show-label ? line.min-width : Metrics.switch-hit;
+    min-height: Theme.hit;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    forward-focus: scope;
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-description: root.error != "" ? root.error
+        : root.busy ? (root.state-text != "" ? root.state-text : "Working") + ". Activate to cancel."
+        : root.refused ? root.reason : root.state-text;
+    accessible-action-default => { root.activate(); }
+
+    // The change is said once, politely. The row shows the same word.
+    Rectangle {
+        width: 0px;
+        height: 0px;
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.error != "" ? root.error : root.state-text;
+        accessible-live-region: AccessibleLiveness.polite;
+    }
+    scope := FocusScope {
+        enabled: root.enabled || root.refused;
+        focus-on-tab-navigation: root.tab-stop;
+        focus-gained(reason) => {
+            if reason != FocusReason.pointer-click && !root.by-pointer { tip.focused(); }
+        }
+        focus-lost => {
+            root.by-pointer = false;
+            tip.blurred();
+        }
+        key-pressed(event) => {
+            root.by-pointer = false;
+            if event.text == Key.Return || event.text == Key.Space {
+                if !event.repeat { root.activate(); }
+                return accept;
+            }
+            // Only hides the tip. A dialog around it still closes.
+            if event.text == Key.Escape { tip.blurred(); }
+            return root.key-pressed(event);
+        }
+    }
+    line := HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: Theme.s-4;
+        alignment: root.show-label ? start : center;
+        opacity: root.enabled || root.refused ? 1 : Metrics.disabled;
+        VerticalLayout {
+            alignment: center;
+            track := Rectangle {
+                width: Metrics.switch-width;
+                height: Metrics.switch-height;
+                border-radius: self.height / 2;
+                border-width: Theme.border-width;
+                border-color: root.refused ? Theme.line : root.error != "" ? Theme.bad : root.on ? Theme.accent
+                    : root.on-tint ? Theme.text-3 : Theme.control;
+                background: root.refused ? transparent
+                    : root.on && !root.busy ? (root.down ? Theme.accent-press : root.over ? Theme.accent-hover : Theme.accent)
+                    : root.down ? Theme.line-strong : root.over ? Theme.hover : Theme.raised;
+                if root.busy: Spinner {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    size: Theme.icon-md;
+                }
+                if !root.busy: Rectangle {
+                    width: Theme.icon-md;
+                    height: Theme.icon-md;
+                    border-radius: self.height / 2;
+                    y: (parent.height - self.height) / 2;
+                    x: root.on ? parent.width - self.width - self.y : self.y;
+                    background: root.refused ? Theme.text-3 : root.on ? Theme.on-accent : Theme.text-2;
+                    animate x { duration: Theme.t-fast; easing: Theme.ease; }
+                }
+            }
+        }
+        if root.show-label: Label {
+            text: root.label;
+            color: root.refused ? Theme.text-3 : Theme.text;
+            accessible-role: none;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled || root.refused;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.by-pointer = true;
+            scope.focus();
+            root.activate();
+        }
+    }
+    tip := Tip {
+        width: 100%;
+        height: 100%;
+        text: root.refused ? root.reason : root.tip;
+    }
+    FocusRing {
+        x: track.absolute-position.x - root.absolute-position.x;
+        y: track.absolute-position.y - root.absolute-position.y;
+        width: track.width;
+        height: track.height;
+        radius: track.height / 2;
+        shown: scope.has-focus && !root.by-pointer;
+    }
+}
+
+export struct RadioOption { label: string, hint: string, disabled: bool }
+
+// One tab stop. Arrows move and choose, and pass over what is disabled.
+component RadioBase inherits VerticalLayout {
+    in property <string> label;
+    in property <[RadioOption]> options;
+    in-out property <int> current: -1;
+    in property <string> error;
+    in property <bool> invalid;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: scope.has-focus;
+    // Arrows start here when nothing is chosen yet.
+    out property <int> at: max(0, root.current);
+    out property <bool> ring: scope.has-focus && !root.by-pointer;
+    property <bool> by-pointer;
+    callback selected(index: int);
+
+    // Slint has neither loops nor recursion: at most three disabled options in a row.
+    pure function next(from: int, by: int) -> int {
+        let n = max(1, root.options.length);
+        let a = mod(from + by + n, n);
+        if !root.options[a].disabled { return a; }
+        let b = mod(a + by + n, n);
+        if !root.options[b].disabled { return b; }
+        let c = mod(b + by + n, n);
+        if !root.options[c].disabled { return c; }
+        let d = mod(c + by + n, n);
+        return root.options[d].disabled ? from : d;
+    }
+    protected function choose(index: int) {
+        if root.enabled && !root.options[index].disabled && index != root.current {
+            root.current = index;
+            root.selected(index);
+        }
+    }
+    protected function press(index: int) {
+        root.by-pointer = true;
+        scope.focus();
+        root.choose(index);
+    }
+
+    alignment: start;
+    spacing: Theme.s-2;
+    forward-focus: scope;
+    scope := FocusScope {
+        accessible-role: radio-group;
+        accessible-delegate-focus: root.at;
+        accessible-label: root.label;
+        accessible-enabled: root.enabled;
+        accessible-description: root.error;
+        enabled: root.enabled;
+        focus-lost => { root.by-pointer = false; }
+        key-pressed(event) => {
+            root.by-pointer = false;
+            if event.text == Key.DownArrow || event.text == Key.RightArrow {
+                root.choose(root.current < 0 ? root.next(-1, 1) : root.next(root.current, 1));
+                return accept;
+            }
+            if event.text == Key.UpArrow || event.text == Key.LeftArrow {
+                root.choose(root.next(root.at, -1));
+                return accept;
+            }
+            if event.text == Key.Home { root.choose(root.next(-1, 1)); return accept; }
+            if event.text == Key.End { root.choose(root.next(root.options.length, -1)); return accept; }
+            if event.text == Key.Space { root.choose(root.at); return accept; }
+            return reject;
+        }
+        VerticalLayout { @children }
+    }
+    if root.error != "": Prose {
+        text: root.error;
+        color: Theme.bad;
+        accessible-live-region: AccessibleLiveness.assertive;
+    }
+}
+
+component RadioItem inherits Rectangle {
+    in property <RadioOption> option;
+    in property <bool> checked;
+    in property <bool> enabled;
+    in property <bool> invalid;
+    in property <bool> ring;
+    callback pressed();
+    min-height: max(Theme.hit, line.min-height);
+    min-width: line.min-width;
+    accessible-role: radio-button;
+    accessible-label: root.option.label;
+    accessible-description: root.option.hint;
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { if root.enabled { root.pressed(); } }
+    line := HorizontalLayout {
+        width: 100%;
+        height: 100%;
+        spacing: Theme.s-4;
+        opacity: root.enabled ? 1 : Metrics.disabled;
+        VerticalLayout {
+            alignment: root.option.hint == "" ? center : start;
+            padding-top: root.option.hint == "" ? 0px : (Theme.lh-body - Metrics.check-box) / 2;
+            circle := Rectangle {
+                width: Metrics.check-box;
+                height: Metrics.check-box;
+                border-radius: self.height / 2;
+                border-width: Theme.border-width;
+                border-color: root.invalid ? Theme.bad : root.checked ? Theme.accent : Theme.control;
+                background: touch.pressed ? Theme.line-strong : touch.has-hover ? Theme.hover : Theme.raised;
+                if root.checked: Rectangle {
+                    width: Theme.s-4;
+                    height: Theme.s-4;
+                    border-radius: self.height / 2;
+                    background: Theme.accent;
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Label {
+                text: root.option.label;
+                accessible-role: none;
+            }
+            if root.option.hint != "": Prose {
+                text: root.option.hint;
+                color: Theme.text-2;
+                accessible-role: none;
+            }
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.pressed(); }
+    }
+    FocusRing {
+        x: circle.absolute-position.x - root.absolute-position.x;
+        y: circle.absolute-position.y - root.absolute-position.y;
+        width: circle.width;
+        height: circle.height;
+        radius: circle.height / 2;
+        shown: root.ring;
+    }
+}
+
+export component RadioGroup inherits RadioBase {
+    // Side by side instead of one below the other.
+    in property <bool> horizontal;
+    if !root.horizontal: VerticalLayout {
+        for option[index] in root.options: RadioItem {
+            option: option;
+            checked: index == root.current;
+            enabled: root.enabled && !option.disabled;
+            invalid: root.invalid || root.error != "";
+            ring: root.ring && index == root.at;
+            pressed => { root.press(index); }
+        }
+    }
+    if root.horizontal: HorizontalLayout {
+        spacing: Theme.s-6;
+        alignment: start;
+        for option[index] in root.options: RadioItem {
+            option: option;
+            checked: index == root.current;
+            enabled: root.enabled && !option.disabled;
+            invalid: root.invalid || root.error != "";
+            ring: root.ring && index == root.at;
+            pressed => { root.press(index); }
+        }
+    }
+}
+
+// The same choice as one row of joined buttons, for two to four short options.
+export component Segment inherits RadioBase {
+    Rectangle {
+        height: Theme.h-md;
+        HorizontalLayout {
+            alignment: start;
+            spacing: Theme.s-1;
+            for option[index] in root.options: cell := Rectangle {
+                property <bool> usable: root.enabled && !option.disabled;
+                property <bool> checked: index == root.current;
+                min-width: words.min-width + 2 * Theme.s-5;
+                accessible-role: radio-button;
+                accessible-label: option.label;
+                accessible-description: option.hint;
+                accessible-enabled: self.usable;
+                accessible-checkable: true;
+                accessible-checked: self.checked;
+                accessible-action-default => { if self.usable { root.press(index); } }
+                Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    opacity: cell.usable ? 1 : Metrics.disabled;
+                    border-radius: Theme.r-2;
+                    border-width: Theme.border-width;
+                    border-color: root.invalid || root.error != "" ? Theme.bad : cell.checked ? Theme.accent : Theme.line-strong;
+                    background: cell.checked ? (touch.has-hover ? Theme.selected-hover : Theme.selected)
+                        : touch.pressed ? Theme.line-strong : touch.has-hover ? Theme.hover : Theme.raised;
+                    words := Label {
+                        width: 100%;
+                        height: 100%;
+                        text: option.label;
+                        color: cell.checked ? Theme.accent-text : Theme.text;
+                        horizontal-alignment: center;
+                        accessible-role: none;
+                    }
+                }
+                touch := TouchArea {
+                    enabled: cell.usable;
+                    mouse-cursor: pointer;
+                    clicked => { root.press(index); }
+                }
+                FocusRing { shown: root.ring && index == root.at; }
+            }
+        }
+    }
+}

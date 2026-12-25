@@ -1,0 +1,22 @@
+[package]
+name = "ui-kit-tests"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Compiles the desktop component kit with its gallery and tests it without a display"
+
+# The same Slint version and features as crates/runtime, or the kit could
+# compile here and not there. `tests::same_slint_as_the_runtime` compares them.
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "unstable-winit-030"] }
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+[dev-dependencies]
+# Finds elements by accessible name on any platform. `i-slint-core` tells which
+# one has the focus. Both are already part of slint, or pinned with it.
+i-slint-backend-testing = "=1.19.1"
+i-slint-core = { version = "=1.19.1", default-features = false, features = ["std"] }
+serde_json = "1"

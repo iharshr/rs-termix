@@ -1,0 +1,19 @@
+POST https://vpn-fakes:4501/global-protect/prelogin.esp?tmp=tmp&clientVer=4100&clientos=Linux
+Connected to 198.18.3.30:4501
+SSL negotiation with vpn-fakes
+Connected to HTTPS on vpn-fakes with ciphersuite (TLS1.3)-(HYBRID-X25519-MLKEM768)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+Please login to this fake GP VPN portal
+POST https://vpn-fakes:4501/global-protect/getconfig.esp
+SSL negotiation with vpn-fakes
+Connected to HTTPS on vpn-fakes with ciphersuite (TLS1.3)-(HYBRID-X25519-MLKEM768)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+Portal reports GlobalProtect version 6.7.8-9; we will report the same client version.
+Portal set HIP report interval to 10 minutes).
+1 gateway servers available:
+  Default gateway (198.18.3.30:4501) [unprioritized]
+Please select GlobalProtect gateway.
+GATEWAY: [Default gateway]:Default gateway
+POST https://198.18.3.30:4501/ssl-vpn/login.esp
+Connected to 198.18.3.30:4501
+SSL negotiation with 198.18.3.30
+Connected to HTTPS on 198.18.3.30 with ciphersuite (TLS1.3)-(HYBRID-X25519-MLKEM768)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+GlobalProtect login returned authentication-source=TestAuth

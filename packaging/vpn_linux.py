@@ -56,8 +56,8 @@ def host():
 
 
 def expected_names(kind):
-    return ['rs-termix', 'openconnect',
-            'NetworkManager-openconnect' if kind == 'rpm' else 'network-manager-openconnect']
+    plugin = 'NetworkManager-' if kind == 'rpm' else 'network-manager-'
+    return ['rs-termix', 'openconnect', plugin + 'openconnect', 'openvpn', plugin + 'openvpn']
 
 
 def metadata(path, kind):
@@ -110,7 +110,7 @@ def download(directory, kind):
             signature(path)
         found[item['name']] = path
     if set(found) != set(names):
-        raise ValueError('Distro download did not provide OpenConnect and NetworkManager plugin.')
+        raise ValueError('Distro download did not provide both VPN clients and NetworkManager plugins.')
     return [found[name] for name in names]
 
 
@@ -167,8 +167,8 @@ def read_manifest(archive):
         raise ValueError('Unsupported installer manifest.')
     kind = manifest['format']
     packages = manifest.get('packages', [])
-    if not isinstance(packages, list) or len(packages) != 3:
-        raise ValueError('Installer must contain exactly three native packages.')
+    if not isinstance(packages, list) or len(packages) != len(expected_names(kind)):
+        raise ValueError('Installer does not contain the expected native packages.')
     for index, (item, name) in enumerate(zip(packages, expected_names(kind))):
         if (not isinstance(item, dict) or item.get('name') != name
                 or item.get('file') != f'package-{index}.{kind}'
@@ -239,9 +239,11 @@ def installed(item, kind):
 def install_command(paths, kind, simulate):
     if kind == 'deb':
         command = ['/usr/bin/apt-get', *AUTH, '--no-remove', '-o', 'APT::Get::allow-downgrades=false',
+                   '-o', 'APT::Install-Recommends=true',
                    '-s' if simulate else '-y', 'install', *map(str, paths)]
     else:
         command = ['/usr/bin/dnf5', '--setopt=protected_packages=*', '--setopt=obsoletes=False',
+                   '--setopt=install_weak_deps=True',
                    'install', '--no-allow-downgrade', '--assumeno' if simulate else '-y', *map(str, paths)]
     return command if simulate else ['/usr/bin/pkexec', *command]
 
@@ -295,7 +297,7 @@ def from_binary(binary, output):
 
 def main():
     if zipfile.is_zipfile(sys.argv[0]):
-        parser = argparse.ArgumentParser(description='Install rs-termix and bundled OpenConnect using one native package transaction.')
+        parser = argparse.ArgumentParser(description='Install rs-termix with OpenConnect and OpenVPN using one native package transaction.')
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument('--info', action='store_true')
         mode.add_argument('--simulate', action='store_true')

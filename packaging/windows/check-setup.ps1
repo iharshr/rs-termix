@@ -17,6 +17,13 @@ if ((Test-Path -LiteralPath $root) -or (Get-Service -Name $name -ErrorAction Sil
 $lock = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'dependencies.json') | ConvertFrom-Json
 $logs = Join-Path $env:RUNNER_TEMP ('rs-termix-setup-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $logs | Out-Null
+# By full path: this script runs under PowerShell 7, whose own folder has no Dism module.
+Import-Module "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules\Dism\Dism.psd1" -ErrorAction Stop
+function Get-DriverCount([string]$Inf) {
+    @(Get-WindowsDriver -Online | Where-Object { (Split-Path -Leaf $_.OriginalFileName) -eq $Inf }).Count
+}
+$driversBefore = @{}
+foreach ($driver in $lock.drivers.PSObject.Properties) { $driversBefore[$driver.Name] = Get-DriverCount $driver.Value.inf }
 function Invoke-Setup([string]$Executable, [string]$Label) {
     $log = Join-Path $logs ($Label + '.log')
     $p = Start-Process -FilePath $Executable -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG="' + $log + '"')) -Wait -PassThru
@@ -53,6 +60,33 @@ function Assert-Installation {
     }
     $version = & (Join-Path $root 'vpn\openconnect.exe') --version 2>&1
     if ($LASTEXITCODE -ne 0 -or ($version -join "`n") -notmatch 'v9\.21') { throw 'Bundled OpenConnect cannot load its runtime libraries' }
+    $help = & (Join-Path $root 'vpn\openconnect.exe') --help 2>&1
+    if (($help -join "`n") -notmatch '--external-browser') { throw 'Bundled OpenConnect has no --external-browser option' }
+    foreach ($entry in $lock.openvpn.files.PSObject.Properties) {
+        $file = Join-Path (Join-Path $root 'vpn\openvpn') $entry.Name
+        if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -cne $entry.Value) { throw "Payload mismatch: $($entry.Name)" }
+    }
+    # The exit status of --version differs between releases; check the banner.
+    $version = & (Join-Path $root 'vpn\openvpn\openvpn.exe') --version 2>&1
+    if (($version -join "`n") -notmatch ('^OpenVPN ' + [regex]::Escape($lock.openvpn.version) + ' ')) { throw 'Bundled OpenVPN cannot load its runtime libraries' }
+    foreach ($driver in $lock.drivers.PSObject.Properties) {
+        if ((Get-DriverCount $driver.Value.inf) -lt 1) { throw "Driver missing from the store: $($driver.Name)" }
+    }
+    # Every driver this setup added must be recorded, or uninstall leaves it behind.
+    $recorded = @()
+    $record = 'HKLM:\SOFTWARE\rs-termix\Drivers'
+    if (Test-Path -LiteralPath $record) {
+        $key = Get-Item -LiteralPath $record
+        $recorded = @($key.GetValueNames() | ForEach-Object { [string]$key.GetValue($_) })
+    }
+    foreach ($driver in $lock.drivers.PSObject.Properties) {
+        if ($driversBefore[$driver.Name] -eq 0 -and $recorded -notcontains $driver.Value.inf) { throw "Added driver is not recorded: $($driver.Name)" }
+    }
+    $conf = Join-Path $root 'vpn\openssl.cnf'
+    if (-not (Test-Path -LiteralPath $conf -PathType Leaf) -or (Get-Item -LiteralPath $conf).Length -ne 0) { throw 'The empty OpenSSL configuration file is missing or not empty' }
+    foreach ($licence in @('COPYING', 'COPYRIGHT.GPL')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $root "vpn\notices\OpenVPN\$licence") -PathType Leaf)) { throw "OpenVPN licence text is missing: $licence" }
+    }
     # The service deliberately refuses non-console sessions. CI normally runs there.
     if (-not ('TermixConsole' -as [type])) { Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class TermixConsole { [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId(); }' }
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
@@ -70,6 +104,9 @@ try {
     Invoke-Setup (Join-Path $root 'unins000.exe') 'uninstall'
     if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw 'Owned service survived uninstall' }
     if (Test-Path -LiteralPath $root) { throw 'Owned installation directory survived uninstall' }
+    foreach ($driver in $lock.drivers.PSObject.Properties) {
+        if ((Get-DriverCount $driver.Value.inf) -ne $driversBefore[$driver.Name]) { throw "Driver store was not restored: $($driver.Name)" }
+    }
     Write-Host "Install, upgrade, payload and uninstall checks passed. Logs: $logs"
 } catch {
     Write-Host "Setup validation failed; preserve this disposable VM/logs for inspection: $logs"

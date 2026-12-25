@@ -1,0 +1,12 @@
+POST https://vpn-server:4434/
+Connected to 198.18.3.10:4434
+SSL negotiation with vpn-server
+Connected to HTTPS on vpn-server with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+Got HTTP response: HTTP/1.1 401 No certificate
+Server 'vpn-server' requested Basic authentication which is disabled by default
+GET https://vpn-server:4434/
+Connected to 198.18.3.10:4434
+SSL negotiation with vpn-server
+Connected to HTTPS on vpn-server with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+Please enter your username.
+Failed to complete authentication

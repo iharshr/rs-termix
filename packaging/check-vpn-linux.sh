@@ -42,8 +42,12 @@ with zipfile.ZipFile('/tmp/vpn.run') as z, tempfile.TemporaryDirectory() as tmp:
     subprocess.run(cmd[1:], check=True)
     assert all(v.installed(pkg, m['format']) for pkg in m['packages'])
 PY
+# --check-vpn proves the NetworkManager OpenConnect plugin and client are there.
+# It does not look at OpenVPN, so check that client and its plugin here.
 /usr/bin/rs-termix --check-vpn
 test -x /usr/bin/secret-tool
+command -v openvpn
+find /usr/lib /usr/libexec /usr/lib64 -name nm-openvpn-service 2>/dev/null | grep -q .
 SH
     echo '::endgroup::'
 done

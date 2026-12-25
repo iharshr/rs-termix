@@ -19,7 +19,7 @@ class LinuxVpnTests(unittest.TestCase):
         target = dict(TARGET) if kind == 'deb' else dict(distro='fedora', version='43', arch='x86_64', format='rpm')
         app = root / ('app.' + kind)
         app.write_bytes(b'synthetic rs-termix package')
-        upstream = [root / ('openconnect.' + kind), root / ('plugin.' + kind)]
+        upstream = [root / (name + '.' + kind) for name in ('openconnect', 'plugin', 'openvpn', 'ovpn-plugin')]
         for package in upstream:
             package.write_bytes(b'synthetic upstream package ' + package.name.encode())
         names = vpn.expected_names(kind)
@@ -56,7 +56,8 @@ class LinuxVpnTests(unittest.TestCase):
                 self.assertIn('--no-remove', command)
                 self.assertNotIn('python3', ' '.join(command))
                 staged.extend(Path(arg) for arg in command if arg.endswith('.deb'))
-                self.assertEqual(len(staged), 3)
+                self.assertEqual(len(staged), 5)
+                self.assertIn('APT::Install-Recommends=true', command)
                 self.assertEqual(staged[0].parent.stat().st_mode & 0o777, 0o700)
                 self.assertTrue(all(path.is_file() and path.is_absolute() for path in staged))
                 self.assertEqual(kwargs['cwd'], '/')
@@ -80,7 +81,7 @@ class LinuxVpnTests(unittest.TestCase):
     def test_existing_newer_packages_are_not_passed_to_solver(self):
         with tempfile.TemporaryDirectory() as temporary:
             output, target, metadata = self.fixture(Path(temporary))
-            with patch.object(vpn, 'host', return_value=target), patch.object(vpn, 'metadata', side_effect=metadata), patch.object(vpn, 'installed', side_effect=[False, True, True]), patch.object(vpn.os, 'geteuid', return_value=1000), patch.object(vpn.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as execute:
+            with patch.object(vpn, 'host', return_value=target), patch.object(vpn, 'metadata', side_effect=metadata), patch.object(vpn, 'installed', side_effect=[False, True, True, True, True]), patch.object(vpn.os, 'geteuid', return_value=1000), patch.object(vpn.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as execute:
                 vpn.install(output)
             self.assertEqual(len([arg for arg in execute.call_args.args[0] if arg.endswith('.deb')]), 1)
 
@@ -156,6 +157,11 @@ class LinuxVpnTests(unittest.TestCase):
         self.assertIn('--setopt=protected_packages=*', command)
         self.assertIn('--setopt=obsoletes=False', command)
         self.assertNotIn('--allowerasing', command)
+        self.assertIn('--setopt=install_weak_deps=True', command)
+
+    def test_both_clients_and_plugins_are_expected(self):
+        self.assertEqual(vpn.expected_names('deb')[1:], ['openconnect', 'network-manager-openconnect', 'openvpn', 'network-manager-openvpn'])
+        self.assertEqual(vpn.expected_names('rpm')[1:], ['openconnect', 'NetworkManager-openconnect', 'openvpn', 'NetworkManager-openvpn'])
 
     def test_unsigned_or_untrusted_rpm_rejected(self):
         for report in ('digests OK', 'Header Signature: NOKEY', 'Header Signature: NOT OK',
@@ -171,14 +177,16 @@ class LinuxVpnTests(unittest.TestCase):
     def test_download_uses_authenticated_native_repository_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            packages = [root / 'openconnect.deb', root / 'plugin.deb']
+            names = vpn.expected_names('deb')[1:]
+            packages = [root / (name + '.deb') for name in names]
             for package in packages:
                 package.write_bytes(b'fixture')
             def metadata(path, kind):
-                return {'name': 'openconnect' if path.name.startswith('openconnect') else 'network-manager-openconnect'}
+                return {'name': path.stem}
             with patch.object(vpn, 'run') as execute, patch.object(vpn, 'metadata', side_effect=metadata):
                 self.assertEqual(vpn.download(root, 'deb'), packages)
             self.assertIn('APT::Get::AllowUnauthenticated=false', execute.call_args.args[0])
+            self.assertEqual(execute.call_args.args[0][-4:], [name + ':amd64' for name in names])
             self.assertNotIn('--allow-unauthenticated', execute.call_args.args[0])
 
     def test_rpm_preview_failure_is_not_claimed_successful(self):

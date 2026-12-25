@@ -953,6 +953,7 @@ export component MainWindow inherits Window {
     changed network-user => {root.network-password="";root.network-remember=false;}
     changed network-protocol => {root.network-password="";root.network-remember=false;}
     in-out property <string> network-notice;
+    in-out property <int> network-unreadable;
     in-out property <string> network-review;
     in-out property <string> network-confirm;
     in-out property <bool> network-editing:false;
@@ -1743,6 +1744,7 @@ export component MainWindow inherits Window {
                 }
                 Muted { text:root.network-editing && root.network-kind==3 ? "Enter your VPN server address. GlobalProtect selects a single gateway automatically." : "Connections stay active between tabs. An SSH tunnel may ask you to sign in when it starts."; wrap:word-wrap; height:30px; }
                 if root.network-notice!="": Label { text:root.network-notice; wrap:word-wrap; height:32px; }
+                if root.network-unreadable>0: Label { text:root.network-unreadable==1 ? "1 profile needs a newer version of rs-termix." : root.network-unreadable+" profiles need a newer version of rs-termix."; wrap:word-wrap; }
                 if root.network-challenge!="": Rectangle {
                     height:184px; background:#251d14; border-width:1px; border-color:#784b29; border-radius:6px;
                     VerticalLayout { padding:12px; spacing:6px;

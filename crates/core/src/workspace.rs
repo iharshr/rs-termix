@@ -61,7 +61,8 @@ pub(super) async fn snapshot(
     for r in rows {
         networks.push(rs_termix_sync::Network {
             id: r.try_get("id")?,
-            spec: serde_json::from_str(r.try_get("spec")?)?,
+            // Refuse to sync rather than lose a record that this version cannot read.
+            spec: portable(&network::stored_spec(r.try_get("spec")?)?)?,
         });
     }
     let json: String = sqlx::query_scalar("SELECT value FROM workspace_settings WHERE id=1")
@@ -76,6 +77,13 @@ pub(super) async fn snapshot(
         serde_json::from_str(&json)?,
     )?;
     layouts::snapshot(tx, snapshot).await
+}
+/// The two definitions of a network profile have the same JSON.
+fn portable(spec: &network::NetworkSpec) -> Result<rs_termix_sync::NetworkSpec> {
+    Ok(serde_json::from_value(serde_json::to_value(spec)?)?)
+}
+fn local_spec(spec: &rs_termix_sync::NetworkSpec) -> Result<network::NetworkSpec> {
+    Ok(serde_json::from_value(serde_json::to_value(spec)?)?)
 }
 pub(super) fn validate(snapshot: &Snapshot) -> Result<()> {
     if let Some(settings) = snapshot.settings() {
@@ -110,7 +118,7 @@ pub(super) fn validate(snapshot: &Snapshot) -> Result<()> {
     ensure!(snapshot.networks().len() <= 64, "Too many network profiles");
     for n in snapshot.networks() {
         ensure!(uuid::Uuid::parse_str(&n.id).is_ok(), "Invalid network ID");
-        let spec: network::NetworkSpec = serde_json::from_value(serde_json::to_value(&n.spec)?)?;
+        let spec = local_spec(&n.spec)?;
         spec.validate()?;
         ensure!(
             names.insert(spec.name.to_lowercase()),
@@ -178,18 +186,31 @@ pub(super) async fn apply(
             };
             sqlx::query("INSERT INTO network_profiles(id,revision,name,spec) VALUES (?,?,?,?)")
                 .bind(&n.id)
-                .bind(revision)
+                .bind(&revision)
                 .bind(&n.spec.name)
                 .bind(serde_json::to_string(&n.spec)?)
                 .execute(&mut **tx)
                 .await
                 .map_err(db_error)?;
+            let known = local.networks().iter().find(|old| old.id == n.id);
+            let replaced = local.networks().iter().find(|old| {
+                old.spec == n.spec && !snapshot.networks().iter().any(|m| m.id == old.id)
+            });
+            if let Some(before) = known {
+                if before != n
+                    && let Some(old) = revisions.get(&n.id)
+                {
+                    let (before, after) = (local_spec(&before.spec)?, local_spec(&n.spec)?);
+                    local_vpn::carry(tx, &n.id, (old, &before), (&revision, &after)).await?;
+                }
+            } else if let Some(before) = replaced {
+                // The same record under the ID that another device published.
+                local_vpn::rename(tx, &before.id, &n.id).await?;
+            }
         }
         // Never give a replacement destination an existing login. Sync must
         // not access the keyring, even when removing a profile.
-        sqlx::query("UPDATE local_vpn_logins SET profile_id=NULL WHERE profile_id IS NOT NULL AND NOT EXISTS
-            (SELECT 1 FROM network_profiles WHERE id=local_vpn_logins.profile_id AND revision=local_vpn_logins.revision)")
-            .execute(&mut **tx).await.map_err(db_error)?;
+        local_vpn::reconcile(tx).await?;
     }
     if let Some(settings) = snapshot.settings()
         && Some(settings) != local.settings()
@@ -206,6 +227,19 @@ pub(super) async fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The runtime spawns these. Only a type check: nothing runs.
+    #[allow(dead_code)]
+    fn futures_are_send(store: &Store, snapshot: &Snapshot, spec: network::NetworkSpec) {
+        fn check(_: impl Send) {}
+        check(store.apply_sync("", snapshot, None, snapshot, b""));
+        check(store.sync_state(""));
+        check(store.save_network_profile(None, spec.clone()));
+        check(store.save_vpn(None, spec.clone(), |_| Ok(MaterialChange::Keep)));
+        check(store.remove_network_profile("", ""));
+        check(store.approve_network("", &spec));
+        check(store.set_vpn_options("", true, true));
+        check(store.set_vpn_passphrase("", None));
+    }
     #[tokio::test]
     async fn settings_poll_external_writes_and_atomic_stale_guard() {
         let dir = tempfile::tempdir().unwrap();
@@ -329,6 +363,10 @@ mod tests {
             gateway: "vpn.invalid/group".into(),
             protocol: "anyconnect".into(),
             username: "tester".into(),
+            group: String::new(),
+            os: String::new(),
+            needs: vec![],
+            openvpn: None,
         };
         let saved = store
             .save_network_profile(None, spec.clone())
@@ -366,7 +404,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.settings().await.unwrap(), preferences);
         assert_eq!(
-            store.list_network_profiles().await.unwrap()[0].revision,
+            store.list_network_profiles().await.unwrap().profiles[0].revision,
             saved.revision
         );
         let (current, _) = store.sync_state("synthetic").await.unwrap();

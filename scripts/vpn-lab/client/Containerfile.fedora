@@ -1,0 +1,10 @@
+# The optional Fedora client: the newest openconnect, OpenVPN 2.7 and plugins.
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf install -y --setopt=install_weak_deps=False openconnect vpnc-script openvpn \
+    NetworkManager NetworkManager-openconnect NetworkManager-openvpn \
+    dbus-daemon dbus-tools polkit python3 iproute procps-ng util-linux \
+    libsecret gnome-keyring fontconfig freetype \
+ && dnf clean all \
+ && useradd --create-home lab
+COPY lab.py /lab/lab.py
+CMD ["sleep", "infinity"]

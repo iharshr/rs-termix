@@ -1,11 +1,15 @@
 //! Authenticated one-session SCM broker, with a one-shot UAC portable fallback.
+#[path = "windows/protect.rs"]
+mod protect;
 #[path = "windows/service.rs"]
 mod service;
+use super::{BoxFuture, VpnError, tunnel::Host};
 use anyhow::{Context, ensure};
-pub(super) use service::installed;
 pub(crate) use service::{check_service, service_main};
+pub(super) use service::{ended, installed};
 use std::{
     ffi::OsStr,
+    net::IpAddr,
     os::windows::{ffi::OsStrExt, io::AsRawHandle},
     path::PathBuf,
     time::Duration,
@@ -16,7 +20,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, LocalFree},
+    Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, LocalFree},
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
         EqualSid, GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -25,6 +29,11 @@ use windows_sys::Win32::{
     System::{
         Console::{
             AllocConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleWindow,
+        },
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
         },
         Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
         SystemInformation::GetSystemDirectoryW,
@@ -38,7 +47,7 @@ use windows_sys::Win32::{
             CSIDL_PROGRAM_FILES, CSIDL_PROGRAM_FILESX86, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
             SHELLEXECUTEINFOW, SHGetFolderPathW, ShellExecuteExW,
         },
-        WindowsAndMessaging::{SW_HIDE, ShowWindow},
+        WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION, SW_HIDE, ShowWindow},
     },
 };
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -76,8 +85,10 @@ pub(super) fn executable() -> Option<PathBuf> {
             .ok()?
             .parent()?
             .join("vpn/openconnect.exe");
-        return (exe.is_file() && exe.parent()?.join("vpnc-script-win.js").is_file())
-            .then_some(exe);
+        return (exe.is_file()
+            && exe.parent()?.join("vpnc-script-win.js").is_file()
+            && settings().is_some())
+        .then_some(exe);
     }
     [CSIDL_PROGRAM_FILES, CSIDL_PROGRAM_FILESX86]
         .into_iter()
@@ -94,6 +105,36 @@ pub(super) fn executable() -> Option<PathBuf> {
             // Packaged OpenConnect expects its routing script alongside the CLI.
             (exe.is_file() && dir.join("vpnc-script-win.js").is_file()).then_some(exe)
         })
+}
+/// The empty file that the installer puts beside the clients, so that OpenSSL reads no
+/// settings from a folder that others can write.
+fn settings() -> Option<PathBuf> {
+    let file = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .join("vpn/openssl.cnf");
+    std::fs::symlink_metadata(&file)
+        .is_ok_and(|m| m.is_file() && m.len() == 0)
+        .then_some(file)
+}
+/// The bundled OpenVPN. Only the installed application has one.
+#[allow(dead_code)] // For `openvpn::helper`, which does not start it yet.
+pub(super) fn openvpn() -> Option<PathBuf> {
+    let exe = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .join("vpn/openvpn/openvpn.exe");
+    (installed() && settings().is_some() && exe.is_file()).then_some(exe)
+}
+/// Whether this portable copy may ask for elevation.
+pub(super) fn protected_copy() -> bool {
+    std::env::current_exe().is_ok_and(|exe| protect::trusted(&exe))
+}
+/// For the review: a VPN can cut the connection it is controlled through.
+pub(super) fn remote_desktop() -> Option<&'static str> {
+    // SAFETY: takes a number and returns one.
+    (unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0)
+        .then_some("You are connected through Remote Desktop. This VPN can end that session.")
 }
 pub(super) fn prepare(command: &mut Command, tunnel: bool) {
     let mut buf = [0u16; 32768];
@@ -115,6 +156,13 @@ pub(super) fn prepare(command: &mut Command, tunnel: bool) {
         let dir = dir.to_owned();
         command.current_dir(dir);
     }
+    // `NUL` reads as an empty file, for a portable copy.
+    command.env(
+        "OPENSSL_CONF",
+        settings()
+            .filter(|_| installed())
+            .unwrap_or_else(|| "NUL".into()),
+    );
     command.creation_flags(if tunnel { 0 } else { CREATE_NO_WINDOW });
 }
 fn token(process: HANDLE) -> anyhow::Result<Handle> {
@@ -212,6 +260,7 @@ pub(super) async fn channel() -> anyhow::Result<NamedPipeServer> {
         service::connect(&server, &id).await?;
         return Ok(server);
     }
+    ensure!(protected_copy(), "This copy of rs-termix is not protected.");
     // ShellExecute may block during UAC. Never block the async runtime worker.
     let process = tokio::task::spawn_blocking(move || -> anyhow::Result<Handle> {
         let exe = wide(std::env::current_exe()?);
@@ -224,10 +273,15 @@ pub(super) async fn channel() -> anyhow::Result<NamedPipeServer> {
         info.lpFile = exe.as_ptr();
         info.lpParameters = args.as_ptr();
         info.nShow = SW_HIDE;
-        ensure!(
-            unsafe { ShellExecuteExW(&mut info) } != 0 && !info.hProcess.is_null(),
-            "VPN elevation was cancelled or failed."
-        );
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            // SAFETY: no arguments, directly after the call that failed.
+            return Err(if unsafe { GetLastError() } == ERROR_CANCELLED {
+                VpnError::Cancelled.into()
+            } else {
+                VpnError::Permission.into()
+            });
+        }
+        ensure!(!info.hProcess.is_null(), "VPN elevation failed.");
         Ok(Handle(info.hProcess))
     })
     .await??;
@@ -286,7 +340,7 @@ static PRIVATE_CONSOLE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 unsafe extern "system" fn console_handler(event: u32) -> i32 {
     i32::from(event == CTRL_C_EVENT)
 }
-pub(super) fn initialize_helper() -> anyhow::Result<()> {
+fn initialize_helper() -> anyhow::Result<()> {
     // Dedicated one-shot process only. Detach inherited console before allocating
     // our own so that stopping the tunnel can never signal the desktop terminal.
     unsafe {
@@ -308,7 +362,47 @@ pub(super) fn initialize_helper() -> anyhow::Result<()> {
     PRIVATE_CONSOLE.store(true, std::sync::atomic::Ordering::Release);
     Ok(())
 }
-pub(super) async fn stop(child: &mut Child) -> bool {
+/// Everything the client starts ends with the broker, however the broker ends.
+pub(super) struct Lease(Handle);
+impl Lease {
+    pub(super) async fn take() -> anyhow::Result<Self> {
+        initialize_helper()?;
+        // SAFETY: a new job without a name or special security.
+        let job = Handle(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
+        ensure!(!job.0.is_null(), "Cannot create VPN job.");
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: the structure belongs to this class and has the size that is given.
+        let set = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        };
+        ensure!(set != 0, "Cannot limit VPN job.");
+        Ok(Self(job))
+    }
+}
+impl Host for Lease {
+    fn started(&mut self, child: &Child) -> anyhow::Result<()> {
+        let process = child.raw_handle().context("VPN client ended")?;
+        // SAFETY: both handles are open.
+        let assigned = unsafe { AssignProcessToJobObject(self.0.0, process.cast()) };
+        ensure!(assigned != 0, "Cannot assign VPN client to its job.");
+        Ok(())
+    }
+    fn local(&self, ip: IpAddr) -> bool {
+        // An assigned unicast address can be bound locally. No packet is sent.
+        std::net::UdpSocket::bind((ip, 0)).is_ok()
+    }
+    /// The client always logs its session off here.
+    async fn stop(&self, child: &mut Child, _keep_session: bool) -> bool {
+        stop(child).await
+    }
+}
+async fn stop(child: &mut Child) -> bool {
     if let Ok(Some(status)) = child.try_wait() {
         return status.success();
     }

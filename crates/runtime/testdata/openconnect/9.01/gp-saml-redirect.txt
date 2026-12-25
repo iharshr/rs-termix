@@ -1,0 +1,8 @@
+POST https://vpn-fakes:4501/global-protect/prelogin.esp?tmp=tmp&clientVer=4100&clientos=Linux
+Connected to 198.18.102.30:4501
+SSL negotiation with vpn-fakes
+Connected to HTTPS on vpn-fakes with ciphersuite (TLS1.3)-(ECDHE-X25519)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+SAML REDIRECT authentication is required via https://vpn-fakes:4501/ANOTHER-HOST/SAML-ENDPOINT?ifname=portal&token=44aaea4a
+When SAML authentication is complete, specify destination form field by appending :field_name to login URL.
+Failed to parse server response
+Failed to complete authentication

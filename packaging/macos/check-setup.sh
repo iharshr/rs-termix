@@ -8,7 +8,9 @@ fi
 [[ $# == 1 && -f "$1" ]] || { echo 'Usage: check-setup.sh PATH.pkg' >&2; exit 1; }
 pkg="$1"
 app=/Library/rs-termix/rs-termix.app/Contents/MacOS/rs-termix
-oc=/Library/rs-termix/rs-termix.app/Contents/Resources/vpn/openconnect
+vpn=/Library/rs-termix/rs-termix.app/Contents/Resources/vpn
+oc="$vpn/openconnect"
+ovpn="$vpn/openvpn"
 label=io.github.rs-termix.vpn
 plist=/Library/LaunchDaemons/io.github.rs-termix.vpn.plist
 socket=/private/var/run/io.github.rs-termix.vpn.sock
@@ -42,6 +44,23 @@ installed=true
 sudo /usr/sbin/installer -pkg "$pkg" -target /
 /bin/launchctl print "system/$label"
 "$oc" --version
+options=$("$oc" --help 2>&1 || true)
+[[ "$options" == *--external-browser* ]]
+# The exit status of --version differs between releases; check the banner.
+banner=$("$ovpn" --version 2>&1 || true)
+[[ "$banner" == "OpenVPN 2.7."* ]]
+# Everything root runs for a tunnel belongs to root and nobody else can write it.
+for file in "$oc" "$ovpn" "$vpn/vpnc-script" "$vpn/dns-updown"; do
+    [[ -f "$file" && ! -L "$file" && -x "$file" ]]
+    [[ "$(/usr/bin/stat -f '%u:%Lp' "$file")" == '0:755' ]]
+done
+# The empty file OPENSSL_CONF names, and the licence texts of OpenVPN.
+conf="$vpn/openssl.cnf"
+[[ -f "$conf" && ! -L "$conf" && ! -s "$conf" ]]
+[[ "$(/usr/bin/stat -f '%u:%Lp' "$conf")" == '0:644' ]]
+for licence in COPYING COPYRIGHT.GPL; do
+    [[ -s "${vpn%/vpn}/Notices/openvpn/$licence" ]]
+done
 "$app" --version
 probe() {
     local console_uid result

@@ -1,10 +1,10 @@
 //! Two-phase OpenConnect login. The unprivileged CLI talks to the portal.
 //! The OS adapter receives only the authenticated tunnel session.
-use super::{
+use super::super::{
     Command, Duration, NetworkSpec, Outcome, Password, Status, Stdio, executable, mpsc, oneshot,
     timeout, watch,
 };
-use super::{Login, vault::Secret};
+use super::super::{Login, vault::Secret};
 use crate::network::Certificate;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{collections::HashMap, net::IpAddr};
@@ -27,7 +27,7 @@ const LIMIT: usize = 64 * 1024;
 const UNLOCK: &str =
     "Can't read saved VPN login. Unlock your OS keyring, or forget the login and enter it again.";
 
-fn valid_pin(pin: &str) -> bool {
+pub(super) fn valid_pin(pin: &str) -> bool {
     pin.strip_prefix("pin-sha256:")
         .is_some_and(|s| s.len() == 44 && STANDARD.decode(s).is_ok_and(|v| v.len() == 32))
         || pin
@@ -99,7 +99,9 @@ async fn prompts(
                 return Err(CERT);
             }
             let mut cert = challenge(&String::from_utf8_lossy(bytes)).ok_or(CERT)?;
-            let endpoint = cert.port.map(|p| super::vault::peer(&cert.server, p));
+            let endpoint = cert
+                .port
+                .map(|p| super::super::vault::peer(&cert.server, p));
             let expected = endpoint.as_ref().and_then(|key| saved.pins.get(key));
             if expected != Some(&cert.fingerprint) {
                 cert.changed = expected.is_some();
@@ -161,7 +163,7 @@ async fn authenticate(
     #[cfg(target_os = "linux")]
     command.env("PATH", "/usr/bin:/usr/sbin:/bin");
     #[cfg(any(windows, target_os = "macos"))]
-    super::platform::prepare(&mut command, false);
+    super::super::platform::prepare(&mut command, false);
     let mut child = command
         .args([
             "--authenticate",
@@ -220,7 +222,7 @@ async fn authenticate(
             .to_ascii_lowercase();
         if !once.contains(&host) {
             saved.pins.insert(
-                super::vault::peer(&host, gateway.port_or_known_default().ok_or(LOGIN)?),
+                super::super::vault::peer(&host, gateway.port_or_known_default().ok_or(LOGIN)?),
                 fields["gwcert"].to_owned(),
             );
         }
@@ -230,7 +232,7 @@ async fn authenticate(
 
 // Parse only quoted assignments from --authenticate. Never source shell output.
 // Use the final URL and DNS override, since a GP portal may redirect to another host.
-pub(super) fn secrets(raw: &[u8]) -> Option<HashMap<&str, &str>> {
+pub(in crate::network::vpn) fn secrets(raw: &[u8]) -> Option<HashMap<&str, &str>> {
     let mut fields = HashMap::new();
     for line in std::str::from_utf8(raw).ok()?.lines() {
         let (key, value) = line.split_once("='")?;
@@ -267,7 +269,7 @@ pub(super) fn secrets(raw: &[u8]) -> Option<HashMap<&str, &str>> {
     Some(out)
 }
 
-pub(super) async fn connect(
+pub(in crate::network::vpn) async fn connect(
     mut login: Login,
     status: &watch::Sender<Status>,
     mut cancel: oneshot::Receiver<()>,
@@ -296,9 +298,9 @@ pub(super) async fn connect(
         result = start => result?,
     };
     #[cfg(target_os = "linux")]
-    return super::network_manager::connect(login, saved, session, status, cancel).await;
+    return super::super::nm::connect(login, saved, session, status, cancel).await;
     #[cfg(any(windows, target_os = "macos"))]
-    return super::tunnel::connect(login, saved, session, status, cancel).await;
+    return super::super::tunnel::connect(login, saved, session, status, cancel).await;
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         drop((session, saved));
@@ -307,7 +309,11 @@ pub(super) async fn connect(
 }
 
 // Neither a portal login nor an accepted certificate proves the interface is up.
-pub(super) async fn activated(status: &watch::Sender<Status>, login: Login, saved: Secret) {
+pub(in crate::network::vpn) async fn activated(
+    status: &watch::Sender<Status>,
+    login: Login,
+    saved: Secret,
+) {
     status.send_replace(if login.save(&saved).await.is_ok() {
         Status::Running
     } else {

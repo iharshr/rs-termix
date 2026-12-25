@@ -1,0 +1,11 @@
+POST https://vpn-server:4437/
+Connected to 198.18.3.10:4437
+SSL negotiation with vpn-server
+Connected to HTTPS on vpn-server with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+XML POST enabled
+Authorised users only
+Please enter your username.
+Username:{idle}POST https://vpn-server:4437/auth
+Please enter your password.
+Password:{idle}
+POST https://vpn-server:4437/auth

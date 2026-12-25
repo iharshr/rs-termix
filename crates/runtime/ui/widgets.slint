@@ -1,0 +1,59 @@
+// The only file that panes import. It hands on the kit and adds the three
+// parts that belong to tool panes.
+import { ListView, ScrollView, TextEdit } from "std-widgets.slint";
+import { Theme } from "tokens.slint";
+import { Metrics } from "kit/text.slint";
+
+export { Theme }
+export { ListView, ScrollView }
+export { FocusRing, KitIcons, Label, Metrics, Micro, Muted, Prose, Strong, Tip, TipHost, TipLayer, Title } from "kit/text.slint";
+export { Badge, DotState, EmptyState, Skeleton, Spinner, StatusDot, Tone, Tones } from "kit/status.slint";
+export { Button, ButtonSize, ButtonVariant, IconButton } from "kit/button.slint";
+export { Field, Select, TextArea, TextField } from "kit/field.slint";
+export { Checkbox, RadioGroup, RadioOption, Segment, Switch } from "kit/choice.slint";
+export {
+    Banner, ConfirmDialog, ContextMenu, Dialog, DialogSize, Menu, MenuAction, MenuButton, Toast, ToastHost, ToastItem
+} from "kit/overlay.slint";
+export { List, ListKind, ListRow, ListState, SplitHandle, TabItem, TabRow } from "kit/list.slint";
+
+export component BusyBar inherits Rectangle {
+    clip: true;
+    background: Theme.line;
+    accessible-role: progress-indicator;
+    accessible-label: "Working";
+    Rectangle {
+        width: parent.width * 0.3;
+        x: Theme.reduced-motion ? 0px : -self.width + (parent.width + self.width) * mod(animation-tick(), 1.6s) / 1.6s;
+        background: Theme.accent;
+    }
+}
+
+// Tool output that follows its end until the user scrolls up.
+export component OutputLog inherits TextEdit {
+    private property <length> last-height;
+    read-only: true;
+    width: 100%;
+    height: 100%;
+    wrap: no-wrap;
+    font-size: Theme.fs-caption;
+    accessible-label: "Tool output";
+    function show-end() {
+        // The text input scrolls back to its cursor, so the cursor moves too.
+        self.set-selection-offsets(1000000000, 1000000000);
+        self.content-y = min(0px, self.visible-height - self.content-height);
+        self.last-height = self.content-height;
+    }
+    init => { root.show-end(); }
+    changed text => {
+        if self.text == "" || self.content-y <= self.visible-height - self.last-height + Theme.s-7 { root.show-end(); }
+        self.last-height = self.content-height;
+    }
+}
+
+// Keep each tool usable when the user drags a divider past its controls.
+export component ToolPane inherits ScrollView {
+    in property <length> usable-width: Metrics.tool-width;
+    in property <length> usable-height: Metrics.tool-height;
+    content-width: max(self.visible-width, root.usable-width);
+    content-height: max(self.visible-height, root.usable-height);
+}

@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 const BODY: usize = 16 * 1024;
+const DISABLED: &str = "SSH is disabled. Restart serve with --enable-terminal or --enable-docker.";
 
 /// What this runtime was started with.
 #[derive(Clone, Copy, Debug)]
@@ -106,11 +107,15 @@ fn refused(status: StatusCode, error: &SshError, file: bool) -> Response {
     (status, Json(body)).into_response()
 }
 
-fn prompts(engine: &Engine) -> Response {
+/// The open questions, as both `/api/ssh` and `/api/status` show them.
+pub(crate) fn questions(engine: &Engine) -> Value {
     // The number first: a question added in between is only listed twice.
     let generation = *engine.prompts().subscribe().borrow();
     let prompts = engine.prompts().list();
-    Json(json!({ "generation": generation, "prompts": prompts })).into_response()
+    json!({ "generation": generation, "prompts": prompts })
+}
+fn prompts(engine: &Engine) -> Response {
+    Json(questions(engine)).into_response()
 }
 
 async fn status(engine: &Engine, host_id: &str) -> Response {
@@ -140,11 +145,9 @@ async fn saved(engine: &Engine, host_id: &str, result: anyhow::Result<()>) -> Re
 
 /// The caller has authorized the request.
 pub(crate) async fn handle(engine: &Engine, access: Access, body: &[u8]) -> Response {
-    if !access.terminals && !access.docker {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "SSH is disabled. Restart serve with --enable-terminal or --enable-docker.",
-        );
+    let ssh = access.terminals || access.docker;
+    if !ssh && !engine.prompts().vpn_allowed() {
+        return refuse(StatusCode::FORBIDDEN, DISABLED);
     }
     if body.len() > BODY {
         return refuse(StatusCode::PAYLOAD_TOO_LARGE, "SSH request is too large");
@@ -153,6 +156,10 @@ pub(crate) async fn handle(engine: &Engine, access: Access, body: &[u8]) -> Resp
     let Ok(action) = serde_json::from_slice::<Action>(body) else {
         return refuse(StatusCode::BAD_REQUEST, "Invalid SSH request");
     };
+    // A VPN needs its questions answered, and nothing else from here.
+    if !ssh && !matches!(action, Action::Prompts | Action::Answer { .. }) {
+        return refuse(StatusCode::FORBIDDEN, DISABLED);
+    }
     match action {
         Action::Prompts => prompts(engine),
         Action::Answer { id, answer } => match engine.prompts().answer(&id, answer) {
@@ -247,5 +254,60 @@ pub(crate) async fn handle(engine: &Engine, access: Access, body: &[u8]) -> Resp
                 ),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ssh::{
+        PromptKind, Purpose, Subject,
+        testing::{Lab, options},
+    };
+
+    #[tokio::test]
+    async fn a_server_with_only_vpn_may_answer_and_nothing_else() {
+        let lab = Lab::new(options()).await;
+        let access = Access {
+            terminals: false,
+            docker: false,
+        };
+        let send = async |body: Value| {
+            let body = body.to_string();
+            handle(&lab.engine, access, body.as_bytes()).await.status()
+        };
+        let list = json!({"action": "prompts"});
+        assert_eq!(send(list.clone()).await, StatusCode::FORBIDDEN);
+        // Only a runtime that may start VPNs opens this.
+        let manager = |vpn| {
+            crate::network::Manager::new(&lab.db(), false, vpn).with_engine(lab.engine.clone())
+        };
+        let _off = manager(false);
+        assert_eq!(send(list.clone()).await, StatusCode::FORBIDDEN);
+        let _on = manager(true);
+        assert_eq!(send(list).await, StatusCode::OK);
+        let status = json!({"action": "status", "hostId": "1"});
+        assert_eq!(send(status).await, StatusCode::FORBIDDEN);
+
+        let subject = Subject {
+            host_id: None,
+            profile_id: Some("1".into()),
+            target: "Office".into(),
+        };
+        let kind = PromptKind::Password {
+            retry: false,
+            can_remember: false,
+        };
+        let broker = lab.engine.prompts().clone();
+        let asked = broker.ask_about(subject, Purpose::Vpn, kind, None);
+        let answered = async {
+            let id = broker.list()[0].id.clone();
+            let answer = json!({"type": "secret", "value": "synthetic"});
+            let body = json!({"action": "answer", "id": id, "answer": answer});
+            assert_eq!(send(body).await, StatusCode::OK);
+        };
+        // The question is asked first: join polls in this order.
+        let (answer, ()) = tokio::join!(asked, answered);
+        assert!(matches!(answer, Ok(Answer::Secret { .. })));
     }
 }

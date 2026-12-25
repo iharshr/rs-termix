@@ -1,0 +1,8 @@
+POST https://vpn-server:4460/
+Connected to 127.0.0.1:4460
+SSL negotiation with vpn-server
+Connected to HTTPS on vpn-server with ciphersuite (TLS1.3)-(HYBRID-X25519-MLKEM768)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+XML POST enabled
+Hello
+GROUP: [Staff|Ad
+x [y]:{idle}

@@ -1,0 +1,8 @@
+POST https://vpn-server:4450/
+Connected to 198.18.3.10:4450
+SSL negotiation with vpn-server
+Connected to HTTPS on vpn-server with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+XML POST enabled
+Please complete the sign-in in the browser.
+Spawn browser: No such file or directory
+Failed to spawn external browser for https://vpn-server:4450/login

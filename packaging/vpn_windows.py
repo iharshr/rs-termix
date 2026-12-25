@@ -13,6 +13,9 @@ import tempfile
 import urllib.request
 import zipfile
 
+import check_sso
+import vpn_bundle
+
 ROOT = Path(__file__).resolve().parent / 'windows'
 LOCK = json.loads((ROOT / 'dependencies.json').read_text())
 SOURCE_URL = 'https://gitlab.com/api/v4/projects/2335175/repository/archive.tar.gz?sha=' + LOCK['upstream_commit']
@@ -41,6 +44,75 @@ def validate_payload(directory):
     return [directory / name for name in sorted(LOCK['files'])]
 
 
+def pinned_from_tree(directory, files):
+    """Locate each pinned file, by name, in an extracted upstream tree."""
+    chosen = []
+    for name, checksum in sorted(files.items()):
+        matches = [p for p in directory.rglob(name) if p.is_file() and not p.is_symlink()]
+        if not matches:
+            raise ValueError('Upstream package is missing ' + name)
+        for path in matches:  # Copies in several folders must be identical.
+            verify(path, checksum)
+        chosen.append(matches[0])
+    return chosen
+
+
+def pinned_from_zip(archive, files, output):
+    """Write only the pinned members; no other archive path is ever used."""
+    output.mkdir(parents=True)
+    with zipfile.ZipFile(archive) as source:
+        for name, checksum in sorted(files.items()):
+            matches = [i for i in source.infolist()
+                       if not i.is_dir() and i.filename.rsplit('/', 1)[-1] == name
+                       and 'arm64' not in i.filename.lower() and 'i386' not in i.filename.lower()
+                       and 'x86/' not in i.filename.lower()]
+            if len(matches) != 1:
+                raise ValueError('Driver package must hold exactly one amd64 ' + name)
+            (output / name).write_bytes(source.read(matches[0]))
+            verify(output / name, checksum)
+    return [output / name for name in sorted(files)]
+
+
+def check_signature(path, publisher):
+    powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0'
+    subprocess.run([str(powershell / 'powershell.exe'), '-NoProfile', '-NonInteractive',
+                    '-ExecutionPolicy', 'RemoteSigned', '-File', str(ROOT / 'verify-driver.ps1'),
+                    '-Path', str(path), '-Publisher', publisher],
+                   env={**os.environ, 'PSModulePath': str(powershell / 'Modules')}, check=True)
+
+
+def openvpn_payload(stage, source_dir, notices):
+    """Fetch, check and stage OpenVPN and its two drivers (disposable CI only)."""
+    openvpn = LOCK['openvpn']
+    msi = stage / 'openvpn.msi'
+    fetch(openvpn['artifact_url'], openvpn['artifact_sha256'], msi)
+    extracted = stage / 'openvpn-msi'
+    # An administrative image only unpacks; nothing is installed or registered.
+    msiexec = Path(os.environ['SystemRoot']) / 'System32/msiexec.exe'
+    subprocess.run([str(msiexec), '/a', str(msi), '/qn', 'TARGETDIR=' + str(extracted)], check=True)
+    client = stage / 'vpn/openvpn'
+    client.mkdir(parents=True)
+    for path in pinned_from_tree(extracted, openvpn['files']):
+        shutil.copyfile(path, client / path.name)
+    vpn_bundle.require_protected_openssl(sorted(client.glob('libcrypto*.dll')))
+    result = subprocess.run([str(client / 'openvpn.exe'), '--version'],
+                            capture_output=True, text=True, timeout=60)
+    if not result.stdout.startswith('OpenVPN ' + openvpn['version'] + ' '):
+        raise ValueError('Bundled OpenVPN is not the pinned release or cannot start.')
+    source = source_dir / 'openvpn-source.tar.gz'
+    fetch(openvpn['source_url'], openvpn['source_sha256'], source)
+    vpn_bundle.licences(source, notices / 'OpenVPN', required=vpn_bundle.OPENVPN_LICENCES)
+    for name, driver in LOCK['drivers'].items():
+        package = stage / (name + '.zip')
+        fetch(driver['url'], driver['sha256'], package)
+        for path in pinned_from_zip(package, driver['files'], stage / 'drivers' / name):
+            if path.suffix.lower() in ('.sys', '.cat', '.dll'):
+                check_signature(path, driver['publisher'])
+        source = source_dir / (name + '-source.tar.gz')
+        fetch(driver['source_url'], driver['source_sha256'], source)
+        vpn_bundle.licences(source, notices / name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True, type=Path)
@@ -49,6 +121,10 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:[.-][A-Za-z0-9.-]+)?', args.version):
         parser.error('version must be a semantic version with safe characters')
+    try:
+        vpn_bundle.require_pins(LOCK)  # Before anything is fetched or written.
+    except ValueError as error:
+        parser.error(str(error))
     binary, output = args.binary.resolve(strict=True), args.output.resolve()
     if output.suffix.lower() != '.exe':
         parser.error('output must end in .exe')
@@ -71,6 +147,7 @@ def main():
         vpn.mkdir()
         for path in validate_payload(payload):
             shutil.copyfile(path, vpn / path.name)
+        vpn_bundle.write_openssl_conf(vpn)
         shutil.copyfile(binary, stage / 'rs-termix.exe')
         notices = stage / 'notices'
         notices.mkdir()
@@ -90,12 +167,11 @@ def main():
         shutil.copyfile(ROOT / 'NOTICES.md', source_dir / 'NOTICES.md')
         shutil.copyfile(ROOT / 'dependencies.json', source_dir / 'dependencies.json')
         shutil.copyfile(ROOT / 'service.ps1', stage / 'service.ps1')
+        shutil.copyfile(ROOT / 'drivers.ps1', stage / 'drivers.ps1')
         # Validate the Authenticode chain on the exact upstream driver before bundling.
-        powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0'
-        subprocess.run([str(powershell / 'powershell.exe'), '-NoProfile', '-NonInteractive',
-                        '-ExecutionPolicy', 'RemoteSigned', '-File', str(ROOT / 'verify-driver.ps1'),
-                        '-Path', str(vpn / 'wintun.dll')],
-                       env={**os.environ, 'PSModulePath': str(powershell / 'Modules')}, check=True)
+        check_signature(vpn / 'wintun.dll', 'WireGuard')
+        check_sso.check(vpn / 'openconnect.exe')
+        openvpn_payload(stage, source_dir, notices)
         subprocess.run([iscc, '/DStage=' + str(stage), '/DVersion=' + args.version,
                         '/DOutputDir=' + str(output.parent), '/DOutputName=' + output.stem,
                         str(ROOT / 'setup.iss')], check=True)

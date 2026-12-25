@@ -1,5 +1,13 @@
 name: Native VPN checks
 on:
+  # Pull requests build and test only; the installer steps stay manual.
+  pull_request:
+    paths:
+      - 'crates/runtime/src/network/**'
+      - 'crates/runtime/src/credentials/**'
+      - 'crates/runtime/src/instance.rs'
+      - 'packaging/**'
+      - 'scripts/test-vpn*'
   workflow_dispatch:
     inputs:
       platform:
@@ -109,7 +117,7 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
           version=$(python -c "import tomllib;print(tomllib.load(open('crates/runtime/Cargo.toml','rb'))['package']['version'])")
-          brew install openconnect
+          brew install openconnect openvpn
           export HOMEBREW_NO_AUTO_UPDATE=1
           python packaging/vpn_macos.py --binary target/debug/rs-termix --output "$RUNNER_TEMP/setup.pkg" --version "$version"
           bash packaging/macos/check-setup.sh "$RUNNER_TEMP/setup.pkg"

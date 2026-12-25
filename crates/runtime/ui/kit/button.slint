@@ -1,0 +1,166 @@
+// Button and IconButton.
+import { Theme } from "../tokens.slint";
+import { FocusRing, KitIcons, Label, Metrics, Tip } from "text.slint";
+import { Spinner } from "status.slint";
+
+// One `primary` for each view or dialog. `danger` is only the last button of
+// a destructive confirmation; the one that opens it is `secondary` or `ghost`.
+export enum ButtonVariant { primary, secondary, ghost, danger }
+export enum ButtonSize { sm, md, lg }
+
+export component Button inherits Rectangle {
+    in property <ButtonVariant> variant: secondary;
+    in property <ButtonSize> size: md;
+    in property <string> text;
+    // The accessible name.
+    in property <string> label: root.text;
+    in property <image> icon;
+    in property <bool> icon-only;
+    in property <bool> enabled: true;
+    // Why it is disabled. With a reason it stays readable and focusable.
+    in property <string> reason;
+    // Keeps the width and the focus and ignores clicks.
+    in property <bool> busy;
+    in property <string> busy-label: "Working";
+    in property <bool> toggle;
+    in property <bool> pressed;
+    in property <bool> expandable;
+    in property <bool> expanded;
+    in property <string> tip;
+    // Off for a button inside a list row: the row leads to it.
+    in property <bool> tab-stop: true;
+    // Where the parent clips.
+    in property <bool> ring-inset;
+    out property <bool> has-focus: scope.has-focus;
+    callback clicked();
+    // Moves the focus to the next thing when a row or toolbar holds the button.
+    callback key-pressed(event: KeyEvent) -> EventResult;
+
+    property <bool> refused: !root.enabled && root.reason != "";
+    property <bool> live: root.enabled && !root.busy;
+    property <bool> by-pointer;
+    property <bool> down: root.live && touch.pressed;
+    property <bool> over: root.live && touch.has-hover;
+    property <color> ink: root.refused ? Theme.text-3
+        : root.variant == ButtonVariant.primary ? Theme.on-accent
+        : root.variant == ButtonVariant.danger ? Theme.on-danger
+        : root.pressed ? Theme.accent-text : Theme.text;
+    property <length> glyph: root.size == ButtonSize.sm ? Theme.icon-sm : Theme.icon-md;
+
+    function activate() {
+        if root.live {
+            // What follows may remove the button, and its tip would stay.
+            tip.blurred();
+            root.clicked();
+        }
+    }
+
+    height: root.size == ButtonSize.sm ? Theme.h-sm : root.size == ButtonSize.lg ? Theme.h-lg : Theme.h-md;
+    min-width: root.icon-only ? self.height : max(self.height, line.min-width);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    forward-focus: scope;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-checkable: root.toggle;
+    accessible-checked: root.pressed;
+    accessible-expandable: root.expandable;
+    accessible-expanded: root.expanded;
+    accessible-description: root.busy ? root.busy-label : root.refused ? root.reason : root.tip == root.label ? "" : root.tip;
+    accessible-action-default => { root.activate(); }
+
+    scope := FocusScope {
+        enabled: root.enabled || root.refused;
+        focus-on-tab-navigation: root.tab-stop;
+        focus-gained(reason) => {
+            if reason != FocusReason.pointer-click && !root.by-pointer { tip.focused(); }
+        }
+        focus-lost => {
+            root.by-pointer = false;
+            tip.blurred();
+        }
+        key-pressed(event) => {
+            root.by-pointer = false;
+            if event.text == Key.Return || event.text == Key.Space {
+                // Holding the key is one press.
+                if !event.repeat { root.activate(); }
+                return accept;
+            }
+            // Only hides the tip. A dialog around it still closes.
+            if event.text == Key.Escape { tip.blurred(); }
+            return root.key-pressed(event);
+        }
+    }
+    face := Rectangle {
+        width: 100%;
+        height: 100%;
+        opacity: root.enabled || root.refused ? 1 : Metrics.disabled;
+        border-radius: Theme.r-2;
+        border-width: root.refused || root.pressed || root.variant == ButtonVariant.secondary ? Theme.border-width : 0px;
+        border-color: root.refused ? Theme.line : root.pressed ? Theme.accent : Theme.line-strong;
+        background: root.refused ? transparent
+            : root.variant == ButtonVariant.primary ? (root.down ? Theme.accent-press : root.over ? Theme.accent-hover : Theme.accent)
+            : root.variant == ButtonVariant.danger ? (root.over && !root.down ? Theme.danger-hover : Theme.danger)
+            : root.pressed ? (root.over ? Theme.selected-hover : Theme.selected)
+            : root.down ? Theme.line-strong
+            : root.over || root.expanded ? Theme.hover
+            : root.variant == ButtonVariant.ghost ? transparent : Theme.raised;
+        animate background { duration: Theme.t-fast; easing: Theme.ease; }
+
+        line := HorizontalLayout {
+            alignment: center;
+            spacing: Theme.s-3;
+            padding-left: root.icon-only ? 0px : root.size == ButtonSize.sm ? Theme.s-4 : Theme.s-5;
+            padding-right: self.padding-left;
+            if root.icon.width > 0: VerticalLayout {
+                alignment: center;
+                Image {
+                    width: root.glyph;
+                    height: root.glyph;
+                    source: root.icon;
+                    colorize: root.ink;
+                    opacity: root.busy ? 0 : 1;
+                    accessible-role: none;
+                }
+            }
+            if !root.icon-only: Label {
+                text: root.text;
+                color: root.ink;
+                opacity: root.busy && root.icon.width <= 0 ? 0 : 1;
+                accessible-role: none;
+            }
+        }
+        // In place of the icon, or of the words if there is none.
+        if root.busy: Spinner {
+            x: root.icon.width > 0 && !root.icon-only ? line.padding-left + (parent.width - line.preferred-width) / 2 : (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            size: root.glyph;
+            ink: root.ink;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled || root.refused;
+        mouse-cursor: root.live ? pointer : default;
+        clicked => {
+            root.by-pointer = true;
+            scope.focus();
+            root.activate();
+        }
+    }
+    tip := Tip {
+        width: 100%;
+        height: 100%;
+        text: root.refused ? root.reason : root.tip;
+    }
+    FocusRing {
+        shown: scope.has-focus && !root.by-pointer;
+        inset: root.ring-inset;
+    }
+}
+
+// The label is required: it is the name and the tip.
+export component IconButton inherits Button {
+    icon-only: true;
+    tip: root.label;
+}

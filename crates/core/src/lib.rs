@@ -10,10 +10,16 @@ mod inventory;
 mod layouts;
 mod local_keys;
 mod local_ssh;
+mod local_vpn;
 pub use inventory::WorkspaceCounts;
 pub use layouts::{Layout, LayoutTab};
 pub use local_keys::KeyChange;
 pub use local_ssh::{HostKey, SshPreferences, SshSecretRef};
+pub use local_vpn::{DesktopSettings, MaterialChange, VpnOptions, VpnPassphrase};
+pub mod vpn_material;
+/// The portable OpenVPN settings and their only validation.
+pub use rs_termix_sync::openvpn;
+pub use rs_termix_sync::openvpn::OpenVpnSpec;
 mod schema;
 mod scripts;
 mod workspace;

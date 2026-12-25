@@ -38,6 +38,15 @@ pub(super) async fn get_vpn(key: &str) -> Result<Zeroizing<String>> {
     #[cfg(any(test, not(windows)))]
     platform::get(key).await
 }
+/// Whether an entry can be read without a dialog that unlocks the store. True if there is
+/// no such entry. On macOS the Keychain cannot be asked, so it can still show one.
+pub(super) async fn unlocked(key: &str) -> bool {
+    let valid = validate(key).is_ok();
+    #[cfg(any(test, target_os = "linux"))]
+    return valid && platform::unlocked(key).await;
+    #[cfg(not(any(test, target_os = "linux")))]
+    valid
+}
 pub(super) async fn delete_vpn(key: &str) -> Result<()> {
     validate(key)?;
     #[cfg(all(not(test), windows))]
@@ -197,33 +206,39 @@ mod platform {
         if let Err(err) = run("clear", key, None, "").await {
             // secret-tool also fails when the item was deleted in the OS.
             // Confirm absence without reading secrets or unlocking anything.
-            let absent = async {
-                use zbus::zvariant::OwnedObjectPath;
-                let bus = zbus::Connection::session().await.ok()?;
-                let attrs =
-                    std::collections::HashMap::from([("application", "rs-termix"), ("key", key)]);
-                let response = bus
-                    .call_method(
-                        Some("org.freedesktop.secrets"),
-                        "/org/freedesktop/secrets",
-                        Some("org.freedesktop.Secret.Service"),
-                        "SearchItems",
-                        &(attrs,),
-                    )
-                    .await
-                    .ok()?;
-                let (open, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
-                    response.body().deserialize().ok()?;
-                Some(open.is_empty() && locked.is_empty())
-            };
-            if !matches!(
-                tokio::time::timeout(std::time::Duration::from_secs(3), absent).await,
-                Ok(Some(true))
-            ) {
+            if !matches!(search(key).await, Some((false, false))) {
                 return Err(err);
             }
         }
         Ok(())
+    }
+    pub(super) async fn unlocked(key: &str) -> bool {
+        matches!(search(key).await, Some((true, _) | (_, false)))
+    }
+    /// Whether there are open and locked entries. Reads no secret and unlocks nothing.
+    async fn search(key: &str) -> Option<(bool, bool)> {
+        use zbus::zvariant::OwnedObjectPath;
+        let found = async {
+            let bus = zbus::Connection::session().await.ok()?;
+            let attrs =
+                std::collections::HashMap::from([("application", "rs-termix"), ("key", key)]);
+            let response = bus
+                .call_method(
+                    Some("org.freedesktop.secrets"),
+                    "/org/freedesktop/secrets",
+                    Some("org.freedesktop.Secret.Service"),
+                    "SearchItems",
+                    &(attrs,),
+                )
+                .await
+                .ok()?;
+            let (open, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
+                response.body().deserialize().ok()?;
+            Some((!open.is_empty(), !locked.is_empty()))
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), found)
+            .await
+            .ok()?
     }
 }
 
@@ -314,11 +329,18 @@ mod platform {
     };
     /// Storing this value fails, like a locked or full credential store.
     pub(in super::super) const REFUSED: &str = "fixture-refused-by-the-keyring";
+    /// Reading this value would show a dialog, and deleting it fails.
+    pub(in super::super) const LOCKED: &str = "fixture-locked-in-the-keyring";
+    /// Storing this value waits for ever, like a dialog that nobody answers.
+    pub(in super::super) const HANGS: &str = "fixture-hangs-in-the-keyring";
     static ENTRIES: LazyLock<Mutex<BTreeMap<String, Zeroizing<String>>>> =
         LazyLock::new(Default::default);
     pub(super) async fn set(key: &str, value: &str, _: &str) -> Result<()> {
-        if value == REFUSED {
+        if value.contains(REFUSED) {
             bail!("Test credential store refused the entry");
+        }
+        if value.contains(HANGS) {
+            std::future::pending::<()>().await;
         }
         ENTRIES
             .lock()
@@ -335,13 +357,20 @@ mod platform {
             .ok_or_else(|| anyhow::anyhow!("Missing test credentials"))
     }
     pub(super) async fn delete(key: &str) -> Result<()> {
+        if !unlocked(key).await {
+            bail!("Test credential store is locked");
+        }
         ENTRIES.lock().unwrap().remove(key);
         Ok(())
+    }
+    pub(super) async fn unlocked(key: &str) -> bool {
+        let entries = ENTRIES.lock().unwrap();
+        entries.get(key).is_none_or(|value| !value.contains(LOCKED))
     }
 }
 
 #[cfg(test)]
-pub(super) use platform::REFUSED;
+pub(super) use platform::{HANGS, LOCKED, REFUSED};
 
 #[cfg(test)]
 mod tests {

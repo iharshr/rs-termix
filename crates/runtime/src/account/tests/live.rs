@@ -172,7 +172,7 @@ async fn second(repo: &str, branch: &str) -> Result<()> {
     );
     ensure!(store.list_bookmarks(host).await? == ["/secret/folder"]);
     ensure!(store.list_scripts(host).await?[0].command == "echo private");
-    ensure!(store.list_network_profiles().await?.len() == 2);
+    ensure!(store.list_network_profiles().await?.profiles.len() == 2);
     eprintln!(
         "B rejected the wrong passphrase, previewed without writing, then restored all six categories"
     );

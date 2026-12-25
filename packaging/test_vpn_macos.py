@@ -16,6 +16,54 @@ class MacPackagingTests(unittest.TestCase):
         self.assertEqual(plist['ProgramArguments'], ['/Library/rs-termix/rs-termix.app/Contents/MacOS/rs-termix', '--vpn-service'])
         self.assertNotIn('RunAtLoad', plist)
         self.assertNotIn('KeepAlive', plist)
+        # Longer than the broker's slowest clean stop (about 21 s), so launchd never kills it mid-teardown.
+        self.assertGreaterEqual(plist['ExitTimeOut'], 30)
+
+    def test_only_the_pinned_openvpn_release_is_packaged(self):
+        def info(version):
+            return '{"formulae": [{"versions": {"stable": "%s"}}]}' % version
+        vpn.require_formula(info(vpn.OPENVPN_VERSION))
+        for version in ('2.6.14', '2.7.9', '2.7.99', '2.8.0'):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                vpn.require_formula(info(version))
+
+    def test_dns_hook_comes_from_the_keg_and_names_no_homebrew_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            keg = Path(temporary).resolve() / 'keg'
+            (keg / 'libexec').mkdir(parents=True)
+            with self.assertRaises(RuntimeError):
+                vpn.dns_updown(keg)
+            script = keg / 'libexec/dns-updown'
+            script.write_text('#!/bin/sh\n/usr/sbin/scutil\n')
+            self.assertEqual(vpn.dns_updown(keg), script)
+            script.write_text('. /opt/homebrew/etc/hook\n')
+            with self.assertRaises(RuntimeError):
+                vpn.dns_updown(keg)
+            script.unlink()
+            outside = keg.parent / 'dns-updown'
+            outside.write_text('#!/bin/sh\n')
+            script.symlink_to(outside)
+            with self.assertRaises(RuntimeError):
+                vpn.dns_updown(keg)
+
+    def test_every_collected_notice_is_installed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            wanted = ['openvpn/COPYING', 'openvpn/COPYRIGHT.GPL', 'openvpn/source.json',
+                      'lib/COPYRIGHT', 'lib/NOTICE', 'lib/Licence', 'lib/LICENSE']
+            for name in [*wanted, 'openvpn/openvpn-2.7.10.tar.gz', 'openvpn/openvpn.rb']:
+                (root / 'sources' / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / 'sources' / name).write_text('fixture')
+            vpn.install_notices(root / 'sources', root / 'notices')
+            installed = [p.relative_to(root / 'notices').as_posix()
+                         for p in (root / 'notices').rglob('*') if p.is_file()]
+            self.assertEqual(sorted(installed), sorted(wanted))
+
+    def test_setup_check_covers_both_clients(self):
+        script = (vpn.ROOT / 'packaging/macos/check-setup.sh').read_text()
+        for word in ('"$vpn/openvpn"', 'dns-updown', '--external-browser', 'OpenVPN 2.7.',
+                     'COPYRIGHT.GPL', 'conf="$vpn/openssl.cnf"'):
+            self.assertIn(word, script)
 
     def test_rejects_external_load_commands_after_relocation(self):
         with patch.object(vpn, 'dependencies', return_value=['/opt/homebrew/lib/evil.dylib']):

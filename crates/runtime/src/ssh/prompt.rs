@@ -3,7 +3,10 @@
 use super::{Purpose, SshError, Target};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::Duration,
 };
 use tokio::{
@@ -24,6 +27,9 @@ pub(crate) struct Prompt {
     /// Random and good for one answer.
     pub id: String,
     pub host_id: Option<String>,
+    /// For a VPN, which has no host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     pub target: String,
     pub purpose: Purpose,
     #[serde(flatten)]
@@ -58,6 +64,23 @@ pub(crate) enum PromptKind {
         instructions: String,
         fields: Vec<Field>,
     },
+    /// A VPN server the system does not trust, or whose saved pin does not match.
+    #[allow(dead_code)] // scaffold: removed by vpn-openconnect, which asks it
+    Certificate {
+        server: String,
+        port: Option<u16>,
+        fingerprint: String,
+        reason: &'static str,
+        changed: bool,
+        can_remember: bool,
+    },
+    /// A group or gateway. The choices were written by the server.
+    #[allow(dead_code)] // scaffold: removed by vpn-openconnect, which asks it
+    Choice {
+        title: String,
+        choices: Vec<String>,
+        can_remember: bool,
+    },
 }
 #[derive(Clone, Serialize)]
 pub(crate) struct Field {
@@ -77,6 +100,9 @@ pub(crate) enum OpensshRecord {
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum Answer {
     Trust,
+    /// Accept a certificate for this run without saving it.
+    #[serde(rename = "trust-once")]
+    TrustOnce,
     Secret {
         value: Secret,
         #[serde(default)]
@@ -85,7 +111,31 @@ pub(crate) enum Answer {
     Fields {
         values: Vec<Secret>,
     },
+    Choice {
+        index: usize,
+        #[serde(default)]
+        remember: bool,
+    },
     Cancel,
+}
+/// Who asks, for any front end.
+pub(crate) struct Subject {
+    pub host_id: Option<String>,
+    pub profile_id: Option<String>,
+    pub target: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AskError {
+    Cancelled,
+    Timeout,
+}
+impl From<AskError> for SshError {
+    fn from(error: AskError) -> Self {
+        match error {
+            AskError::Cancelled => Self::Cancelled,
+            AskError::Timeout => Self::PromptTimeout,
+        }
+    }
 }
 /// Deliberately without `Debug` and `Serialize`.
 pub(crate) struct Secret(pub Zeroizing<String>);
@@ -122,6 +172,10 @@ struct Inner {
     state: Mutex<State>,
     generation: watch::Sender<u64>,
     timeout: Duration,
+    /// VPN questions may be answered although terminals and Docker are off.
+    vpn: AtomicBool,
+    /// No window shows the questions at the moment.
+    hidden: AtomicBool,
 }
 impl Inner {
     fn state(&self) -> MutexGuard<'_, State> {
@@ -157,14 +211,32 @@ pub(crate) struct Broker {
     inner: Arc<Inner>,
 }
 impl Broker {
-    pub(super) fn new(timeout: Duration) -> Self {
+    pub(crate) fn new(timeout: Duration) -> Self {
         Self {
             inner: Arc::new(Inner {
                 state: Default::default(),
                 generation: watch::Sender::new(0),
                 timeout,
+                vpn: Default::default(),
+                hidden: Default::default(),
             }),
         }
+    }
+
+    /// This runtime may start VPNs, which ask here too.
+    pub(crate) fn allow_vpn(&self) {
+        self.inner.vpn.store(true, Relaxed);
+    }
+    pub(super) fn vpn_allowed(&self) -> bool {
+        self.inner.vpn.load(Relaxed)
+    }
+    /// While the window is hidden, a VPN question waits longer.
+    #[allow(dead_code)] // scaffold: removed by desktop-ui, which hides the window
+    pub(crate) fn set_hidden(&self, hidden: bool) {
+        self.inner.hidden.store(hidden, Relaxed);
+    }
+    pub(crate) fn hidden(&self) -> bool {
+        self.inner.hidden.load(Relaxed)
     }
 
     /// Wait for the user. Cancelling is an error, so an answer always fits `kind`.
@@ -174,23 +246,41 @@ impl Broker {
         purpose: Purpose,
         kind: PromptKind,
     ) -> Result<Answer, SshError> {
+        let subject = Subject {
+            host_id: target.host_id.clone(),
+            profile_id: None,
+            target: target.label(),
+        };
+        Ok(self.ask_about(subject, purpose, kind, None).await?)
+    }
+
+    /// The same for a host or a VPN. Without a timeout the default applies.
+    pub(crate) async fn ask_about(
+        &self,
+        subject: Subject,
+        purpose: Purpose,
+        kind: PromptKind,
+        timeout: Option<Duration>,
+    ) -> Result<Answer, AskError> {
+        let timeout = timeout.unwrap_or(self.inner.timeout);
         let (reply, answer) = oneshot::channel();
         let id = uuid::Uuid::new_v4().to_string();
         {
             let mut state = self.inner.state();
             if state.closed || state.pending.len() >= PENDING {
-                return Err(SshError::Cancelled);
+                return Err(AskError::Cancelled);
             }
             state.pending.push(Pending {
                 prompt: Prompt {
                     id: id.clone(),
-                    host_id: target.host_id.clone(),
-                    target: target.label(),
+                    host_id: subject.host_id,
+                    profile_id: subject.profile_id,
+                    target: subject.target,
                     purpose,
                     kind,
                     expires_in_ms: 0,
                 },
-                deadline: Instant::now() + self.inner.timeout,
+                deadline: Instant::now() + timeout,
                 reply,
             });
         }
@@ -199,9 +289,9 @@ impl Broker {
             id,
         };
         self.inner.changed();
-        match tokio::time::timeout(self.inner.timeout, answer).await {
-            Err(_) => Err(SshError::PromptTimeout),
-            Ok(Err(_)) | Ok(Ok(Answer::Cancel)) => Err(SshError::Cancelled),
+        match tokio::time::timeout(timeout, answer).await {
+            Err(_) => Err(AskError::Timeout),
+            Ok(Err(_)) | Ok(Ok(Answer::Cancel)) => Err(AskError::Cancelled),
             Ok(Ok(answer)) => Ok(answer),
         }
     }
@@ -243,6 +333,12 @@ impl Broker {
             (PromptKind::Interactive { fields, .. }, Answer::Fields { values }) => {
                 values.len() == fields.len() && values.iter().all(valid)
             }
+            (PromptKind::Certificate { .. }, Answer::TrustOnce) => true,
+            // Trust saves the pin, which is not always possible.
+            (PromptKind::Certificate { can_remember, .. }, Answer::Trust) => *can_remember,
+            (PromptKind::Choice { choices, .. }, Answer::Choice { index, .. }) => {
+                *index < choices.len()
+            }
             _ => return Err(AnswerError::WrongKind),
         };
         if !valid {
@@ -272,7 +368,7 @@ impl Broker {
 
 /// Server text for display: no control, line or bidirectional characters that
 /// could disguise what is being asked.
-pub(super) fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     text.chars()
         .filter_map(|c| match c {
             '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => Some(' '),

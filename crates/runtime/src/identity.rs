@@ -138,16 +138,18 @@ fn cipher(key: &Secret) -> XChaCha20Poly1305 {
 }
 
 fn seal(key: &Secret, endpoint: &Endpoint, plaintext: &[u8]) -> Result<Vec<u8>> {
+    seal_with(key, &serde_json::to_vec(endpoint)?, plaintext)
+}
+fn seal_with(key: &Secret, context: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     let nonce = XNonce::from(random::<24>()?);
     let mut out = nonce.to_vec();
-    let aad = serde_json::to_vec(endpoint)?;
     out.extend(
         cipher(key)
             .encrypt(
                 &nonce,
                 Payload {
                     msg: plaintext,
-                    aad: &aad,
+                    aad: context,
                 },
             )
             .map_err(|_| anyhow!(KEY_STORE))?,
@@ -156,19 +158,40 @@ fn seal(key: &Secret, endpoint: &Endpoint, plaintext: &[u8]) -> Result<Vec<u8>> 
 }
 
 fn unseal(key: &Secret, endpoint: &Endpoint, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    ensure!((41..=LIMIT + 40).contains(&data.len()), UNAVAILABLE);
+    ensure!(data.len() <= LIMIT + 40, UNAVAILABLE);
+    unseal_with(key, &serde_json::to_vec(endpoint)?, data)
+}
+fn unseal_with(key: &Secret, context: &[u8], data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(data.len() > 40, UNAVAILABLE);
     let nonce = XNonce::try_from(&data[..24]).map_err(|_| anyhow!(UNAVAILABLE))?;
-    let aad = serde_json::to_vec(endpoint)?;
     cipher(key)
         .decrypt(
             &nonce,
             Payload {
                 msg: &data[24..],
-                aad: &aad,
+                aad: context,
             },
         )
         .map(Zeroizing::new)
         .map_err(|_| anyhow!(UNAVAILABLE))
+}
+
+/// Seal other device-only data with the same key and format. `context` is authenticated:
+/// only the same one opens the result. It must not be the JSON of an endpoint. Both calls
+/// may wait for the system's key store.
+pub(crate) fn seal_bytes(context: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+    let key = device_key(true).map_err(|_| anyhow!(KEY_STORE))?;
+    seal_with(&key, context, plain)
+}
+pub(crate) fn open_bytes(context: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let key = device_key(false).map_err(|_| anyhow!(KEY_STORE))?;
+    unseal_with(&key, context, sealed)
+}
+
+/// As another device would have sealed it.
+#[cfg(test)]
+pub(crate) fn seal_for_tests(key: [u8; 32], context: &[u8], plain: &[u8]) -> Vec<u8> {
+    seal_with(&Zeroizing::new(key), context, plain).unwrap()
 }
 
 /// Keep the private handle alive until its OpenSSH child exits. On Linux no
@@ -501,6 +524,23 @@ mod tests {
         assert!(unseal(&key, &other, &data).is_err());
         assert!(unseal(&Zeroizing::new([32; 32]), &endpoint, &data).is_err());
         assert!(unseal(&key, &endpoint, &[]).is_err());
+    }
+    #[test]
+    fn other_data_opens_only_with_its_context_and_device_key() {
+        let sealed = seal_bytes(b"vpn/a", b"planted-secret").unwrap();
+        assert_eq!(sealed.len(), 14 + 40);
+        assert!(!sealed.windows(7).any(|w| w == b"planted"));
+        assert_eq!(&**open_bytes(b"vpn/a", &sealed).unwrap(), b"planted-secret");
+        assert!(open_bytes(b"vpn/b", &sealed).is_err());
+        assert!(open_bytes(b"vpn/a", &sealed[..40]).is_err());
+        let other = Zeroizing::new([7; 32]);
+        let error = unseal_with(&other, b"vpn/a", &sealed).unwrap_err();
+        assert_eq!(error.to_string(), UNAVAILABLE);
+        // Larger than any SSH key, as a VPN bundle can be.
+        let large = vec![b'x'; 199_960];
+        let sealed = seal_bytes(b"vpn/a", &large).unwrap();
+        assert_eq!(sealed.len(), 200_000);
+        assert_eq!(&**open_bytes(b"vpn/a", &sealed).unwrap(), &large);
     }
     #[test]
     fn keys_are_checked_without_openssh() {

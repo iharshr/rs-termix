@@ -19,10 +19,14 @@ UninstallDisplayIcon={app}\rs-termix.exe
 Source: "{#Stage}\service.ps1"; DestName: "prepare-service.ps1"; Flags: dontcopy
 Source: "{#Stage}\rs-termix.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\vpn\*"; DestDir: "{app}\vpn"; Flags: ignoreversion
-Source: "{#Stage}\notices\*"; DestDir: "{app}\vpn\notices"; Flags: ignoreversion
+Source: "{#Stage}\vpn\openvpn\*"; DestDir: "{app}\vpn\openvpn"; Flags: ignoreversion
+Source: "{#Stage}\drivers\*"; DestDir: "{app}\vpn\drivers"; Flags: ignoreversion recursesubdirs
+Source: "{#Stage}\notices\*"; DestDir: "{app}\vpn\notices"; Flags: ignoreversion recursesubdirs
+Source: "{#Stage}\drivers.ps1"; DestDir: "{app}"
 Source: "{#Stage}\service.ps1"; DestDir: "{app}"
 [Icons]
-Name: "{autoprograms}\rs-termix"; Filename: "{app}\rs-termix.exe"
+; The AppUserModelID is the one desktop notifications are sent under.
+Name: "{autoprograms}\rs-termix"; Filename: "{app}\rs-termix.exe"; AppUserModelID: "io.github.rs-termix.desktop"
 [Code]
 procedure ServiceAction(Script, Action: String);
 var Code: Integer;
@@ -30,7 +34,7 @@ begin
   if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "' + Script + '" -Action ' + Action,
     '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
-    RaiseException('VPN service ' + Action + ' failed; setup cannot continue.');
+    RaiseException('VPN setup step ' + Action + ' failed; setup cannot continue.');
 end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
@@ -48,11 +52,15 @@ begin
 end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then
+  if CurStep = ssPostInstall then begin
+    ServiceAction(ExpandConstant('{app}\drivers.ps1'), 'Install');
     ServiceAction(ExpandConstant('{app}\service.ps1'), 'Install');
+  end;
 end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = usUninstall then
+  if CurUninstallStep = usUninstall then begin
     ServiceAction(ExpandConstant('{app}\service.ps1'), 'Remove');
+    ServiceAction(ExpandConstant('{app}\drivers.ps1'), 'Remove');
+  end;
 end;

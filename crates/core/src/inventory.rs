@@ -27,7 +27,7 @@ impl Store {
                     (SELECT COUNT(*) FROM directory_bookmarks),
                     (SELECT COUNT(*) FROM host_scripts),
                     COUNT(*) FILTER (WHERE json_extract(spec,'$.kind') IN ('local','remote','dynamic')),
-                    COUNT(*) FILTER (WHERE json_extract(spec,'$.kind')='openconnect')
+                    COUNT(*) FILTER (WHERE json_extract(spec,'$.kind') IN ('openconnect','openvpn'))
              FROM network_profiles",
         )
         .fetch_one(&self.pool).await.map_err(db_error)?;

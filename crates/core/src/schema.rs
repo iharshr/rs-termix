@@ -15,6 +15,7 @@ use std::{
 pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_ssh_engine.sql"),
+    include_str!("../migrations/0003_vpn.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_BACKUPS: usize = 3;
@@ -472,6 +473,7 @@ mod tests {
         INSERT INTO hosts VALUES ('synthetic-id','Old','old.invalid',2222,'tester','lab','[\"a\"]',1);
         INSERT INTO sync_bases VALUES ('repo',x'0102');";
     const DEVICE: &str = "11111111-2222-4333-8444-555555555555";
+    const HOST: &str = "11111111-2222-4333-8444-555555555556";
 
     fn host(address: &str) -> NewHost {
         NewHost {
@@ -611,7 +613,10 @@ mod tests {
         assert!(backups(&path).is_empty());
 
         let store = Store::open(&path).await.unwrap();
-        assert_eq!(number(&store, "PRAGMA user_version").await, 2);
+        assert_eq!(
+            number(&store, "PRAGMA user_version").await,
+            MIGRATIONS.len() as i64
+        );
         assert_eq!(store.list_hosts().await.unwrap()[0].id, "synthetic-id");
         assert!(store.has_private_key("synthetic-id").await.unwrap());
         assert!(store.has_sync_base("repo").await.unwrap());
@@ -627,6 +632,101 @@ mod tests {
         let saved = backups(&path);
         assert_eq!(saved.len(), 1);
         assert!(file_name(&saved[0]).unwrap().starts_with("one.db.v1-"));
+    }
+
+    /// A catalog as release 0.4 left it: hosts, profiles, logins, keys and SSH state.
+    async fn version_two(path: &Path) {
+        raw(path, MIGRATIONS[0]).await;
+        raw(path, MIGRATIONS[1]).await;
+        let vpn = r#"{"name":"Work","kind":"openconnect","host":null,"listenPort":0,"target":"","targetPort":0,"gateway":"vpn.invalid","protocol":"gp","username":"user@corp.invalid"}"#;
+        let tunnel = r#"{"name":"Proxy","kind":"dynamic","host":{"id":"11111111-2222-4333-8444-555555555556","address":"old.invalid","port":2222,"username":"tester"},"listenPort":1080,"target":"","targetPort":0,"gateway":"","protocol":"","username":""}"#;
+        raw(
+            path,
+            &format!(
+                "{ROWS} UPDATE hosts SET id='{HOST}';
+                INSERT INTO local_ssh_keys VALUES ('{HOST}','old.invalid',2222,'tester',x'0A');
+                INSERT INTO local_ssh_hosts VALUES ('{HOST}','agent','system');
+                INSERT INTO local_host_keys VALUES ('old.invalid',2222,'ssh-ed25519','ssh-ed25519 AAAA',1);
+                INSERT INTO network_profiles(id,revision,name,spec) VALUES
+                    ('{DEVICE}','r1','Work','{vpn}'),('11111111-2222-4333-8444-555555555557','r2','Proxy','{tunnel}');
+                INSERT INTO local_vpn_logins(profile_id,revision,marker,binding,has_password,pin_count)
+                    VALUES ('{DEVICE}','r1','m','b',1,2);
+                PRAGMA user_version=2;"
+            ),
+        )
+        .await;
+    }
+    async fn assert_version_two_rows(store: &Store) {
+        assert_eq!(store.list_hosts().await.unwrap()[0].id, HOST);
+        assert!(store.has_private_key(HOST).await.unwrap());
+        assert_eq!(store.all_ssh_preferences().await.unwrap().len(), 1);
+        assert_eq!(store.host_keys("old.invalid", 2222).await.unwrap().len(), 1);
+        assert!(store.has_sync_base("repo").await.unwrap());
+        let list = store.list_network_profiles().await.unwrap();
+        assert_eq!((list.profiles.len(), list.unreadable), (2, 0));
+        let login = &store.vpn_logins().await.unwrap()[DEVICE];
+        assert_eq!((login.has_password, login.pin_count), (true, 2));
+    }
+
+    #[tokio::test]
+    async fn version_two_gains_the_vpn_tables_and_keeps_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.db");
+        version_two(&path).await;
+        let reader = Store::open_read_only(&path).await.unwrap();
+        assert_version_two_rows(&reader).await;
+        reader.pool.close().await;
+
+        let store = Store::open(&path).await.unwrap();
+        assert_eq!(number(&store, "PRAGMA user_version").await, 3);
+        assert_version_two_rows(&store).await;
+        assert!(store.vpn_options().await.unwrap().is_empty());
+        assert!(store.vpn_material_kinds().await.unwrap().is_empty());
+        let settings = store.desktop_settings().await.unwrap();
+        assert_eq!(
+            (settings.on_close.as_str(), settings.notify),
+            ("auto", true)
+        );
+        // Older releases read what this one publishes.
+        assert_eq!(store.sync_state("repo").await.unwrap().0.version(), 3);
+        store.pool.close().await;
+
+        // The copy is a working version two database.
+        let saved = backups(&path);
+        assert_eq!(saved.len(), 1);
+        assert!(file_name(&saved[0]).unwrap().starts_with("two.db.v2-"));
+        let old = Store::open_read_only(&saved[0]).await.unwrap();
+        assert_eq!(number(&old, "PRAGMA user_version").await, 2);
+        assert_version_two_rows(&old).await;
+    }
+
+    #[tokio::test]
+    async fn failed_vpn_upgrade_leaves_version_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.db");
+        version_two(&path).await;
+        // One failure after every new table exists, one in the middle.
+        let late = format!("{} SELECT * FROM missing_table;", MIGRATIONS[2]);
+        assert!(
+            open(&path, &[MIGRATIONS[0], MIGRATIONS[1], &late])
+                .await
+                .is_err()
+        );
+        raw(&path, "CREATE TABLE local_desktop (x)").await;
+        assert!(Store::open(&path).await.is_err());
+
+        let old = open(&path, &MIGRATIONS[..2]).await.unwrap();
+        let tables: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'local_vpn_%' AND name NOT LIKE '%logins%'")
+                .fetch_one(&old)
+                .await
+                .unwrap();
+        assert_eq!(tables, 0);
+        old.close().await;
+        assert_eq!(backups(&path).len(), 2);
+
+        raw(&path, "DROP TABLE local_desktop").await;
+        assert_version_two_rows(&Store::open(&path).await.unwrap()).await;
     }
 
     #[tokio::test]

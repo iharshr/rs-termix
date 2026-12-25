@@ -10,6 +10,8 @@ import subprocess
 import tarfile
 from urllib.parse import urlsplit
 
+import vpn_bundle
+
 # The standalone routing script is a Homebrew resource, not a separate keg.
 # Pin it independently and never copy user-edited etc/vpnc files.
 SCRIPT = "https://gitlab.com/openconnect/vpnc-scripts/-/raw/ce9e961bd0f6b867e1c7c35f78f6fb973f6ff101/vpnc-script"
@@ -88,6 +90,8 @@ def collect_keg(row, destination, cellar):
     archive = output / filename
     verified = checked_download(urls, checksum, archive)
     notices(keg, archive, output)
+    if name == "openvpn" and not all((output / text).is_file() for text in vpn_bundle.OPENVPN_LICENCES):
+        raise ValueError("OpenVPN licence text is missing")
     record = dict(formula=name, version=version, revision=revision, license=row["license"],
                   url=verified, sha256=checksum, patches=row.get("patches", []))
     for index, patch in enumerate(record["patches"]):
@@ -100,8 +104,8 @@ def collect_keg(row, destination, cellar):
 
 
 def collect(formulae, destination):
-    if "openconnect" not in formulae:
-        raise ValueError("OpenConnect must be provided by Homebrew")
+    if not {"openconnect", "openvpn"} <= formulae:
+        raise ValueError("OpenConnect and OpenVPN must be provided by Homebrew")
     cellar = Path(brew("--cellar")).resolve(strict=True)
     rows = json.loads(brew("info", "--json=v2", "--formula", *sorted(formulae)))["formulae"]
     if {row["name"] for row in rows} != formulae:

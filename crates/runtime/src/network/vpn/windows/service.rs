@@ -1,8 +1,10 @@
 //! Demand-start LocalSystem broker. SCM arguments identify only a one-shot pipe
 //! and its owner; they never authorize a peer or select an executable.
 use super::*;
-use tokio::io::AsyncWriteExt;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use tokio::{io::AsyncWriteExt, sync::Notify, time::Instant};
 use windows_sys::Win32::{
+    Foundation::ERROR_SERVICE_ALREADY_RUNNING,
     Security::{IsWellKnownSid, RevertToSelf, TokenSessionId, WinLocalSystemSid},
     System::{
         Pipes::ImpersonateNamedPipeClient,
@@ -88,6 +90,27 @@ fn system_token(handle: HANDLE) -> anyhow::Result<()> {
     );
     Ok(())
 }
+/// How long one service may take to end before the next connection gives up.
+const BETWEEN: Duration = Duration::from_secs(10);
+/// Returns once the service has stopped. A portable helper has no service.
+pub(in super::super) fn ended() -> BoxFuture<'static, Result<(), VpnError>> {
+    Box::pin(async {
+        if !installed() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + BETWEEN;
+        loop {
+            let state = open(SERVICE_QUERY_STATUS).and_then(|service| status(&service));
+            if state.is_ok_and(|s| s.dwCurrentState == SERVICE_STOPPED) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(VpnError::Cleanup);
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+}
 pub(super) async fn connect(server: &NamedPipeServer, id: &str) -> anyhow::Result<()> {
     let id = id.to_owned();
     let service = tokio::task::spawn_blocking(move || -> anyhow::Result<Service> {
@@ -95,10 +118,16 @@ pub(super) async fn connect(server: &NamedPipeServer, id: &str) -> anyhow::Resul
         let id = wide(id);
         let pid = wide(std::process::id().to_string());
         let args = [id.as_ptr(), pid.as_ptr()];
-        ensure!(
-            unsafe { StartServiceW(service.0, args.len() as u32, args.as_ptr()) } != 0,
-            "VPN service is busy or could not start."
-        );
+        let deadline = std::time::Instant::now() + BETWEEN;
+        // The service of the last connection can still be ending.
+        while unsafe { StartServiceW(service.0, args.len() as u32, args.as_ptr()) } == 0 {
+            // SAFETY: no arguments, directly after the call that failed.
+            let busy = unsafe { GetLastError() } == ERROR_SERVICE_ALREADY_RUNNING;
+            if !busy || std::time::Instant::now() >= deadline {
+                return Err(VpnError::Activation.into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         Ok(service)
     })
     .await??;
@@ -168,25 +197,28 @@ fn local_user(pid: u32) -> anyhow::Result<Handle> {
             && session != 0,
         "VPN requires an interactive session."
     );
-    let mut protocol = std::ptr::null_mut();
+    // Remote Desktop counts too, as long as somebody uses the session.
+    let mut state = std::ptr::null_mut();
     let mut size = 0;
     ensure!(
         unsafe {
             WTSQuerySessionInformationW(
                 std::ptr::null_mut(),
                 session,
-                WTSClientProtocolType,
-                &mut protocol,
+                WTSConnectState,
+                &mut state,
                 &mut size,
             )
         } != 0,
-        "Cannot verify local session."
+        "Cannot verify the session."
     );
-    let local = size >= 2 && !protocol.is_null() && unsafe { *protocol.cast::<u16>() == 0 };
+    let active = size as usize >= std::mem::size_of::<WTS_CONNECTSTATE_CLASS>()
+        && !state.is_null()
+        && unsafe { state.cast::<WTS_CONNECTSTATE_CLASS>().read_unaligned() } == WTSActive;
     unsafe {
-        WTSFreeMemory(protocol.cast());
+        WTSFreeMemory(state.cast());
     }
-    ensure!(local, "VPN requires a local interactive session.");
+    ensure!(active, "VPN requires an active interactive session.");
     let mut session_token = std::ptr::null_mut();
     ensure!(
         unsafe { WTSQueryUserToken(session, &mut session_token) } != 0,
@@ -218,17 +250,38 @@ unsafe fn argument(argv: *mut *mut u16, index: usize) -> anyhow::Result<String> 
         std::slice::from_raw_parts(ptr, len)
     })?)
 }
-unsafe extern "system" fn control(_: u32) { /* No external stop: pipe closure owns teardown. */
+/// Windows stops the service or shuts down: the same graceful end as a closed pipe.
+static STOP: Notify = Notify::const_new();
+static STATUS: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+unsafe extern "system" fn control(code: u32) {
+    if !matches!(code, SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN) {
+        return;
+    }
+    let handle = STATUS.load(Ordering::Acquire);
+    if !handle.is_null() {
+        report(handle, SERVICE_STOP_PENDING, 0);
+    }
+    // Remembered if nobody waits yet.
+    STOP.notify_one();
 }
 fn report(handle: SERVICE_STATUS_HANDLE, state: u32, error: u32) {
     let status = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
-        dwControlsAccepted: 0,
+        dwControlsAccepted: if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        },
         dwWin32ExitCode: error,
         dwServiceSpecificExitCode: 0,
         dwCheckPoint: 0,
-        dwWaitHint: 0,
+        // The client may first have to finish its routing script.
+        dwWaitHint: if state == SERVICE_STOP_PENDING {
+            30_000
+        } else {
+            0
+        },
     };
     unsafe {
         SetServiceStatus(handle, &status);
@@ -239,6 +292,7 @@ unsafe extern "system" fn main(argc: u32, argv: *mut *mut u16) {
     if handle.is_null() {
         return;
     }
+    STATUS.store(handle, Ordering::Release);
     report(handle, SERVICE_RUNNING, 0);
     let result = (|| -> anyhow::Result<()> {
         system_token(token(unsafe { GetCurrentProcess() })?.0)?;
@@ -268,9 +322,10 @@ unsafe extern "system" fn main(argc: u32, argv: *mut *mut u16) {
             let mut client = client;
             client.write_u8(0).await?;
             client.flush().await?;
-            super::super::tunnel::serve_channel(client).await
+            super::super::tunnel::serve_channel(client, STOP.notified()).await
         })
     })();
+    STATUS.store(std::ptr::null_mut(), Ordering::Release);
     report(handle, SERVICE_STOPPED, if result.is_ok() { 0 } else { 31 });
 }
 /// Call synchronously before constructing Tokio. Dispatcher failure is fatal;

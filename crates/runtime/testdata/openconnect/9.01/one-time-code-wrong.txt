@@ -1,0 +1,15 @@
+POST https://vpn-server:4432/
+Connected to 198.18.102.10:4432
+SSL negotiation with vpn-server
+Connected to HTTPS on vpn-server with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+XML POST enabled
+Please enter your username.
+POST https://vpn-server:4432/auth
+Please enter your password.
+POST https://vpn-server:4432/auth
+Please enter your OTP password.
+Password:{idle}
+POST https://vpn-server:4432/auth
+Got HTTP response: HTTP/1.1 401 Authentication failed
+Unexpected 401 result from server
+Failed to complete authentication

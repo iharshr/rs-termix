@@ -1,0 +1,8 @@
+POST https://vpn-server:4433/
+Connected to 198.18.226.10:4433
+SSL negotiation with vpn-server
+Connected to HTTPS on vpn-server with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+XML POST enabled
+Please enter your username.
+Auth choice "nope" not available
+Group: [Staff network|admins]:{idle}

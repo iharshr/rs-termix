@@ -1,0 +1,70 @@
+{
+  "about": "The states of every kit component, the same in both front ends. Both galleries and both kit tests are made from this file. `pointer` states are produced by the test on the default specimen; all others have a specimen of their own. `matrix` is section 2.6 of the stage 5 contract, `display` the components without a row there.",
+  "always": ["default", "focus"],
+  "pointer": ["focus", "hover", "pressed"],
+  "matrix": {
+    "Button": [
+      "hover",
+      "pressed",
+      "disabled",
+      "reason",
+      "busy",
+      "toggled",
+      "expanded"
+    ],
+    "IconButton": [
+      "hover",
+      "pressed",
+      "disabled",
+      "reason",
+      "busy",
+      "toggled",
+      "expanded"
+    ],
+    "TextInput": ["hover", "disabled", "invalid", "readonly", "required"],
+    "TextArea": ["hover", "disabled", "invalid", "readonly", "required"],
+    "Select": ["hover", "pressed", "disabled", "invalid"],
+    "Checkbox": ["hover", "pressed", "disabled", "invalid", "checked", "mixed"],
+    "RadioGroup": [
+      "hover",
+      "pressed",
+      "disabled",
+      "disabled-option",
+      "invalid",
+      "checked"
+    ],
+    "Switch": [
+      "hover",
+      "pressed",
+      "disabled",
+      "reason",
+      "busy",
+      "error",
+      "on",
+      "off"
+    ],
+    "Tabs": ["hover", "pressed", "disabled", "busy", "selected"],
+    "MenuItem": ["hover", "pressed", "disabled", "reason", "checked"],
+    "ListRow": [
+      "hover",
+      "pressed",
+      "busy",
+      "selected",
+      "selected-hover",
+      "active"
+    ],
+    "Dialog": ["busy", "danger", "long-text", "guard"],
+    "ConfirmDialog": ["busy", "error", "danger", "long-text"]
+  },
+  "display": {
+    "Banner": ["info", "ok", "warn", "bad"],
+    "StatusDot": ["on", "busy", "warn", "bad", "off"],
+    "Badge": ["neutral", "accent", "ok", "warn", "bad", "info"],
+    "Toast": ["info", "ok", "bad"],
+    "EmptyState": ["compact"],
+    "Skeleton": [],
+    "Spinner": ["labelled"],
+    "Toolbar": [],
+    "SplitPane": []
+  }
+}

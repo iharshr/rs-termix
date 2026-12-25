@@ -5,7 +5,7 @@ console user's exact protected application executable may submit a tunnel.
 
 Upgrade by disconnecting all VPNs and quitting the app, then install the new pkg.
 The installer unloads the previous service before replacing the app. Do not
-manually move the protected app. Portable archives use per-session authorization.
+manually move the protected app. Portable archives use per-session authorization for OpenConnect, and only from a folder that only administrators can change. OpenVPN needs this package.
 
 To uninstall, disconnect and quit the app. Confirm that the package receipt
 and the shortcut both belong to this installation. An administrator can then

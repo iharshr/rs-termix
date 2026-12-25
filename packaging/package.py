@@ -80,8 +80,9 @@ Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: rs-termix contributors <noreply@localhost>
-Depends: libc6 (>= 2.39), libgcc-s1, libstdc++6, libfontconfig1, libxkbcommon0, libx11-6, libxcb1, libwayland-client0, libxkbcommon-x11-0, libxcursor1, libxi6, libxrandr2, libxrender1, network-manager, network-manager-openconnect, openconnect, libsecret-tools
-Recommends: openssh-client, xdg-desktop-portal
+Depends: libc6 (>= 2.39), libgcc-s1, libstdc++6, libfontconfig1, libxkbcommon0, libx11-6, libxcb1, libwayland-client0, libxkbcommon-x11-0, libxcursor1, libxi6, libxrandr2, libxrender1
+Recommends: openssh-client, xdg-desktop-portal, network-manager, network-manager-openconnect, openconnect, libsecret-tools, network-manager-openvpn, openvpn
+Suggests: network-manager-openconnect-gnome
 Description: Local SSH workspace with native and browser interfaces
  Development preview with a Slint desktop and embedded browser workspace.
 """)
@@ -107,8 +108,8 @@ Summary: Local SSH workspace with native and browser interfaces
 License: GPL-3.0-only
 BuildArch: x86_64
 Requires: fontconfig, libxkbcommon, libxkbcommon-x11, libX11, libxcb, libXcursor, libXi, libXrandr, libXrender, libwayland-client
-Requires: NetworkManager, NetworkManager-openconnect, openconnect, libsecret
 Recommends: openssh-clients, xdg-desktop-portal
+Recommends: NetworkManager, NetworkManager-openconnect, openconnect, libsecret, NetworkManager-openvpn, openvpn
 %global __os_install_post %{{nil}}
 %global debug_package %{{nil}}
 %description

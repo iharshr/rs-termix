@@ -33,12 +33,32 @@ pub(crate) use channel::{
 pub(crate) use error::{HostKeyInfo, Need, SshError};
 pub(crate) use keys::{KeyState, classify, decode};
 pub(crate) use pool::Lease;
-#[cfg(test)]
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) use prompt::Field;
-pub(crate) use prompt::{Answer, AnswerError, Broker, Secret};
 #[cfg(any(feature = "desktop", test))]
-pub(crate) use prompt::{OpensshRecord, Prompt, PromptKind};
+pub(crate) use prompt::OpensshRecord;
+#[cfg(any(feature = "desktop", test))]
+pub(crate) use prompt::Prompt;
+pub(crate) use prompt::{
+    Answer, AnswerError, AskError, Broker, PromptKind, Secret, Subject, plain,
+};
 pub(crate) use retry::Backoff;
+
+/// Whether this passphrase unlocks this PEM key. None: the key is of a kind, or encrypted in
+/// a way, that this engine cannot read. Slow: call it from a blocking thread.
+pub(crate) fn unlocks(pem: &str, passphrase: &str) -> Option<bool> {
+    use russh::keys::Error;
+    if classify(pem) != KeyState::Encrypted {
+        return None;
+    }
+    match russh::keys::decode_secret_key(pem.trim_start(), Some(passphrase)) {
+        // It names the kind of the key, so it was decrypted.
+        Ok(_) | Err(Error::UnknownAlgorithm(_)) => Some(true),
+        // The reader has no other sign for a cipher that it lacks.
+        Err(error) if error.to_string().contains("support") => None,
+        Err(_) => Some(false),
+    }
+}
 
 use connect::Credentials;
 use error::internal;
@@ -121,6 +141,7 @@ pub(crate) enum Purpose {
     Tunnel,
     Docker,
     Test,
+    Vpn,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -52,6 +52,9 @@ use zeroize::Zeroizing;
 /// Portable saved workspace layouts.
 pub mod layouts;
 pub use layouts::{Layout, LayoutConflict, LayoutTab};
+/// OpenVPN profile settings and their validation.
+pub mod openvpn;
+pub use openvpn::OpenVpnSpec;
 mod reconcile;
 pub use reconcile::{
     Decision, DeviceData, HeldChange, HostData, Reconciled, SyncPlan, reconcile, resolve,
@@ -62,6 +65,8 @@ pub use age::secrecy::SecretString as Passphrase;
 
 /// Current output snapshot schema version; version one remains readable.
 pub const SNAPSHOT_VERSION: u32 = 2;
+/// Newest snapshot version this crate reads and, when needed, writes.
+const MAX_READABLE_VERSION: u32 = 5;
 /// Maximum number of profiles in a snapshot.
 pub const MAX_PROFILES: usize = 1024;
 /// Maximum serialized plaintext JSON size (1 MiB).
@@ -276,6 +281,14 @@ pub enum NetworkKind {
     Dynamic,
     /// OpenConnect VPN definition.
     Openconnect,
+    /// OpenVPN definition.
+    Openvpn,
+}
+impl NetworkKind {
+    /// Whether this is a VPN and not SSH forwarding.
+    pub fn is_vpn(self) -> bool {
+        matches!(self, Self::Openconnect | Self::Openvpn)
+    }
 }
 
 /// Pinned SSH destination; a profile edit never retargets it.
@@ -331,6 +344,22 @@ pub struct NetworkSpec {
 
     /// Portable username.
     pub username: String,
+
+    /// OpenConnect group, realm or gateway choice.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
+
+    /// Operating system that OpenConnect reports, one of [`REPORTED_SYSTEMS`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub os: String,
+
+    /// OpenConnect client certificate that each device must hold: `cert` and `key`, or `pkcs12`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
+
+    /// Settings of an OpenVPN profile, and only of one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openvpn: Option<OpenVpnSpec>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -421,7 +450,52 @@ fn valid_gateway(s: &str) -> bool {
                 && p.parse::<u16>().is_ok_and(|p| p > 0)
         })
 }
+/// Systems that `openconnect --os` can report.
+pub const REPORTED_SYSTEMS: &[&str] = &[
+    "linux",
+    "linux-64",
+    "win",
+    "mac-intel",
+    "android",
+    "apple-ios",
+];
+/// Whether a VPN username is acceptable. Empty means that the VPN asks for it. Domain
+/// forms and inner spaces are fine: it is always a separate argument, never shell text.
+pub fn valid_vpn_username(user: &str) -> bool {
+    plain_argument(user, 256)
+}
+/// Whether an OpenConnect group is acceptable. Empty means none.
+pub fn valid_vpn_group(group: &str) -> bool {
+    plain_argument(group, 128)
+}
+fn plain_argument(value: &str, max: usize) -> bool {
+    value.len() <= max
+        && !value.starts_with('-')
+        && value == value.trim()
+        && !value.chars().any(char::is_control)
+}
+/// Whether these are the names for one OpenConnect client certificate, or none.
+pub fn valid_openconnect_needs(needs: &[String]) -> bool {
+    needs
+        .iter()
+        .all(|n| ["cert", "key", "pkcs12"].contains(&n.as_str()))
+        && openvpn::valid_client_certificate(needs)
+}
+
 impl NetworkSpec {
+    /// Releases that write snapshot version 4 refuse such a record.
+    fn needs_version_five(&self) -> bool {
+        self.kind == NetworkKind::Openvpn
+            || !self.group.is_empty()
+            || !self.os.is_empty()
+            || !self.needs.is_empty()
+            || self.openvpn.is_some()
+            || !self
+                .username
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-@+".contains(&b))
+    }
+
     /// Check portable field constraints.
     pub fn validate(&self) -> Result<(), Error> {
         macro_rules! ensure {
@@ -438,7 +512,16 @@ impl NetworkSpec {
                 && !self.name.chars().any(char::is_control),
             "Invalid network profile name"
         );
-        if self.kind == NetworkKind::Openconnect {
+        ensure!(
+            self.openvpn.is_some() == (self.kind == NetworkKind::Openvpn),
+            "Mismatched VPN settings"
+        );
+        ensure!(
+            self.kind == NetworkKind::Openconnect
+                || (self.group.is_empty() && self.os.is_empty() && self.needs.is_empty()),
+            "Not an OpenConnect profile"
+        );
+        if self.kind.is_vpn() {
             ensure!(
                 self.host.is_none()
                     && self.listen_port == 0
@@ -446,20 +529,32 @@ impl NetworkSpec {
                     && self.target_port == 0,
                 "VPN profile contains SSH fields"
             );
+            ensure!(
+                valid_vpn_username(&self.username),
+                "Invalid VPN username hint"
+            );
+        }
+        if let Some(openvpn) = &self.openvpn {
+            ensure!(
+                self.gateway.is_empty() && self.protocol.is_empty(),
+                "OpenVPN profile contains OpenConnect fields"
+            );
+            openvpn.validate()?;
+        } else if self.kind.is_vpn() {
             ensure!(valid_gateway(&self.gateway), "Invalid VPN gateway");
             ensure!(
                 ["anyconnect", "gp", "pulse", "nc", "fortinet", "f5", "array"]
                     .contains(&self.protocol.as_str()),
                 "Invalid VPN protocol"
             );
+            ensure!(valid_vpn_group(&self.group), "Invalid VPN group");
             ensure!(
-                self.username.len() <= 256
-                    && !self.username.starts_with('-')
-                    && self
-                        .username
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_.-@+".contains(&b)),
-                "Invalid VPN username hint"
+                self.os.is_empty() || REPORTED_SYSTEMS.contains(&self.os.as_str()),
+                "Invalid reported system"
+            );
+            ensure!(
+                valid_openconnect_needs(&self.needs),
+                "Invalid client certificate"
             );
         } else {
             let h = self
@@ -747,9 +842,12 @@ impl Snapshot {
     pub fn is_legacy(&self) -> bool {
         self.legacy
     }
-    /// The schema version that will be written on the next publication.
+    /// The schema version that will be written on the next publication. Five only if a
+    /// network record needs it, so that older releases can read everything else.
     pub fn version(&self) -> u32 {
-        if self.has_layout_data() {
+        if self.networks.iter().any(|n| n.spec.needs_version_five()) {
+            5
+        } else if self.has_layout_data() {
             4
         } else if self.has_workspace_data() {
             3
@@ -768,8 +866,19 @@ impl Snapshot {
         if json.len() > MAX_JSON_BYTES {
             return Err(Error::LimitExceeded);
         }
-        let wire: WireSnapshot = serde_json::from_slice(json).map_err(|_| Error::InvalidJson)?;
-        if wire.version != 1 && wire.version != 2 && wire.version != 3 && wire.version != 4 {
+        let wire: WireSnapshot = serde_json::from_slice(json).map_err(|_| {
+            // Unknown fields are expected in a later version. Say so, rather than calling
+            // the snapshot damaged.
+            #[derive(Deserialize)]
+            struct Probe {
+                version: u32,
+            }
+            match serde_json::from_slice::<Probe>(json) {
+                Ok(probe) if probe.version > MAX_READABLE_VERSION => Error::UnsupportedVersion,
+                _ => Error::InvalidJson,
+            }
+        })?;
+        if !(1..=MAX_READABLE_VERSION).contains(&wire.version) {
             return Err(Error::UnsupportedVersion);
         }
         if (wire.version == 1 && wire.bookmarks.is_some())
@@ -782,7 +891,8 @@ impl Snapshot {
         {
             return Err(Error::InvalidJson);
         }
-        if (wire.version == 4) != wire.layouts.is_some() {
+        // Version five has them only if the snapshot knows about layouts.
+        if wire.version != 5 && (wire.version == 4) != wire.layouts.is_some() {
             return Err(Error::InvalidJson);
         }
         let mut result = if wire.version >= 3 {
@@ -798,6 +908,10 @@ impl Snapshot {
         };
         if let Some(layouts) = wire.layouts {
             result = result.with_layouts(layouts)?;
+        }
+        // No release wrote these records under an older version.
+        if result.version() > wire.version.max(4) {
+            return Err(Error::InvalidJson);
         }
         result.legacy = wire.version == 1;
         Ok(result)
@@ -1986,6 +2100,184 @@ mod workspace_tests {
             )
             .is_err()
         );
+    }
+
+    /// What earlier releases wrote for one VPN and one tunnel, byte for byte.
+    const VERSION_THREE: &str = concat!(
+        r#"{"scripts":[],"networks":[{"id":"a","spec":{"name":"Work","kind":"openconnect","host":null,"listenPort":0,"target":"","targetPort":0,"gateway":"vpn.invalid/group","protocol":"gp","username":"user@corp.invalid"}},"#,
+        r#"{"id":"b","spec":{"name":"Proxy","kind":"dynamic","host":{"id":"host","address":"test.invalid","port":22,"username":"tester"},"listenPort":1080,"target":"","targetPort":0,"gateway":"","protocol":"","username":""}}],"#,
+        r#""settings":{"railPinned":false,"sidebarOpen":true,"splitStacked":false,"sidebarWidth":290},"version":3,"#,
+        r#""profiles":[{"id":"host","name":"Synthetic","address":"test.invalid","port":22,"username":"tester","folder":"","tags":[],"pinned":false}],"bookmarks":{}}"#
+    );
+    fn with_networks(s: &Snapshot, networks: Vec<Network>) -> Result<Snapshot, Error> {
+        Snapshot::with_workspace(
+            s.profiles().to_vec(),
+            s.bookmarks().clone(),
+            s.scripts().to_vec(),
+            networks,
+            s.settings().unwrap().clone(),
+        )
+    }
+    fn openvpn(id: &str) -> Network {
+        serde_json::from_value(serde_json::json!({"id": id, "spec": {
+            "name": format!("OpenVPN {id}"), "kind": "openvpn", "username": "CORP\\user",
+            "openvpn": {
+                "remotes": [{"host": "vpn.invalid", "port": 1194, "proto": "udp"}],
+                "needs": ["ca"], "password": true, "routing": "vpn-only",
+                "options": {"remote-cert-tls": "server"}
+            }
+        }}))
+        .unwrap()
+    }
+
+    #[test]
+    fn version_five_is_written_only_for_records_older_releases_refuse() {
+        let old = Snapshot::from_json(VERSION_THREE.as_bytes()).unwrap();
+        assert_eq!(old.version(), 3);
+        assert_eq!(old.to_json().unwrap(), VERSION_THREE.as_bytes());
+        assert_eq!(
+            old.clone().with_layouts(BTreeMap::new()).unwrap().version(),
+            4
+        );
+
+        let changes: [fn(&mut NetworkSpec); 6] = [
+            |s| s.group = "Staff".into(),
+            |s| s.os = "win".into(),
+            |s| s.needs = vec!["cert".into(), "key".into()],
+            |s| s.username = "CORP\\user".into(),
+            |s| s.username = "first last".into(),
+            |s| s.username = "j\u{f6}rg".into(),
+        ];
+        for change in changes {
+            let mut networks = old.networks().to_vec();
+            change(&mut networks[0].spec);
+            let new = with_networks(&old, networks).unwrap();
+            assert_eq!(new.version(), 5);
+            // Undoing the change makes the snapshot readable for older releases again.
+            assert_eq!(
+                with_networks(&new, old.networks().to_vec())
+                    .unwrap()
+                    .to_json()
+                    .unwrap(),
+                VERSION_THREE.as_bytes()
+            );
+        }
+        let mut networks = old.networks().to_vec();
+        networks.push(openvpn("c"));
+        let plain = with_networks(&old, networks).unwrap();
+        let layouts = plain.clone().with_layouts(BTreeMap::new()).unwrap();
+        assert_ne!(plain, layouts);
+        for snapshot in [plain, layouts] {
+            assert_eq!(snapshot.version(), 5);
+            let json = snapshot.to_json().unwrap();
+            let read = Snapshot::from_json(&json).unwrap();
+            assert_eq!(read, snapshot);
+            assert_eq!(read.to_json().unwrap(), json);
+            // The number has to match the content.
+            let json = String::from_utf8(json).unwrap();
+            for version in ["\"version\":3", "\"version\":4"] {
+                let relabelled = json.replace("\"version\":5", version);
+                assert_eq!(
+                    Snapshot::from_json(relabelled.as_bytes()),
+                    Err(Error::InvalidJson)
+                );
+            }
+        }
+        // Version five may carry nothing new.
+        let relabelled = VERSION_THREE.replace("\"version\":3", "\"version\":5");
+        assert_eq!(Snapshot::from_json(relabelled.as_bytes()).unwrap(), old);
+        assert_eq!(
+            Snapshot::from_json(br#"{"version":5,"profiles":[],"bookmarks":{}}"#),
+            Err(Error::InvalidJson)
+        );
+    }
+
+    #[test]
+    fn unknown_later_versions_are_not_called_damaged() {
+        for json in [
+            r#"{"version":6,"profiles":[],"future":1}"#.to_owned(),
+            VERSION_THREE
+                .replace("\"version\":3", "\"version\":6")
+                .replace("openconnect", "wireguard"),
+        ] {
+            assert_eq!(
+                Snapshot::from_json(json.as_bytes()),
+                Err(Error::UnsupportedVersion)
+            );
+        }
+        let unknown = VERSION_THREE.replace("openconnect", "wireguard");
+        assert_eq!(
+            Snapshot::from_json(unknown.as_bytes()),
+            Err(Error::InvalidJson)
+        );
+    }
+
+    #[test]
+    fn vpn_records_are_strict_and_merge_whole() {
+        let old = Snapshot::from_json(VERSION_THREE.as_bytes()).unwrap();
+        let refused = |index: usize, change: &dyn Fn(&mut NetworkSpec)| {
+            let mut networks = old.networks().to_vec();
+            networks.push(openvpn("c"));
+            with_networks(&old, networks.clone()).unwrap();
+            change(&mut networks[index].spec);
+            assert!(with_networks(&old, networks).is_err());
+        };
+        for user in ["-x", " user", "user ", "a\nb", "a\0b", &"x".repeat(257)] {
+            for index in [0, 2] {
+                refused(index, &|s| s.username = user.into());
+            }
+        }
+        for group in ["-x", " g", "a\tb", &"x".repeat(129)] {
+            refused(0, &|s| s.group = group.into());
+        }
+        refused(0, &|s| s.os = "plan9".into());
+        for needs in [
+            &["cert"][..],
+            &["key", "cert"],
+            &["ca"],
+            &["cert", "key", "pkcs12"],
+        ] {
+            refused(0, &|s| {
+                s.needs = needs.iter().map(|n| (*n).into()).collect()
+            });
+        }
+        refused(0, &|s| s.openvpn = openvpn("c").spec.openvpn);
+        // Tunnels and OpenVPN have none of the OpenConnect fields.
+        for index in [1, 2] {
+            refused(index, &|s| s.group = "g".into());
+            refused(index, &|s| s.os = "win".into());
+            refused(index, &|s| s.needs = vec!["pkcs12".into()]);
+            refused(index, &|s| s.gateway = "vpn.invalid".into());
+            refused(index, &|s| s.protocol = "gp".into());
+        }
+        refused(1, &|s| s.openvpn = openvpn("c").spec.openvpn);
+        refused(2, &|s| s.openvpn = None);
+        refused(2, &|s| s.listen_port = 1);
+        refused(2, &|s| s.openvpn.as_mut().unwrap().options.clear());
+
+        // A device with a version three ancestor gains the new record.
+        let mut networks = old.networks().to_vec();
+        networks.push(openvpn("c"));
+        let new = with_networks(&old, networks.clone()).unwrap();
+        for (local, remote) in [(&old, &new), (&new, &old)] {
+            let merged = merge(&old, local, remote).unwrap().into_snapshot().unwrap();
+            assert_eq!(merged, new);
+        }
+        // Two different edits are a conflict, never a mix of both.
+        let edit = |change: fn(&mut OpenVpnSpec)| {
+            let mut networks = networks.clone();
+            change(networks[2].spec.openvpn.as_mut().unwrap());
+            with_networks(&old, networks).unwrap()
+        };
+        let routed = edit(|o| o.routing = openvpn::Routing::All);
+        let unchecked = edit(|o| {
+            o.options.clear();
+            o.unchecked = true;
+        });
+        let outcome = merge(&new, &routed, &unchecked).unwrap();
+        assert_eq!(outcome.conflicts().len(), 1);
+        assert_eq!(outcome.conflicts()[0].record, RecordKind::Network);
+        assert_eq!(outcome.into_snapshot(), Err(Error::UnresolvedConflicts));
     }
 }
 

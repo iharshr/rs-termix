@@ -1,0 +1,18 @@
+POST https://vpn-fakes:4501/global-protect/prelogin.esp?tmp=tmp&clientVer=4100&clientos=Linux
+Connected to 198.18.102.30:4501
+SSL negotiation with vpn-fakes
+Connected to HTTPS on vpn-fakes with ciphersuite (TLS1.3)-(ECDHE-X25519)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+Please login to this fake GP VPN portal
+POST https://vpn-fakes:4501/global-protect/getconfig.esp
+SSL negotiation with vpn-fakes
+Connected to HTTPS on vpn-fakes with ciphersuite (TLS1.3)-(ECDHE-X25519)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+Portal set HIP report interval to 10 minutes).
+2 gateway servers available:
+  Main|Backup (198.18.102.30:4501)
+  Office (198.18.102.30:4501)
+Please select GlobalProtect gateway.
+GATEWAY: [Main|Backup|Office]:{idle}POST https://198.18.102.30:4501/ssl-vpn/login.esp
+Connected to 198.18.102.30:4501
+SSL negotiation with 198.18.102.30
+Connected to HTTPS on 198.18.102.30 with ciphersuite (TLS1.3)-(ECDHE-X25519)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+GlobalProtect login returned authentication-source=TestAuth

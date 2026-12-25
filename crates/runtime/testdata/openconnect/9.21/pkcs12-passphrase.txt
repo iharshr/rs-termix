@@ -1,0 +1,10 @@
+POST https://vpn-server:4434/
+Connected to 198.18.3.10:4434
+Enter PKCS#12 pass phrase:{idle}
+Failed to decrypt PKCS#12 certificate file
+Enter PKCS#12 pass phrase:{idle}
+Client certificate expires soon at: Sun, 27 Dec 2026 05:39:19 GMT
+Using client certificate 'alice'
+SSL negotiation with vpn-server
+Connected to HTTPS on vpn-server with ciphersuite (TLS1.3)-(ECDHE-SECP256R1)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+XML POST enabled

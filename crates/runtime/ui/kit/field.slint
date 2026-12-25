@@ -1,0 +1,611 @@
+// Everything that is typed or picked from a list: Field, TextField, TextArea, Select.
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "../tokens.slint";
+import { FocusRing, KitIcons, Label, Metrics, Muted, Prose } from "text.slint";
+import { ButtonSize, IconButton } from "button.slint";
+
+// Label, control, hint and error. `TextField`, `TextArea` and `Select` contain
+// one; use it directly around several controls that share a label.
+export component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint;
+    in property <string> error;
+    in property <bool> optional;
+    // Fields are required unless marked. For a form that mixes many of both.
+    in property <bool> required;
+    in property <bool> hide-label;
+    // What the control inside gives as its accessible description.
+    out property <string> description: root.error != "" ? root.error : root.hint;
+    spacing: Theme.s-2;
+    alignment: start;
+    if !root.hide-label && root.label != "": Label {
+        text: root.label + (root.optional ? " (optional)" : root.required ? " (required)" : "");
+        color: Theme.text-2;
+        wrap: word-wrap;
+        // The control has the same name. Hearing it twice helps nobody.
+        accessible-role: none;
+    }
+    @children
+    if root.error != "": Prose {
+        text: root.error;
+        color: Theme.bad;
+        accessible-live-region: AccessibleLiveness.assertive;
+    }
+    if root.error == "" && root.hint != "": Prose {
+        text: root.hint;
+        color: Theme.text-2;
+        accessible-role: none;
+    }
+}
+
+component Outline inherits Rectangle {
+    in property <bool> invalid;
+    in property <bool> read-only;
+    border-width: Theme.border-width;
+    border-color: root.invalid ? Theme.bad : root.read-only ? Theme.line : Theme.control;
+    border-radius: Theme.r-2;
+}
+
+export component TextField inherits Rectangle {
+    in property <string> label;
+    in-out property <string> value;
+    in property <string> placeholder;
+    in property <string> hint;
+    in property <string> error;
+    in property <bool> invalid;
+    in property <bool> optional;
+    in property <bool> required;
+    in property <bool> hide-label;
+    in property <bool> enabled: true;
+    in property <bool> read-only;
+    in property <bool> secret;
+    // Off for SSH prompts and pasted keys.
+    in property <bool> revealable: true;
+    in property <bool> clearable;
+    in property <InputType> input-type: InputType.text;
+    in property <image> icon;
+    in property <ButtonSize> size: md;
+    in property <bool> tab-stop: true;
+    out property <bool> has-focus: input.has-focus;
+    callback accepted(text: string);
+    callback edited(text: string);
+    // Sees every key first. `accept` keeps it from the field.
+    callback key-pressed(event: KeyEvent) -> EventResult;
+
+    property <bool> revealed;
+    changed value => { if self.value == "" { self.revealed = false; } }
+
+    public function select-all() { input.select-all(); }
+    function clear() {
+        root.value = "";
+        root.edited("");
+        input.focus();
+    }
+
+    min-height: field.min-height;
+    min-width: Metrics.area-width;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    forward-focus: input;
+
+    field := Field {
+        width: 100%;
+        label: root.label;
+        hint: root.hint;
+        error: root.error;
+        optional: root.optional;
+        required: root.required;
+        hide-label: root.hide-label;
+
+        Rectangle {
+            height: root.size == ButtonSize.sm ? Theme.h-sm : Theme.h-md;
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                opacity: root.enabled ? 1 : Metrics.disabled;
+                border-radius: Theme.r-2;
+                background: root.read-only ? transparent : hover.has-hover && root.enabled && !input.has-focus ? Theme.hover : Theme.raised;
+                hover := TouchArea {
+                    enabled: root.enabled;
+                    mouse-cursor: MouseCursor.text;
+                    clicked => { input.focus(); }
+                    HorizontalLayout {
+                        padding-left: Theme.s-4;
+                        padding-right: Theme.s-4;
+                        spacing: Theme.s-3;
+                        if root.icon.width > 0: VerticalLayout {
+                            alignment: center;
+                            Image {
+                                width: Theme.icon-sm;
+                                height: Theme.icon-sm;
+                                source: root.icon;
+                                colorize: Theme.text-3;
+                                accessible-role: none;
+                            }
+                        }
+                        view := Rectangle {
+                            clip: true;
+                            horizontal-stretch: 1;
+                            min-width: Theme.s-8;
+                            if root.value == "" && input.preedit-text == "": Label {
+                                width: 100%;
+                                height: 100%;
+                                text: root.placeholder;
+                                color: Theme.text-3;
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                            // The builtin menu: undo, cut, copy, paste, select all.
+                            ContextMenuArea {
+                                enabled: root.enabled;
+                                Menu {
+                                    if !root.read-only: MenuItem {
+                                        title: "Undo";
+                                        activated => { input.undo(); }
+                                    }
+                                    if !root.read-only: MenuItem {
+                                        title: "Redo";
+                                        activated => { input.redo(); }
+                                    }
+                                    if !root.read-only: MenuSeparator { }
+                                    if !root.read-only: MenuItem {
+                                        title: "Cut";
+                                        enabled: input.has-selection && !root.secret;
+                                        activated => { input.cut(); }
+                                    }
+                                    MenuItem {
+                                        title: "Copy";
+                                        enabled: input.has-selection && !root.secret;
+                                        activated => { input.copy(); }
+                                    }
+                                    if !root.read-only: MenuItem {
+                                        title: "Paste";
+                                        activated => { input.paste(); }
+                                    }
+                                    MenuItem {
+                                        title: "Select all";
+                                        enabled: root.value != "";
+                                        activated => { input.select-all(); }
+                                    }
+                                }
+                                input := TextInput {
+                                    property <length> shift;
+                                    x: min(0px, max(view.width - self.width - self.text-cursor-width, self.shift));
+                                    width: max(view.width - self.text-cursor-width, self.preferred-width);
+                                    height: 100%;
+                                    text <=> root.value;
+                                    enabled: root.enabled;
+                                    read-only: root.read-only;
+                                    input-type: root.secret ? (root.revealed ? InputType.text : InputType.password) : root.input-type;
+                                    font-family: Theme.font-mono;
+                                    font-size: Theme.fs-input;
+                                    color: Theme.text;
+                                    selection-background-color: Theme.accent.with-alpha(0.25);
+                                    selection-foreground-color: Theme.text;
+                                    vertical-alignment: center;
+                                    accessible-label: root.label;
+                                    // By default the clear text, also of a password.
+                                    accessible-value: root.secret && !root.revealed ? "" : self.text;
+                                    accessible-description: field.description;
+                                    accessible-placeholder-text: root.placeholder;
+                                    accessible-action-set-value(text) => {
+                                        if root.enabled && !root.read-only {
+                                            root.value = text;
+                                            root.edited(text);
+                                        }
+                                    }
+                                    cursor-position-changed(at) => {
+                                        if at.x + self.shift < 0px {
+                                            self.shift = -at.x;
+                                        } else if at.x + self.shift > view.width - self.text-cursor-width {
+                                            self.shift = view.width - at.x - self.text-cursor-width;
+                                        }
+                                    }
+                                    accepted => { root.accepted(self.text); }
+                                    edited => { root.edited(self.text); }
+                                    key-pressed(event) => {
+                                        if root.key-pressed(event) == EventResult.accept { return accept; }
+                                        if event.text == Key.Escape && root.clearable && root.value != "" && !root.read-only {
+                                            root.clear();
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                            }
+                        }
+                        if root.clearable && root.value != "" && root.enabled && !root.read-only: VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                label: "Clear";
+                                size: sm;
+                                variant: ghost;
+                                icon: KitIcons.close;
+                                // Escape does the same from the field.
+                                tab-stop: false;
+                                clicked => { root.clear(); }
+                            }
+                        }
+                        if root.secret && root.revealable && root.value != "" && root.enabled: VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                label: root.revealed ? "Hide password" : "Show password";
+                                size: sm;
+                                variant: ghost;
+                                icon: root.revealed ? KitIcons.eye-off : KitIcons.eye;
+                                clicked => { root.revealed = !root.revealed; }
+                            }
+                        }
+                    }
+                }
+                Outline {
+                    invalid: root.invalid || root.error != "";
+                    read-only: root.read-only;
+                }
+            }
+            FocusRing { shown: input.has-focus; }
+        }
+    }
+}
+
+// Our own rather than the toolkit's TextEdit: that one turns blue with the
+// system accent, has no hover state and a frame that cannot be changed.
+export component TextArea inherits Rectangle {
+    in property <string> label;
+    in-out property <string> value;
+    in property <string> placeholder;
+    in property <string> hint;
+    in property <string> error;
+    in property <bool> invalid;
+    in property <bool> optional;
+    in property <bool> required;
+    in property <bool> hide-label;
+    in property <bool> enabled: true;
+    in property <bool> read-only;
+    in property <int> rows: 4;
+    in property <bool> wrap-lines: true;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(text: string);
+    // Sees every key first. `accept` keeps it from the text.
+    callback key-pressed(event: KeyEvent) -> EventResult;
+
+    min-height: field.min-height;
+    min-width: Metrics.area-width;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    forward-focus: input;
+
+    field := Field {
+        width: 100%;
+        label: root.label;
+        hint: root.hint;
+        error: root.error;
+        optional: root.optional;
+        required: root.required;
+        hide-label: root.hide-label;
+        Rectangle {
+            height: root.rows * Theme.lh-body + 2 * Theme.s-4;
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                opacity: root.enabled ? 1 : Metrics.disabled;
+                border-radius: Theme.r-2;
+                background: root.read-only ? transparent : hover.has-hover && root.enabled && !input.has-focus ? Theme.hover : Theme.raised;
+                hover := TouchArea {
+                    enabled: root.enabled;
+                    mouse-cursor: MouseCursor.text;
+                    clicked => { input.focus(); }
+                    if root.value == "" && input.preedit-text == "": Label {
+                        x: Theme.s-4;
+                        y: Theme.s-4;
+                        width: parent.width - 2 * Theme.s-4;
+                        text: root.placeholder;
+                        color: Theme.text-3;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                    // The builtin menu, as in `TextField`.
+                    ContextMenuArea {
+                        enabled: root.enabled;
+                        Menu {
+                            if !root.read-only: MenuItem {
+                                title: "Undo";
+                                activated => { input.undo(); }
+                            }
+                            if !root.read-only: MenuItem {
+                                title: "Redo";
+                                activated => { input.redo(); }
+                            }
+                            if !root.read-only: MenuSeparator { }
+                            if !root.read-only: MenuItem {
+                                title: "Cut";
+                                enabled: input.has-selection;
+                                activated => { input.cut(); }
+                            }
+                            MenuItem {
+                                title: "Copy";
+                                enabled: input.has-selection;
+                                activated => { input.copy(); }
+                            }
+                            if !root.read-only: MenuItem {
+                                title: "Paste";
+                                activated => { input.paste(); }
+                            }
+                            MenuItem {
+                                title: "Select all";
+                                enabled: root.value != "";
+                                activated => { input.select-all(); }
+                            }
+                        }
+                        view := ScrollView {
+                            x: Theme.s-4;
+                            y: Theme.s-4;
+                            width: parent.width - 2 * Theme.s-4;
+                            height: parent.height - 2 * Theme.s-4;
+                            content-width: root.wrap-lines ? self.visible-width : max(self.visible-width, input.preferred-width);
+                            content-height: max(self.visible-height, input.preferred-height);
+                            input := TextInput {
+                                property <length> natural: self.font-metrics.ascent - self.font-metrics.descent;
+                                text <=> root.value;
+                                single-line: false;
+                                wrap: root.wrap-lines ? word-wrap : no-wrap;
+                                enabled: root.enabled;
+                                read-only: root.read-only;
+                                page-height: view.visible-height;
+                                font-family: Theme.font-mono;
+                                font-size: Theme.fs-input;
+                                line-height-factor: self.natural > 0px ? Theme.lh-body / self.natural : 1;
+                                color: Theme.text;
+                                selection-background-color: Theme.accent.with-alpha(0.25);
+                                selection-foreground-color: Theme.text;
+                                accessible-label: root.label;
+                                accessible-description: field.description;
+                                accessible-placeholder-text: root.placeholder;
+                                accessible-action-set-value(text) => {
+                                    if root.enabled && !root.read-only {
+                                        root.value = text;
+                                        root.edited(text);
+                                    }
+                                }
+                                edited => { root.edited(self.text); }
+                                key-pressed(event) => { return root.key-pressed(event); }
+                                cursor-position-changed(at) => {
+                                    if at.x + view.content-x < 0px {
+                                        view.content-x = min(0px, -at.x);
+                                    } else if at.x + view.content-x > view.visible-width - self.text-cursor-width {
+                                        view.content-x = view.visible-width - at.x - self.text-cursor-width;
+                                    }
+                                    if at.y + view.content-y < 0px {
+                                        view.content-y = min(0px, -at.y);
+                                    } else if at.y + view.content-y > view.visible-height - Theme.lh-body {
+                                        view.content-y = min(0px, view.visible-height - at.y - Theme.lh-body);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Outline {
+                    invalid: root.invalid || root.error != "";
+                    read-only: root.read-only;
+                }
+            }
+            FocusRing { shown: input.has-focus; }
+        }
+    }
+}
+
+// The toolkit's ComboBox marks its choice with the system accent and has one
+// fixed size, so this is our own: a button and a list in a popup.
+export component Select inherits Rectangle {
+    in property <string> label;
+    in property <[string]> options;
+    // -1: nothing chosen yet.
+    in-out property <int> current: -1;
+    in property <string> placeholder: "Choose";
+    in property <string> hint;
+    in property <string> error;
+    in property <bool> invalid;
+    in property <bool> optional;
+    in property <bool> required;
+    in property <bool> hide-label;
+    in property <bool> enabled: true;
+    in property <ButtonSize> size: md;
+    out property <string> value: root.current >= 0 && root.current < root.options.length ? root.options[root.current] : "";
+    out property <bool> has-focus: scope.has-focus;
+    out property <bool> open: popup.is-open;
+    callback selected(index: int);
+
+    property <int> marked;
+    property <bool> by-pointer;
+
+    function choose(index: int) {
+        if index >= 0 && index < root.options.length && index != root.current {
+            root.current = index;
+            root.selected(index);
+        }
+    }
+    // One call, made before the popup and the row that asks are gone.
+    function pick(index: int) {
+        popup.close();
+        root.choose(index);
+    }
+    function drop-down() {
+        if root.enabled && root.options.length > 0 {
+            root.marked = max(0, root.current);
+            popup.show();
+        }
+    }
+    function mark(index: int) {
+        root.marked = max(0, min(root.options.length - 1, index));
+    }
+
+    min-height: field.min-height;
+    min-width: Metrics.area-width;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    forward-focus: scope;
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.value;
+    accessible-placeholder-text: root.placeholder;
+    accessible-description: field.description;
+    accessible-enabled: root.enabled;
+    accessible-expandable: true;
+    accessible-expanded: root.open;
+    accessible-action-expand => { root.drop-down(); }
+    accessible-action-default => { root.drop-down(); }
+
+    field := Field {
+        width: 100%;
+        label: root.label;
+        hint: root.hint;
+        error: root.error;
+        optional: root.optional;
+        required: root.required;
+        hide-label: root.hide-label;
+        box := Rectangle {
+            height: root.size == ButtonSize.sm ? Theme.h-sm : Theme.h-md;
+            scope := FocusScope {
+                enabled: root.enabled;
+                focus-lost => { root.by-pointer = false; }
+                key-pressed(event) => {
+                    root.by-pointer = false;
+                    if event.text == Key.Return || event.text == Key.Space || event.text == Key.F4
+                        || (event.modifiers.alt && event.text == Key.DownArrow) {
+                        if !event.repeat { root.drop-down(); }
+                        return accept;
+                    }
+                    if event.text == Key.DownArrow { root.choose(root.current + 1); return accept; }
+                    if event.text == Key.UpArrow { root.choose(root.current - 1); return accept; }
+                    if event.text == Key.Home { root.choose(0); return accept; }
+                    if event.text == Key.End { root.choose(root.options.length - 1); return accept; }
+                    return reject;
+                }
+            }
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                opacity: root.enabled ? 1 : Metrics.disabled;
+                border-radius: Theme.r-2;
+                background: touch.pressed ? Theme.line-strong : touch.has-hover || root.open ? Theme.hover : Theme.raised;
+                HorizontalLayout {
+                    padding-left: Theme.s-4;
+                    padding-right: Theme.s-4;
+                    spacing: Theme.s-3;
+                    Label {
+                        text: root.value != "" ? root.value : root.placeholder;
+                        color: root.value != "" ? Theme.text : Theme.text-3;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                        accessible-role: none;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            width: Theme.icon-sm;
+                            height: Theme.icon-sm;
+                            source: KitIcons.chevron-down;
+                            colorize: Theme.text-2;
+                            accessible-role: none;
+                        }
+                    }
+                }
+                Outline { invalid: root.invalid || root.error != ""; }
+            }
+            touch := TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    root.by-pointer = true;
+                    scope.focus();
+                    root.drop-down();
+                }
+            }
+            FocusRing { shown: scope.has-focus && !root.by-pointer; }
+            popup := PopupWindow {
+                x: 0px;
+                y: box.height + Theme.s-1;
+                width: box.width;
+                height: min(8, root.options.length) * Theme.h-sm + 2 * Theme.s-2;
+                close-policy: close-on-click-outside;
+                forward-focus: keys;
+                Rectangle {
+                    background: Theme.panel;
+                    border-width: Theme.border-width;
+                    border-color: Theme.line-strong;
+                    border-radius: Theme.r-3;
+                    keys := FocusScope {
+                        accessible-role: AccessibleRole.list;
+                        accessible-label: root.label;
+                        accessible-item-count: root.options.length;
+                        accessible-delegate-focus: root.marked;
+                        key-pressed(event) => {
+                            if event.text == Key.DownArrow { root.mark(root.marked + 1); }
+                            else if event.text == Key.UpArrow { root.mark(root.marked - 1); }
+                            else if event.text == Key.PageDown { root.mark(root.marked + 8); }
+                            else if event.text == Key.PageUp { root.mark(root.marked - 8); }
+                            else if event.text == Key.Home { root.mark(0); }
+                            else if event.text == Key.End { root.mark(root.options.length - 1); }
+                            else if event.text == Key.Escape || event.text == Key.Tab || event.text == Key.Backtab { popup.close(); }
+                            else if event.text == Key.Return || event.text == Key.Space {
+                                if !event.repeat { root.pick(root.marked); }
+                                return accept;
+                            }
+                            list.ensure-row-visible(root.marked, ScrollBehavior.instant);
+                            return accept;
+                        }
+                        VerticalLayout {
+                            padding: Theme.s-2;
+                            list := ListView {
+                                init => { self.ensure-row-visible(root.marked, ScrollBehavior.instant); }
+                                // The scope around it has the focus, so that one is the list.
+                                accessible-role: none;
+                                for option[index] in root.options: Rectangle {
+                                    height: Theme.h-sm;
+                                    border-radius: Theme.r-1;
+                                    background: index == root.current ? (index == root.marked || row.has-hover ? Theme.selected-hover : Theme.selected)
+                                        : index == root.marked || row.has-hover ? Theme.hover : transparent;
+                                    accessible-role: list-item;
+                                    accessible-label: option;
+                                    accessible-item-index: index;
+                                    accessible-item-selectable: true;
+                                    accessible-item-selected: index == root.current;
+                                    accessible-action-default => { root.pick(index); }
+                                    HorizontalLayout {
+                                        padding-left: Theme.s-4;
+                                        padding-right: Theme.s-4;
+                                        spacing: Theme.s-3;
+                                        Label {
+                                            text: option;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                            accessible-role: none;
+                                        }
+                                        if index == root.current: VerticalLayout {
+                                            alignment: center;
+                                            Image {
+                                                width: Theme.icon-sm;
+                                                height: Theme.icon-sm;
+                                                source: KitIcons.check;
+                                                colorize: Theme.accent-text;
+                                                accessible-role: none;
+                                            }
+                                        }
+                                    }
+                                    row := TouchArea {
+                                        clicked => { root.pick(index); }
+                                    }
+                                    FocusRing {
+                                        shown: index == root.marked;
+                                        inset: true;
+                                        radius: Theme.r-1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

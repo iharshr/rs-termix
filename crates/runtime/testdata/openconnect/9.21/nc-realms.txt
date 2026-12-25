@@ -1,0 +1,10 @@
+GET https://vpn-fakes:4504/
+Connected to 198.18.3.30:4504
+SSL negotiation with vpn-fakes
+Connected to HTTPS on vpn-fakes with ciphersuite (TLS1.3)-(HYBRID-X25519-MLKEM768)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+Got HTTP response: HTTP/1.1 302 FOUND
+GET https://vpn-fakes:4504/dana-na/auth/url_default/welcome.cgi
+SSL negotiation with vpn-fakes
+Connected to HTTPS on vpn-fakes with ciphersuite (TLS1.3)-(HYBRID-X25519-MLKEM768)-(RSA-PSS-RSAE-SHA256)-(AES-256-GCM)
+frmLogin
+realm [foo|bar|baz]:{idle}

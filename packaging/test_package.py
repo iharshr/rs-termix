@@ -29,7 +29,11 @@ class ArchiveTests(unittest.TestCase):
                 if kind == "rpm":
                     self.assertEqual(command.call_args.args[0], "rpmbuild")
                     spec_text = (stage / "rpm/SPECS/rs-termix.spec").read_text()
-                    self.assertIn("NetworkManager-openconnect, openconnect, libsecret", spec_text)
+                    vpn = "NetworkManager, NetworkManager-openconnect, openconnect, libsecret, NetworkManager-openvpn, openvpn"
+                    self.assertIn("Recommends: " + vpn + "\n", spec_text)
+                    for line in spec_text.splitlines():
+                        if line.startswith("Requires:"):
+                            self.assertNotRegex(line, "NetworkManager|openconnect|openvpn|libsecret")
                     self.assertIn("libwayland-client", spec_text)
                     self.assertNotIn(str(binary), spec_text)
                     self.assertEqual((stage / "rpm/SOURCES/rs-termix").read_bytes(), binary.read_bytes())
@@ -40,7 +44,13 @@ class ArchiveTests(unittest.TestCase):
                 else:
                     self.assertEqual(command.call_args.args[0], "dpkg-deb")
                     control = (stage / "deb/DEBIAN/control").read_text()
-                    self.assertIn("network-manager-openconnect, openconnect, libsecret-tools", control)
+                    fields = dict(line.split(": ", 1) for line in control.splitlines() if ": " in line)
+                    names = lambda key: fields[key].split(", ")
+                    vpn = ["network-manager", "network-manager-openconnect", "openconnect",
+                           "libsecret-tools", "network-manager-openvpn", "openvpn"]
+                    self.assertLessEqual(set(vpn), set(names("Recommends")))
+                    self.assertFalse(set(vpn) & set(names("Depends")))
+                    self.assertEqual(names("Suggests"), ["network-manager-openconnect-gnome"])
                     notice = (stage / "deb/usr/share/doc/rs-termix/copyright").read_text(encoding="utf-8")
                     self.assertIn("GPL-3.0-only", notice)
                     self.assertIn("GNU GENERAL PUBLIC LICENSE", notice)

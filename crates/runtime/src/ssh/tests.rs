@@ -2560,6 +2560,93 @@ async fn answers_must_fit_their_question() {
     assert_eq!(late.await.unwrap().err(), Some(SshError::Cancelled));
 }
 
+#[tokio::test]
+async fn vpn_questions_take_only_their_own_answers() {
+    let broker = Broker::new(Duration::from_secs(10));
+    let ask = |kind: PromptKind, timeout: Option<Duration>| {
+        let broker = broker.clone();
+        let subject = Subject {
+            host_id: None,
+            profile_id: Some("vpn-1".into()),
+            target: "vpn.invalid:443".into(),
+        };
+        tokio::spawn(async move { broker.ask_about(subject, Purpose::Vpn, kind, timeout).await })
+    };
+    let certificate = |can_remember| PromptKind::Certificate {
+        server: "vpn.invalid".into(),
+        port: Some(443),
+        fingerprint: "pin-sha256:synthetic".into(),
+        reason: "The certificate issuer is unknown.",
+        changed: true,
+        can_remember,
+    };
+    let choice = || PromptKind::Choice {
+        title: "Group".into(),
+        choices: vec!["a".into(), "b".into()],
+        can_remember: true,
+    };
+    let parse = |json: &str| serde_json::from_str::<Answer>(json).ok().unwrap();
+    let listed = async || {
+        eventually("the question", || broker.list().len() == 1).await;
+        broker.list().remove(0)
+    };
+
+    let asked = ask(certificate(false), None);
+    let prompt = listed().await;
+    let json = serde_json::to_value(&prompt).unwrap();
+    for (name, value) in [
+        ("kind", serde_json::json!("certificate")),
+        ("purpose", "vpn".into()),
+        ("profileId", "vpn-1".into()),
+        ("hostId", serde_json::Value::Null),
+        ("target", "vpn.invalid:443".into()),
+        ("changed", true.into()),
+        ("canRemember", false.into()),
+    ] {
+        assert_eq!(json[name], value, "{name}");
+    }
+    for (answer, error) in [
+        (Answer::Trust, AnswerError::Invalid),
+        (secret("x", false), AnswerError::WrongKind),
+        (
+            parse(r#"{"type":"choice","index":0}"#),
+            AnswerError::WrongKind,
+        ),
+    ] {
+        assert_eq!(broker.answer(&prompt.id, answer), Err(error));
+    }
+    let once = parse(r#"{"type":"trust-once"}"#);
+    broker.answer(&prompt.id, once).unwrap();
+    assert!(matches!(asked.await.unwrap(), Ok(Answer::TrustOnce)));
+
+    let asked = ask(certificate(true), None);
+    let prompt = listed().await;
+    broker.answer(&prompt.id, Answer::Trust).unwrap();
+    assert!(matches!(asked.await.unwrap(), Ok(Answer::Trust)));
+
+    let asked = ask(choice(), None);
+    let prompt = listed().await;
+    for (json, error) in [
+        (r#"{"type":"choice","index":2}"#, AnswerError::Invalid),
+        (r#"{"type":"trust-once"}"#, AnswerError::WrongKind),
+    ] {
+        assert_eq!(broker.answer(&prompt.id, parse(json)), Err(error));
+    }
+    let second = parse(r#"{"type":"choice","index":1,"remember":true}"#);
+    broker.answer(&prompt.id, second).unwrap();
+    assert!(matches!(
+        asked.await.unwrap(),
+        Ok(Answer::Choice {
+            index: 1,
+            remember: true
+        })
+    ));
+
+    let late = ask(choice(), Some(Duration::from_millis(10)));
+    assert_eq!(late.await.unwrap().err(), Some(AskError::Timeout));
+    assert!(broker.list().is_empty());
+}
+
 #[test]
 fn server_text_is_shown_plainly() {
     let shown = prompt::plain("\u{1b}[31mPass\u{202e}word\u{2066}:\r\n\0now");

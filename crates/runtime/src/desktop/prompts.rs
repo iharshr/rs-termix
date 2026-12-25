@@ -205,6 +205,8 @@ fn view(prompt: &Prompt) -> View {
                 .join("\n");
             view.fields = fields.iter().map(|f| (f.label.clone(), f.echo)).collect();
         }
+        // Refused before they are shown.
+        PromptKind::Certificate { .. } | PromptKind::Choice { .. } => {}
     }
     view
 }
@@ -221,6 +223,7 @@ fn purpose(purpose: Purpose) -> &'static str {
         Purpose::Tunnel => "Tunnel",
         Purpose::Docker => "Docker",
         Purpose::Test => "Connection test",
+        Purpose::Vpn => "VPN",
     }
 }
 
@@ -289,7 +292,19 @@ impl Client {
     /// the warning of another. The oldest question comes first, and what was
     /// typed stays until that question is gone.
     pub(super) fn next_dialog(&self, ui: &MainWindow) {
-        let prompts = self.ssh.prompts().list();
+        let mut prompts = self.ssh.prompts().list();
+        // This window cannot show these yet, and nobody else may answer them.
+        // scaffold: removed by desktop-ui
+        prompts.retain(|prompt| {
+            let unknown = matches!(
+                prompt.kind,
+                PromptKind::Certificate { .. } | PromptKind::Choice { .. }
+            );
+            if unknown {
+                let _ = self.ssh.prompts().answer(&prompt.id, Answer::Cancel);
+            }
+            !unknown
+        });
         ui.set_ssh_prompt_count(prompts.len() as i32);
         if !ui.get_ssh_changed_server().is_empty() || !ui.get_connect_review_to().is_empty() {
             return;

@@ -1,13 +1,13 @@
 use super::{Client, MainWindow, NetworkRow, prompts::ChangedKey, rows};
 use crate::network::{Action, Password, Row};
-use rs_termix_core::{Endpoint, NetworkKind, NetworkSpec};
+use rs_termix_core::{Endpoint, NetworkKind, NetworkProfile, NetworkSpec};
 use std::collections::VecDeque;
 
 const PROTOCOLS: [&str; 7] = ["anyconnect", "gp", "nc", "pulse", "fortinet", "f5", "array"];
 #[derive(Default)]
 pub(super) struct State {
     pub items: Vec<Row>,
-    edit: Option<(String, String)>,
+    edit: Option<NetworkProfile>,
     pending: Option<Row>,
     hosts: Vec<rs_termix_core::Host>,
     /// Counts the opened forms, so that a finished save closes only its own.
@@ -142,6 +142,15 @@ impl Client {
                 Action::List
             }
             "network-refresh" => Action::List,
+            // This form has no OpenVPN fields. scaffold: removed by desktop-ui
+            "network-edit"
+                if selected
+                    .as_ref()
+                    .is_some_and(|r| r.profile.spec.kind == NetworkKind::Openvpn) =>
+            {
+                ui.set_network_notice("This version cannot edit OpenVPN profiles yet.".into());
+                return;
+            }
             "network-new" | "network-vpn" | "network-edit" => {
                 ui.set_network_password("".into());
                 ui.set_network_remember(false);
@@ -149,9 +158,7 @@ impl Client {
                 {
                     let mut state = self.network_state.borrow_mut();
                     state.form += 1;
-                    state.edit = selected
-                        .as_ref()
-                        .map(|r| (r.profile.id.clone(), r.profile.revision.clone()));
+                    state.edit = selected.as_ref().map(|r| r.profile.clone());
                 }
                 let spec = selected.map(|r| r.profile.spec);
                 ui.set_network_name(spec.as_ref().map_or("", |s| s.name.as_str()).into());
@@ -165,7 +172,7 @@ impl Client {
                     NetworkKind::Local => 0,
                     NetworkKind::Remote => 1,
                     NetworkKind::Dynamic => 2,
-                    NetworkKind::Openconnect => 3,
+                    NetworkKind::Openconnect | NetworkKind::Openvpn => 3,
                 }));
                 ui.set_network_port(
                     spec.as_ref()
@@ -214,7 +221,10 @@ impl Client {
                     3 => NetworkKind::Openconnect,
                     _ => NetworkKind::Local,
                 };
-                let vpn = matches!(kind, NetworkKind::Openconnect);
+                let vpn = kind.is_vpn();
+                let edit = self.network_state.borrow().edit.clone();
+                // Not in this form, so an edit must not lose them.
+                let kept = edit.as_ref().map(|p| &p.spec).filter(|s| s.kind == kind);
                 let host = if vpn {
                     None
                 } else {
@@ -282,9 +292,12 @@ impl Client {
                     } else {
                         String::new()
                     },
+                    group: kept.map_or(String::new(), |s| s.group.clone()),
+                    os: kept.map_or(String::new(), |s| s.os.clone()),
+                    needs: kept.map_or(vec![], |s| s.needs.clone()),
+                    openvpn: None,
                 };
-                let edit = self.network_state.borrow().edit.clone();
-                let (id, revision) = (edit.as_ref().map(|e| e.0.clone()), edit.map(|e| e.1));
+                let (id, revision) = edit.map(|p| (p.id, p.revision)).unzip();
                 let password = Password(ui.get_network_password().to_string());
                 ui.set_network_password("".into());
                 if action == "network-connect" {
@@ -473,7 +486,7 @@ impl Client {
                                     detail: r.detail.as_str().into(),
                                     active: r.running,
                                     can_start: r.can_start,
-                                    vpn: r.profile.spec.kind == NetworkKind::Openconnect,
+                                    vpn: r.profile.spec.kind.is_vpn(),
                                     saved_password: r.saved_password,
                                     saved_pins: r.saved_pins.into(),
                                     key_changed: r.host_key.is_some(),
@@ -482,6 +495,7 @@ impl Client {
                                 })
                                 .collect(),
                         ));
+                        ui.set_network_unreadable(list.unreadable.try_into().unwrap_or(i32::MAX));
                         ui.set_network_active(list.rows.iter().any(|row| row.running));
                         ui.set_network_password_available(list.vpn_password_available);
                         ui.set_network_keyring(list.keyring_available);
@@ -513,7 +527,7 @@ impl Client {
                             ui.set_network_pin(certificate.fingerprint.as_str().into());
                         }
                         let notice = list.rows.iter().find(|row| {
-                            row.profile.spec.kind == NetworkKind::Openconnect
+                            row.profile.spec.kind.is_vpn()
                                 && (row.state == "failed"
                                     || row.detail.starts_with("Connected. Could not save"))
                         });
