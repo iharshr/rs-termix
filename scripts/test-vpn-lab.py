@@ -281,6 +281,9 @@ class Lab:
         # its private key files there until its next start.
         self.start(self.client, 20, client, "--tmpfs", "/etc/NetworkManager/system-connections:mode=0700",
                    "--tmpfs", "/run/user/lab:mode=0700",
+                   # The two names resolve from /etc/hosts, whether or not the tool's
+                   # DNS answers on a network without a way out.
+                   "--add-host", f"vpn-server:{self.prefix}.10", "--add-host", f"vpn-fakes:{self.prefix}.30",
                    *(("--dns", "none") if self.podman else ()))
         state = self.run("exec", self.server, "sh", "-c",
                          "for i in $(seq 450); do [ -e /run/lab/ready ] && break; sleep .1; done; "

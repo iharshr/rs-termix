@@ -1,11 +1,13 @@
 # The isolated Linux test environment of docs/VERIFICATION.md, used through run.sh.
 # It holds no accounts, keys or application code. Build context: scripts/.
-# Debian bookworm matches the release the tested binary is built on.
+# Debian bookworm matches the release the tested binary is built on. DEBIAN=trixie
+# gives the newer OpenConnect of Debian 13; a bookworm binary runs there too.
+ARG DEBIAN=bookworm
 
 # playwright-core needs Node 20 or later; bookworm only packages Node 18.
-FROM docker.io/library/node:22-bookworm-slim AS node
+FROM docker.io/library/node:22-${DEBIAN}-slim AS node
 
-FROM docker.io/library/debian:bookworm-slim
+FROM docker.io/library/debian:${DEBIAN}-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates git openssl procps tini \

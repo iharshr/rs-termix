@@ -10,11 +10,18 @@
 # directory writable at /out, for screenshots and reports. Nothing else of the host
 # (HOME, SSH agent, display, D-Bus) reaches the container.
 #
+# RS_TERMIX_VERIFY_DEBIAN=trixie uses a Debian trixie image of its own instead of
+# the default bookworm one.
 # RS_TERMIX_CONTAINER chooses podman or docker. Exits 77 when neither exists,
 # otherwise with the command's status. To rebuild the image, remove it first.
 set -eu
 
-image=localhost/rs-termix-verify:1
+debian=${RS_TERMIX_VERIFY_DEBIAN:-bookworm}
+case $debian in
+    bookworm) image=localhost/rs-termix-verify:1 ;;
+    trixie) image=localhost/rs-termix-verify:1-trixie ;;
+    *) echo "RS_TERMIX_VERIFY_DEBIAN must be bookworm or trixie" >&2; exit 2 ;;
+esac
 usage() {
     echo "usage: $0 BINARY [--net] [--out DIR] -- command..." >&2
     exit 2
@@ -50,7 +57,7 @@ done
 here=$(dirname "$(realpath "$0")")
 checkout=$(realpath "$here/../..")
 "$tool" image inspect "$image" >/dev/null 2>&1 ||
-    "$tool" build -t "$image" -f "$here/Containerfile" "$here/.." >&2
+    "$tool" build -t "$image" --build-arg "DEBIAN=$debian" -f "$here/Containerfile" "$here/.." >&2
 
 # Options are prepended to the command, last first.
 set -- "$image" "$@"
