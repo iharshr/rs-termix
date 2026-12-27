@@ -1,46 +1,92 @@
+<script lang="ts" module>
+  // The open editors by tab id, so that the shell can ask one before it closes
+  // its tab. Nothing that was typed is kept here.
+  const guards = new Map<string, (proceed: () => void) => boolean>();
+  // While one editor is discarded, which can bring up the next one's question.
+  let answering = false;
+
+  /**
+   * True when unsaved changes in that tab hold up a close: the editor asks, and
+   * calls `proceed` if they are to be discarded.
+   */
+  export function guardEditor(tabId: string, proceed: () => void) {
+    return guards.get(tabId)?.(proceed) ?? false;
+  }
+</script>
+
 <script lang="ts">
-  import { flushSync, onDestroy, untrack } from 'svelte';
-  import { Search, Server, Terminal, Settings2, Pin, X } from '@lucide/svelte';
+  import type { Api } from './transport';
+  import { flushSync, onDestroy, tick, untrack } from 'svelte';
+  import { Ellipsis } from '@lucide/svelte';
   import type {
     AuthPreference,
     Host,
     HostWrite,
     NewHost,
+    PageState,
     SaveResult,
     SshEngine,
   } from './types';
   import { sshCause, type Request, type SshCause } from './ssh';
   import SshActions from './SshActions.svelte';
+  import { focusPane } from './shell/areas';
+  import { keyType } from './hosts/key-type';
+  import {
+    Banner,
+    Button,
+    Checkbox,
+    ConfirmDialog,
+    Field,
+    Menu,
+    RadioGroup,
+    Select,
+    TextInput,
+    type MenuItem,
+  } from './lib';
   let {
+    tabId,
     draft,
+    stored,
+    onreload,
     editing,
     busy,
     keyring,
-    request,
+    api,
     onsave,
     onsaved,
     onforget,
     oncancel,
+    onstate,
   }: {
+    tabId: string;
     draft: NewHost & Partial<Host>;
+    /** The saved host now. Missing if it was deleted. */
+    stored?: Host;
+    /** Makes the saved host the draft. */
+    onreload: () => void;
     editing: boolean;
     busy: boolean;
     keyring: boolean;
-    request: Request;
+    api: Api;
     onsave: (h: HostWrite) => Promise<SaveResult>;
     onsaved: (host: Host, connect: boolean) => void;
     onforget: (kind: 'password' | 'passphrase') => Promise<void>;
     oncancel: () => void;
+    /** For the shell's question before the page is left. */
+    onstate: (state: PageState) => void;
   } = $props();
+  // Several editors are mounted at once, so their ids differ.
+  const uid = $props.id();
+  function request<T>(url: string, options?: RequestInit) {
+    return api.request<T>(url, options);
+  }
   let name = $state(untrack(() => draft.name)),
     address = $state(untrack(() => draft.address)),
     username = $state(untrack(() => draft.username)),
-    port = $state(untrack(() => draft.port)),
+    port = $state(untrack(() => String(draft.port))),
     folder = $state(untrack(() => draft.folder)),
     tags = $state(untrack(() => draft.tags.join(', '))),
     pinned = $state(untrack(() => draft.pinned));
-  let search = $state(''),
-    active = $state('general');
   type Method = 'key' | 'password' | 'ask';
   // What the saved settings mean in the three choices of this form.
   const savedMethod = (): Method =>
@@ -58,6 +104,7 @@
     remember = $state(false),
     passphraseError = $state(''),
     errors = $state<Record<string, string>>({}),
+    saveError = $state(''),
     working = $state(false),
     test = $state<({ ok: boolean; text: string } & SshCause) | null>(null);
   let privateKey = $state('');
@@ -65,6 +112,7 @@
   let keyError = $state('');
   let keyReading = $state(false);
   let keyInput = $state<HTMLInputElement>();
+  let dropping = $state(false);
   let keyRead = 0;
   function resetKey() {
     keyRead++;
@@ -80,7 +128,12 @@
     passphrase = '';
     remember = false;
   }
-  onDestroy(clearSecrets);
+  // The tab was closed or given another form.
+  let gone = false;
+  onDestroy(() => {
+    gone = true;
+    clearSecrets();
+  });
   function acceptKey(value: string) {
     keyReading = false;
     if (!value.trim() || new TextEncoder().encode(value).length > 65536) {
@@ -93,8 +146,7 @@
     passphraseError = '';
     delete errors.key;
   }
-  async function chooseKey(e: Event) {
-    const file = (e.currentTarget as HTMLInputElement).files?.[0];
+  async function readKey(file: File | undefined) {
     const read = ++keyRead;
     if (!file) {
       keyReading = false;
@@ -116,7 +168,37 @@
       if (keyInput) keyInput.value = '';
     }
   }
-  // Opened for a host that already has one of these, or when searched for.
+  function dropKey(event: DragEvent) {
+    event.preventDefault();
+    dropping = false;
+    if (busy) return;
+    const file = event.dataTransfer?.files[0];
+    if (file) void readKey(file);
+    else {
+      keyRead++;
+      acceptKey(event.dataTransfer?.getData('text/plain') ?? '');
+    }
+  }
+  // A file dropped beside the key zone must not be opened by the browser.
+  function keepFiles(element: HTMLElement) {
+    const keep = (event: DragEvent) => {
+      if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+    };
+    element.addEventListener('dragover', keep);
+    element.addEventListener('drop', keep);
+    return () => {
+      element.removeEventListener('dragover', keep);
+      element.removeEventListener('drop', keep);
+    };
+  }
+  function removeKey() {
+    keyRead++;
+    keyReading = false;
+    privateKey = '';
+    removePrivateKey = !!draft.hasPrivateKey;
+    keyError = '';
+  }
+  // "Organize" opens for a host that already has one of these.
   // Decided once: a later save or "Forget saved password" must not close a
   // group the user opened. The editor is recreated for another host.
   let optionalOpen = $state(
@@ -126,36 +208,6 @@
         (!!draft.name && draft.name !== draft.address),
     ),
   );
-  $effect(() => {
-    if (
-      search &&
-      'friendly name folder group tags pinned'.includes(search.toLowerCase())
-    )
-      optionalOpen = true;
-  });
-  let general: HTMLElement, ssh: HTMLElement;
-  let showGeneral = $derived(
-    !search ||
-      'connection details address ip friendly name folder group tags pinned'.includes(
-        search.toLowerCase(),
-      ),
-  );
-  let showSsh = $derived(
-    !search ||
-      'ssh connection protocol port username authentication private key identity password passphrase remember agent engine advanced'.includes(
-        search.toLowerCase(),
-      ),
-  );
-  function jump(section: string) {
-    search = '';
-    active = section;
-    requestAnimationFrame(() => {
-      (section === 'general' ? general : ssh)?.scrollIntoView({
-        block: 'start',
-        behavior: 'smooth',
-      });
-    });
-  }
   const hasKey = $derived(
     !!privateKey || (!!draft.hasPrivateKey && !removePrivateKey),
   );
@@ -256,43 +308,149 @@
     errors = next;
     return !Object.keys(next).length;
   }
+  // What the form shows, without its secrets: only whether there are any.
+  const snapshot = () =>
+    JSON.stringify([
+      name,
+      address,
+      username,
+      String(port),
+      folder,
+      tags,
+      pinned,
+      method,
+      agentOnly,
+      keyOnly,
+      sshEngine,
+      !!privateKey,
+      removePrivateKey,
+      !!password,
+      !!passphrase,
+    ]);
+  let baseline = $state(untrack(snapshot));
+  const dirty = $derived(snapshot() !== baseline);
+  $effect(() => onstate({ uploading: false, dirty }));
+  const hostName = $derived(
+    draft.name || name.trim() || address.trim() || 'the new host',
+  );
+  // What to do if the changes may go.
+  let discard = $state.raw<(() => void) | null>(null);
+  let leaving = false;
+  // A question that takes the place of another one is guarded, so the second
+  // click of a double click cannot answer it unseen.
+  let follows = $state(false);
+  function ask(proceed: () => void) {
+    if (leaving || !dirty) return false;
+    follows = answering;
+    discard = () => {
+      discard = null;
+      leaving = true;
+      clearSecrets();
+      answering = true;
+      try {
+        proceed();
+      } finally {
+        answering = false;
+      }
+    };
+    return true;
+  }
+  const id = untrack(() => tabId);
+  guards.set(id, ask);
+  onDestroy(() => {
+    if (guards.get(id) === ask) guards.delete(id);
+  });
+  // What this form would overwrite if the host changed somewhere else.
+  const profile = (host: NewHost & Partial<Host>) =>
+    JSON.stringify([
+      host.name,
+      host.address,
+      host.port,
+      host.username,
+      host.folder,
+      host.tags,
+      host.pinned,
+      host.auth ?? 'auto',
+      host.sshEngine ?? 'builtin',
+      !!host.hasPrivateKey,
+    ]);
+  const changed = $derived(!!stored && profile(stored) !== profile(draft));
+  // Puts a saved host into the form.
+  function adopt(host: NewHost & Partial<Host>) {
+    clearSecrets();
+    name = host.name;
+    address = host.address;
+    username = host.username;
+    port = String(host.port);
+    folder = host.folder;
+    tags = host.tags.join(', ');
+    pinned = host.pinned;
+    sshEngine = host.sshEngine ?? 'builtin';
+    method = savedMethod();
+    agentOnly = draft.auth === 'agent';
+    keyOnly = draft.auth === 'key';
+    errors = {};
+    passphraseError = '';
+    saveError = '';
+    test = null;
+    baseline = snapshot();
+  }
+  function reload() {
+    onreload();
+    adopt(draft);
+  }
+  // Without changes of its own the form just follows the saved host.
+  $effect(() => {
+    if (changed && !dirty && !busy && !working && !keyReading) untrack(reload);
+  });
+  function askReload() {
+    follows = false;
+    discard = () => {
+      discard = null;
+      reload();
+    };
+  }
+  // The dialog gives the focus back to what had it, which can be another tab.
+  async function keep() {
+    discard = null;
+    await tick();
+    if (document.activeElement?.matches('[role="tab"][aria-selected="false"]'))
+      focusPane(id);
+  }
+  function cancel() {
+    if (ask(oncancel)) return;
+    clearSecrets();
+    oncancel();
+  }
   let form: HTMLFormElement;
-  // Reveal the fields before focusing one that is wrong.
   function ready() {
-    if (busy || working || keyReading || keyError) return false;
-    flushSync(() => {
-      search = '';
-    });
+    if (busy || working || keyReading || badKey) return false;
+    flushSync();
     if (validate()) return true;
     const field = {
-      address: '#host-address',
-      username: '#host-username',
-      port: '#host-port',
-      key: '#private-key-paste',
+      address: 'host-address',
+      username: 'host-username',
+      port: 'host-port',
+      key: 'private-key-paste',
     }[Object.keys(errors)[0]];
-    form.querySelector<HTMLElement>(field!)?.focus();
+    form.querySelector<HTMLElement>(`#${uid}-${field}`)?.focus();
     return false;
   }
   async function persist(value: HostWrite) {
     test = null;
     passphraseError = '';
+    saveError = '';
     const result = await onsave(value);
     if (result.host) {
-      clearSecrets();
-      name = result.host.name;
-      address = result.host.address;
-      username = result.host.username;
-      method = savedMethod();
-      agentOnly = draft.auth === 'agent';
-      keyOnly = draft.auth === 'key';
+      adopt(result.host);
       return result.host;
     }
     if (result.code === 'bad-passphrase') {
       passphraseError = result.error;
       requestAnimationFrame(() =>
-        document.getElementById('host-passphrase')?.focus(),
+        document.getElementById(`${uid}-host-passphrase`)?.focus(),
       );
-    }
+    } else saveError = result.error ?? '';
     return null;
   }
   async function save(connect: boolean) {
@@ -300,7 +458,8 @@
     working = true;
     try {
       const host = await persist(write());
-      if (host) onsaved(host, connect);
+      // A form that was discarded meanwhile closes and connects nothing.
+      if (host && !gone) onsaved(host, connect);
     } finally {
       working = false;
     }
@@ -315,7 +474,7 @@
         editing && draft.id && unchanged(value)
           ? (draft as Host)
           : await persist(value);
-      if (!host) return;
+      if (!host || gone) return;
       test = null;
       const report = await request<{
         elapsedMs: number;
@@ -349,6 +508,22 @@
       working = false;
     }
   }
+  // A rejected key only matters while a key is what signs in.
+  const badKey = $derived(method === 'key' && !!keyError);
+  const blocked = $derived(busy || working || keyReading || badKey);
+  const testReason = $derived(
+    sshEngine === 'system' ? 'The test uses the built-in engine' : undefined,
+  );
+  const more = (): MenuItem[] => [
+    {
+      label: 'Test connection',
+      disabled: blocked || undefined,
+      reason: testReason,
+      run: testConnection,
+    },
+    { label: 'Save', disabled: blocked, run: () => void save(false) },
+    { label: 'Cancel', disabled: busy, run: cancel },
+  ];
   async function forget(kind: 'password' | 'passphrase') {
     test = null;
     try {
@@ -362,1000 +537,651 @@
   }
 </script>
 
-<div class="manage">
-  <header class="manage-heading">
-    <Server size={16} />
-    <h1>Manage</h1>
-    <span class="divider"></span><span class="editing-label">
-      {editing ? 'EDIT HOST' : 'NEW HOST'}
-    </span>
+<div class="manage" {@attach keepFiles}>
+  <header class="heading">
+    <h1>{editing ? 'Edit host' : 'Add host'}</h1>
   </header>
-  <div class="manage-body">
-    <form
-      bind:this={form}
-      aria-label="Host details"
-      novalidate
-      onsubmit={(event) => {
-        event.preventDefault();
-        void save(true);
-      }}
-    >
-      <div class="editor-scroll">
-        <div class="editor-content">
-          <div class="editor-tools">
-            <nav class="section-nav" aria-label="Host settings sections">
-              <button
-                type="button"
-                class={{ current: active === 'general' }}
-                onclick={() => jump('general')}
-              >
-                <Settings2 size={14} />General
-              </button>
-              <button
-                type="button"
-                class={{ current: active === 'ssh' }}
-                onclick={() => jump('ssh')}
-              >
-                <Terminal size={14} />SSH connection
-              </button>
-            </nav>
-            <div class="settings-search">
-              <Search size={14} /><input
-                aria-label="Search settings"
-                placeholder="Search settings…"
-                bind:value={search}
-                onkeydown={(event) => {
-                  if (event.key === 'Enter') event.preventDefault();
-                }}
-              />{#if search}<button
-                  type="button"
-                  aria-label="Clear settings search"
-                  onclick={() => (search = '')}
-                >
-                  <X size={13} />
-                </button>{/if}
-            </div>
-          </div>
-          <section
-            class={{ hidden: !showGeneral }}
-            bind:this={general}
-            aria-labelledby="general-heading"
+  {#if editing && !stored}
+    <div class="stale">
+      <Banner tone="warn">
+        This host was deleted. Saving it here will fail.
+      </Banner>
+    </div>
+  {:else if changed && dirty}
+    <div class="stale">
+      <Banner tone="warn">
+        This host was changed elsewhere. Saving replaces those changes with what
+        this form shows.
+        <Button size="sm" disabled={blocked} onclick={askReload}>
+          Load saved host
+        </Button>
+      </Banner>
+    </div>
+  {/if}
+  <form
+    bind:this={form}
+    aria-label="Host details"
+    novalidate
+    onsubmit={(event) => {
+      event.preventDefault();
+      void save(true);
+    }}
+  >
+    <div class="editor-scroll">
+      <div class="content">
+        <Field
+          label="Address / IP"
+          id="{uid}-host-address"
+          required
+          error={errors.address}
+        >
+          {#snippet children(control)}
+            <TextInput
+              {...control}
+              aria-label="Address / IP"
+              placeholder="192.168.1.100 or server.example.com"
+              maxlength={253}
+              oninput={() => delete errors.address}
+              bind:value={address}
+            />
+          {/snippet}
+        </Field>
+        <div class="endpoint">
+          <Field
+            label="Username"
+            id="{uid}-host-username"
+            required
+            error={errors.username}
           >
-            <h2 id="general-heading"><Server size={13} />CONNECTION DETAILS</h2>
-            <div>
-              <div>
-                <label for="host-address">
-                  ADDRESS / IP <span class="required">*</span>
-                </label><input
-                  id="host-address"
-                  aria-label="Address / IP"
-                  autocomplete="off"
-                  placeholder="e.g. 192.168.1.100 or server.example.com"
-                  required
-                  maxlength="253"
-                  aria-invalid={!!errors.address}
-                  aria-describedby={errors.address
-                    ? 'host-address-error'
-                    : undefined}
-                  oninput={() => delete errors.address}
-                  bind:value={address}
-                />
-                {#if errors.address}<p
-                    class="field-error"
-                    id="host-address-error"
-                    role="alert"
-                  >
-                    {errors.address}
-                  </p>{/if}
-                <p class="hint">The hostname or IP address of your server.</p>
-              </div>
-            </div>
-            <details class="optional-fields" bind:open={optionalOpen}>
-              <summary>Advanced · name, folder, tags, pin</summary>
-              <div>
-                <div>
-                  <label for="host-name">
-                    FRIENDLY NAME <span class="optional">OPTIONAL</span>
-                  </label><input
-                    id="host-name"
-                    aria-label="Friendly name"
-                    autocomplete="off"
-                    placeholder="e.g. Production server"
-                    maxlength="256"
-                    bind:value={name}
+            {#snippet children(control)}
+              <TextInput
+                {...control}
+                aria-label="Username"
+                placeholder="root"
+                maxlength={128}
+                oninput={() => delete errors.username}
+                bind:value={username}
+              />
+            {/snippet}
+          </Field>
+          <Field label="Port" id="{uid}-host-port" required error={errors.port}>
+            {#snippet children(control)}
+              <TextInput
+                {...control}
+                aria-label="Port"
+                type="number"
+                min="1"
+                max="65535"
+                oninput={() => delete errors.port}
+                bind:value={port}
+              />
+            {/snippet}
+          </Field>
+        </div>
+
+        <section aria-labelledby="{uid}-auth-heading">
+          <h2 id="{uid}-auth-heading">Authentication</h2>
+          <RadioGroup
+            label="Authentication"
+            layout="row"
+            options={[
+              { value: 'key', label: 'Private key' },
+              { value: 'password', label: 'Password' },
+              { value: 'ask', label: 'Ask every time / agent' },
+            ]}
+            bind:value={() => method, (value) => (method = value as Method)}
+          />
+          {#if method === 'key'}
+            <!-- The file button and the paste field are the keyboard way. -->
+            <div
+              class={['key-zone', { dropping, bad: keyError || errors.key }]}
+              role="group"
+              aria-label="Private key"
+              ondragover={(event) => {
+                event.preventDefault();
+                dropping = true;
+              }}
+              ondragleave={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget as Node))
+                  dropping = false;
+              }}
+              ondrop={dropKey}
+            >
+              <p class="key-state" role="status">
+                {keyReading
+                  ? 'Reading private key…'
+                  : privateKey
+                    ? 'New private key attached'
+                    : removePrivateKey
+                      ? 'Private key will be removed'
+                      : draft.hasPrivateKey && moved
+                        ? 'Changing the server, username or port will remove the existing key'
+                        : draft.hasPrivateKey
+                          ? 'Private key attached'
+                          : 'No private key attached'}
+              </p>
+              {#if privateKey}<p class="muted">
+                  Detected: {keyType(privateKey)}
+                </p>{/if}
+              <p class="muted">
+                Drop a PEM or OpenSSH key here, up to 64 KiB. Keys stay on the
+                machine running rs-termix and are excluded from sync.
+              </p>
+              <div class="key-actions">
+                <label class="key-file">
+                  Choose key file<input
+                    bind:this={keyInput}
+                    type="file"
+                    aria-label="Choose private key file"
+                    onchange={(event) =>
+                      readKey(event.currentTarget.files?.[0])}
+                    disabled={busy}
                   />
-                  <p class="hint">
-                    A recognizable name for this host. Uses the address when
-                    left blank.
-                  </p>
-                </div>
+                </label>
+                {#if hasKey}<Button disabled={busy} onclick={removeKey}>
+                    Remove key
+                  </Button>{/if}
+                {#if privateKey || removePrivateKey || keyError}<Button
+                    disabled={busy}
+                    onclick={resetKey}
+                  >
+                    {draft.hasPrivateKey ? 'Keep existing key' : 'Clear key'}
+                  </Button>{/if}
               </div>
-              <div class="field-grid organization">
-                <div>
-                  <label for="host-folder">
-                    FOLDER <span class="optional">OPTIONAL</span>
-                  </label><input
-                    id="host-folder"
-                    aria-label="Folder"
-                    autocomplete="off"
-                    placeholder="e.g. Production"
-                    maxlength="4096"
+              <!-- Not the kit's input: it must never hold what is typed. -->
+              <input
+                id="{uid}-private-key-paste"
+                class="paste"
+                aria-label="Paste private key"
+                aria-invalid={!!(keyError || errors.key)}
+                aria-describedby={[
+                  errors.key && `${uid}-private-key-error`,
+                  keyError && `${uid}-private-key-read-error`,
+                ]
+                  .filter(Boolean)
+                  .join(' ') || undefined}
+                type="password"
+                autocomplete="new-password"
+                placeholder="Or paste the key here. It is not shown."
+                value=""
+                disabled={busy}
+                onpaste={(event) => {
+                  event.preventDefault();
+                  keyRead++;
+                  acceptKey(event.clipboardData?.getData('text/plain') ?? '');
+                }}
+                oninput={(event) => {
+                  event.currentTarget.value = '';
+                }}
+              />
+              {#if keyError}<p
+                  id="{uid}-private-key-read-error"
+                  class="problem"
+                  role="alert"
+                >
+                  {keyError}
+                </p>{/if}
+              {#if errors.key}<p
+                  id="{uid}-private-key-error"
+                  class="problem"
+                  role="alert"
+                >
+                  {errors.key}
+                </p>{/if}
+            </div>
+            {#if hasKey}
+              <Field
+                label="Key passphrase"
+                id="{uid}-host-passphrase"
+                optional
+                error={passphraseError}
+              >
+                {#snippet children(control)}
+                  <TextInput
+                    {...control}
+                    type="password"
+                    reveal={false}
+                    aria-label="Key passphrase"
+                    maxlength={1024}
+                    oninput={() => (passphraseError = '')}
+                    bind:value={passphrase}
+                  />
+                {/snippet}
+              </Field>
+            {/if}
+          {:else if method === 'password'}
+            <Field label="Password" id="{uid}-host-password">
+              {#snippet children(control)}
+                <TextInput
+                  {...control}
+                  type="password"
+                  reveal={false}
+                  autocomplete="new-password"
+                  maxlength={1024}
+                  placeholder="Leave empty to be asked when connecting"
+                  bind:value={password}
+                />
+              {/snippet}
+            </Field>
+          {:else}
+            <p class="muted">
+              {agentOnly
+                ? 'Tries only the SSH agent, then shows any questions the server asks.'
+                : 'Tries your SSH agent and the keys in ~/.ssh, then asks for what the server needs.'}
+            </p>
+            {#if dropStored}<Banner tone="warn">
+                Saving removes any attached private key, password and passphrase
+                held for this host on this device.
+              </Banner>{/if}
+          {/if}
+          {#if draft.savedPassword}<div class="saved">
+              <p>A password is saved on this device.</p>
+              <Button size="sm" onclick={() => forget('password')}>
+                Forget saved password
+              </Button>
+            </div>{/if}
+          {#if draft.savedPassphrase}<div class="saved">
+              <p>A passphrase is saved on this device.</p>
+              <Button size="sm" onclick={() => forget('passphrase')}>
+                Forget saved passphrase
+              </Button>
+            </div>{/if}
+          {#if method === 'password' || (method === 'key' && hasKey)}
+            {#if keyring}
+              <Checkbox
+                label="Remember on this device"
+                bind:checked={remember}
+              />
+            {:else}
+              <p class="muted">
+                This computer has no system keyring, so it is kept only until
+                rs-termix stops.
+              </p>
+            {/if}
+          {/if}
+          <details>
+            <summary>Advanced</summary>
+            <div class="group">
+              <Field label="SSH engine" id="{uid}-host-engine">
+                {#snippet children(control)}
+                  <Select
+                    {...control}
+                    options={[
+                      { value: 'builtin', label: 'Built in' },
+                      { value: 'system', label: 'System OpenSSH' },
+                    ]}
+                    bind:value={
+                      () => sshEngine,
+                      (value) => (sshEngine = value as SshEngine)
+                    }
+                  />
+                {/snippet}
+              </Field>
+              {#if sshEngine === 'system'}<p class="muted">
+                  System OpenSSH asks in the terminal and does not use saved
+                  passwords.
+                </p>{/if}
+              {#if method === 'key'}<Checkbox
+                  label="Use only this key (never ask for a password or code)"
+                  bind:checked={keyOnly}
+                />{/if}
+              {#if method === 'ask'}<Checkbox
+                  label="Use only the SSH agent"
+                  bind:checked={agentOnly}
+                />{/if}
+            </div>
+          </details>
+        </section>
+
+        <details class="organize" bind:open={optionalOpen}>
+          <summary>Organize · name, folder, tags, pin</summary>
+          <div class="group">
+            <Field
+              label="Friendly name"
+              id="{uid}-host-name"
+              hint="Uses the address when left blank."
+            >
+              {#snippet children(control)}
+                <TextInput
+                  {...control}
+                  placeholder="Production server"
+                  maxlength={256}
+                  bind:value={name}
+                />
+              {/snippet}
+            </Field>
+            <div class="pair">
+              <Field
+                label="Folder"
+                id="{uid}-host-folder"
+                hint="Use / to create nested folders."
+              >
+                {#snippet children(control)}
+                  <TextInput
+                    {...control}
+                    placeholder="Production"
+                    maxlength={4096}
                     bind:value={folder}
                   />
-                  <p class="hint">Use / to create nested folders.</p>
-                </div>
-                <div>
-                  <label for="host-tags">
-                    TAGS <span class="optional">OPTIONAL</span>
-                  </label><input
-                    id="host-tags"
-                    aria-label="Tags"
-                    autocomplete="off"
+                {/snippet}
+              </Field>
+              <Field
+                label="Tags"
+                id="{uid}-host-tags"
+                hint="Separate tags with commas."
+              >
+                {#snippet children(control)}
+                  <TextInput
+                    {...control}
                     placeholder="linux, production"
                     bind:value={tags}
                   />
-                  <p class="hint">Separate tags with commas.</p>
-                </div>
-              </div>
-              <label class="pin-toggle" for="host-pinned">
-                <span>
-                  <Pin size={14} /><span class="pin-copy">
-                    <strong>Pin host</strong><small>
-                      Keep this host easy to find with the pinned filter.
-                    </small>
-                  </span>
-                </span><input
-                  id="host-pinned"
-                  aria-label="Pin host"
-                  type="checkbox"
-                  bind:checked={pinned}
-                />
-              </label>
-            </details>
-          </section>
-          <section
-            class={{ hidden: !showSsh }}
-            bind:this={ssh}
-            aria-labelledby="ssh-heading"
-          >
-            <h2 id="ssh-heading"><Terminal size={13} />SSH CONNECTION</h2>
-            <div class="field-grid protocol-grid">
-              <div>
-                <label for="host-username">
-                  USERNAME <span class="required">*</span>
-                </label><input
-                  id="host-username"
-                  aria-label="Username"
-                  autocomplete="off"
-                  placeholder="e.g. root"
-                  required
-                  maxlength="128"
-                  aria-invalid={!!errors.username}
-                  aria-describedby={errors.username
-                    ? 'host-username-error'
-                    : undefined}
-                  oninput={() => delete errors.username}
-                  bind:value={username}
-                />
-                {#if errors.username}<p
-                    class="field-error"
-                    id="host-username-error"
-                    role="alert"
-                  >
-                    {errors.username}
-                  </p>{/if}
-              </div>
-              <div>
-                <label for="host-protocol">PROTOCOL</label>
-                <div class="protocol-field" id="host-protocol">
-                  <Terminal size={14} /><span>SSH</span>
-                </div>
-              </div>
-              <div>
-                <label for="host-port">
-                  PORT <span class="required">*</span>
-                </label><input
-                  id="host-port"
-                  aria-label="Port"
-                  type="number"
-                  min="1"
-                  max="65535"
-                  required
-                  aria-invalid={!!errors.port}
-                  aria-describedby={errors.port ? 'host-port-error' : undefined}
-                  oninput={() => delete errors.port}
-                  bind:value={port}
-                />
-                {#if errors.port}<p
-                    class="field-error"
-                    id="host-port-error"
-                    role="alert"
-                  >
-                    {errors.port}
-                  </p>{/if}
-              </div>
+                {/snippet}
+              </Field>
             </div>
-            <p class="hint">The user account used to connect to this server.</p>
-            <fieldset class="authentication">
-              <legend>Authentication</legend>
-              <div class="methods">
-                <label>
-                  <input
-                    type="radio"
-                    name="authentication"
-                    value="key"
-                    bind:group={method}
-                  />Private key
-                </label>
-                <label>
-                  <input
-                    type="radio"
-                    name="authentication"
-                    value="password"
-                    bind:group={method}
-                  />Password
-                </label>
-                <label>
-                  <input
-                    type="radio"
-                    name="authentication"
-                    value="ask"
-                    bind:group={method}
-                  />Ask every time / agent
-                </label>
-              </div>
-              <div class="key-controls">
-                {#if method === 'key'}
-                  <p>
-                    Choose a PEM or OpenSSH key up to 64 KiB. Keys stay on the
-                    machine running rs-termix and are excluded from sync.
-                  </p>
-                  <p role="status">
-                    {keyReading
-                      ? 'Reading private key…'
-                      : privateKey
-                        ? 'New private key attached'
-                        : removePrivateKey
-                          ? 'Private key will be removed'
-                          : draft.hasPrivateKey &&
-                              (address.trim() !== draft.address ||
-                                username.trim() !== draft.username ||
-                                Number(port) !== draft.port)
-                            ? 'Changing the server, username or port will remove the existing key'
-                            : draft.hasPrivateKey
-                              ? 'Private key attached'
-                              : 'No private key attached'}
-                  </p>
-                  <div class="key-actions">
-                    <label class="key-file">
-                      Choose key file<input
-                        bind:this={keyInput}
-                        type="file"
-                        aria-label="Choose private key file"
-                        onchange={chooseKey}
-                        disabled={busy}
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onclick={() => {
-                        keyRead++;
-                        keyReading = false;
-                        privateKey = '';
-                        removePrivateKey = !!draft.hasPrivateKey;
-                        keyError = '';
-                      }}
-                    >
-                      Remove key
-                    </button>
-                    {#if privateKey || removePrivateKey}<button
-                        type="button"
-                        disabled={busy}
-                        onclick={resetKey}
-                      >
-                        {draft.hasPrivateKey
-                          ? 'Keep existing key'
-                          : 'Clear key'}
-                      </button>{/if}
-                  </div>
-                  <label for="private-key-paste">
-                    Paste private key (hidden after paste)
-                  </label>
-                  <input
-                    id="private-key-paste"
-                    aria-label="Paste private key"
-                    aria-invalid={!!(keyError || errors.key)}
-                    aria-describedby={[
-                      errors.key && 'private-key-error',
-                      keyError && 'private-key-read-error',
-                    ]
-                      .filter(Boolean)
-                      .join(' ') || undefined}
-                    type="password"
-                    autocomplete="new-password"
-                    placeholder="Paste key here"
-                    value=""
-                    disabled={busy}
-                    onpaste={(event) => {
-                      event.preventDefault();
-                      keyRead++;
-                      acceptKey(
-                        event.clipboardData?.getData('text/plain') ?? '',
-                      );
-                    }}
-                    oninput={(event) => {
-                      event.currentTarget.value = '';
-                    }}
-                  />
-                  {#if keyError}<p id="private-key-read-error" role="alert">
-                      {keyError}
-                    </p>{/if}
-                  {#if errors.key}<p
-                      id="private-key-error"
-                      class="field-error"
-                      role="alert"
-                    >
-                      {errors.key}
-                    </p>{/if}
-                  {#if hasKey}
-                    <label for="host-passphrase">
-                      KEY PASSPHRASE <span class="optional">OPTIONAL</span>
-                    </label>
-                    <input
-                      id="host-passphrase"
-                      aria-label="Key passphrase"
-                      type="password"
-                      autocomplete="off"
-                      maxlength="1024"
-                      aria-invalid={!!passphraseError}
-                      aria-describedby={passphraseError
-                        ? 'host-passphrase-error'
-                        : undefined}
-                      oninput={() => (passphraseError = '')}
-                      bind:value={passphrase}
-                    />
-                    {#if passphraseError}<p
-                        id="host-passphrase-error"
-                        class="field-error"
-                        role="alert"
-                      >
-                        {passphraseError}
-                      </p>{/if}
-                  {/if}
-                {:else if method === 'password'}
-                  <label for="host-password">PASSWORD</label>
-                  <input
-                    id="host-password"
-                    aria-label="Password"
-                    type="password"
-                    autocomplete="new-password"
-                    maxlength="1024"
-                    placeholder="Leave empty to be asked when connecting"
-                    bind:value={password}
-                  />
-                {:else}
-                  <p>
-                    {agentOnly
-                      ? 'Tries only the SSH agent, then shows any questions the server asks.'
-                      : 'Tries the SSH agent, then id_ed25519, id_ecdsa and id_rsa in ~/.ssh on the computer running rs-termix, then asks for what the server needs. A passphrase for those keys is asked for only if the server offers no password sign-in.'}
-                  </p>
-                  {#if dropStored}<p class="warning">
-                      Saving removes any attached private key, password and
-                      passphrase held for this host on this device.
-                    </p>{/if}
-                {/if}
-                {#if draft.savedPassword}<p>
-                    A password is saved on this device.
-                    <button
-                      type="button"
-                      class="secondary"
-                      onclick={() => forget('password')}
-                    >
-                      Forget saved password
-                    </button>
-                  </p>{/if}
-                {#if draft.savedPassphrase}<p>
-                    A passphrase is saved on this device.
-                    <button
-                      type="button"
-                      class="secondary"
-                      onclick={() => forget('passphrase')}
-                    >
-                      Forget saved passphrase
-                    </button>
-                  </p>{/if}
-                {#if method === 'password' || (method === 'key' && hasKey)}
-                  {#if keyring}
-                    <label class="check">
-                      <input type="checkbox" bind:checked={remember} />
-                      Remember on this device
-                    </label>
-                  {:else}
-                    <p>
-                      This computer has no system keyring, so it is kept only
-                      until rs-termix stops.
-                    </p>
-                  {/if}
-                {/if}
-                <details>
-                  <summary>Advanced</summary>
-                  <label for="host-engine">SSH ENGINE</label>
-                  <select id="host-engine" bind:value={sshEngine}>
-                    <option value="builtin">Built in</option>
-                    <option value="system">System OpenSSH</option>
-                  </select>
-                  {#if sshEngine === 'system'}<p>
-                      System OpenSSH asks in the terminal and does not use saved
-                      passwords.
-                    </p>{/if}
-                  {#if method === 'key'}<label class="check">
-                      <input type="checkbox" bind:checked={keyOnly} />
-                      Use only this key (never ask for a password or code)
-                    </label>{/if}
-                  {#if method === 'ask'}<label class="check">
-                      <input type="checkbox" bind:checked={agentOnly} />
-                      Use only the SSH agent
-                    </label>{/if}
-                </details>
-              </div>
-            </fieldset>
-            {#if test}<p
-                class={['test-result', { failed: !test.ok }]}
-                role={test.ok ? 'status' : 'alert'}
-              >
-                {test.text}
-              </p>
-              {#if !test.ok}<SshActions
-                  code={test.code}
-                  hostKey={test.hostKey}
-                  disabled={busy || working}
-                  onsignin={testConnection}
-                  onretry={testConnection}
-                />{/if}{/if}
-          </section>
-          {#if !showGeneral && !showSsh}<div class="no-settings">
-              <Search size={23} />
-              <p>No settings match “{search}”.</p>
-              <button type="button" onclick={() => (search = '')}>
-                Clear search
-              </button>
-            </div>{/if}
-        </div>
+            <Checkbox
+              id="{uid}-host-pinned"
+              label="Pin host"
+              hint="Keep this host easy to find with the pinned filter."
+              bind:checked={pinned}
+            />
+          </div>
+        </details>
       </div>
-      <footer class="editor-footer">
-        {#if moved}
-          <span role="alert" class="required-note">
-            Changing this destination removes its saved folders and local
-            scripts.
-          </span>
-        {:else}
-          <span class="required-note">
-            <span>*</span> Required fields
-          </span>{/if}<button
-          class="cancel"
-          type="button"
-          disabled={busy}
-          onclick={() => {
-            clearSecrets();
-            oncancel();
-          }}
-        >
-          Cancel
-        </button><button
-          class="cancel"
-          type="button"
-          title={sshEngine === 'system'
-            ? 'The test uses the built-in engine'
-            : 'Saves changes, then signs in without opening a terminal'}
-          disabled={busy ||
-            working ||
-            keyReading ||
-            !!keyError ||
-            sshEngine === 'system'}
+    </div>
+    {#if saveError || test}
+      <div class="results">
+        {#if saveError}<Banner tone="bad" title="Could not save the host.">
+            {saveError}
+          </Banner>{/if}
+        {#if test}<Banner tone={test.ok ? 'ok' : 'bad'}>
+            {test.text}
+            {#if !test.ok}<SshActions
+                code={test.code}
+                hostKey={test.hostKey}
+                disabled={busy || working || !!testReason}
+                onsignin={testConnection}
+                onretry={testConnection}
+              />{/if}
+          </Banner>{/if}
+      </div>
+    {/if}
+    <footer class="editor-footer">
+      {#if moved}
+        <p role="alert" class="moved">
+          Changing this destination removes its saved folders and local scripts.
+        </p>
+      {/if}
+      <span class="wide test">
+        <Button
+          title="Saves changes, then signs in without opening a terminal"
+          disabled={blocked || undefined}
+          reason={testReason}
           onclick={testConnection}
         >
           Test connection
-        </button><button
-          class="cancel"
-          type="button"
-          disabled={busy || working || keyReading || !!keyError}
-          onclick={() => save(false)}
-        >
-          Save
-        </button><button
-          class="save"
+        </Button>
+      </span>
+      <span class="wide">
+        <Button disabled={busy} onclick={cancel}>Cancel</Button>
+        <Button disabled={blocked} onclick={() => save(false)}>Save</Button>
+      </span>
+      <span class="narrow">
+        <Menu label="More actions" items={more}>
+          {#snippet trigger(props)}
+            <Button {...props} iconOnly icon={Ellipsis} label="More actions" />
+          {/snippet}
+        </Menu>
+      </span>
+      <span class="primary-action">
+        <Button
           type="submit"
-          disabled={busy || working || keyReading || !!keyError}
+          variant="primary"
+          disabled={working || keyReading || badKey}
+          {busy}
+          busyLabel="Saving…"
         >
-          {keyReading ? 'Reading key…' : busy ? 'Saving…' : 'Save & Connect'}
-        </button>
-      </footer>
-    </form>
-  </div>
+          {keyReading ? 'Reading key…' : 'Save & Connect'}
+        </Button>
+      </span>
+    </footer>
+  </form>
 </div>
 
+{#if discard}
+  <ConfirmDialog
+    open
+    title={`Discard changes to ${hostName}?`}
+    body="What you changed here has not been saved."
+    verb="Discard changes"
+    guard={follows}
+    onconfirm={discard}
+    oncancel={keep}
+  />
+{/if}
+
 <style>
+  .stale {
+    padding: var(--s-4) var(--s-5) 0;
+  }
   .manage {
     display: flex;
     flex-direction: column;
-    min-height: 0;
     height: 100%;
-    background: var(--bg, #0c0d0b);
-    color: var(--text, #fafafa);
-    font-size: 12px;
+    min-height: 0;
+    background: var(--c-bg);
+    color: var(--c-text);
+    font: var(--fw-body) var(--fs-body) / var(--lh-body) var(--font-mono);
     container: host-editor / inline-size;
   }
-  .manage-heading {
-    height: 38px;
-    min-height: 38px;
+  .heading {
     display: flex;
     align-items: center;
-    gap: 10px;
-    border-bottom: 1px solid var(--line, #2b2c29);
-    padding: 0 16px;
-  }
-  .manage-heading :global(svg) {
-    color: var(--accent, #f59145);
+    flex: none;
+    min-height: var(--bar-tabs);
+    padding: 0 var(--inset);
+    border-bottom: var(--border-width) solid var(--c-line);
   }
   h1 {
-    font-size: 16px;
-    font-weight: 600;
     margin: 0;
-  }
-  .divider {
-    height: 14px;
-    width: 1px;
-    background: var(--line);
-    margin: 0 2px;
-  }
-  .editing-label {
-    font-size: 11px;
-    color: #9b9e92;
-    letter-spacing: 1.3px;
-  }
-  .manage-body {
-    display: flex;
-    flex: 1;
-    min-height: 0;
-  }
-  .editor-tools {
-    display: flex;
-    gap: 12px;
-    align-items: center;
-    margin-bottom: 16px;
-  }
-  .section-nav {
-    display: flex;
-    flex-shrink: 0;
-    gap: 2px;
-  }
-  .section-nav button {
-    height: 32px;
-    padding: 0 10px;
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    border: 0;
-    border-bottom: 2px solid transparent;
-    background: none;
-    color: #a5a99b;
-    font: inherit;
-    font-size: 11px;
-    text-align: left;
-    cursor: pointer;
-    border-radius: 0;
-  }
-  .section-nav button.current {
-    color: var(--accent);
-    background: #a3602015;
-    border-bottom-color: var(--accent);
-  }
-  .section-nav button:hover {
-    background: #ffffff07;
-  }
-  form {
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-  }
-  .editor-scroll {
-    overflow: auto;
-    flex: 1;
-    min-height: 0;
-    scrollbar-width: thin;
-    scrollbar-color: #3d3e39 transparent;
-    scroll-behavior: smooth;
-  }
-  .editor-content {
-    max-width: 1024px;
-    padding: 16px 16px 24px;
-  }
-  .settings-search {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    height: 32px;
-    background: var(--field, #1d1e1c);
-    border: 1px solid var(--line);
-    color: #969a8c;
-    margin-bottom: 0;
-    flex: 1;
-    min-width: 100px;
-    padding: 0 10px;
-  }
-  .settings-search input {
-    border: 0;
-    background: none;
-    height: 29px;
-    padding: 0;
-    outline: none;
-    font-size: 11px;
-  }
-  .settings-search button {
-    border: 0;
-    color: #a4a89a;
-    background: none;
-    padding: 3px;
-    display: flex;
-    cursor: pointer;
-  }
-  .settings-search input:focus-visible {
-    outline: none;
-  }
-  section {
-    scroll-margin: 22px;
-  }
-  section.hidden {
-    display: none;
-  }
-  section + section {
-    margin-top: 16px;
+    font: var(--fw-title) var(--fs-title) / var(--lh-title) var(--font-mono);
   }
   h2 {
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.7px;
-    color: #b8bcad;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: 0 0 12px;
-    padding-bottom: 9px;
-    border-bottom: 1px solid var(--line);
-  }
-  label {
-    font-size: 11px;
-    letter-spacing: 0.5px;
-    font-weight: 500;
-    color: #b7bbad;
-    display: block;
-    margin-bottom: 6px;
-  }
-  .required {
-    color: var(--accent);
-    font-size: 11px;
-  }
-  .optional {
-    font-size: 11px;
-    color: #9da298;
-    letter-spacing: 0.8px;
-    margin-left: 8px;
-  }
-  input {
-    box-sizing: border-box;
-    width: 100%;
-    height: 32px;
-    min-width: 0;
-    border: 1px solid var(--line);
-    background: var(--field);
-    color: var(--text);
-    border-radius: 0;
-    padding: 0 11px;
-    font: inherit;
-    font-size: 11px;
-    letter-spacing: 0;
-  }
-  input::placeholder {
-    color: #62685d;
-  }
-  input:focus-visible,
-  button:focus-visible {
-    outline: 1px solid var(--accent);
-    outline-offset: 2px;
-  }
-  input:focus {
-    border-color: #855b36;
-  }
-  .hint {
-    font-size: 11px;
-    color: #a0a599;
-    margin: 5px 0 12px;
-    line-height: 1.6;
-  }
-  .field-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 12px;
-  }
-  .field-grid > div {
-    min-width: 0;
-  }
-  .pin-toggle {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 15px;
-    letter-spacing: 0;
-    border: 1px solid var(--line);
-    padding: 8px 10px;
-    margin-top: 0;
-    background: #151611;
-  }
-  .pin-toggle > span {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    color: #949b87;
-  }
-  .pin-copy {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 10px;
-  }
-  .pin-copy strong {
-    font-size: 11px;
-    font-weight: 500;
-    color: #c6cbbd;
-  }
-  .pin-copy small {
-    font-size: 11px;
-    font-weight: 400;
-    color: #7f8775;
-    line-height: 1.6;
-  }
-  .pin-toggle input {
-    width: 14px;
-    height: 14px;
     margin: 0;
-    accent-color: var(--accent);
-    flex-shrink: 0;
+    font: var(--fw-strong) var(--fs-strong) / var(--lh-strong) var(--font-mono);
   }
-  .protocol-grid {
-    grid-template-columns: minmax(0, 1fr) 112px 100px;
-  }
-  .protocol-field {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    height: 32px;
-    box-sizing: border-box;
-    border: 1px solid var(--line);
-    background: var(--field);
-    padding: 0 11px;
-    font-size: 11px;
-    color: #c4cabb;
-  }
-  .authentication {
-    min-width: 0;
-    margin-inline: 0;
-    border: 1px solid var(--line);
-    border-left: 2px solid #786344;
-    padding: 10px;
-    background: #141610;
-    color: #a4ad95;
-    margin-top: 12px;
-  }
-  .key-controls {
-    min-width: 0;
-  }
-  legend {
-    padding: 0 4px;
-    font-size: 11px;
-    font-weight: 500;
-  }
-  .methods {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px 18px;
-  }
-  .methods label,
-  label.check {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    margin: 0;
-  }
-  label.check {
-    margin-top: 10px;
-  }
-  .methods input,
-  .check input {
-    width: 14px;
-    height: 14px;
-    margin: 0;
-    flex: none;
-    accent-color: var(--accent);
-  }
-  .key-controls > label:not(.check),
-  details label:not(.check) {
-    margin: 10px 0 6px;
-  }
-  details {
-    margin-top: 10px;
-  }
-  .optional-fields {
-    margin: 0;
-  }
-  .optional-fields[open] > summary {
-    margin-bottom: 10px;
-  }
-  summary {
-    cursor: pointer;
-    font-size: 11px;
-  }
-  select {
-    width: 100%;
-    max-width: 260px;
-  }
-  .field-error,
-  .authentication .field-error {
-    color: #ff9c8a;
-    font-size: 11px;
-    margin: 5px 0 0;
-  }
-  input[aria-invalid='true'] {
-    border-color: #d35443;
-  }
-  .test-result {
-    margin: 10px 0 0;
-    padding: 8px 10px;
-    border: 1px solid #56713f;
-    font-size: 11px;
-    overflow-wrap: anywhere;
-  }
-  .test-result.failed {
-    border-color: #d35443;
-  }
-  .key-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin: 10px 0;
-  }
-  .key-actions button,
-  .key-file {
-    border: 1px solid var(--line);
-    background: var(--field);
-    color: var(--text);
-    padding: 7px;
-    font: inherit;
-    cursor: pointer;
-    margin: 0;
-  }
-  .key-file input {
-    display: block;
-    max-width: 100%;
-    height: auto;
-    padding: 4px 0;
-    border: 0;
-  }
-  .authentication p {
-    font-size: 11px;
-    line-height: 1.6;
-    margin: 7px 0 0;
-    color: #a0a599;
-  }
-  .editor-footer {
-    flex-wrap: wrap;
-    min-height: 52px;
-    border-top: 1px solid var(--line);
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 10px;
-    padding: 10px 16px;
-    background: var(--sidebar, #151614);
-    box-sizing: border-box;
-  }
-  .editor-footer button {
-    height: 32px;
-    padding: 0 18px;
-    font: inherit;
-    font-size: 11px;
-    border-radius: 0;
-    cursor: pointer;
-  }
-  .required-note {
-    margin-right: auto;
-    font-size: 11px;
-    color: #7e8672;
-  }
-  .required-note span {
-    color: var(--accent);
-    margin-right: 5px;
-  }
-  .cancel {
-    background: transparent;
-    border: 1px solid #3a4031;
-    color: #c2cbb5;
-  }
-  .save {
-    color: #17150e;
-    background: var(--accent);
-    border: 1px solid var(--accent);
-    font-weight: 600 !important;
-  }
-  .save:hover {
-    background: #ffaa65;
-  }
-  .cancel:hover {
-    background: #ffffff08;
-  }
-  .editor-footer button:disabled {
-    opacity: 0.45;
-    cursor: wait;
-  }
-  .no-settings {
+  form {
     display: flex;
     flex-direction: column;
-    align-items: center;
-    padding: 55px 10px;
-    color: #8c967e;
-    font-size: 11px;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
   }
-  .no-settings button {
-    color: var(--accent);
-    background: none;
-    border: 0;
+  .editor-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+  }
+  .content,
+  section,
+  .group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-5);
+    min-width: 0;
+  }
+  .content {
+    box-sizing: border-box;
+    max-width: 40rem;
+    padding: var(--inset);
+    gap: var(--s-6);
+  }
+  .endpoint {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 7rem;
+    align-items: start;
+    gap: var(--s-5);
+  }
+  .pair {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+    align-items: start;
+    gap: var(--s-5);
+  }
+  section {
+    padding-top: var(--s-5);
+    border-top: var(--border-width) solid var(--c-line);
+  }
+  summary {
+    min-height: var(--hit);
+    cursor: pointer;
+    line-height: var(--hit);
+  }
+  summary:focus-visible {
+    outline: var(--ring-width) solid var(--c-ring);
+    outline-offset: var(--ring-offset);
+  }
+  .group {
+    padding-top: var(--s-4);
+  }
+  .organize {
+    border-top: var(--border-width) solid var(--c-line);
+    padding-top: var(--s-4);
+  }
+  p {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  .muted {
+    color: var(--c-text-2);
+    font: var(--fw-caption) var(--fs-caption) / var(--lh-caption)
+      var(--font-prose);
+  }
+  .problem {
+    color: var(--c-bad);
+    font: var(--fw-caption) var(--fs-caption) / var(--lh-caption)
+      var(--font-prose);
+  }
+  .key-zone {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-4);
+    min-width: 0;
+    padding: var(--s-5);
+    border: var(--border-width) dashed var(--c-control);
+    border-radius: var(--r-2);
+    background: var(--c-panel);
+  }
+  .key-zone.dropping {
+    border-color: var(--c-accent);
+    background: var(--c-selected);
+  }
+  .key-zone.bad {
+    border-color: var(--c-bad);
+  }
+  .key-actions,
+  .saved {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s-4);
+  }
+  .key-file {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    box-sizing: border-box;
+    min-height: max(var(--h-md), var(--hit));
+    margin: 0;
+    padding: 0 var(--s-5);
+    border: var(--border-width) solid var(--c-line-strong);
+    border-radius: var(--r-2);
+    background: var(--c-raised);
+    color: var(--c-text);
     font: inherit;
-    font-size: 11px;
     cursor: pointer;
   }
-  @container host-editor (max-width: 600px) {
-    .editor-content {
-      padding: 12px;
-    }
-    .editor-tools {
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 14px;
-    }
-    .section-nav {
-      flex: 1 0 100%;
-    }
-    .settings-search {
-      flex: 1 0 100%;
-    }
-    .protocol-grid {
-      grid-template-columns: minmax(0, 1fr) 78px 70px;
-      gap: 8px;
-    }
-    .manage-heading {
-      padding: 0 12px;
-    }
-    .editor-footer {
-      padding: 10px 12px;
-      gap: 8px;
-    }
-    .editor-footer button {
-      padding: 0 12px;
-      flex-shrink: 0;
-    }
-    .optional {
-      margin-left: 3px;
-      letter-spacing: 0;
-    }
-    .pin-copy {
-      flex-direction: column;
-    }
+  .key-file:hover {
+    background: var(--c-hover);
   }
-  @container host-editor (max-width: 390px) {
-    .organization {
-      grid-template-columns: 1fr;
-      gap: 0;
+  .key-file:focus-within {
+    outline: var(--ring-width) solid var(--c-ring);
+    outline-offset: var(--ring-offset);
+  }
+  .key-file input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .paste {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    min-height: max(var(--h-md), var(--hit));
+    margin: 0;
+    padding: var(--s-2) var(--s-4);
+    border: var(--border-width) solid var(--c-control);
+    border-radius: var(--r-2);
+    background: var(--c-raised);
+    color: var(--c-text);
+    font: var(--fw-body) var(--fs-input) / var(--lh-body) var(--font-mono);
+  }
+  .paste::placeholder {
+    color: var(--c-text-3);
+  }
+  .paste:focus-visible {
+    outline: var(--ring-width) solid var(--c-ring);
+    outline-offset: var(--ring-offset);
+  }
+  .results {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    gap: var(--s-4);
+    max-height: 40%;
+    overflow: auto;
+    padding: var(--s-4) var(--inset);
+  }
+  .editor-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    flex: none;
+    gap: var(--s-4);
+    padding: var(--s-4) var(--inset);
+    border-top: var(--border-width) solid var(--c-line);
+    background: var(--c-bar);
+  }
+  .moved {
+    flex: 1 0 100%;
+    color: var(--c-warn);
+  }
+  .wide {
+    display: flex;
+    gap: var(--s-4);
+  }
+  .test {
+    margin-right: auto;
+  }
+  .narrow {
+    display: none;
+  }
+  .primary-action {
+    display: flex;
+    flex-direction: column;
+  }
+  @container host-editor (max-width: 480px) {
+    .wide {
+      display: none;
+    }
+    .narrow {
+      display: flex;
+    }
+    .primary-action {
+      flex: 1;
     }
   }
 </style>

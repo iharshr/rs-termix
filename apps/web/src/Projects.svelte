@@ -1,140 +1,178 @@
 <script lang="ts">
-  import { onMount, onDestroy, tick } from 'svelte';
+  import type { Api } from './transport';
+  import { onMount, onDestroy } from 'svelte';
   import {
-    FolderGit2,
-    FileCode2,
-    GitCompareArrows,
-    Play,
+    ArrowLeft,
     Bot,
-    ShieldCheck,
-    Save,
+    ChevronDown,
+    FileCode2,
+    FolderGit2,
+    GitCompareArrows,
     RefreshCw,
-    Square,
+    Save,
   } from '@lucide/svelte';
+  import Banner from './lib/Banner.svelte';
+  import Badge from './lib/Badge.svelte';
+  import Button from './lib/Button.svelte';
+  import ConfirmDialog from './lib/ConfirmDialog.svelte';
+  import Field from './lib/Field.svelte';
+  import Menu from './lib/Menu.svelte';
+  import Select from './lib/Select.svelte';
+  import TextArea from './lib/TextArea.svelte';
+  import TextInput from './lib/TextInput.svelte';
+  import VirtualList from './lib/VirtualList.svelte';
+  import { plain } from './lib/format';
+  import { slow } from './lib/slow.svelte';
   import ProjectOutput from './ProjectOutput.svelte';
-  type Tool = {
-    name: string;
-    found: boolean;
-    path: string;
-    version: string;
-  };
-  const toolNames: Record<string, string> = {
-    terraform: 'Terraform',
-    'ansible-playbook': 'Ansible',
-    git: 'Git',
-  };
-  type Field = {
-    line: number;
-    kind: string;
-    label: string;
-    value: string;
-    prefix: string;
-    suffix: string;
-  };
-  type Reply = {
-    project?: string;
-    source?: string;
-    revision?: string;
-    text?: string;
-    detail?: string;
-    ticket?: string;
-    job?: string;
-    prompt?: string;
-    running?: boolean;
-    files?: string[];
-    recent?: string[];
-    fields?: Field[];
-    changes?: { name: string; action: string }[];
-    output?: string;
-    tools?: Tool[];
-  };
-  type Op = Record<string, string | boolean>;
+  import Review from './projects/Review.svelte';
+  import RunView from './projects/RunView.svelte';
+  import {
+    clean,
+    inventories,
+    toolNames,
+    type Field as Value,
+    type Op,
+    type Question,
+    type Reply,
+    type Run,
+    type Tool,
+  } from './projects/api';
+
   let {
-    request,
+    api,
     onprepare,
     onstate,
+    enabled = true,
   }: {
-    request: <T>(path: string, init?: RequestInit) => Promise<T>;
+    api: Api;
     onprepare: (text: string) => void;
     onstate: (blocked: boolean) => void;
+    /** False: project access is off, and a draft cannot be saved. */
+    enabled?: boolean;
   } = $props();
+  const OFF = 'Projects access is off.';
+  async function copyDraft() {
+    try {
+      await navigator.clipboard.writeText(text);
+      note = 'Draft copied.';
+    } catch {
+      error = 'Could not copy. Select the text and copy it.';
+    }
+  }
+
+  /** The names of the files, so that a reloaded page can list them again. */
+  const REMEMBERED = 'rs-termix.project';
+  /** A review ticket is good for 10 minutes; do not send one that is nearly old. */
+  const TICKET = 590_000;
+  const BUSY_RUNTIME = 'Wait for the running project job to finish';
+  const UNTRUSTED = 'Trust this project before planning.';
+  /** The same refusal, as the reviewed actions word it. */
+  const UNCONFIRMED = 'Confirm project trust before running any tool';
+
   let source = $state(''),
     branch = $state(''),
     project = $state(''),
     resolved = $state(''),
-    files = $state<string[]>([]),
-    recent = $state<string[]>([]),
+    files = $state.raw<string[]>([]),
+    recent = $state.raw<string[]>([]),
     file = $state(''),
     revision = $state(''),
     text = $state(''),
     saved = $state(''),
-    fields = $state<Field[]>([]),
+    fields = $state.raw<Value[]>([]),
     trusted = $state(false),
     busy = $state(false),
-    running = $state(false),
-    detail = $state(''),
+    note = $state(''),
     error = $state(''),
+    pollError = $state(''),
     inventory = $state(''),
     limit = $state('all'),
     tags = $state(''),
-    job = $state(''),
-    review = $state<{
-      op: Op;
-      detail: string;
-      ticket: string;
-      changes: { name: string; action: string }[];
-    } | null>(null),
+    question = $state<Question | null>(null),
+    trust = $state<{ action: string; busy: boolean } | null>(null),
     view = $state('visual'),
     discard = $state<(() => void) | null>(null),
-    changes = $state<{ name: string; action: string }[]>([]),
     tools = $state<Tool[]>([]),
     checkingTools = $state(true),
     cancelling = $state(false),
-    // Output of the last run or clone. It stays while files are edited.
-    run = $state<{ id: string; title: string; output: string } | null>(null);
+    run = $state.raw<Run | null>(null),
+    showRun = $state(false),
+    /** On a narrow pane: the file list instead of the file. */
+    listing = $state(false),
+    clone = $state<{ id: number; output: string } | null>(null),
+    now = $state(Date.now());
+
+  const running = $derived(!!run?.running);
   // Unknown is not missing: the engine reports a missing tool itself.
   const missing = (name: string) =>
     tools.some((tool) => tool.name === name && !tool.found);
   const localPath = $derived(/^(\/|[a-z]:[\\/]|\\\\)/i.test(source.trim()));
   const needsGit = $derived(!!source.trim() && !localPath && missing('git'));
   const dirty = $derived(text !== saved);
+  const lines = $derived(text.split('\n'));
   const terraform = $derived(/\.(tf|tfvars)$/.test(file));
   const executable = $derived(terraform || /\.ya?ml$/.test(file));
   const runner = $derived(terraform ? 'terraform' : 'ansible-playbook');
-  const unavailable = $derived(executable && missing(runner));
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let destroyed = false;
-  let reviewPanel = $state<HTMLElement>();
-  let pollFailures = 0;
-  function clearResults() {
-    detail = '';
-    job = '';
-    changes = [];
-    review = null;
-  }
-  const api = (op: Op) =>
-    request<Reply>('/api/projects', {
+  const candidates = $derived(inventories(files, file));
+  const reason = $derived(
+    missing(runner)
+      ? `${toolNames[runner]} is not installed on the computer running rs-termix. Install it, then check again. If you changed PATH, restart rs-termix first.`
+      : dirty
+        ? 'Save this draft before running tools.'
+        : running
+          ? 'Wait for the running job to finish.'
+          : terraform
+            ? undefined
+            : !candidates.length
+              ? 'This project has no inventory file (hosts, inventory or .ini).'
+              : !inventory
+                ? 'Choose an inventory file.'
+                : !limit.trim()
+                  ? 'Enter a host limit.'
+                  : undefined,
+  );
+  const editable = (field: Value) =>
+    lines[field.line - 1]?.replace(/\r$/, '') ===
+    field.prefix + field.value + field.suffix;
+  const waiting = slow(() => busy);
+
+  let timer: ReturnType<typeof setTimeout> | undefined,
+    following: { close(): void } | undefined,
+    destroyed = false,
+    polling = false,
+    pollFailures = 0;
+
+  const call = (op: Op | (Record<string, unknown> & { action: string })) =>
+    api.request<Reply>('/api/projects', {
       method: 'POST',
       body: JSON.stringify(op),
     });
+  const message = (e: unknown, fallback = 'Project request failed') =>
+    plain(e instanceof Error ? e.message : fallback, 600);
+
   $effect(() => {
     onstate(dirty || running || busy);
   });
+  // A review that is open when access goes cannot be approved.
   $effect(() => {
-    text;
-    source;
-    branch;
-    file;
-    inventory;
-    limit;
-    tags;
-    trusted;
-    review = null;
+    if (!enabled) question = null;
   });
+  // The remaining time of a saved plan, while it can still be applied.
+  $effect(() => {
+    const until = run?.validUntil ?? 0;
+    now = Date.now();
+    if (until <= now) return;
+    const clock = setInterval(() => {
+      now = Date.now();
+      if (now >= until) clearInterval(clock);
+    }, 1000);
+    return () => clearInterval(clock);
+  });
+
   async function checkTools() {
     checkingTools = true;
     try {
-      tools = (await api({ action: 'tools' })).tools || [];
+      tools = (await call({ action: 'tools' })).tools || [];
     } catch {
       tools = [];
     } finally {
@@ -143,23 +181,225 @@
   }
   onMount(() => {
     void checkTools();
-    api({ action: 'recent' })
+    call({ action: 'recent' })
       .then((r) => (recent = r.recent || []))
-      .catch((e) => (error = e.message));
+      .catch((e) => (error = message(e)));
+    void attach();
   });
   onDestroy(() => {
     destroyed = true;
-    clearTimeout(timer);
+    stopFollowing();
   });
+
+  function remember() {
+    try {
+      sessionStorage.setItem(REMEMBERED, JSON.stringify({ project, files }));
+    } catch {}
+  }
+  function remembered(id: string): string[] | undefined {
+    try {
+      const kept = JSON.parse(sessionStorage.getItem(REMEMBERED) || 'null');
+      if (kept?.project === id && Array.isArray(kept.files)) return kept.files;
+    } catch {}
+  }
+
+  /** Finds the run of a page that was loaded again: running, or to be applied. */
+  async function attach() {
+    let r: Reply;
+    try {
+      r = await call({ action: 'status', job: '' });
+    } catch {
+      // Nothing to find. The next action says what is wrong.
+      return;
+    }
+    if (destroyed || !r.job || busy) return;
+    // Every connect gives a new project ID, so the folder tells them apart.
+    if (project && r.source !== resolved) {
+      if (r.running)
+        error = `A job is running in ${plain(r.source ?? '', 600)}. Connect that folder to watch or cancel it.`;
+      return;
+    }
+    if (!project) {
+      project = r.project || '';
+      resolved = r.source || '';
+      source = resolved;
+      files = remembered(project) ?? (r.file ? [r.file] : []);
+      try {
+        const current = await call({ action: 'read', project, file: r.file! });
+        show(r.file!, current);
+      } catch {}
+    }
+    startRun(r);
+    // An old result waits behind "Show the last run"; what may have changed
+    // real infrastructure is shown.
+    if (!r.running && !r.validFor && !['apply', 'run'].includes(r.action ?? ''))
+      showRun = false;
+  }
+
+  function stopFollowing() {
+    clearTimeout(timer);
+    following?.close();
+    following = undefined;
+  }
+  function startRun(r: Reply, action = r.action || '') {
+    stopFollowing();
+    pollFailures = 0;
+    pollError = '';
+    cancelling = false;
+    const job = r.job || '';
+    run = {
+      job,
+      action,
+      file: r.file || file,
+      project: r.project || project,
+      revision: r.revision || revision,
+      running: !!r.running,
+      detail: r.detail || '',
+      phase: r.phase || '',
+      elapsed: r.elapsed || 0,
+      changes: r.changes || [],
+      plan: r.plan,
+      output: clean(r.output || ''),
+      streamed: false,
+      validUntil: r.validFor ? Date.now() + r.validFor * 1000 : 0,
+    };
+    showRun = true;
+    listing = false;
+    if (r.running) {
+      follow(job);
+      schedule(500);
+    }
+  }
+  function follow(job: string) {
+    if (!job) return;
+    let next = 0;
+    following = api.stream(
+      async (from) => {
+        const reply = await call({
+          action: 'stream',
+          job,
+          ...(from === undefined ? {} : { from }),
+        });
+        return reply as unknown as { id: string; ticket: string };
+      },
+      {
+        frame(frame) {
+          if (run?.job !== job || !run.running || frame.type !== 'output')
+            return;
+          const first = frame.first ?? next;
+          const seen = Math.max(0, next - first);
+          const added = (frame.lines as string[]).slice(seen);
+          const gap = frame.skipped || first > next;
+          next = Math.max(next, first + (frame.lines?.length ?? 0));
+          if (!added.length && !gap) return;
+          run = {
+            ...run,
+            streamed: true,
+            output:
+              (run.streamed ? run.output : '') +
+              (gap ? '[... some output omitted ...]\n' : '') +
+              added.map((line) => clean(line) + '\n').join(''),
+          };
+        },
+      },
+    );
+  }
+  function schedule(ms: number) {
+    clearTimeout(timer);
+    timer = setTimeout(poll, document.hidden ? Math.max(ms, 10_000) : ms);
+  }
+  function visible() {
+    if (!document.hidden && run?.running) schedule(0);
+  }
+  async function poll() {
+    const job = run?.job;
+    if (destroyed || !job) return;
+    // One at a time; a new run waits for the old request.
+    if (polling) return schedule(500);
+    polling = true;
+    try {
+      const r = await call({ action: 'status', job });
+      if (destroyed || run?.job !== job) return;
+      pollFailures = 0;
+      pollError = '';
+      const done = !r.running;
+      run = {
+        ...run,
+        running: !done,
+        detail: r.detail || '',
+        phase: r.phase || '',
+        elapsed: r.elapsed || 0,
+        changes: r.changes || [],
+        plan: r.plan,
+        output:
+          r.output && (done || !run.streamed) ? clean(r.output) : run.output,
+        validUntil: r.validFor ? Date.now() + r.validFor * 1000 : 0,
+      };
+      if (done) {
+        // The job is over, so a failed cancel request no longer matters.
+        cancelling = false;
+        following?.close();
+        following = undefined;
+      } else schedule(1000);
+    } catch (e) {
+      if (destroyed || run?.job !== job) return;
+      pollError = message(e, 'Unable to read job status');
+      const status = (e as { status?: number }).status;
+      // Only a refusal ends polling. A lost connection keeps the run
+      // cancellable until the runtime answers again.
+      if (status && status < 500 && ![401, 408, 429].includes(status)) {
+        stopFollowing();
+        run = {
+          ...run,
+          running: false,
+          unknown: true,
+          validUntil: 0,
+          plan: undefined,
+          detail:
+            'Job status is unavailable. Execution may still be running on the computer running rs-termix. Verify its state before starting another operation.',
+        };
+      } else if (++pollFailures >= 3) {
+        run = {
+          ...run,
+          detail:
+            'Job status is unavailable. The run may still be active on the computer running rs-termix. Retrying…',
+        };
+        schedule(5000);
+      } else schedule(2000);
+    } finally {
+      polling = false;
+    }
+  }
+  async function cancel() {
+    if (cancelling || !run) return;
+    const job = run.job;
+    cancelling = true;
+    error = '';
+    try {
+      const r = await call({ action: 'cancel', job });
+      // The next status poll reports the end of the job.
+      if (run?.job === job && run.running && r.running)
+        run = { ...run, detail: r.detail || run.detail };
+    } catch (e) {
+      cancelling = false;
+      error = message(e, 'Unable to cancel the run');
+    }
+  }
+
   async function work(fn: () => Promise<void>) {
-    if (busy || running) return;
+    if (busy) return;
     busy = true;
     error = '';
+    note = '';
     try {
       await fn();
     } catch (e) {
-      review = null;
-      error = e instanceof Error ? e.message : 'Project request failed';
+      question = null;
+      error = message(e);
+      const raw = (e as Error).message;
+      if (raw === UNTRUSTED || raw === UNCONFIRMED) trusted = false;
+      // Another page started a run: show it.
+      if (raw === BUSY_RUNTIME && !running) void attach();
     } finally {
       busy = false;
     }
@@ -169,231 +409,269 @@
     else fn();
   }
   async function connect() {
+    if (needsGit || !source.trim() || running) return;
     await work(async () => {
-      clearResults();
-      inventory = '';
-      limit = 'all';
-      tags = '';
       let r: Reply;
+      clone = null;
       try {
-        r = await api({ action: 'connect', source, branch });
+        r = await call({ action: 'connect', source, branch });
       } catch (e) {
         const { output } = e as { output?: string };
-        if (output)
-          run = { id: `clone-${Date.now()}`, title: 'Clone output', output };
+        if (output) clone = { id: Date.now(), output: clean(output) };
         throw e;
       }
+      stopFollowing();
+      run = null;
+      showRun = false;
       project = r.project || '';
-      run = r.output
-        ? { id: project, title: 'Clone output', output: r.output }
-        : null;
+      clone = r.output ? { id: Date.now(), output: clean(r.output) } : null;
       resolved = r.source || source;
       files = r.files || [];
       file = '';
       text = saved = '';
       fields = [];
       revision = '';
-      trusted = false;
-      review = null;
-      changes = [];
-      detail = r.detail || 'Project connected. Select a file to begin.';
+      inventory = '';
+      limit = 'all';
+      tags = '';
+      trusted = !!r.trusted;
+      note = r.detail || 'Project connected. Select a file to begin.';
+      remember();
     });
+  }
+  function show(name: string, r: Reply) {
+    file = name;
+    text = saved = r.text || '';
+    revision = r.revision || '';
+    fields = r.fields || [];
+    trusted = !!r.trusted;
+    const found = inventories(files, name);
+    if (!found.includes(inventory))
+      inventory = found.length === 1 ? found[0] : '';
   }
   async function read(name: string) {
     await work(async () => {
-      clearResults();
-      const r = await api({ action: 'read', project, file: name });
-      file = name;
-      text = saved = r.text || '';
-      revision = r.revision || '';
-      fields = r.fields || [];
-      review = null;
-      changes = [];
+      show(name, await call({ action: 'read', project, file: name }));
+      showRun = false;
+      listing = false;
     });
   }
   async function inspect() {
+    // The draft stays in the page while access is off.
+    if (!enabled) return;
     await work(async () => {
-      const r = await api({ action: 'inspect', project, file, text });
+      const r = await call({ action: 'inspect', project, file, text });
       fields = r.fields || [];
     });
   }
-  function update(field: Field, value: string) {
+  function update(field: Value, value: string) {
     if (busy || running) return;
-    const lines = text.split('\n');
-    const old = lines[field.line - 1];
-    const cr = old?.endsWith('\r') ? '\r' : '';
-    if (old?.replace(/\r$/, '') !== field.prefix + field.value + field.suffix) {
+    if (!editable(field)) {
       error =
         'Source changed. Refresh visual fields before editing this value.';
       return;
     }
-    lines[field.line - 1] = field.prefix + value + field.suffix + cr;
-    text = lines.join('\n');
+    const next = [...lines];
+    const cr = next[field.line - 1]?.endsWith('\r') ? '\r' : '';
+    next[field.line - 1] = field.prefix + value + field.suffix + cr;
+    text = next.join('\n');
     fields = fields.map((f) => (f === field ? { ...f, value } : f));
   }
-  async function prepare(action: string) {
+
+  /** The buttons that run a tool. Trust is asked first, once per project. */
+  function start(action: string) {
+    if (reason || busy) return;
+    if (!trusted) trust = { action, busy: false };
+    else void go(action, false);
+  }
+  async function go(action: string, again: boolean) {
+    if (action !== 'preview') return ask(action, again);
     await work(async () => {
-      review = null;
-      const op: Op = {
+      startRun(
+        await call({ action: 'preview', project, file, revision }),
+        'preview',
+      );
+    });
+  }
+  async function confirmTrust() {
+    const asked = trust;
+    if (!asked || asked.busy) return;
+    trust = { ...asked, busy: true };
+    try {
+      await call({ action: 'trust', project, on: true });
+      trusted = true;
+      trust = null;
+      await go(asked.action, true);
+    } catch (e) {
+      trust = null;
+      error = message(e);
+    }
+  }
+  async function revoke() {
+    error = '';
+    try {
+      await call({ action: 'trust', project, on: false });
+      trusted = false;
+    } catch (e) {
+      error = message(e);
+    }
+  }
+
+  function operation(action: string): Op {
+    if (action === 'apply' && run)
+      return {
         action,
-        project,
-        file,
-        revision,
-        ...(action === 'save'
-          ? { text }
-          : { trusted, ...(terraform ? {} : { inventory, limit, tags }) }),
+        project: run.project,
+        file: run.file,
+        revision: run.revision,
       };
-      const r = await api(op);
-      review = {
-        op,
+    return {
+      action,
+      project,
+      file,
+      revision,
+      ...(action === 'save'
+        ? { text }
+        : terraform
+          ? {}
+          : { inventory, limit, tags }),
+    };
+  }
+  /** Asks the runtime for a review and its ticket, then asks the user. */
+  async function ask(action: string, again: boolean, note = '', op?: Op) {
+    await work(async () => {
+      const sent = op ?? operation(action);
+      const r = await call(sent);
+      question = {
+        op: sent,
         detail: r.detail || '',
         ticket: r.ticket || '',
         changes: r.changes || [],
+        plan: r.plan,
+        made: Date.now(),
+        again,
+        note,
+        busy: false,
       };
-      await tick();
-      reviewPanel?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      reviewPanel?.focus({ preventScroll: true });
     });
   }
   async function approve() {
-    if (!review?.ticket) return;
-    const op: Op = { ...review.op, ticket: review.ticket };
+    const asked = question;
+    if (!asked?.ticket || asked.busy) return;
+    const action = String(asked.op.action);
+    const renew = () =>
+      ask(
+        action,
+        true,
+        'The review expired. Read it again before you approve.',
+        asked.op,
+      );
+    if (action === 'apply' && !(run && run.validUntil > Date.now())) {
+      question = null;
+      error = 'This plan expired. Plan again to apply.';
+      return;
+    }
+    // Busy also while an old review is made again: Cancel must not be undone.
+    question = { ...asked, busy: true };
+    if (Date.now() - asked.made > TICKET) return renew();
+    let expired = false;
     await work(async () => {
-      const r = await api(op);
-      clearResults();
-      detail = r.detail || '';
-      if (op.action === 'save') {
+      let r: Reply;
+      try {
+        r = await call({ ...asked.op, ticket: asked.ticket });
+      } catch (e) {
+        if ((e as { code?: string }).code !== 'review-expired') throw e;
+        expired = true;
+        return;
+      }
+      question = null;
+      if (action === 'save') {
         text = saved = r.text ?? text;
         revision = r.revision || '';
         fields = r.fields || [];
-      } else {
-        pollFailures = 0;
-        job = r.job || '';
-        running = !!r.running;
-        changes = r.changes || [];
-        cancelling = false;
-        run = {
-          id: job,
-          title: `Output · ${op.action} ${op.file}`,
-          output: r.output || '',
-        };
-        if (running) timer = setTimeout(poll, 500);
-      }
+        note = r.detail || '';
+        // A saved file ends the validity of a plan.
+        if (run) run = { ...run, validUntil: 0 };
+      } else startRun(r, action);
     });
-  }
-  async function poll() {
-    if (destroyed) return;
-    try {
-      const r = await api({ action: 'status', job });
-      if (destroyed) return;
-      // Drop the alert from a poll that has since recovered.
-      if (pollFailures) error = '';
-      pollFailures = 0;
-      detail = r.detail || '';
-      changes = r.changes || [];
-      running = !!r.running;
-      if (run) run.output = r.output || run.output;
-      if (running) timer = setTimeout(poll, 500);
-      else {
-        // The job is over, so a failed cancel request no longer matters.
-        cancelling = false;
-      }
-    } catch (e) {
-      error = e instanceof Error ? e.message : 'Unable to read job status';
-      review = null;
-      const status = (e as { status?: number }).status;
-      // Only a refusal ends polling. A lost connection keeps the run
-      // cancellable until the runtime answers again.
-      if (status && status >= 400 && status < 500) {
-        running = false;
-        job = '';
-        detail =
-          'Job status is unavailable. Execution may still be running on this runtime. Verify its state before starting another operation.';
-      } else if (++pollFailures >= 3) {
-        detail =
-          'Job status is unavailable. The run may still be active on this runtime. Retrying…';
-        timer = setTimeout(poll, 5000);
-      } else timer = setTimeout(poll, 2000);
-    }
-  }
-  async function cancel() {
-    if (cancelling) return;
-    cancelling = true;
-    error = '';
-    try {
-      const r = await api({ action: 'cancel', job });
-      // The next status poll reports the end of the job.
-      if (running && r.running) detail = r.detail || detail;
-    } catch (e) {
-      cancelling = false;
-      error = e instanceof Error ? e.message : 'Unable to cancel the run';
-    }
+    if (expired) await renew();
   }
   async function ai() {
     await work(async () => {
-      const r = await api({
+      const r = await call({
         action: 'ai',
         project,
         file,
         revision,
-        ...(job ? { job } : {}),
+        ...(run && !run.unknown ? { job: run.job } : {}),
       });
       onprepare(r.prompt || '');
     });
   }
-</script>
 
-{#snippet changeSummary(rows: { name: string; action: string }[])}
-  {#if rows.length}
-    <div
-      class="plan-totals"
-      aria-label={terraform ? 'Terraform plan totals' : 'Ansible recap'}
-    >
-      {#if !terraform}{#each rows as row}<span class={['total', row.name]}>
-            <strong>{row.action}</strong>
-            {row.name}
-          </span>{/each}{:else}
-        {#each [...new Set(rows.map((row) => row.action))] as action}
-          <span class={['total', action]}>
-            <strong>
-              {rows.filter((row) => row.action === action).length}
-            </strong>
-            {action === 'create'
-              ? 'to add'
-              : action === 'update'
-                ? 'to update'
-                : action === 'delete'
-                  ? 'to delete'
-                  : action === 'replace'
-                    ? 'to replace'
-                    : action}
-          </span>
-        {/each}{/if}
-    </div>
-    {#if terraform}{#each rows as change}<div class={['change', change.action]}>
-          <span>{change.action}</span><code>{change.name}</code>
-        </div>{/each}{/if}
-  {/if}
-{/snippet}
+  const advanced = () =>
+    (terraform
+      ? [
+          ['init', 'Init…'],
+          ['validate', 'Validate…'],
+          ['plan', 'Plan only…'],
+        ]
+      : [
+          ['syntax', 'Syntax check…'],
+          ['run', 'Run playbook…'],
+        ]
+    ).map(([action, label]) => ({
+      label,
+      reason,
+      run: () => start(action),
+    }));
+  const trustVerb = $derived(
+    !trust
+      ? ''
+      : trust.action === 'preview' || trust.action === 'plan'
+        ? 'Trust and plan'
+        : trust.action === 'check' || trust.action === 'syntax'
+          ? 'Trust and check'
+          : trust.action === 'run'
+            ? 'Trust and run'
+            : `Trust and ${trust.action}`,
+  );
+</script>
 
 <svelte:window
   onbeforeunload={(event) => {
-    if (dirty || running) {
+    // A run goes on in the runtime, and the page finds it again.
+    if (dirty) {
       event.preventDefault();
       event.returnValue = '';
     }
   }}
 />
+<svelte:document onvisibilitychange={visible} />
+
+{#snippet entry(name: string)}
+  <button
+    class={['entry', { selected: file === name }]}
+    aria-current={file === name || undefined}
+    disabled={busy}
+    onclick={() =>
+      file === name && dirty
+        ? ((showRun = false), (listing = false))
+        : guard(() => void read(name))}
+  >
+    <FileCode2 size={15} aria-hidden="true" /><span>
+      {plain(name, 300)}
+    </span>{#if file === name && dirty}<b aria-hidden="true">●</b>{/if}
+  </button>
+{/snippet}
+
 <section class="projects">
   <header>
-    <div class="heading">
-      <FolderGit2 size={23} />
-      <div>
-        <h1>Infrastructure projects</h1>
-        <p>Terraform & Ansible · This runtime</p>
-      </div>
+    <FolderGit2 size={22} aria-hidden="true" />
+    <div>
+      <h1>Infrastructure projects</h1>
+      <p>Terraform & Ansible on the computer running rs-termix</p>
     </div>
-    <span class="badge">Local workspace</span>
   </header>
   <form
     class="connect"
@@ -402,101 +680,178 @@
       guard(() => void connect());
     }}
   >
-    <label>
-      Project location<input
-        aria-label="Project location"
-        placeholder="/srv/infrastructure or owner/repository"
-        bind:value={source}
-        disabled={busy || running}
-      />
-    </label>
-    <label class="branch">
-      <span>Git branch <small>(optional)</small></span><input
-        placeholder="Repository default"
-        bind:value={branch}
-        disabled={busy || running}
-      />
-    </label>
-    <button
-      class="primary"
-      disabled={!source.trim() || needsGit || busy || running}
-      aria-describedby={needsGit ? 'project-git-missing' : undefined}
+    <div class="location">
+      <Field label="Project location">
+        {#snippet children(control)}
+          <TextInput
+            {...control}
+            placeholder="/srv/infrastructure or owner/repository"
+            bind:value={source}
+            disabled={busy || running}
+          />
+        {/snippet}
+      </Field>
+    </div>
+    <div class="branch">
+      <Field label="Git branch" optional>
+        {#snippet children(control)}
+          <TextInput
+            {...control}
+            placeholder="Repository default"
+            bind:value={branch}
+            disabled={busy || running}
+          />
+        {/snippet}
+      </Field>
+    </div>
+    <Button
+      type="submit"
+      variant={project ? 'secondary' : 'primary'}
+      icon={FolderGit2}
+      disabled={!source.trim() || busy || undefined}
+      reason={needsGit
+        ? 'Git is needed to clone from GitHub.'
+        : running
+          ? 'Wait for the running job to finish.'
+          : undefined}
     >
-      <FolderGit2 size={16} /> Connect project
-    </button>
+      Connect project
+    </Button>
   </form>
   <div class="tools" role="group" aria-label="Installed tools">
     {#if checkingTools && !tools.length}<span>Checking installed tools…</span>
     {:else if !tools.length}<span>Could not check installed tools.</span>
     {:else}{#each tools as tool (tool.name)}<span
-          class={['tool', { absent: !tool.found }]}
-          title={tool.found ? `${tool.path}\n${tool.version}` : undefined}
+          title={tool.found
+            ? clean(`${tool.path}\n${tool.version}`)
+            : undefined}
         >
-          {toolNames[tool.name] || tool.name}
-          {tool.found
-            ? tool.version.match(/\d+(\.\d+)+/)?.[0] || 'found'
-            : 'not found'}
+          <Badge tone={tool.found ? 'neutral' : 'warn'}>
+            {toolNames[tool.name] || plain(tool.name, 40)}
+            {tool.found
+              ? tool.version.match(/\d+(\.\d+)+/)?.[0] || 'found'
+              : 'not found'}
+          </Badge>
         </span>{/each}{/if}
-    <button disabled={checkingTools} onclick={checkTools}>
-      <RefreshCw size={13} /> Check again
-    </button>
-    {#if needsGit}<p id="project-git-missing">
-        Git is needed to clone from GitHub. Git not found on this runtime.
-        Install it, then check again. If you changed PATH, restart the runtime
-        first. You can also open a local folder.
+    <Button
+      size="sm"
+      variant="ghost"
+      icon={RefreshCw}
+      disabled={checkingTools}
+      onclick={checkTools}
+    >
+      Check again
+    </Button>
+    {#if needsGit}<p class="warning">
+        Git is needed to clone from GitHub. Git is not installed on the computer
+        running rs-termix. Install it, then check again. If you changed PATH,
+        restart rs-termix first. You can also open a local folder.
       </p>{/if}
   </div>
+  {#if !enabled}
+    <Banner tone="warn">
+      {OFF} Nothing can be saved or run until rs-termix is started with --enable-projects.
+      Your draft stays here.
+      {#snippet actions()}
+        <Button size="sm" onclick={() => void copyDraft()}>Copy draft</Button>
+      {/snippet}
+    </Banner>
+  {/if}
+  {#if error}<Banner tone="bad">{error}</Banner>{/if}
+  {#if note}<p class="note" role="status">{plain(note, 1000)}</p>{/if}
+  {#if waiting.current !== 'none' && busy}<p class="note" role="status">
+      {waiting.current === 'message'
+        ? 'Still working…'
+        : 'Preparing project request…'}
+    </p>{/if}
   {#if !project}<div class="welcome">
-      <FolderGit2 size={40} />
       <h2>Your infrastructure, in one workspace</h2>
       <p>
         Connect a local folder or clone a GitHub repository. Edit source or
-        individual fields, review your changes, then run the installed tools on
-        this runtime.
+        single values, then plan or check with the tools installed on the
+        computer running rs-termix. GitHub projects become editable local
+        copies; nothing is published for you.
       </p>
-      <div class="steps">
-        <span>01 · Connect</span><span>02 · Edit & review</span><span>
-          03 · Plan & run
-        </span>
-      </div>
-      <p>
-        GitHub projects become editable local copies. Changes stay on this
-        runtime until you publish them yourself.
-      </p>
-      {#if recent.length}<h3>Recent local projects</h3>
-        {#each recent as path}<button
-            class="recent"
-            onclick={() => (source = path)}
-          >
-            {path}
-          </button>{/each}{/if}
+      {#if recent.length}<h3>Recent projects</h3>
+        <ul>
+          {#each recent as path (path)}<li>
+              <Button
+                variant="ghost"
+                icon={FolderGit2}
+                disabled={busy}
+                onclick={() => {
+                  source = path;
+                  branch = '';
+                  void connect();
+                }}
+              >
+                {plain(path, 600)}
+              </Button>
+            </li>{/each}
+        </ul>{/if}
     </div>
   {:else}
-    <div class="project-path" title={resolved}>
-      <FolderGit2 size={15} />{resolved}
+    <div class="project-path">
+      <FolderGit2 size={15} aria-hidden="true" />
+      <span>{plain(resolved, 600)}</span>
+      {#if trusted}<Badge tone="ok">Trusted</Badge>
+        <Button size="sm" variant="ghost" onclick={revoke}>Revoke</Button>{/if}
+      {#if run && !showRun}<Button size="sm" onclick={() => (showRun = true)}>
+          {running ? 'Show the running job' : 'Show the last run'}
+        </Button>{/if}
     </div>
-    <div class="editor-layout">
+    <div class={['editor-layout', { listing: listing || (!file && !showRun) }]}>
       <aside aria-label="Project files">
-        <h2>EXPLORER <span>{files.length}</span></h2>
-        {#each files as name}<button
-            class={{ selected: file === name }}
-            disabled={busy || running}
-            onclick={() => guard(() => void read(name))}
-          >
-            <FileCode2 size={15} /><span>
-              {name}
-            </span>{#if file === name && dirty}<b>●</b>{/if}
-          </button>{/each}{#if !files.length}<p>
-            No supported project files found.
-          </p>{/if}
+        <h2>Files <span>{files.length}</span></h2>
+        {#if files.length > 100}
+          <div class="long">
+            <VirtualList
+              items={files}
+              key={(name) => name}
+              height={32}
+              label="Files"
+              as="list"
+            >
+              {#snippet row(name)}{@render entry(name)}{/snippet}
+            </VirtualList>
+          </div>
+        {:else}{#each files as name (name)}{@render entry(name)}{/each}{/if}
+        {#if !files.length}<p>No supported project files found.</p>{/if}
       </aside>
       <div class="editor">
-        {#if file}<div class="filebar">
-            <span>
-              <FileCode2 size={16} />{file}{#if dirty}<small>
-                  Unsaved
-                </small>{/if}
-            </span><button
+        <div class="back">
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={ArrowLeft}
+            onclick={() => (listing = true)}
+          >
+            Files
+          </Button>
+        </div>
+        {#if run && showRun}
+          <RunView
+            {run}
+            {now}
+            {busy}
+            {cancelling}
+            error={pollError}
+            onback={() => (showRun = false)}
+            oncancel={cancel}
+            onapply={() =>
+              trusted
+                ? void ask('apply', false)
+                : (trust = { action: 'apply', busy: false })}
+          />
+        {:else if file}
+          <div class="filebar">
+            <span class="name">
+              <FileCode2 size={16} aria-hidden="true" />{plain(file, 300)}
+              {#if dirty}<Badge tone="warn">Unsaved</Badge>{/if}
+            </span>
+            <Button
+              size="sm"
+              variant="ghost"
               disabled={!dirty || busy || running}
               onclick={() =>
                 guard(() => {
@@ -505,768 +860,475 @@
                 })}
             >
               Discard draft
-            </button>
-            <button
-              disabled={!dirty || busy || running}
-              onclick={() => prepare('save')}
+            </Button>
+            <Button
+              size="sm"
+              icon={Save}
+              disabled={!dirty || busy || running || !enabled || undefined}
+              reason={enabled ? undefined : OFF}
+              onclick={() => void ask('save', false)}
             >
-              <Save size={15} /> Review save
-            </button>
+              Review save
+            </Button>
           </div>
           <div class="modes" role="group" aria-label="Editor view">
-            {#each ['visual', 'source', 'diff'] as mode}<button
-                class={{ selected: view === mode }}
+            {#each [['visual', 'Visual editor'], ['source', 'Source'], ['diff', 'Changes']] as [mode, label] (mode)}
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={mode === 'diff' ? GitCompareArrows : undefined}
+                pressed={view === mode}
                 onclick={() => (view = mode)}
               >
-                {#if mode === 'diff'}<GitCompareArrows
-                    size={15}
-                  />{/if}{mode === 'visual'
-                  ? 'Visual editor'
-                  : mode === 'source'
-                    ? 'Source'
-                    : 'Changes'}
-              </button>{/each}<button
-              class="refresh"
-              disabled={busy || running}
-              onclick={inspect}
-            >
-              <RefreshCw size={14} /> Refresh fields
-            </button>
+                {label}
+              </Button>
+            {/each}
+            <span class="refresh">
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={RefreshCw}
+                disabled={busy || running || undefined}
+                reason={enabled ? undefined : OFF}
+                onclick={inspect}
+              >
+                Refresh fields
+              </Button>
+            </span>
           </div>
-          {#if view === 'source'}<textarea
-              class="source"
-              aria-label="Project source"
-              bind:value={text}
-              disabled={busy || running}
-              spellcheck="false"></textarea>
+          {#if view === 'source'}
+            <div class="source">
+              <TextArea
+                aria-label="Project source"
+                rows={14}
+                bind:value={text}
+                disabled={busy || running}
+              />
+            </div>
           {:else if view === 'diff'}<div class="diff">
               <div>
                 <h3>Saved source</h3>
-                <pre>{saved}</pre>
+                <pre>{clean(saved)}</pre>
               </div>
               <div>
                 <h3>Working draft</h3>
-                <pre>{text}</pre>
+                <pre>{clean(text)}</pre>
               </div>
             </div>
           {:else}<div class="visual">
-              <div class="visual-note">
+              <p>
                 Edit literal values below, including quotes for strings. Use
                 Source for expressions and structural changes.
-              </div>
-              {#each fields as field}{#if field.kind === 'block'}<h3
-                    class="block"
-                  >
-                    <span>◇</span>{field.label}<small>Line {field.line}</small>
-                  </h3>{:else}<label class="field">
-                    <span>
-                      {field.label}<small>Line {field.line}</small>
-                    </span><input
-                      aria-label={field.label}
+              </p>
+              {#each fields as field (field.line)}{#if field.kind === 'block'}<h3>
+                    {plain(field.label, 300)}<small>Line {field.line}</small>
+                  </h3>{:else}<div class="value">
+                    <span aria-hidden="true">
+                      {plain(field.label, 300)}<small>Line {field.line}</small>
+                    </span>
+                    <TextInput
+                      aria-label={plain(field.label, 300)}
                       value={field.value}
-                      disabled={busy ||
-                        running ||
-                        text.split('\n')[field.line - 1]?.replace(/\r$/, '') !==
-                          field.prefix + field.value + field.suffix}
+                      disabled={busy || running || !editable(field)}
                       oninput={(e) => update(field, e.currentTarget.value)}
                     />
-                  </label>{/if}{/each}{#if !fields.length}<p>
+                  </div>{/if}{/each}{#if !fields.length}<p>
                   No editable fields found. Open Source to edit this file.
                 </p>{/if}
             </div>{/if}
           <div class="runbar">
-            <div class="run-heading">
-              <Play size={17} /><strong>Review & execute</strong><span>
-                Installed tools · This runtime
-              </span>
-            </div>
-            <label class="trust">
-              <input
-                type="checkbox"
-                bind:checked={trusted}
-                disabled={running || busy}
-              />I trust this project's providers, modules and tasks to run on
-              this runtime.
-            </label>{#if !terraform && executable}<div class="options">
-                <label>
-                  Inventory file<input
-                    placeholder="inventory.ini"
-                    list="project-inventories"
-                    bind:value={inventory}
-                    disabled={busy || running}
-                  />
-                </label><label>
-                  Host limit<input
-                    bind:value={limit}
-                    disabled={busy || running}
-                  />
-                </label><label>
-                  Tags (optional)<input
-                    bind:value={tags}
-                    disabled={busy || running}
-                  />
-                </label>
-              </div>{/if}
-            <div class="run-actions">
-              {#if executable}{#each terraform ? ['init', 'validate', 'plan', 'apply'] : ['syntax', 'check', 'run'] as action}<button
-                    aria-describedby={unavailable
-                      ? 'project-tool-missing'
-                      : undefined}
-                    disabled={unavailable ||
-                      busy ||
-                      running ||
-                      dirty ||
-                      !trusted ||
-                      (!terraform && (!inventory || !limit))}
-                    onclick={() => prepare(action)}
-                  >
-                    {action === 'apply' || action === 'run'
-                      ? 'Review '
-                      : ''}{action}
-                  </button>{/each}{/if}<button
-                disabled={busy || running || dirty}
+            {#if executable && !terraform}
+              <div class="options">
+                <Field label="Inventory file">
+                  {#snippet children(control)}
+                    <Select
+                      {...control}
+                      bind:value={inventory}
+                      placeholder="Choose an inventory"
+                      options={candidates.map((name) => ({
+                        value: name,
+                        label: plain(name, 300),
+                      }))}
+                      disabled={busy || running}
+                    />
+                  {/snippet}
+                </Field>
+                <Field label="Host limit">
+                  {#snippet children(control)}
+                    <TextInput
+                      {...control}
+                      bind:value={limit}
+                      disabled={busy || running}
+                    />
+                  {/snippet}
+                </Field>
+                <Field label="Tags" optional>
+                  {#snippet children(control)}
+                    <TextInput
+                      {...control}
+                      bind:value={tags}
+                      disabled={busy || running}
+                    />
+                  {/snippet}
+                </Field>
+              </div>
+            {/if}
+            <div class="actions">
+              {#if executable}
+                <Button
+                  variant="primary"
+                  {busy}
+                  {reason}
+                  onclick={() => start(terraform ? 'preview' : 'check')}
+                >
+                  {terraform ? 'Plan' : 'Check…'}
+                </Button>
+                <Menu label="Advanced" items={advanced}>
+                  {#snippet trigger(props)}
+                    <Button {...props} icon={ChevronDown}>Advanced</Button>
+                  {/snippet}
+                </Menu>
+              {/if}
+              <Button
+                variant="ghost"
+                icon={Bot}
+                disabled={busy || undefined}
+                reason={running
+                  ? 'Wait for the running job to finish.'
+                  : dirty
+                    ? 'Save this draft before preparing AI context.'
+                    : undefined}
                 onclick={ai}
               >
-                <Bot size={16} /> Prepare AI context
-              </button>
+                Prepare AI context
+              </Button>
             </div>
-            {#if unavailable}<p class="warning" id="project-tool-missing">
-                {toolNames[runner]} not found on this runtime. Install it, then check
-                again. If you changed PATH, restart the runtime first.
-              </p>{/if}
-            {#if dirty}<p>
-                Save this draft before running tools or preparing AI context.
+            {#if executable && reason}<p class="reason" aria-hidden="true">
+                {reason}
               </p>{/if}
           </div>
         {:else}<div class="welcome">
-            <FileCode2 size={34} />
             <h2>Select a project file</h2>
             <p>
               Choose a Terraform configuration, variables file or Ansible
-              playbook from Explorer.
+              playbook from the file list.
             </p>
           </div>{/if}
       </div>
     </div>
   {/if}
-  <datalist id="project-inventories">
-    {#each files.filter((name) => name !== file) as name}<option value={name}
-      ></option>{/each}
-  </datalist>
-  {#if busy}<p role="status">Preparing project request…</p>{/if}
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
-  {#if review}<section
-      class="review"
-      aria-label="Review project action"
-      tabindex="-1"
-      bind:this={reviewPanel}
-    >
-      <h2><ShieldCheck size={19} /> Review {review.op.action}</h2>
-      <pre>{review.detail}</pre>
-      {@render changeSummary(review.changes)}
-      {#if review.op.action === 'save'}<div class="diff">
-          <div>
-            <h3>Before</h3>
-            <pre>{saved}</pre>
-          </div>
-          <div>
-            <h3>After</h3>
-            <pre>{text}</pre>
-          </div>
-        </div>{/if}<button
-        class="primary"
-        disabled={busy || !review.ticket}
-        onclick={approve}
-      >
-        Approve {review.op.action}
-      </button><button disabled={busy} onclick={() => (review = null)}>
-        Cancel review
-      </button>
-    </section>{/if}
-  {#if detail}<section
-      class={['result', { unsuccessful: /^(Failed|Cancelled)\./.test(detail) }]}
-      aria-label="Project results"
-    >
-      <div class="result-heading">
-        <h2>{running ? '● Running on this runtime' : 'Activity & results'}</h2>
-        {#if running && job}<button
-            class="danger"
-            disabled={cancelling}
-            onclick={cancel}
-          >
-            <Square size={13} />
-            {cancelling ? 'Cancelling…' : 'Cancel run'}
-          </button>{/if}
-      </div>
-      <pre role="status">{detail}</pre>
-      {@render changeSummary(changes)}
-    </section>{/if}
-  {#if run}{#key run.id}<ProjectOutput
-        title={run.title}
-        output={run.output}
+  {#if clone}{#key clone.id}<ProjectOutput
+        title="Clone output"
+        output={clone.output}
       />{/key}{/if}
-  {#if discard}<div
-      class="discard"
-      role="alertdialog"
-      aria-label="Unsaved project draft"
-    >
-      <h2>Discard unsaved changes?</h2>
-      <p>Your working draft has not been saved.</p>
-      <button
-        onclick={() => {
-          const next = discard;
-          discard = null;
-          next?.();
-        }}
-      >
-        Discard draft
-      </button><button class="primary" onclick={() => (discard = null)}>
-        Keep editing
-      </button>
-    </div>{/if}
 </section>
 
+<Review
+  {question}
+  root={resolved}
+  {saved}
+  {text}
+  onconfirm={approve}
+  oncancel={() => (question = null)}
+/>
+<ConfirmDialog
+  open={!!trust}
+  title="Trust this project?"
+  verb={trustVerb}
+  tone="default"
+  busy={trust?.busy}
+  backdrop={false}
+  onconfirm={confirmTrust}
+  oncancel={() => (trust = null)}
+>
+  {#snippet body()}
+    <p>
+      {terraform
+        ? 'Planning runs code from this folder on the computer running rs-termix with your permissions: Terraform providers, modules and data sources.'
+        : 'This runs code from this folder on the computer running rs-termix with your permissions: playbooks, inventory scripts and plugins.'}
+      rs-termix does not sandbox it. Only continue if you know where the project came
+      from.
+    </p>
+    <p class="path">{plain(resolved, 600)}</p>
+  {/snippet}
+</ConfirmDialog>
+<ConfirmDialog
+  open={!!discard}
+  title="Discard unsaved changes?"
+  body="Your working draft has not been saved."
+  verb="Discard draft"
+  cancel="Keep editing"
+  onconfirm={() => {
+    const next = discard;
+    discard = null;
+    next?.();
+  }}
+  oncancel={() => (discard = null)}
+/>
+
 <style>
-  .plan-totals {
+  .projects {
+    container: projects / inline-size;
+    box-sizing: border-box;
+    max-width: 100rem;
+    min-width: 0;
+    margin: auto;
+    padding: var(--inset);
+    color: var(--c-text);
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: var(--s-5);
+    margin-bottom: var(--s-5);
+  }
+  h1 {
+    margin: 0;
+    font: var(--fw-title) var(--fs-title) / var(--lh-title) var(--font-mono);
+  }
+  h2,
+  h3 {
+    margin: 0 0 var(--s-4);
+    font: var(--fw-title) var(--fs-body) / var(--lh-body) var(--font-mono);
+    overflow-wrap: anywhere;
+  }
+  p {
+    color: var(--c-text-2);
+    font: var(--fw-body) var(--fs-caption) / var(--lh-body) var(--font-prose);
+    overflow-wrap: anywhere;
+  }
+  header p {
+    margin: 0;
+  }
+  .connect {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
-    margin: 14px 0;
+    align-items: flex-end;
+    gap: var(--s-5);
   }
-  .total {
-    padding: 5px 9px;
-    border: 1px solid #ffffff20;
-    border-radius: 5px;
-    font-size: 12px;
-    background: #ffffff07;
+  .location {
+    flex: 3 1 16rem;
   }
-  .total strong {
-    font-size: 17px;
-    margin-right: 4px;
-  }
-  .create {
-    color: #86d9a1;
-  }
-  .update {
-    color: #a1c7ff;
-  }
-  .replace {
-    color: #ffd183;
-    border-color: #d6943a65;
-  }
-  .failed,
-  .unreachable {
-    color: #ff9d9d;
-    border-color: #e0707065;
-  }
-  .changed {
-    color: #ffd183;
-  }
-  .ok {
-    color: #86d9a1;
-  }
-  .delete {
-    color: #ff9d9d;
-    border-color: #e0707065;
-  }
-  .change.replace span,
-  .change.delete span {
-    color: inherit;
+  .branch {
+    flex: 1 1 10rem;
   }
   .tools {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
-    margin-top: 10px;
-    min-height: 30px;
-    font-size: 12px;
-    color: var(--muted, #999);
-  }
-  .tool {
-    padding: 4px 9px;
-    border: 1px solid #ffffff20;
-    border-radius: 5px;
-  }
-  .tool.absent,
-  .tools p,
-  p.warning {
-    color: #ffd183;
-  }
-  .tool.absent {
-    border-color: #d6943a65;
+    gap: var(--s-4);
+    margin: var(--s-4) 0;
+    color: var(--c-text-2);
+    font-size: var(--fs-caption);
   }
   .tools p {
     flex-basis: 100%;
     margin: 0;
   }
-  .result-heading {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 10px;
-    min-height: 30px;
-  }
-  .result-heading h2 {
-    margin: 0;
-  }
-  .danger {
-    color: #ffb2af;
-    border-color: #e0707065;
-    min-width: 120px;
-  }
-  .unsuccessful {
-    border-color: #e0707065;
-  }
-  .review:focus {
-    outline: 1px solid var(--accent);
-    outline-offset: 3px;
-  }
-  .projects {
-    padding: 16px;
-    max-width: 1600px;
-    margin: auto;
-    color: var(--text, #eee);
-    min-width: 0;
-    box-sizing: border-box;
-  }
-  header,
-  .heading,
-  .filebar,
-  .filebar > span,
-  .modes,
-  .run-heading,
-  .run-actions,
-  .project-path {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  header {
-    justify-content: space-between;
-    margin-bottom: 12px;
-  }
-  h1 {
-    font-size: 18px;
-    margin: 0;
-  }
-  h2 {
-    font-size: 15px;
-  }
-  p {
-    color: var(--muted, #999);
-    font-size: 12px;
-    line-height: 1.7;
-  }
-  header p {
-    margin: 4px 0 0;
-  }
-  .badge,
-  small {
-    color: var(--muted, #999);
-    font-size: 11px;
-  }
-  .badge {
-    padding: 6px 10px;
-    border: 1px solid #ffffff20;
-    border-radius: 5px;
-  }
-  .connect {
-    display: flex;
-    align-items: end;
-    gap: 12px;
-    padding: 16px;
-    background: #ffffff04;
-    border: 1px solid #ffffff13;
-    border-radius: 5px;
-  }
-  .connect label:first-child {
-    flex: 1;
-  }
-  label {
-    font-size: 12px;
-    display: grid;
-    gap: 7px;
-  }
-  .branch {
-    width: 180px;
-  }
-  .run-heading > span {
-    color: #999;
-  }
-  input,
-  textarea {
-    background: #101114;
-    border: 1px solid #ffffff20;
-    color: inherit;
-    border-radius: 5px;
-    padding: 6px 8px;
-    width: 100%;
-    box-sizing: border-box;
-    font: inherit;
-  }
-  button {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 7px;
-    background: #ffffff07;
-    border: 1px solid #ffffff18;
-    border-radius: 5px;
-    padding: 5px 9px;
-    color: inherit;
-    font-size: 12px;
-    cursor: pointer;
-  }
-  button:hover {
-    background: #ffffff12;
-  }
-  button:disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
-  .primary {
-    background: var(--accent);
-    color: #17110b;
-    border-color: var(--accent);
+  p.warning,
+  p.reason {
+    color: var(--c-warn);
   }
   .welcome {
-    text-align: center;
-    padding: 24px 16px;
-    max-width: 650px;
+    max-width: 40rem;
     margin: auto;
+    padding: var(--s-6);
+    text-align: center;
   }
-  .welcome > :global(svg) {
-    color: var(--accent);
-  }
-  .steps {
-    display: flex;
-    justify-content: center;
-    gap: 16px;
-    margin: 16px 0;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .recent {
-    display: flex;
-    margin: 8px auto;
+  .welcome ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
   }
   .project-path {
-    font-size: 12px;
-    color: #aaa;
-    margin: 12px 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s-4);
+    margin: var(--s-5) 0;
+    font-size: var(--fs-caption);
+  }
+  .project-path > span:first-of-type {
+    min-width: 0;
+    margin-right: auto;
     overflow-wrap: anywhere;
   }
   .editor-layout {
     display: grid;
-    grid-template-columns: 190px minmax(0, 1fr);
-    border: 1px solid #ffffff18;
-    border-radius: 5px;
+    grid-template-columns: 14rem minmax(0, 1fr);
+    border: var(--border-width) solid var(--c-line);
+    border-radius: var(--r-2);
     overflow: hidden;
   }
   aside {
-    background: #ffffff03;
-    border-right: 1px solid #ffffff14;
-    padding: 12px 8px;
+    min-width: 0;
+    padding: var(--s-5) var(--s-4);
+    background: var(--c-panel);
+    border-right: var(--border-width) solid var(--c-line);
   }
   aside h2 {
-    font-size: 11px;
-    letter-spacing: 1px;
-    color: #aaa;
     display: flex;
     justify-content: space-between;
-    padding: 0 8px;
+    padding: 0 var(--s-4);
+    color: var(--c-text-2);
   }
-  aside button {
+  .long {
+    display: flex;
+    flex-direction: column;
+    height: 24rem;
+  }
+  .entry {
+    display: flex;
+    align-items: center;
+    gap: var(--s-4);
     width: 100%;
-    justify-content: start;
+    min-height: max(var(--h-md), var(--hit));
+    padding: var(--s-2) var(--s-4);
     border: 0;
+    border-radius: var(--r-2);
     background: none;
+    color: inherit;
+    font: inherit;
     text-align: left;
-    margin: 2px 0;
+    cursor: pointer;
   }
-  aside button span {
+  .entry span {
+    min-width: 0;
     overflow-wrap: anywhere;
+  }
+  .entry :global(svg) {
+    flex: none;
+  }
+  .entry:hover {
+    background: var(--c-hover);
+  }
+  .entry:focus-visible {
+    outline: var(--ring-width) solid var(--c-ring);
+    outline-offset: var(--ring-inset);
+  }
+  .entry.selected {
+    background: var(--c-selected);
+    color: var(--c-accent-text);
+  }
+  .editor {
     min-width: 0;
   }
-  aside :global(svg) {
-    flex-shrink: 0;
+  .back {
+    display: none;
   }
-  .selected {
-    background: #f5914518 !important;
-    color: var(--accent) !important;
-  }
-  .filebar {
-    border-bottom: 1px solid #ffffff14;
-    gap: 8px;
+  .filebar,
+  .modes,
+  .actions {
+    display: flex;
     flex-wrap: wrap;
-    padding: 8px 10px;
+    align-items: center;
+    gap: var(--s-4);
   }
-  .filebar > span {
-    margin-right: auto;
-    min-width: 0;
-    overflow-wrap: anywhere;
-  }
-  .filebar small {
-    color: #d9ad62;
-  }
+  .filebar,
   .modes {
-    padding: 10px;
-    border-bottom: 1px solid #ffffff12;
+    padding: var(--s-4) var(--s-5);
+    border-bottom: var(--border-width) solid var(--c-line);
+  }
+  .name {
+    display: flex;
+    align-items: center;
+    gap: var(--s-4);
+    min-width: 0;
+    margin-right: auto;
+    overflow-wrap: anywhere;
   }
   .refresh {
     margin-left: auto;
   }
-  .visual {
-    padding: 12px;
-    min-height: 150px;
-  }
-  .visual-note {
-    font-size: 11px;
-    color: #999;
-    margin-bottom: 12px;
-  }
-  .block {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    font-size: 13px;
-    border-bottom: 1px solid #ffffff10;
-    padding-bottom: 12px;
-  }
-  .block small {
-    margin-left: auto;
-  }
-  .block > span {
-    color: var(--accent);
-  }
-  .field {
-    display: grid;
-    grid-template-columns: minmax(110px, 1fr) minmax(130px, 2fr);
-    align-items: center;
-    margin: 12px 0;
-    gap: 15px;
-  }
-  .field > span {
-    color: #ddd;
-    display: grid;
-    gap: 5px;
-  }
-  .field input,
   .source,
-  pre {
-    font-family: 'JetBrains Mono Variable', monospace;
-    font-size: 12px;
+  .visual,
+  .runbar {
+    padding: var(--s-5);
   }
-  .source {
-    display: block;
+  .source :global(textarea) {
     width: 100%;
-    min-height: 240px;
-    resize: vertical;
-    border: 0;
-    border-radius: 0;
-    line-height: 1.6;
-    padding: 12px;
+    box-sizing: border-box;
     max-height: 60vh;
+  }
+  .visual h3 {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--s-5);
+    padding-bottom: var(--s-4);
+    border-bottom: var(--border-width) solid var(--c-line);
+  }
+  small {
+    color: var(--c-text-3);
+    font-size: var(--fs-caption);
+  }
+  .value {
+    display: grid;
+    grid-template-columns: minmax(7rem, 1fr) minmax(8rem, 2fr);
+    align-items: center;
+    gap: var(--s-5);
+    margin: var(--s-4) 0;
+  }
+  .value > span {
+    display: grid;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .diff {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 1px;
-    background: #ffffff14;
+    gap: var(--border-width);
+    background: var(--c-line);
   }
   .diff > div {
     min-width: 0;
-    background: #17181c;
-    padding: 12px;
+    padding: var(--s-5);
+    background: var(--c-panel);
   }
-  .diff h3 {
-    font-size: 11px;
-    color: var(--accent);
-  }
-  .diff > div:last-child {
-    background: #14201c;
-  }
-  .diff > div:first-child {
-    background: #241a1c;
-  }
-  pre {
+  .diff pre {
+    max-height: 28rem;
+    overflow: auto;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    line-height: 1.7;
-    margin: 10px 0;
-    max-height: 450px;
-    overflow: auto;
+    font-size: var(--fs-caption);
   }
   .runbar {
-    padding: 16px;
-    border-top: 1px solid #ffffff14;
-    background: #ffffff03;
-  }
-  .run-heading {
-    font-size: 12px;
-    margin-bottom: 10px;
-  }
-  .run-heading > span {
-    font-size: 11px;
-    margin-left: auto;
-  }
-  .trust {
-    display: flex;
-    align-items: center;
-    color: #bbb;
-    margin: 12px 0;
-    line-height: 1.7;
-  }
-  .trust input {
-    width: auto;
-  }
-  .run-actions {
-    flex-wrap: wrap;
+    border-top: var(--border-width) solid var(--c-line);
+    background: var(--c-panel);
   }
   .options {
-    display: flex;
-    gap: 10px;
-    margin: 12px 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+    gap: var(--s-5);
+    margin-bottom: var(--s-5);
   }
-  .options label {
-    flex: 1;
-    min-width: 0;
+  .reason {
+    margin: var(--s-4) 0 0;
   }
-  .review,
-  .result {
-    border: 1px solid #ffffff20;
-    border-radius: 5px;
-    margin-top: 12px;
-    padding: 16px;
+  .path {
+    font-family: var(--font-mono);
   }
-  .review {
-    border-color: var(--accent);
-  }
-  .review h2 {
-    display: flex;
-    gap: 8px;
-  }
-  .review > button {
-    margin: 14px 8px 0 0;
-  }
-  .error {
-    color: #ffb2af;
-    padding: 12px;
-    background: #b4373720;
-  }
-  .change {
-    display: flex;
-    gap: 18px;
-    padding: 7px;
-    font-size: 12px;
-    border-top: 1px solid #ffffff12;
-  }
-  .change span {
-    color: var(--accent);
-  }
-  .discard {
-    position: fixed;
-    z-index: 100;
-    top: 35%;
-    left: 50%;
-    transform: translateX(-50%);
-    background: #232329;
-    box-shadow: 0 0 0 100vmax #0009;
-    padding: 18px;
-    border: 1px solid var(--accent);
-    border-radius: 5px;
-    width: min(420px, calc(100vw - 32px));
-    box-sizing: border-box;
-  }
-  .discard button {
-    margin-right: 8px;
-  }
-  .connect label {
-    min-width: 0;
-  }
-  @media (max-width: 800px) {
-    .projects {
-      padding: 14px;
-    }
-    .connect {
-      flex-wrap: wrap;
-    }
-    .connect label:first-child {
-      flex-basis: 100%;
-    }
-    .branch {
-      flex: 1;
-    }
+  /* Below wide: one column, and a way back to the files. */
+  @container projects (width < 47.5rem) {
     .editor-layout {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
     }
     aside {
-      max-height: 150px;
-      overflow: auto;
+      display: none;
       border-right: 0;
-      border-bottom: 1px solid #ffffff14;
     }
-    aside button {
-      display: inline-flex;
-      width: auto;
+    .back {
+      display: block;
+      padding: var(--s-2) var(--s-4);
     }
-    .badge {
+    .listing aside {
+      display: block;
+    }
+    .listing .editor {
       display: none;
     }
-    .field {
-      grid-template-columns: 1fr;
-    }
-    .modes {
-      flex-wrap: wrap;
-    }
-    .refresh {
-      margin-left: 0;
-    }
-    .options {
-      flex-wrap: wrap;
-    }
+    .value,
     .diff {
-      grid-template-columns: 1fr;
-    }
-    .run-heading {
-      flex-wrap: wrap;
-    }
-    .run-heading > span {
-      margin-left: 0;
-    }
-    .steps {
-      gap: 12px;
-    }
-  }
-  @media (max-width: 600px) {
-    .projects {
-      padding: 12px;
-    }
-    header {
-      flex-wrap: wrap;
-      gap: 10px;
-    }
-    .connect {
-      padding: 10px;
-    }
-    .steps {
-      flex-wrap: wrap;
-      gap: 8px 16px;
-    }
-    .options {
-      flex-direction: column;
-    }
-    .project-path,
-    .change {
-      flex-wrap: wrap;
-    }
-    .change {
-      gap: 8px;
-    }
-    .runbar {
-      padding: 10px;
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 </style>

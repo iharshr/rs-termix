@@ -27,6 +27,9 @@ export global NetworkUi {
     callback action(panel: string, name: string, arg: string);
     in-out property <[NetRow]> vpns;
     in-out property <[NetRow]> tunnels;
+    // For the rail and the status bar: a VPN or tunnel is up, and how many tunnels are.
+    in-out property <bool> active;
+    in-out property <int> tunnel-count;
     in-out property <bool> loaded;
     in-out property <int> unreadable;
     // Above the lists or, in a form, above its buttons.
@@ -136,6 +139,8 @@ export global NetworkUi {
 // Always there while a VPN exists. The word says what the dot shows.
 export component VpnChip inherits Rectangle {
     in property <bool> active;
+    // Only the dot, where the tabs need the room.
+    in property <bool> compact;
     property <bool> by-pointer;
     function open() { NetworkUi.act("network-open", ""); }
     width: min(Theme.s-8 * 5, line.preferred-width);
@@ -167,7 +172,7 @@ export component VpnChip inherits Rectangle {
             hide-label: true;
             accessible-role: none;
         }
-        Muted {
+        if !root.compact: Muted {
             text: NetworkUi.chip;
             color: Theme.text;
             overflow: elide;

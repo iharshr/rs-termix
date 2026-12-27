@@ -683,7 +683,7 @@ try {
   let at = 0;
   for (const text of order) {
     const found = shown.indexOf(text, at);
-    assert(found >= 0, `${text} is shown, in the order of the contract`);
+    assert(found >= 0, `${text} is shown, in the expected order`);
     at = found + text.length;
   }
   assert(!(await form.getByText('nobind').isVisible()), 'collapsed');

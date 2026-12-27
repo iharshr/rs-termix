@@ -1,0 +1,30 @@
+size 80x24
+history 0
+title None
+modes {APP_CURSOR, APP_KEYPAD, ALT_SCREEN, ALT_SCROLL}
+cursor (1, 23) Some(Cursor { column: 1, shape: Block, wide: false }) blinks=false
+replies ""
+ 0 |    if a > 9 { return Some(format!("{b} {x}")); }                               |
+ 1 |    None                                                                        |
+ 2 |}                                                                               |
+ 3 |                                                                                |
+ 4 |fn item_10(a: u32, b: &str) -> Option<String> { // comment 10                   |
+ 5 |    let x = "text 10";                                                          |
+ 6 |    if a > 10 { return Some(format!("{b} {x}")); }                              |
+ 7 |    None                                                                        |
+ 8 |}                                                                               |
+ 9 |                                                                                |
+10 |fn item_11(a: u32, b: &str) -> Option<String> { // comment 11                   |
+11 |    let x = "text 11";                                                          |
+12 |    if a > 11 { return Some(format!("{b} {x}")); }                              |
+13 |    None                                                                        |
+14 |}                                                                               |
+15 |                                                                                |
+16 |fn item_12(a: u32, b: &str) -> Option<String> { // comment 12                   |
+17 |    let x = "text 12";                                                          |
+18 |    if a > 12 { return Some(format!("{b} {x}")); }                              |
+19 |    None                                                                        |
+20 |}                                                                               |
+21 |                                                                                |
+22 |fn item_13(a: u32, b: &str) -> Option<String> { // comment 13                   |
+23 |:                                                                               |

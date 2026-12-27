@@ -23,6 +23,7 @@
     icon: Icon,
     closeButton = false,
     dismissable = true,
+    backdrop = true,
     guard = false,
     subject,
     busy = false,
@@ -45,6 +46,12 @@
     icon?: IconType;
     closeButton?: boolean;
     dismissable?: boolean;
+    /**
+     * False for a question that a click beside it must not answer. Do not
+     * ignore 'backdrop' in `onclose` instead: the dialog would take it for an
+     * answer, and the next question for one that nobody typed over.
+     */
+    backdrop?: boolean;
     /**
      * For a dialog that the program opens: keys count after 700 ms. If the
      * same dialog can ask one question after another, `subject` is needed too.
@@ -100,12 +107,18 @@
     if (guard) typing.start(element, wasTyping, () => focusFirst(element));
     else focusFirst(element);
   }
+  function showModal(element: HTMLDialogElement) {
+    // Reopened just as its fade-out ends, a dialog in Chrome does not take
+    // focus, unless its styles are brought up to date first.
+    void getComputedStyle(element).getPropertyValue('overlay');
+    element.showModal();
+  }
   function show(element: HTMLDialogElement) {
     const opener = document.activeElement;
     const wasTyping = isTyping(opener);
     gone = false;
     // Modal: the rest of the page, terminals included, cannot take focus.
-    element.showModal();
+    showModal(element);
     const pop = pushOverlay({
       element: () => element,
       modal: true,
@@ -151,7 +164,7 @@
     close('escape');
     await tick();
     if (open && dialog && !dialog.open) {
-      dialog.showModal();
+      showModal(dialog);
       focusFirst(dialog);
     }
   }
@@ -232,7 +245,7 @@
   onpointerdown={(event) => (outside = beyond(event))}
   onclick={(event) => {
     // A press that began inside, a selection for example, is no wish to close.
-    if (outside && beyond(event) && !dirty) close('backdrop');
+    if (backdrop && outside && beyond(event) && !dirty) close('backdrop');
     outside = false;
   }}
   oncancel={(event) => {

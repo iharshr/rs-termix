@@ -401,7 +401,9 @@ export struct ToastItem { id: string, text: string, tone: Tone, action: string, 
 export component Toast inherits Rectangle {
     in property <ToastItem> item;
     in property <bool> paused;
-    in property <int> focus-request;
+    // Takes the focus when this turns true, and says so.
+    in property <bool> focus-wanted;
+    callback focus-taken();
     callback acted();
     callback dismissed();
     callback restore-focus();
@@ -412,7 +414,15 @@ export component Toast inherits Rectangle {
     property <bool> inside: scope.has-focus || action.has-focus || cross.has-focus;
     property <string> id: root.item.id;
     changed id => { root.elapsed = 0ms; }
-    changed focus-request => { if root.focus-request > 0 { scope.focus(); } }
+    changed focus-wanted => { root.take-focus(); }
+    // A toast made with the request already waiting sees no change.
+    init => { root.take-focus(); }
+    function take-focus() {
+        if root.focus-wanted {
+            scope.focus();
+            root.focus-taken();
+        }
+    }
     function close() {
         if root.inside { root.restore-focus(); }
         root.dismissed();
@@ -512,17 +522,24 @@ export component ToastHost inherits Rectangle {
     in property <bool> held;
     in property <length> top-inset: Theme.bar-tabs;
     in property <length> bottom-inset: Theme.bar-status;
+    // What lies at the right edge and must stay clear.
+    in property <length> right-inset;
     out property <bool> narrow: root.width < Metrics.narrow-window;
     callback dismissed(id: string);
     callback acted(id: string);
     callback restore-focus();
     property <bool> all;
-    property <int> request;
+    // The id of the toast asked for, until it has taken the focus.
+    property <string> asked;
     property <int> count: root.toasts.length;
     changed count => { if self.count <= 3 { root.all = false; } }
+    // A request no toast has taken yet ends here, not after the dialog.
+    changed held => { if self.held { root.asked = ""; } }
 
-    // "Go to message": the oldest one shown.
-    public function focus-first-toast() { root.request += 1; }
+    // "Go to message": the newest one, which is first. Nothing is kept for later.
+    public function focus-first-toast() {
+        if !root.held && root.count > 0 { root.asked = root.toasts[0].id; }
+    }
 
     Rectangle {
         width: 0px;
@@ -539,9 +556,10 @@ export component ToastHost inherits Rectangle {
         accessible-live-region: AccessibleLiveness.assertive;
     }
     if !root.held && root.count > 0: VerticalLayout {
-        width: root.narrow ? root.width - 2 * Theme.s-5 : Metrics.toast-width;
+        width: root.narrow ? root.width - root.right-inset - 2 * Theme.s-5
+            : min(Metrics.toast-width, root.width - root.right-inset - 2 * Theme.s-5);
         height: self.preferred-height;
-        x: root.width - self.width - Theme.s-5;
+        x: root.width - root.right-inset - self.width - Theme.s-5;
         y: root.narrow ? root.top-inset + Theme.s-5 : root.height - self.height - root.bottom-inset - Theme.s-5;
         for toast[index] in root.toasts: Rectangle {
             property <bool> shown: root.all || index < 3;
@@ -554,7 +572,8 @@ export component ToastHost inherits Rectangle {
                 y: index == 0 ? 0px : Theme.s-4;
                 item: toast;
                 paused: !parent.shown;
-                focus-request: index == 0 ? root.request : 0;
+                focus-wanted: toast.id == root.asked;
+                focus-taken => { root.asked = ""; }
                 acted => { root.acted(toast.id); }
                 dismissed => { root.dismissed(toast.id); }
                 restore-focus => { root.restore-focus(); }

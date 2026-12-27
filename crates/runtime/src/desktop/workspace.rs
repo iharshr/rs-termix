@@ -1,4 +1,5 @@
 //! Tab order and the visible group are independent of SSH and per-host tool state.
+use super::notice::Notice as _;
 use super::{Client, Host, MainWindow, PaneInfo, WorkspaceTab, rows};
 use rs_termix_core::{Endpoint, Layout, LayoutTab};
 use slint::{ComponentHandle, Model};
@@ -70,6 +71,8 @@ impl Tab {
 pub(super) struct Workspace {
     tabs: Vec<Tab>,
     selected: Vec<String>,
+    /// The tab that was chosen last: its pane is the one in use.
+    current: String,
 }
 
 impl Workspace {
@@ -88,6 +91,7 @@ impl Workspace {
         } else {
             return false;
         }
+        self.current = id.into();
         true
     }
 
@@ -99,8 +103,33 @@ impl Workspace {
             self.tabs.push(tab);
         }
         if !self.selected.contains(&id) {
-            self.selected = vec![id];
+            self.selected = vec![id.clone()];
         }
+        self.current = id;
+    }
+
+    /// The tab beside `id` in the strip, for a split with a tab that is alone.
+    fn neighbor(&self, id: &str) -> Option<String> {
+        let index = self.tabs.iter().position(|t| t.id == id)?;
+        let other = self.tabs.get(index + 1).or_else(|| {
+            let previous = index.checked_sub(1)?;
+            self.tabs.get(previous)
+        })?;
+        Some(other.id.clone())
+    }
+
+    /// The tabs that "Close others" or "Close to the right" mean.
+    fn others(&self, id: &str, only_right: bool) -> Vec<String> {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+            return vec![];
+        };
+        let from = if only_right { index + 1 } else { 1 };
+        self.tabs
+            .iter()
+            .skip(from.max(1))
+            .filter(|t| t.id != id)
+            .map(|t| t.id.clone())
+            .collect()
     }
 
     // Drag indices exclude the pinned Dashboard. Keep live panes in place.
@@ -193,19 +222,41 @@ impl Client {
             .tabs
             .iter()
             .skip(1)
-            .map(|tab| WorkspaceTab {
-                id: tab.id.as_str().into(),
-                title: tab.title.as_str().into(),
+            .map(|tab| {
+                let (marker, state) = self.tab_marker(&tab.id);
+                WorkspaceTab {
+                    id: tab.id.as_str().into(),
+                    title: tab.title.as_str().into(),
+                    marker,
+                    state: state.into(),
+                    terminal: tab.page == "terminal",
+                }
             })
             .collect();
         let previous = ui.get_workspace_tabs();
-        if previous.row_count() != tabs.len()
-            || previous
-                .iter()
-                .zip(&tabs)
-                .any(|(a, b)| a.id != b.id || a.title != b.title)
-        {
+        let same = previous.row_count() == tabs.len()
+            && previous.iter().zip(&tabs).all(|(a, b)| a.id == b.id);
+        if !same {
             ui.set_workspace_tabs(rows(tabs));
+            return;
+        }
+        // Rows that are kept keep their focus and a drag that is under way.
+        for (index, tab) in tabs.into_iter().enumerate() {
+            if previous.row_data(index).as_ref() != Some(&tab) {
+                previous.set_row_data(index, tab);
+            }
+        }
+    }
+
+    /// What one tab says about itself: the dot and the words.
+    fn tab_marker(&self, id: &str) -> (i32, &'static str) {
+        if let Some(marker) = self.session_marker(id) {
+            return marker;
+        }
+        if self.tool_busy(id) {
+            (3, "Working")
+        } else {
+            (0, "")
         }
     }
 
@@ -217,19 +268,20 @@ impl Client {
                 .iter()
                 .filter_map(|id| {
                     let tab = state.tabs.iter().find(|t| &t.id == id)?;
+                    let title = match tab.page.as_str() {
+                        "files" => format!("Files · {}", tab.title),
+                        "scripts" if tab.endpoint.is_some() => format!("Scripts · {}", tab.title),
+                        _ => tab.title.clone(),
+                    };
                     Some(PaneInfo {
                         id: id.as_str().into(),
                         page: tab.page.as_str().into(),
+                        title: title.into(),
                         ..Default::default()
                     })
                 })
                 .collect();
             if let Some(first) = panes.first() {
-                if let Some(row) = ui.get_tool_panels().iter().find(|row| row.id == first.id) {
-                    ui.set_status(row.feedback);
-                } else if ui.get_view() != first.page && !ui.get_editor_open() {
-                    ui.set_status("".into());
-                }
                 ui.set_view(first.page.clone());
             }
             let focused = panes
@@ -237,14 +289,90 @@ impl Client {
                 .position(|pane| pane.page == "terminal")
                 .unwrap_or(0);
             ui.set_terminal_index(focused as i32);
-            ui.set_panes(rows(panes));
+            let current = panes
+                .iter()
+                .position(|pane| pane.id == state.current.as_str())
+                .unwrap_or(0);
+            ui.set_focused_pane(current as i32);
+            self.show_panes(ui, panes);
         }
+        self.sync_script_question(ui);
+        self.sync_file_question(ui);
         self.refresh_terminal_selection(ui);
         self.network_visible(ui);
         ui.window().request_redraw();
     }
 
+    /// Close these tabs. Those with a running session are asked about first, all at once.
+    fn request_close(&self, ui: &MainWindow, ids: Vec<String>) {
+        let mut waiting = vec![];
+        let mut names = vec![];
+        for id in ids {
+            match self.live_session(&id) {
+                Some(name) => {
+                    waiting.push(id);
+                    names.push(name.into());
+                }
+                None => self.workspace_action(ui, "workspace-close", &id),
+            }
+        }
+        *self.closing_tabs.borrow_mut() = waiting;
+        ui.set_close_tab_names(rows(names));
+    }
+
+    fn tab_action(&self, ui: &MainWindow, action: &str, arg: &str) {
+        match action {
+            "tab-close" => self.request_close(ui, vec![arg.to_owned()]),
+            "tab-close-others" | "tab-close-right" => {
+                let ids = self
+                    .workspace
+                    .borrow()
+                    .others(arg, action == "tab-close-right");
+                self.request_close(ui, ids);
+            }
+            "tab-close-confirm" => {
+                let ids = std::mem::take(&mut *self.closing_tabs.borrow_mut());
+                ui.set_close_tab_names(rows(vec![]));
+                for id in ids {
+                    self.workspace_action(ui, "workspace-close", &id);
+                }
+            }
+            "tab-close-cancel" => {
+                self.closing_tabs.borrow_mut().clear();
+                ui.set_close_tab_names(rows(vec![]));
+            }
+            "tab-duplicate" => self.duplicate_terminal(ui, arg),
+            "tab-split-right" | "tab-split-down" => self.split_beside(ui, arg, action),
+            _ => {}
+        }
+    }
+
+    fn split_beside(&self, ui: &MainWindow, id: &str, action: &str) {
+        {
+            let mut state = self.workspace.borrow_mut();
+            let other = if !state.selected.iter().any(|s| s == id) {
+                Some(id.to_owned())
+            } else if state.selected.len() == 1 {
+                state.neighbor(id)
+            } else {
+                None
+            };
+            if let Some(other) = other
+                && !state.select(&other, true)
+            {
+                ui.say("Four panes maximum. Shift-click a selected tab to remove it.".into());
+                return;
+            }
+        }
+        self.layout_orientation.set(true);
+        ui.set_split_vertical(action == "tab-split-down");
+        self.workspace_apply(ui);
+        // The keys go where the accent is, not to a terminal that was made again.
+        self.enter_pane(ui);
+    }
+
     pub(super) fn workspace_open_tool(&self, ui: &MainWindow, page: &str, host: &Host) {
+        self.host_used(host);
         self.workspace.borrow_mut().open(Tab::tool(page, host));
         self.workspace_apply(ui);
     }
@@ -290,6 +418,10 @@ impl Client {
     }
 
     pub(super) fn workspace_action(&self, ui: &MainWindow, action: &str, arg: &str) {
+        if action.starts_with("tab-") {
+            self.tab_action(ui, action, arg);
+            return;
+        }
         if action == "workspace-close" {
             let page = self
                 .workspace
@@ -318,9 +450,7 @@ impl Client {
                 };
                 state.open(tab);
             } else if !state.select(arg, action == "workspace-split") {
-                ui.set_status(
-                    "Four panes maximum. Shift-click a selected tab to remove it.".into(),
-                );
+                ui.say("Four panes maximum. Shift-click a selected tab to remove it.".into());
                 return;
             }
         }
@@ -388,9 +518,12 @@ impl Client {
                 if result.is_ok() {
                     ui.set_startup_notice("".into());
                 } else {
-                    ui.set_restore_startup(previous);
-                    ui.set_startup_notice("Could not save startup preference. Try again.".into());
+                    startup_unsaved(ui, previous);
                 }
+            },
+            move |_, ui| {
+                ui.set_startup_busy(false);
+                startup_unsaved(ui, previous);
             },
         );
     }
@@ -421,12 +554,13 @@ impl Client {
                         Ok((layout, hosts)) => {
                             ui.set_layout_open(false);
                             *this.hosts.borrow_mut() = hosts;
-                            this.show_hosts(ui, &ui.get_search(), 0);
+                            this.show_hosts(ui, &ui.get_search());
                             this.restore_layout(ui, layout);
                         }
                         Err(_) => ui.set_layout_notice("Could not load the layout.".into()),
                     }
                 },
+                |_, ui| ui.set_layout_busy(false),
             );
             return;
         }
@@ -464,6 +598,7 @@ impl Client {
                     ),
                 }
             },
+            |_, ui| ui.set_layout_busy(false),
         );
     }
 
@@ -542,20 +677,31 @@ impl Client {
             let dashboard = tabs.remove(index);
             tabs.insert(0, dashboard);
         }
-        *self.workspace.borrow_mut() = Workspace { tabs, selected };
+        let current = selected.first().cloned().unwrap_or_default();
+        *self.workspace.borrow_mut() = Workspace {
+            tabs,
+            selected,
+            current,
+        };
         self.layout_orientation.set(true);
         ui.set_split_vertical(layout.stacked);
         ui.set_split_ratio(layout.split);
         ui.set_cross_ratio(layout.cross);
         ui.set_ai_open(layout.assistant);
         self.workspace_apply(ui);
-        ui.set_status(if skipped > 0 {
+        ui.say(if skipped > 0 {
             format!("Layout restored. Skipped {skipped} missing, changed or unavailable tabs.")
                 .into()
         } else {
             "Layout restored.".into()
         });
     }
+}
+
+/// The switch goes back to what is stored.
+pub(super) fn startup_unsaved(ui: &MainWindow, previous: bool) {
+    ui.set_restore_startup(previous);
+    ui.set_startup_notice("Could not save startup preference. Try again.".into());
 }
 
 #[cfg(test)]

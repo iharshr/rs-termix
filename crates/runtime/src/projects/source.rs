@@ -209,8 +209,11 @@ pub(super) fn prompt(file: &str, fields: &[Field], job: Option<&(Request, Reply)
         } else {
             "failed"
         };
-        msg.push_str(&format!("\nLast {} operation {}.", r.action, status));
-        if tf && r.action == "plan" {
+        // A one-click plan is a plan to the person who asks.
+        let planned = matches!(r.action.as_str(), "plan" | "preview");
+        let operation = if planned { "plan" } else { &r.action };
+        msg.push_str(&format!("\nLast {operation} operation {status}."));
+        if tf && planned {
             for action in ["create", "update", "replace", "delete", "read", "other"] {
                 let count = out.changes.iter().filter(|c| c.action == action).count();
                 if count > 0 {
@@ -299,6 +302,24 @@ mod tests {
             Some(&(r, out)),
         );
         assert!(text.contains("replace 1"));
+        assert!(!text.contains("SECRET"));
+
+        let (mut r, out) = (
+            Request {
+                action: "preview".into(),
+                ..Default::default()
+            },
+            Reply {
+                changes: vec![super::super::Change {
+                    name: "SECRET".into(),
+                    action: "delete".into(),
+                }],
+                ..Default::default()
+            },
+        );
+        r.file = "main.tf".into();
+        let text = prompt("main.tf", &[], Some(&(r, out)));
+        assert!(text.contains("Last plan operation") && text.contains("delete 1."));
         assert!(!text.contains("SECRET"));
     }
 }

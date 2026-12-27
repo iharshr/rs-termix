@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { onDestroy, onMount, tick, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { KeyRound, ShieldAlert, ShieldCheck } from '@lucide/svelte';
+  import Button from './lib/Button.svelte';
+  import Dialog from './lib/Dialog.svelte';
   import {
     answerPrompt,
     changedKeyForgotten,
@@ -34,27 +36,7 @@
     remember = $state(false),
     chosen = $state<number>(),
     busy = $state(false),
-    // A question can appear while the user is typing elsewhere, so keys reach
-    // it only a moment later.
-    armed = $state(true),
-    // That user has to click or Tab into it.
-    manual = $state(false),
-    error = $state(''),
-    // A key pressed on a button that removes trust, too soon after another.
-    hurried = $state(false);
-  let arming: ReturnType<typeof setTimeout> | undefined;
-  const ARM_DELAY = 700;
-  // When the last key arrived, whether a pause came before it, and the Enter
-  // and Space presses that began here.
-  let lastKey = -Infinity,
-    rested = true;
-  const pressed = new Set<string>();
-  const TYPING =
-    'textarea, select, [contenteditable], input:not([type=checkbox], [type=radio], [type=button], [type=submit])';
-  onDestroy(() => clearTimeout(arming));
-  // Whether the question on screen was answered here, not replaced under us.
-  let engaged = false;
-  let dialog = $state<HTMLDialogElement>();
+    error = $state('');
   const prompt = $derived(prompts[0]);
   const newCertificate = $derived(
     prompt?.kind === 'certificate' && prompt.changed,
@@ -75,9 +57,6 @@
         ? `key ${changed.address}:${changed.port} ${confirming}`
         : '',
   );
-  let previous: HTMLElement | null = null;
-  let shown = '';
-
   onMount(() => {
     const stopQuestions = onPrompts((next) => (prompts = next));
     const stopKeys = onChangedKey((next) => {
@@ -99,77 +78,36 @@
   $effect(() => {
     if (enabled && quick) return untrack(holdPrompts);
   });
-  $effect(() => {
-    const next = subject;
-    void tick().then(() => present(next));
+  // A new question gets empty inputs. The dialog guards it against typing.
+  $effect.pre(() => {
+    void subject;
+    untrack(() => {
+      secret = '';
+      values =
+        prompt?.kind === 'interactive' ? prompt.fields.map(() => '') : [];
+      remember = false;
+      chosen = undefined;
+      busy = false;
+      error = '';
+    });
   });
-
-  async function present(next: string) {
-    if (!dialog || next !== subject || next === shown) return;
-    shown = next;
-    secret = '';
-    values = prompt?.kind === 'interactive' ? prompt.fields.map(() => '') : [];
-    remember = false;
-    chosen = undefined;
-    busy = false;
-    error = '';
-    clearTimeout(arming);
-    armed = true;
-    manual = false;
-    hurried = false;
-    lastKey = -Infinity;
-    rested = true;
-    pressed.clear();
-    if (!next) {
-      if (dialog.open) dialog.close();
-      previous?.focus();
-      previous = null;
-      return;
-    }
-    // Before the dialog takes it. Inside an open one, `previous` stays.
-    const typing = dialog.open
-      ? !engaged
-      : !!document.activeElement?.matches(TYPING);
-    engaged = false;
-    armed = false;
-    if (!dialog.open) {
-      previous = document.activeElement as HTMLElement | null;
-      // Modal: the rest of the page, terminals included, cannot take focus.
-      dialog.showModal();
-    }
-    await tick();
-    if (next !== subject) return;
-    const target = () =>
-      dialog?.querySelector<HTMLElement>('[data-autofocus]')?.focus();
-    // Nothing inside holds the focus, so keys still being typed do nothing.
-    dialog.focus();
-    arming = setTimeout(async () => {
-      armed = true;
-      await tick();
-      // Someone who was typing has to choose with the mouse or Tab.
-      if (next !== subject || document.activeElement !== dialog) return;
-      if (typing) manual = true;
-      else target();
-    }, ARM_DELAY);
-  }
-  const activates = (key: string) => key === 'Enter' || key === ' ';
-  // Releasing Space presses a button, so its press has to have begun here.
-  function released(event: KeyboardEvent) {
-    if (activates(event.key) && !pressed.delete(event.key))
-      event.preventDefault();
-  }
-  // Keys typed for something else must not remove a trusted key: a keyboard
-  // press counts only after a pause. A pointer click has a `detail`.
-  function deliberate(event: MouseEvent) {
-    hurried = event.detail === 0 && !rested;
-    return !hurried;
-  }
+  // The poll replaces the objects; only a new question changes the inputs.
+  const title = $derived(
+    !subject
+      ? ''
+      : newCertificate
+        ? 'Warning: VPN certificate changed'
+        : prompt
+          ? TITLES[prompt.kind]
+          : confirming
+            ? 'Forget the old key?'
+            : 'Warning: host key changed',
+  );
 
   async function answer(value: Answer) {
     const current = prompt;
     if (!current || busy) return;
     busy = true;
-    engaged = true;
     error = '';
     try {
       await answerPrompt(current.id, value);
@@ -200,30 +138,6 @@
     if (prompt) void answer({ type: 'cancel' });
     else dismissChangedKey();
   }
-  function keydown(event: KeyboardEvent) {
-    if (!event.repeat) {
-      rested = event.timeStamp - lastKey >= ARM_DELAY;
-      lastKey = event.timeStamp;
-    }
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      cancel();
-    } else if (!armed) {
-      // Tab included: a shell completion must not move into a field.
-      event.preventDefault();
-      event.stopPropagation();
-    } else if (
-      event.repeat &&
-      (event.key === 'Enter' ||
-        (event.key === ' ' && !(event.target as Element).matches(TYPING)))
-    ) {
-      // A key held from the page behind must not answer a question.
-      event.preventDefault();
-    } else if (!event.repeat && activates(event.key)) {
-      pressed.add(event.key);
-    }
-  }
   async function forget() {
     const key = changed;
     if (!key || busy) return;
@@ -249,53 +163,37 @@
   }
 </script>
 
-<dialog
-  bind:this={dialog}
-  class={[
-    'dialog',
-    'ssh-prompt',
-    { danger: prompt ? newCertificate : !!changed },
-  ]}
-  aria-labelledby="ssh-prompt-title"
-  aria-describedby="ssh-prompt-target"
-  tabindex="-1"
-  onkeydown={keydown}
-  onkeyup={released}
-  oncancel={(event) => {
-    event.preventDefault();
-    cancel();
-  }}
-  onclose={() => {
-    // The browser can close a modal on a repeated Escape. The event is late,
-    // so ignore one for a dialog that is open again.
-    if (subject && !dialog?.open) {
-      shown = '';
-      cancel();
-    }
-  }}
+<Dialog
+  class="ssh-prompt"
+  open={!!subject}
+  {subject}
+  {title}
+  guard
+  tone={(prompt ? newCertificate : !!changed) ? 'danger' : 'default'}
+  icon={(prompt ? newCertificate : !!changed)
+    ? ShieldAlert
+    : prompt?.kind === 'host-key' || prompt?.kind === 'certificate'
+      ? ShieldCheck
+      : KeyRound}
+  describedby="ssh-prompt-target"
+  // These open by themselves: a click beside one must not answer it.
+  backdrop={false}
+  onclose={cancel}
 >
   {#if prompt}
     {#key prompt.id}
-      <div class="dialog-heading">
-        {#if newCertificate}<ShieldAlert
-          />{:else if prompt.kind === 'host-key' || prompt.kind === 'certificate'}<ShieldCheck
-          />{:else}<KeyRound />{/if}
-        <h2 id="ssh-prompt-title">
-          {newCertificate
-            ? 'Warning: VPN certificate changed'
-            : TITLES[prompt.kind]}
-        </h2>
-      </div>
       <p class="ssh-target" id="ssh-prompt-target">
         {prompt.target} · {prompt.purpose === 'test'
           ? 'connection test'
           : prompt.purpose === 'vpn'
             ? 'VPN'
-            : prompt.purpose}{prompts.length > 1
+            : prompt.purpose === 'stats'
+              ? 'server load'
+              : prompt.purpose}{prompts.length > 1
           ? ` · 1 of ${prompts.length}`
           : ''}
       </p>
-      <form onsubmit={submit} autocomplete="off">
+      <form id="ssh-prompt-form" onsubmit={submit} autocomplete="off">
         {#if prompt.kind === 'host-key'}
           <p>
             This is the first connection to this server. Compare the fingerprint
@@ -402,87 +300,9 @@
             </label>{/if}
         {/if}
         {#if error}<p class="error" role="alert">{error}</p>{/if}
-        {#if manual}<p role="status">
-            You were typing. Click here or press Tab to answer.
-          </p>{/if}
-        {#if newCertificate && hurried}<p role="status">
-            Keys came too quickly. Pause, then press again.
-          </p>{/if}
-        <div class="dialog-actions">
-          <button
-            type="button"
-            class="secondary"
-            disabled={busy}
-            data-autofocus={newCertificate ||
-            (prompt.kind === 'host-key' && prompt.openssh === 'conflict')
-              ? ''
-              : undefined}
-            onclick={cancel}
-          >
-            Cancel
-          </button>
-          {#if prompt.kind === 'host-key'}
-            <button
-              type="button"
-              class={prompt.openssh === 'conflict' ? 'secondary' : 'primary'}
-              disabled={busy || !armed}
-              data-autofocus={prompt.openssh === 'conflict' ? undefined : ''}
-              onclick={() => answer({ type: 'trust' })}
-            >
-              Trust and connect
-            </button>
-          {:else if prompt.kind === 'certificate'}
-            {const alone = $derived(!prompt.canRemember)}
-            <button
-              type="button"
-              class={alone && !prompt.changed ? 'primary' : 'secondary'}
-              disabled={busy || !armed}
-              data-autofocus={alone && !prompt.changed ? '' : undefined}
-              onclick={(event) => {
-                if (!newCertificate || deliberate(event))
-                  void answer({ type: 'trust-once' });
-              }}
-            >
-              Trust once
-            </button>
-            {#if prompt.canRemember}
-              <button
-                type="button"
-                class={prompt.changed ? 'danger' : 'primary'}
-                disabled={busy || !armed}
-                data-autofocus={prompt.changed ? undefined : ''}
-                onclick={(event) => {
-                  if (!newCertificate || deliberate(event))
-                    void answer({ type: 'trust' });
-                }}
-              >
-                {prompt.changed ? 'Trust the new certificate' : 'Trust'}
-              </button>
-            {/if}
-          {:else}
-            <button
-              type="submit"
-              class="primary"
-              disabled={busy ||
-                (prompt.kind === 'choice' && chosen === undefined)}
-              data-autofocus={prompt.kind === 'interactive' &&
-              !prompt.fields.length
-                ? ''
-                : undefined}
-            >
-              Continue
-            </button>
-          {/if}
-        </div>
       </form>
     {/key}
   {:else if changed}
-    <div class="dialog-heading">
-      <ShieldAlert />
-      <h2 id="ssh-prompt-title">
-        {confirming ? 'Forget the old key?' : 'Warning: host key changed'}
-      </h2>
-    </div>
     <p class="ssh-target" id="ssh-prompt-target">
       {changed.address} port {changed.port}
     </p>
@@ -511,91 +331,114 @@
     </dl>
     {#if usesFileTrust()}<p class="warning">{FILE_TRUST_HELP}</p>{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
-    {#if manual}<p role="status">
-        You were typing. Click here or press Tab to answer.
-      </p>{/if}
-    {#if hurried}<p role="status">
-        Keys came too quickly. Pause, then press again.
-      </p>{/if}
-    <div class="dialog-actions">
-      <button
-        type="button"
-        class="secondary"
+  {/if}
+  {#snippet footer({ armed, deliberate })}
+    {#if prompt}
+      <Button
         disabled={busy}
-        data-autofocus
+        data-autofocus={newCertificate ||
+        (prompt.kind === 'host-key' && prompt.openssh === 'conflict')
+          ? ''
+          : undefined}
         onclick={cancel}
       >
         Cancel
-      </button>
+      </Button>
+      {#if prompt.kind === 'host-key'}
+        <Button
+          variant={prompt.openssh === 'conflict' ? 'secondary' : 'primary'}
+          disabled={busy || !armed}
+          data-autofocus={prompt.openssh === 'conflict' ? undefined : ''}
+          onclick={() => answer({ type: 'trust' })}
+        >
+          Trust and connect
+        </Button>
+      {:else if prompt.kind === 'certificate'}
+        {const alone = $derived(!prompt.canRemember && !prompt.changed)}
+        <Button
+          variant={alone ? 'primary' : 'secondary'}
+          disabled={busy || !armed}
+          data-autofocus={alone ? '' : undefined}
+          onclick={(event) => {
+            if (!newCertificate || deliberate(event))
+              void answer({ type: 'trust-once' });
+          }}
+        >
+          Trust once
+        </Button>
+        {#if prompt.canRemember}
+          <Button
+            variant={prompt.changed ? 'danger' : 'primary'}
+            disabled={busy || !armed}
+            data-autofocus={prompt.changed ? undefined : ''}
+            onclick={(event) => {
+              if (!newCertificate || deliberate(event))
+                void answer({ type: 'trust' });
+            }}
+          >
+            {prompt.changed ? 'Trust the new certificate' : 'Trust'}
+          </Button>
+        {/if}
+      {:else}
+        <Button
+          type="submit"
+          form="ssh-prompt-form"
+          variant="primary"
+          disabled={busy || (prompt.kind === 'choice' && chosen === undefined)}
+          data-autofocus={prompt.kind === 'interactive' && !prompt.fields.length
+            ? ''
+            : undefined}
+        >
+          Continue
+        </Button>
+      {/if}
+    {:else if changed}
+      <Button disabled={busy} data-autofocus="" onclick={cancel}>Cancel</Button>
       {#if usesFileTrust()}
         <!-- Nothing to forget here: the file is not ours to change. -->
       {:else if confirming}
-        <button
-          type="button"
-          class="danger"
+        <Button
+          variant="danger"
           disabled={busy || !armed}
           onclick={(event) => {
             if (deliberate(event)) void forget();
           }}
         >
           Forget old key
-        </button>
+        </Button>
       {:else}
-        <button
-          type="button"
-          class="secondary"
+        <Button
           disabled={!armed}
           onclick={(event) => {
-            if (!deliberate(event)) return;
-            engaged = true;
-            confirming = true;
+            if (deliberate(event)) confirming = true;
           }}
         >
           Forget old key…
-        </button>
+        </Button>
       {/if}
-    </div>
-  {/if}
-</dialog>
+    {/if}
+  {/snippet}
+</Dialog>
 
 <style>
-  .ssh-prompt {
-    color: var(--text);
-    margin: auto;
-  }
-  .ssh-prompt:not([open]) {
-    display: none;
-  }
-  .ssh-prompt::backdrop {
-    background: #000a;
-  }
-  /* The global .danger style is for buttons. */
-  .ssh-prompt.danger {
-    background: var(--panel);
-    border-color: #d35443;
-    border-top-width: 3px;
-  }
-  .ssh-prompt.danger .dialog-heading :global(svg) {
-    color: #ff8a75;
-  }
   .ssh-target {
+    margin-top: 0;
     overflow-wrap: anywhere;
-    font-family: var(--mono, monospace);
+    font-family: var(--font-mono);
   }
   form p,
   label {
-    font-size: 11px;
-    margin: 10px 0 0;
+    margin: var(--s-5) 0 0;
   }
   label {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: var(--s-3);
   }
   .remember {
     flex-direction: row;
     align-items: center;
-    gap: 8px;
+    gap: var(--s-4);
   }
   .remember input {
     width: auto;
@@ -604,21 +447,36 @@
   .choices {
     min-width: 0;
     max-height: 40vh;
-    margin: 10px 0 0;
+    margin: var(--s-5) 0 0;
     padding: 0;
     border: 0;
     overflow: auto;
   }
   .choices .remember {
-    min-height: 28px;
+    min-height: var(--h-sm);
     margin: 0;
   }
   .server-text {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
+  .destination {
+    margin: var(--s-5) 0 0;
+    padding: var(--s-3) 0;
+    border-block: var(--border-width) solid var(--c-line);
+  }
+  .destination > div {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--s-6);
+    padding: var(--s-2) 0;
+  }
+  .destination dt {
+    flex: none;
+    color: var(--c-text-2);
+  }
   .fingerprint {
-    font-family: var(--mono, monospace);
+    font-family: var(--font-mono);
     overflow-wrap: anywhere;
     min-width: 0;
   }

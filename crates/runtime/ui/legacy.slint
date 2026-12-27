@@ -1,0 +1,139 @@
+// The widgets the window had before the kit, unchanged. Panes get them through
+// widgets.slint, and each goes away when its last pane moves to the kit.
+import { ComboBox, LineEdit } from "std-widgets.slint";
+
+export component Label inherits Text {
+    color:#e4e5df;
+    font-size:12px;
+    vertical-alignment:center;
+}
+export component Muted inherits Label {
+    color:#a5a79e;
+    font-size:11px;
+}
+export component Btn inherits Rectangle {
+    in property <bool> enabled:true;
+    opacity:root.enabled ? 1 : 0.45;
+    in property <string> text;
+    in property <string> label:text;
+    in property <bool> accent:false;
+    in property <bool> primary:false;
+    in property <bool> danger:false;
+    in property <bool> flat:false;
+    in property <TextHorizontalAlignment> text-alignment: center;
+    in property <image> icon;
+    in property <length> icon-left:(self.width - 16px)/2;
+    callback clicked;
+    callback selected(bool);
+    accessible-role:button;
+    accessible-label:root.label;
+    accessible-action-default=>{if root.enabled { root.selected(false); root.clicked(); }}
+    forward-focus:button-focus;
+    button-focus := FocusScope {
+        key-pressed(event)=>{if root.enabled && (event.text=="\n" || event.text==" ") {root.selected(event.modifiers.shift);root.clicked();return accept;}return reject;}
+    }
+    min-width:28px;
+    height:30px;
+    horizontal-stretch:0;
+    border-radius:5px;
+    border-width:root.primary && button-focus.has-focus ? 2px : root.flat && !button-focus.has-focus ? 0px : 1px;
+    border-color:button-focus.has-focus ? (root.primary ? #fff1e2 : #ffb478) : root.primary ? #f59145 : root.danger ? #97412e : accent ? #784b29 : #383a35;
+    background:root.primary ? (touch.pressed ? #da7932 : touch.has-hover ? #ffac6d : #f59145) :
+        root.danger ? (touch.pressed ? #59261c : touch.has-hover ? #4a2119 : #341a15) :
+        touch.pressed ? #3a342d : touch.has-hover ? #2c2e29 : accent ? #302217 : root.flat ? transparent : #20211e;
+    HorizontalLayout {
+        padding-left:root.text!="" && root.icon.width>0 ? 28px : root.flat ? 4px : 9px;
+        padding-right:root.flat ? 4px : 9px;
+        Label { text:root.text; font-size:root.text=="×" ? 17px : 12px;
+            color:root.primary ? #19130e : root.danger ? #ff977b : root.accent ? #ffab66 : #d8dad2;
+            overflow:elide; horizontal-alignment:root.text-alignment; }
+    }
+    // The ring of the other buttons would not show on this background.
+    if root.primary && button-focus.has-focus: Rectangle { x:2px; y:2px; width:parent.width - 4px; height:parent.height - 4px; border-radius:3px; border-width:1px; border-color:#19130e; }
+    Image { source:root.icon; width:16px; height:16px; x:root.icon-left; y:(parent.height - self.height)/2; }
+    touch := TouchArea { enabled:root.enabled; mouse-cursor:pointer; pointer-event(event)=>{if event.kind==PointerEventKind.down && event.button==PointerEventButton.left { root.selected(event.modifiers.shift); }} clicked=>{button-focus.focus();root.clicked();} }
+}
+// Takes the focus at the edge of a dialog and hands it on. The hand-over runs after
+// the key, so this also keeps a second Tab that arrives before it.
+export component FocusEdge inherits FocusScope {
+    callback reached();
+    width:0px; height:1px;
+    focus-on-click:false;
+    changed has-focus => { if self.has-focus {root.reached();} }
+    key-pressed(event)=>{return event.text==Key.Tab || event.text==Key.Backtab ? accept : reject;}
+}
+// The backdrop of a modal dialog. Tab and Shift+Tab stay inside, Escape dismisses it.
+export component Modal inherits Rectangle {
+    // Above 0 while this is the topmost dialog. A new value takes the focus again.
+    in property <int> trap;
+    // Focus something for the user. Without it, the first Tab goes to the first control.
+    callback enter();
+    callback first();
+    callback last();
+    callback dismissed();
+    callback backdrop();
+    // True if the key came too soon to be meant for this dialog.
+    callback typed()->bool;
+    function take() { if root.trap>0 {scope.focus();root.enter();} }
+    changed trap => { root.take(); }
+    init => { root.take(); }
+    background:#040503bb;
+    TouchArea { clicked=>{root.backdrop();} }
+    // The dialog is inside the scope, so Escape also reaches it from a field.
+    scope := FocusScope {
+        focus-on-click:false;
+        focus-on-tab-navigation:false;
+        capture-key-pressed(event)=>{return root.typed() ? accept : reject;}
+        key-pressed(event)=>{
+            if event.text==Key.Escape {
+                // One long press must not close the dialog below as well.
+                if !event.repeat {root.dismissed();}
+                return accept;
+            }
+            if self.has-focus && (event.text==Key.Backtab || (event.text==Key.Tab && event.modifiers.shift)) {root.last();return accept;}
+            if self.has-focus && event.text==Key.Tab {root.first();return accept;}
+            return reject;
+        }
+        FocusEdge { reached=>{root.last();} }
+        @children
+        FocusEdge { reached=>{root.first();} }
+    }
+}
+export component Field inherits VerticalLayout {
+    in property <string> label;
+    in-out property <string> value;
+    in property <bool> secret:false;
+    in property <string> placeholder;
+    callback focused();
+    forward-focus:input;
+    spacing:3px;
+    Muted {
+        text:root.label;
+        height:16px;
+    }
+    input := LineEdit {
+        changed has-focus => { if self.has-focus {root.focused();} }
+        text<=>root.value;
+        placeholder-text:root.placeholder;
+        accessible-label:root.label;
+        input-type:root.secret ? InputType.password : InputType.text;
+        min-width:0px;
+        height:30px;
+    }
+}
+// Offers values for the field next to it. It has no selection of its own.
+export component PickList inherits ComboBox {
+    current-index:-1;
+    changed current-index => { if self.current-index!=-1 {self.current-index=-1;} }
+}
+export component BusyBar inherits Rectangle {
+    clip:true;
+    background:#2c2d28;
+    accessible-role:progress-indicator;
+    accessible-label:"Working";
+    Rectangle {
+        width:parent.width * 0.3;
+        x:-self.width + (parent.width + self.width) * mod(animation-tick(),1.6s) / 1.6s;
+        background:#f59145;
+    }
+}

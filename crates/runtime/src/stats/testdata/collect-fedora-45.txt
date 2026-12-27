@@ -1,0 +1,26 @@
+rs-termix-stats 1
+@cpu
+cpu  2949095 140433 1310708 70216510 604012 187244 93622 0 0 0
+cpu  2949122 140434 1310718 70216672 604014 187245 93622 0 0 0
+@mem
+MemTotal:       16483540 kB
+MemFree:         3275904 kB
+MemAvailable:    9641080 kB
+Buffers:            2148 kB
+Cached:          6512736 kB
+SwapTotal:       4194300 kB
+SwapFree:        4128764 kB
+@load
+0.27 0.36 0.33 1/243 16
+@uptime
+188754.06 702165.10
+@cores
+4
+@os
+PRETTY_NAME="Fedora Linux 45 (Container Image)"
+@net
+    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+  eth0:     206       3    0    0    0     0          0         0      612       8    0    0    0     0       0          0
+@disk
+overlay          102687672  43128760  59043902      43% /
+@end

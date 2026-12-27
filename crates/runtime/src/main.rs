@@ -6,6 +6,9 @@
 )]
 mod account;
 mod ai;
+// Without a window nothing asks before it closes.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+mod busy;
 mod credentials;
 #[cfg(feature = "desktop")]
 mod desktop;
@@ -23,6 +26,8 @@ mod notify;
 mod projects;
 mod scripts;
 mod ssh;
+mod stats;
+mod streams;
 mod terminal;
 mod terminal_gateway;
 mod assets {
@@ -42,9 +47,13 @@ use clap::{Parser, Subcommand};
 use rs_termix_core::{NewHost, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    ffi::{OsStr, OsString},
+    path::PathBuf,
+    sync::Arc,
+};
 
-#[derive(Parser)]
+#[derive(Clone, Parser)]
 #[command(
     version,
     about = "Local-first SSH host catalog",
@@ -75,7 +84,7 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 }
-#[derive(Subcommand)]
+#[derive(Clone, Subcommand)]
 enum Command {
     /// Launch the native Slint desktop workspace without a local web server.
     #[cfg(feature = "desktop")]
@@ -194,6 +203,24 @@ struct App {
     docker: docker::Manager,
     projects: projects::Manager,
     ssh: ssh::Engine,
+    files: files::Manager,
+    stats: stats::Manager,
+    /// What starts this run again, for the page to show.
+    command: Option<String>,
+    streams: streams::Gateway,
+    downloads: streams::Downloads,
+}
+/// The switches of this run, as the stream layer asks for them.
+fn switches(
+    terminal: bool,
+    docker: bool,
+    projects: bool,
+) -> impl Fn(streams::Access) -> bool + Send + Sync + 'static {
+    move |access| match access {
+        streams::Access::Terminal => terminal,
+        streams::Access::Docker => docker,
+        streams::Access::Projects => projects,
+    }
 }
 struct Ai {
     key: String,
@@ -349,6 +376,8 @@ async fn run() -> Result<()> {
 }
 
 async fn execute(cli: Cli, path: PathBuf) -> Result<()> {
+    // Kept for `restart_command`, before the options are used up.
+    let given = cli.clone();
     let command = match cli.command {
         Some(c) => c,
         #[cfg(feature = "desktop")]
@@ -385,6 +414,10 @@ async fn execute(cli: Cli, path: PathBuf) -> Result<()> {
         }
         return Ok(());
     }
+    // Taken before the options are used up.
+    let program = std::env::args_os()
+        .next()
+        .unwrap_or_else(|| "rs-termix".into());
     let engine = cli.ssh_engine.as_deref().map(|name| match name {
         "system" => ssh::EngineChoice::System,
         _ => ssh::EngineChoice::Builtin,
@@ -447,6 +480,19 @@ async fn execute(cli: Cli, path: PathBuf) -> Result<()> {
                 network: network.clone(),
                 docker: docker::Manager::new(&path, enable_docker).with_engine(engine.clone()),
                 ssh: engine.clone(),
+                files: files::Manager::new(engine.clone()),
+                stats: stats::Manager::new(engine.clone()),
+                command: restart_command(&program, &given, port),
+                streams: streams::Gateway::new(switches(
+                    enable_terminal,
+                    enable_docker,
+                    enable_projects,
+                )),
+                downloads: streams::Downloads::new(switches(
+                    enable_terminal,
+                    enable_docker,
+                    enable_projects,
+                )),
             };
             // The printed URL carries the access token. Log only the address.
             log::info!(
@@ -462,10 +508,16 @@ async fn execute(cli: Cli, path: PathBuf) -> Result<()> {
             tokio::spawn(async move { launch.0.vpn_launch(&launch.1).await });
             let sessions = network.clone();
             let connections = engine.clone();
+            let downloads = app.downloads.clone();
+            let (files, stats) = (app.files.clone(), app.stats.clone());
             let result = axum::serve(listener, router(app))
                 .with_graceful_shutdown(async move {
                     shutdown_signal().await;
                     log::info!("shutdown requested");
+                    // A download would hold the server open.
+                    downloads.clear();
+                    files.shutdown().await;
+                    stats.shutdown().await;
                     // Stop forwarding even if an HTTP request is still draining.
                     sessions.shutdown().await;
                     // Also cancels open questions, which would hold requests.
@@ -593,23 +645,15 @@ fn router(app: App) -> Router {
             post(account::handle).layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route(
-            "/api/projects",
-            post(projects::handle).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
-        )
-        .route(
-            "/api/docker",
-            post(docker::handle).layer(DefaultBodyLimit::max(16 * 1024)),
-        )
-        .route(
-            "/api/docker/download",
-            post(docker::download).layer(DefaultBodyLimit::max(1024)),
-        )
-        .route("/api/files", post(files::handle))
-        .route(
             "/api/ssh",
             post(ssh_request).layer(DefaultBodyLimit::max(16 * 1024)),
         )
-        .route("/api/bookmarks", post(files::bookmarks))
+        // Each feature has its own routes and body limits.
+        .merge(files::routes())
+        .merge(docker::routes())
+        .merge(projects::routes())
+        .merge(stats::routes())
+        .merge(streams::routes())
         .fallback(static_asset);
     router
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
@@ -668,9 +712,11 @@ async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
             );
         }
     }
-    if req.uri().path().starts_with("/api/")
-        && !req.uri().path().starts_with("/api/terminal/")
-        && !app.terminal.authorized(req.headers())
+    // A WebSocket and a link cannot send the token. They take a ticket instead.
+    let ticketed = ["/api/terminal/", "/api/stream/", "/api/files/download/"]
+        .iter()
+        .any(|prefix| req.uri().path().starts_with(prefix));
+    if req.uri().path().starts_with("/api/") && !ticketed && !app.terminal.authorized(req.headers())
     {
         return error(
             StatusCode::UNAUTHORIZED,
@@ -720,10 +766,127 @@ async fn runtime_info(State(app): State<App>) -> Response {
         "syncEnabled": app.account.enabled,
         "keyringAvailable": credentials::available().await,
         "knownHostsFile": app.known_hosts_file,
+        "command": app.command,
+        // The POSIX form needs no name; on Windows only one shell reads it.
+        "commandShell": cfg!(windows).then_some("PowerShell"),
         "aiConfigured": providers.iter().any(|p|p.enabled),
         "aiProviders": providers,
     }))
     .into_response()
+}
+/// The command that starts this `serve` run again, shell-quoted, for the page
+/// to show. It is built from the parsed options, so nothing else can get into
+/// it: no access token and no environment value. The patterns below name every
+/// option, so that a new one does not compile until it is handled here.
+/// None: a word cannot be written on a command line.
+fn restart_command(program: &OsStr, given: &Cli, port: u16) -> Option<String> {
+    let Cli {
+        check_vpn: _,
+        db,
+        identity_file,
+        known_hosts,
+        ssh_engine,
+        verbose,
+        command,
+    } = given;
+    let Some(Command::Serve {
+        port: _,
+        enable_terminal,
+        enable_vpn,
+        enable_docker,
+        enable_projects,
+        enable_sync,
+        enable_ai_runners,
+    }) = command
+    else {
+        return None;
+    };
+    let mut words: Vec<OsString> = vec![program.into()];
+    let mut option = |name: &str, value: &OsStr| {
+        // A value that starts with a dash would be read as an option.
+        if value.as_encoded_bytes().starts_with(b"-") {
+            let mut word = OsString::from(format!("{name}="));
+            word.push(value);
+            words.push(word);
+        } else {
+            words.extend([name.into(), value.into()]);
+        }
+    };
+    for (name, path) in [
+        ("--db", db),
+        ("--identity-file", identity_file),
+        ("--known-hosts", known_hosts),
+    ] {
+        if let Some(path) = path {
+            option(name, path.as_os_str());
+        }
+    }
+    if let Some(engine) = ssh_engine {
+        option("--ssh-engine", OsStr::new(engine));
+    }
+    if *verbose {
+        words.push("--verbose".into());
+    }
+    words.extend(["serve".into(), "--port".into(), port.to_string().into()]);
+    // Flags of `serve` come last: the page appends the one that is missing.
+    let flags = [
+        ("--enable-terminal", enable_terminal),
+        ("--enable-vpn", enable_vpn),
+        ("--enable-docker", enable_docker),
+        ("--enable-projects", enable_projects),
+        ("--enable-sync", enable_sync),
+        ("--enable-ai-runners", enable_ai_runners),
+    ];
+    words.extend(flags.iter().filter(|(_, on)| **on).map(|(f, _)| f.into()));
+    let words: Option<Vec<_>> = words
+        .iter()
+        .map(|word| {
+            let word = word.to_str()?;
+            (!word.chars().any(char::is_control)).then_some(word)
+        })
+        .collect();
+    Some(command_line(&words?, cfg!(windows)))
+}
+/// The words as one line for a POSIX shell or, with `windows`, for PowerShell.
+fn command_line(words: &[&str], windows: bool) -> String {
+    let words: Vec<_> = words.iter().map(|word| quoted(word, windows)).collect();
+    let line = words.join(" ");
+    // PowerShell reads a quoted first word as a string unless `&` runs it.
+    if windows && line.starts_with('\'') {
+        format!("& {line}")
+    } else {
+        line
+    }
+}
+/// One word for a POSIX shell or, with `windows`, for PowerShell.
+fn quoted(word: &str, windows: bool) -> String {
+    // PowerShell reads `a,b` as an array and `@` as its own syntax.
+    let plain = |b: u8| {
+        b.is_ascii_alphanumeric()
+            || b"-_./:=+".contains(&b)
+            || if windows {
+                b == b'\\'
+            } else {
+                b",@".contains(&b)
+            }
+    };
+    if !word.is_empty() && word.bytes().all(plain) {
+        word.into()
+    } else if windows {
+        // Nothing expands between single quotes. PowerShell takes the curly
+        // ones for quotes too, and each is doubled to stand for itself.
+        let mut out = String::from("'");
+        for c in word.chars() {
+            out.push(c);
+            if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+                out.push(c);
+            }
+        }
+        out.push('\'');
+        out
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
 }
 /// The same redacted text as `rs-termix diagnostics`.
 async fn diagnostics_bundle(State(app): State<App>) -> String {
@@ -1039,13 +1202,13 @@ async fn delete_host(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tower::ServiceExt;
-    async fn app() -> (Router, String, PathBuf) {
+    pub(crate) async fn app() -> (Router, String, PathBuf) {
         app_enabled(false).await
     }
-    async fn app_enabled(enabled: bool) -> (Router, String, PathBuf) {
+    pub(crate) async fn app_enabled(enabled: bool) -> (Router, String, PathBuf) {
         let path =
             std::env::temp_dir().join(format!("rs-termix-test-{}.sqlite", uuid::Uuid::new_v4()));
         app_at(path, enabled).await
@@ -1054,7 +1217,7 @@ mod tests {
         let (state, token) = state_at(&path, enabled).await;
         (router(state), token, path)
     }
-    async fn state_at(path: &std::path::Path, enabled: bool) -> (App, String) {
+    pub(crate) async fn state_at(path: &std::path::Path, enabled: bool) -> (App, String) {
         let store = Store::open(path).await.unwrap();
         let ssh = ssh::Engine::with_options(store.clone(), path, ssh::testing::options());
         let terminal = Arc::new(terminal_gateway::TerminalState::new(enabled, ssh.clone()));
@@ -1072,12 +1235,17 @@ mod tests {
                 network: network::Manager::new(path, enabled, false).with_engine(ssh.clone()),
                 docker: docker::Manager::new(path, false).with_engine(ssh.clone()),
                 terminal,
+                files: files::Manager::new(ssh.clone()),
+                stats: stats::Manager::new(ssh.clone()),
+                command: None,
                 ssh,
+                streams: streams::Gateway::new(switches(enabled, false, false)),
+                downloads: streams::Downloads::new(switches(enabled, false, false)),
             },
             token,
         )
     }
-    async fn call(
+    pub(crate) async fn call(
         app: &Router,
         token: &str,
         method: &str,
@@ -1282,107 +1450,6 @@ mod tests {
             call(&app, &token, "POST", "/api/sync", body).await.0,
             StatusCode::FORBIDDEN
         );
-        drop(app);
-        let _ = std::fs::remove_file(path);
-    }
-    #[tokio::test]
-    async fn project_files_and_tools_require_dedicated_permission() {
-        let (app, token, path) = app_enabled(true).await;
-        let url = "/api/projects";
-        let data = json!({"action":"recent"});
-        assert_eq!(
-            call(&app, "wrong", "POST", url, data.clone()).await.0,
-            StatusCode::UNAUTHORIZED
-        );
-        let (status, reply) = call(&app, &token, "POST", url, data).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(
-            reply["error"]
-                .as_str()
-                .unwrap()
-                .contains("--enable-projects")
-        );
-        drop(app);
-        let _ = std::fs::remove_file(path);
-    }
-    #[tokio::test]
-    async fn project_cancel_status_and_tools_follow_project_permission() {
-        let url = "/api/projects";
-        let actions = [
-            json!({"action":"tools"}),
-            json!({"action":"status","job":"missing"}),
-            json!({"action":"cancel","job":"missing"}),
-        ];
-        let (app, token, path) = app_enabled(true).await;
-        for data in &actions {
-            assert_eq!(
-                call(&app, "wrong", "POST", url, data.clone()).await.0,
-                StatusCode::UNAUTHORIZED
-            );
-            let (status, reply) = call(&app, &token, "POST", url, data.clone()).await;
-            assert_eq!(status, StatusCode::FORBIDDEN);
-            assert!(
-                reply["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("--enable-projects")
-            );
-        }
-        drop(app);
-
-        let store = Store::open(&path).await.unwrap();
-        let ssh = ssh::Engine::with_options(store.clone(), &path, ssh::testing::options());
-        let terminal = Arc::new(terminal_gateway::TerminalState::new(false, ssh.clone()));
-        let token = terminal.fragment().trim_start_matches("#token=").to_owned();
-        let app = router(App {
-            known_hosts_file: false,
-            account: account::Manager::new(store.clone(), &path, false),
-            projects: projects::Manager::new(&path, store.clone(), true),
-            store,
-            authority: "127.0.0.1:4317".into(),
-            started: std::time::Instant::now(),
-            db: path.clone(),
-            ai: Arc::new(ai::Manager::disabled(&path)),
-            network: network::Manager::new(&path, false, false),
-            docker: docker::Manager::new(&path, false),
-            terminal,
-            ssh,
-        });
-        let [tools, unknown @ ..] = actions;
-        let (status, reply) = call(&app, &token, "POST", url, tools).await;
-        assert_eq!(status, StatusCode::OK);
-        let names: Vec<_> = reply["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| {
-                assert!(tool["found"].is_boolean());
-                tool["name"].as_str().unwrap()
-            })
-            .collect();
-        assert_eq!(names, ["terraform", "ansible-playbook", "git"]);
-        for data in unknown {
-            let (status, reply) = call(&app, &token, "POST", url, data).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(reply["error"], "Unknown or superseded run");
-            assert!(reply.get("output").is_none());
-        }
-        drop(app);
-        let _ = std::fs::remove_file(path);
-    }
-    #[tokio::test]
-    async fn docker_access_is_separate_from_terminal_permission() {
-        let (app, token, path) = app_enabled(true).await;
-        for url in ["/api/docker", "/api/docker/download"] {
-            let data = json!({"host":null,"op":{"action":"list"}});
-            assert_eq!(
-                call(&app, "invalid", "POST", url, data.clone()).await.0,
-                StatusCode::UNAUTHORIZED
-            );
-            let (status, reply) = call(&app, &token, "POST", url, data).await;
-            assert_eq!(status, StatusCode::FORBIDDEN);
-            assert!(reply["error"].as_str().unwrap().contains("--enable-docker"));
-        }
         drop(app);
         let _ = std::fs::remove_file(path);
     }
@@ -1696,7 +1763,8 @@ mod tests {
         assert_eq!(info["aiProviders"].as_array().unwrap().len(), 4);
         assert!(info["keyringAvailable"].is_boolean());
         assert_eq!(info["knownHostsFile"], false);
-        assert_eq!(info.as_object().unwrap().len(), 10);
+        assert_eq!(info["commandShell"].is_string(), cfg!(windows));
+        assert_eq!(info.as_object().unwrap().len(), 12);
         let _ = tokio::fs::remove_file(path).await;
     }
     #[tokio::test]
@@ -1981,58 +2049,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bookmarks_are_authenticated_and_bound_to_the_reviewed_host() {
-        let (app, token, path) = app().await;
-        let (_, host) = call(
-            &app,
-            &token,
-            "POST",
-            "/api/hosts",
-            json!({"name":"Demo","address":"demo.test","username":"user"}),
-        )
-        .await;
-        let folder = " ./project's 雪 ";
-        let mut request = json!({"action":"save","host_id":host["id"],"address":"demo.test","port":22,"username":"user","path":folder});
-        let route = "/api/bookmarks";
-        assert_eq!(
-            call(&app, "wrong", "POST", route, request.clone()).await.0,
-            StatusCode::UNAUTHORIZED
-        );
-        let expected = (StatusCode::OK, json!({"paths":[folder]}));
-        assert_eq!(
-            call(&app, &token, "POST", route, request.clone()).await,
-            expected
-        );
-        request["port"] = json!(2222);
-        assert_eq!(
-            call(&app, &token, "POST", route, request.clone()).await.0,
-            StatusCode::CONFLICT
-        );
-        request["port"] = json!(22);
-        request["path"] = json!("folder\n");
-        assert_eq!(
-            call(&app, &token, "POST", route, request.clone()).await.0,
-            StatusCode::BAD_REQUEST
-        );
-        request.as_object_mut().unwrap().remove("path");
-        assert_eq!(
-            call(&app, &token, "POST", route, request.clone()).await.0,
-            StatusCode::BAD_REQUEST
-        );
-        request["action"] = json!("list");
-        assert_eq!(
-            call(&app, &token, "POST", route, request.clone()).await,
-            expected
-        );
-        request["action"] = json!("remove");
-        request["path"] = json!(folder);
-        assert_eq!(
-            call(&app, &token, "POST", route, request).await,
-            (StatusCode::OK, json!({"paths":[]}))
-        );
-        let _ = tokio::fs::remove_file(path).await;
-    }
-    #[tokio::test]
     async fn directory_tickets_require_a_reviewed_saved_destination_and_literal_path() {
         let (app, token, path) = app_enabled(true).await;
         let (_, host) = call(
@@ -2112,6 +2128,129 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(result["ticket"].is_string());
         let _ = tokio::fs::remove_file(path).await;
+    }
+    #[test]
+    fn the_restart_command_quotes_every_option_of_the_run() {
+        let parsed = |args: &[&str]| {
+            Cli::parse_from(std::iter::once("rs-termix").chain(args.iter().copied()))
+        };
+        let given = parsed(&[
+            "--db",
+            "/tmp/my data/it's.sqlite",
+            "--known-hosts=-hosts",
+            "--verbose",
+            "serve",
+            "--port",
+            "0",
+            "--enable-docker",
+            "--enable-terminal",
+        ]);
+        let command = restart_command(OsStr::new("/opt/rs termix"), &given, 5005);
+        #[cfg(not(windows))]
+        assert_eq!(
+            command.as_deref(),
+            Some(
+                "'/opt/rs termix' --db '/tmp/my data/it'\\''s.sqlite' --known-hosts=-hosts \
+                 --verbose serve --port 5005 --enable-terminal --enable-docker"
+            )
+        );
+        #[cfg(windows)]
+        assert!(command.unwrap().starts_with("& '/opt/rs termix' --db "));
+        assert_eq!(quoted("", false), "''");
+        assert_eq!(quoted("$(id);*", false), "'$(id);*'");
+        // PowerShell, checked on every platform.
+        assert_eq!(
+            command_line(
+                &[r"C:\Program Files\rs-termix\rs-termix.exe", "serve"],
+                true
+            ),
+            r"& 'C:\Program Files\rs-termix\rs-termix.exe' serve"
+        );
+        assert_eq!(
+            command_line(&[r"C:\rs\rs-termix.exe", "--db", r"C:\a,b.sqlite"], true),
+            r"C:\rs\rs-termix.exe --db 'C:\a,b.sqlite'"
+        );
+        assert_eq!(quoted("$env:A `n %B% @c", true), "'$env:A `n %B% @c'");
+        assert_eq!(quoted("it's\u{2019}", true), "'it''s\u{2019}\u{2019}'");
+        let line = parsed(&["--db", "two\nlines", "serve"]);
+        assert_eq!(restart_command(OsStr::new("rs-termix"), &line, 1), None);
+        let other = parsed(&["hosts"]);
+        assert_eq!(restart_command(OsStr::new("rs-termix"), &other, 1), None);
+    }
+    #[tokio::test]
+    async fn every_api_route_but_the_ticket_routes_needs_the_token() {
+        let (app, token, path) = app_enabled(true).await;
+        for (method, routes) in [
+            (
+                "GET",
+                &[
+                    "/api/runtime",
+                    "/api/status",
+                    "/api/diagnostics",
+                    "/api/hosts",
+                    "/api/layouts",
+                    "/api/ai/context",
+                    "/api/ai/mcp",
+                    "/api/unknown",
+                ][..],
+            ),
+            (
+                "POST",
+                &[
+                    "/api/hosts",
+                    "/api/terminal-ticket",
+                    "/api/scripts",
+                    "/api/network",
+                    "/api/import/termix",
+                    "/api/layouts",
+                    "/api/ai",
+                    "/api/sync",
+                    "/api/ssh",
+                    "/api/files",
+                    "/api/bookmarks",
+                    "/api/docker",
+                    "/api/docker/download",
+                    "/api/docker/streams",
+                    "/api/docker/exec",
+                    "/api/projects",
+                ][..],
+            ),
+            ("PUT", &["/api/hosts/x"][..]),
+            ("DELETE", &["/api/hosts/x"][..]),
+        ] {
+            for route in routes {
+                let (status, _) = call(&app, "wrong", method, route, json!({})).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {route}");
+            }
+        }
+        // These take a ticket instead.
+        for route in ["/api/terminal/x", "/api/stream/x", "/api/files/download/x"] {
+            let (status, _) = call(&app, "wrong", "GET", route, Value::Null).await;
+            assert_ne!(status, StatusCode::UNAUTHORIZED, "{route}");
+        }
+        // A file as a raw body, as an upload sends it.
+        let put = async |authorization: Option<String>, marked: bool| {
+            let mut request = axum::http::Request::builder()
+                .method("PUT")
+                .uri("/api/files/transfers/x/0")
+                .header("host", "127.0.0.1:4317")
+                .header("content-type", "application/octet-stream");
+            if let Some(authorization) = authorization {
+                request = request.header("authorization", authorization);
+            }
+            if marked {
+                request = request.header("x-rs-termix-request", "1");
+            }
+            let request = request.body(axum::body::Body::from("data")).unwrap();
+            app.clone().oneshot(request).await.unwrap().status()
+        };
+        let bearer = Some(format!("Bearer {token}"));
+        let status = put(bearer.clone(), false).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(put(None, true).await, StatusCode::UNAUTHORIZED);
+        // With both it passes the guard, and the upload route knows no such transfer.
+        assert_eq!(put(bearer, true).await, StatusCode::NOT_FOUND);
+        cleanup(app, path);
     }
     #[tokio::test]
     async fn rest_lifecycle_and_authentication() {
@@ -2230,7 +2369,7 @@ mod tests {
         let _ = tokio::fs::remove_file(path).await;
     }
 
-    fn cleanup(app: Router, path: PathBuf) {
+    pub(crate) fn cleanup(app: Router, path: PathBuf) {
         drop(app);
         let _ = std::fs::remove_file(path);
     }
@@ -2517,54 +2656,6 @@ mod tests {
         let (status, removed) = call(&app, &token, "POST", "/api/ssh", forget(&old)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(removed["removed"], 1);
-        cleanup(app, path);
-    }
-
-    #[tokio::test]
-    async fn files_sign_in_over_the_built_in_engine_and_may_ask() {
-        use ssh::testing::{Account, Server, USER};
-        let server = Server::start(Account::password("right")).await;
-        std::fs::write(server.root().join("listed.txt"), b"synthetic").unwrap();
-        let (app, token, path) = app_enabled(true).await;
-        let profile =
-            json!({"name":"Lab","address":"127.0.0.1","port":server.port(),"username":USER});
-        let (status, host) = call(&app, &token, "POST", "/api/hosts", profile).await;
-        assert_eq!(status, StatusCode::CREATED, "{host}");
-        let list = json!({"host_id":host["id"],"address":"127.0.0.1","port":server.port(),
-            "username":USER,"protocol":"sftp","action":"list","path":"/"});
-        assert_eq!(
-            call(&app, "wrong", "POST", "/api/files", list.clone())
-                .await
-                .0,
-            StatusCode::UNAUTHORIZED
-        );
-        let running = {
-            let (app, token) = (app.clone(), token.clone());
-            tokio::spawn(async move { call(&app, &token, "POST", "/api/files", list).await })
-        };
-        let mut asked = vec![];
-        while !running.is_finished() {
-            let request = json!({"action":"prompts"});
-            let reply = call(&app, &token, "POST", "/api/ssh", request).await.1;
-            if let Some(prompt) = reply["prompts"].get(0) {
-                assert_eq!(prompt["purpose"], "files");
-                let answer = match prompt["kind"].as_str().unwrap() {
-                    "host-key" => json!({"type":"trust"}),
-                    _ => json!({"type":"secret","value":"right","remember":false}),
-                };
-                asked.push(prompt["kind"].clone());
-                let answer = json!({"action":"answer","id":prompt["id"],"answer":answer});
-                call(&app, &token, "POST", "/api/ssh", answer).await;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let (status, reply) = running.await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{reply}");
-        assert!(
-            reply["entries"].to_string().contains("listed.txt"),
-            "{reply}"
-        );
-        assert_eq!(asked, [json!("host-key"), json!("password")]);
         cleanup(app, path);
     }
 

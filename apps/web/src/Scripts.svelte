@@ -1,12 +1,23 @@
 <script lang="ts">
+  import type { Api } from './transport';
   import { untrack } from 'svelte';
-  import { Terminal, Plus, Play, Code, ShieldCheck } from '@lucide/svelte';
+  import { Terminal, Plus, Play, Code, Ellipsis, Trash2 } from '@lucide/svelte';
+  import {
+    Banner,
+    Button,
+    ConfirmDialog,
+    EmptyState,
+    Field,
+    Menu,
+    TextArea,
+    TextInput,
+  } from './lib';
   import type { Host, SavedScript, ScriptRun } from './types';
   let {
     host,
     hosts,
     refresh = 0,
-    request,
+    api,
     enabled,
     visible,
     startingFolder,
@@ -18,9 +29,12 @@
     enabled: boolean;
     visible: boolean;
     startingFolder?: string;
-    request: <T>(url: string, options?: RequestInit) => Promise<T>;
+    api: Api;
     onrun: (host: Host, script: ScriptRun) => void;
   } = $props();
+  function request<T>(url: string, options?: RequestInit) {
+    return api.request<T>(url, options);
+  }
   let scripts = $state<SavedScript[]>([]),
     bookmarks = $state<string[]>([]);
   let selected = $state<SavedScript | null>(null),
@@ -34,7 +48,13 @@
     busy = $state(false);
   let generation = 0;
   const uid = $props.id();
-  let removing = $state(false);
+  let removing = $state(false),
+    removeError = $state('');
+  // In a narrow pane the saved text starts closed. The text that is about to
+  // run is always shown.
+  let width = $state(0);
+  const narrow = $derived(width > 0 && width < 600);
+  const off = 'Terminal access is disabled.';
   const expected = $derived({
     address: host.address,
     username: host.username,
@@ -55,6 +75,14 @@
       [...command.matchAll(/\$\{?RS_([a-zA-Z0-9_]+)/g)].map((m) => m[1]),
     ),
   ]);
+  const invalid = $derived(
+    !name.trim() ||
+      bytes(name) > 100 ||
+      !command.trim() ||
+      bytes(command) > 8192 ||
+      detected.length > 4 ||
+      detected.some((p) => p.length > 32),
+  );
   $effect(() => {
     if (!visible || !current) {
       generation++;
@@ -73,7 +101,7 @@
     directory = script?.directory ?? startingFolder ?? '';
     values = script?.parameters.map(() => '') || [];
   }
-  async function api<T>(action: string, extra = {}) {
+  async function call<T>(action: string, extra = {}) {
     if (!current)
       throw new Error('Host changed. Reopen Scripts from the updated profile.');
     return request<T>('/api/scripts', {
@@ -84,7 +112,7 @@
   async function load() {
     busy = true;
     try {
-      scripts = (await api<{ scripts: SavedScript[] }>('list')).scripts;
+      scripts = (await call<{ scripts: SavedScript[] }>('list')).scripts;
     } catch (e) {
       error = e instanceof Error ? e.message : 'Could not load scripts.';
     } finally {
@@ -94,10 +122,11 @@
   async function mutate(remove = false) {
     busy = true;
     error = '';
+    removeError = '';
     preview = '';
     generation++;
     try {
-      const result = await api<{ scripts: SavedScript[] }>(
+      const result = await call<{ scripts: SavedScript[] }>(
         remove ? 'remove' : 'save',
         {
           ...(selected ? { id: selected.id, revision: selected.revision } : {}),
@@ -107,7 +136,9 @@
       scripts = result.scripts;
       reset(null);
     } catch (e) {
-      error = e instanceof Error ? e.message : 'Could not save scripts.';
+      const text = e instanceof Error ? e.message : 'Could not save scripts.';
+      if (remove) removeError = text;
+      else error = text;
     } finally {
       busy = false;
     }
@@ -119,7 +150,7 @@
     error = '';
     preview = '';
     try {
-      const result = await api<{ preview: string }>('preview', {
+      const result = await call<{ preview: string }>('preview', {
         id: selected.id,
         revision: selected.revision,
         values: [...values],
@@ -131,6 +162,12 @@
     } finally {
       busy = false;
     }
+  }
+  function askRemove() {
+    generation++;
+    preview = '';
+    removeError = '';
+    removing = true;
   }
   function run() {
     if (!selected || !preview || busy || !enabled || !current) return;
@@ -167,43 +204,46 @@
   });
 </script>
 
-<section class="scripts-view">
-  <header class="flow-heading">
-    <Terminal />
-    <div>
+<section class="scripts-view" bind:clientWidth={width}>
+  <header>
+    <span class="lead"><Terminal aria-hidden="true" /></span>
+    <div class="heading">
       <h1>Scripts</h1>
       <p>Saved shell commands for {host.name}</p>
     </div>
-    <button
-      class="primary"
-      disabled={busy || !current}
+    <Button
+      variant={scripts.length || selected || editing ? 'secondary' : 'primary'}
+      icon={Plus}
+      disabled={busy || !current || undefined}
       onclick={() => reset(null, true)}
     >
-      <Plus size={16} /> New script
-    </button>
+      New script
+    </Button>
   </header>
-  <p class="destination-line">
+  <p class="destination">
     {host.username}@{host.address}:{host.port} · /bin/sh
   </p>
-  {#if !current}<p class="warning" role="alert">
+  {#if !current}<Banner tone="warn" role="alert">
       Host changed. Reopen Scripts from the updated profile.
-    </p>{/if}
-  {#if !enabled}<p class="warning">
+    </Banner>{/if}
+  {#if !enabled}<Banner tone="info">
       Terminal access is disabled. You can manage scripts. Enable terminal
       access to run them.
-    </p>{/if}
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
-  <div class={['scripts-layout', { 'no-scripts': !scripts.length }]}>
-    {#if scripts.length}<aside class="script-list" aria-label="Saved scripts">
+    </Banner>{/if}
+  {#if error}<Banner tone="bad">{error}</Banner>{/if}
+  <div class={['layout', { 'no-scripts': !scripts.length }]}>
+    {#if scripts.length}<aside class="list" aria-label="Saved scripts">
         {#each scripts as script (script.id)}<button
+            type="button"
             class={{ chosen: selected?.id === script.id }}
+            aria-current={selected?.id === script.id || undefined}
             disabled={busy}
             onclick={() => {
               reset(script);
               if (!script.parameters.length && enabled) review();
             }}
           >
-            <Code size={18} /><span>
+            <Code aria-hidden="true" /><span>
               <strong>{script.name}</strong><small>
                 {script.parameters.length}
                 {script.parameters.length === 1 ? 'parameter' : 'parameters'} · {script.directory ||
@@ -212,7 +252,7 @@
             </span>
           </button>{/each}
       </aside>{/if}
-    <div class="flow-card script-detail">
+    <div class="detail">
       {#if editing}
         <h2>{selected ? 'Edit script' : 'New script'}</h2>
         <form
@@ -221,345 +261,330 @@
             mutate();
           }}
         >
-          <label for={`${uid}-script-name`}>Name</label><input
-            id={`${uid}-script-name`}
-            bind:value={name}
-            required
-            maxlength="100"
-          />
-          <label for={`${uid}-script-directory`}>Working directory</label><input
-            id={`${uid}-script-directory`}
-            bind:value={directory}
-            list={`${uid}-script-folders`}
-            placeholder="Home directory (default)"
-          /><datalist id={`${uid}-script-folders`}>
+          <Field label="Name">
+            {#snippet children(control)}
+              <TextInput
+                {...control}
+                bind:value={name}
+                required
+                maxlength={100}
+              />
+            {/snippet}
+          </Field>
+          <Field label="Working directory">
+            {#snippet children(control)}
+              <TextInput
+                {...control}
+                bind:value={directory}
+                list={`${uid}-script-folders`}
+                placeholder="Home directory (default)"
+              />
+            {/snippet}
+          </Field>
+          <datalist id={`${uid}-script-folders`}>
             {#each bookmarks as path}<option value={path}></option>{/each}
           </datalist>
-          <label for={`${uid}-script-command`}>Shell script</label><textarea
-            id={`${uid}-script-command`}
-            bind:value={command}
-            required
-            rows="10"
-            spellcheck="false"
-            placeholder={'echo "$RS_name"'}></textarea>
-          <p class="muted">
-            Use "$RS_name" or "${'{RS_name}'}" for up to four inputs. Detected
-            inputs ·
-            {detected.join(', ') || 'none'}. Do not save secrets.
-          </p>
-          <div class="dialog-actions">
-            <button
-              type="button"
-              class="secondary"
-              disabled={busy}
+          <Field
+            label="Shell script"
+            hint={`Use "$RS_name" or "\${RS_name}" for up to four inputs. Detected inputs · ${detected.join(', ') || 'none'}. Do not save secrets.`}
+          >
+            {#snippet children(control)}
+              <TextArea
+                {...control}
+                bind:value={command}
+                required
+                rows={10}
+                spellcheck={false}
+                placeholder={'echo "$RS_name"'}
+              />
+            {/snippet}
+          </Field>
+          <div class="actions">
+            <Button
+              disabled={busy || undefined}
               onclick={() => reset(selected)}
             >
               Cancel
-            </button><button
-              class="primary"
-              disabled={busy ||
-                !current ||
-                !name.trim() ||
-                bytes(name) > 100 ||
-                !command.trim() ||
-                bytes(command) > 8192 ||
-                detected.length > 4 ||
-                detected.some((p) => p.length > 32)}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={busy || !current || invalid || undefined}
             >
               Save script
-            </button>
+            </Button>
           </div>
         </form>
       {:else if selected}
-        <h2>{selected.name}</h2>
-        <p class="muted">
-          Working directory · {selected.directory || 'Home directory'}
-        </p>
-        {#if !preview}<pre>{selected.command}</pre>{/if}
-        <div class="dialog-actions">
-          <button
-            class="secondary"
-            disabled={busy || !current}
+        <div class="title">
+          <h2>{selected.name}</h2>
+          <Button
+            disabled={busy || !current || undefined}
             onclick={() => reset(selected, true)}
           >
             Edit script
-          </button><button
-            class="secondary"
-            disabled={busy || !current}
-            onclick={() => {
-              removing = true;
-              preview = '';
-              generation++;
-            }}
+          </Button>
+          <Menu
+            label="Script actions"
+            placement="bottom-end"
+            items={() => [
+              {
+                label: 'Delete script…',
+                icon: Trash2,
+                danger: true,
+                disabled: busy || !current,
+                run: askRemove,
+              },
+            ]}
           >
-            Remove script
-          </button>
+            {#snippet trigger(props)}
+              <Button
+                {...props}
+                variant="ghost"
+                iconOnly
+                icon={Ellipsis}
+                label="Script actions"
+              />
+            {/snippet}
+          </Menu>
         </div>
-        {#if removing}<div
-            class="warning"
-            role="group"
-            aria-label="Confirm removal"
-          >
-            <p>
-              Remove “{selected.name}” from this host? The remote host is
-              unaffected.
-            </p>
-            <button
-              class="secondary"
-              disabled={busy}
-              onclick={() => (removing = false)}
-            >
-              Cancel removal
-            </button><button
-              class="danger"
-              disabled={busy || !current}
-              onclick={() => mutate(true)}
-            >
-              Confirm remove script
-            </button>
-          </div>{:else}
-          <form
-            onsubmit={(e) => {
-              e.preventDefault();
-              review();
-            }}
-          >
-            {#each selected.parameters as parameter, i}<label
-                for={`${uid}-script-value-${i}`}
-              >
-                {parameter}
-              </label><input
-                id={`${uid}-script-value-${i}`}
-                bind:value={values[i]}
-                required
-                maxlength="512"
-                autocomplete="off"
-                oninput={() => {
-                  generation++;
-                  preview = '';
-                }}
-              />{/each}
-            {#if !preview}<button
-                class="primary"
-                disabled={busy ||
-                  !enabled ||
-                  !current ||
-                  values.some((v) => !v.trim() || bytes(v) > 512)}
-              >
-                Preview script
-              </button>{/if}
-          </form>
-          {#if preview}<section
-              class="script-preview"
-              aria-label="Script preview"
-            >
-              <h3>Review exact remote command</h3>
-              <p>{host.username}@{host.address}:{host.port}</p>
-              <pre>{preview}</pre>
-              <p class="warning">
-                <ShieldCheck size={18} /> Runs once with your remote user permissions
-                and may change or delete data. Do not enter secrets. A separate SSH
-                terminal opens.
-              </p>
-              <div class="dialog-actions">
-                <button
-                  class="secondary"
-                  onclick={() => {
+        <p class="muted">
+          Working directory · {selected.directory || 'Home directory'}
+        </p>
+        {#if !preview}{#key `${selected.id} ${narrow}`}<details open={!narrow}>
+              <summary>Script text</summary>
+              <pre>{selected.command}</pre>
+            </details>{/key}{/if}
+        <form
+          onsubmit={(e) => {
+            e.preventDefault();
+            review();
+          }}
+        >
+          {#each selected.parameters as parameter, i}<Field label={parameter}>
+              {#snippet children(control)}
+                <TextInput
+                  {...control}
+                  bind:value={values[i]}
+                  required
+                  maxlength={512}
+                  oninput={() => {
                     generation++;
                     preview = '';
                   }}
-                >
-                  Cancel preview
-                </button><button
-                  class="primary"
-                  disabled={busy || !enabled || !current}
-                  onclick={run}
-                >
-                  <Play size={16} /> Run script
-                </button>
-              </div>
-            </section>{/if}
-        {/if}
-      {:else if scripts.length}<div class="empty-inline">
-          <Terminal />
-          <h2>Choose a script</h2>
-          <p>Review the destination and exact command before every run.</p>
-        </div>{:else}<div class="empty-inline">
-          <Code />
-          <h2>Your commands, ready to run</h2>
-          <p>
-            Choose New script to save a command for this host. Review the
-            destination and command before each run.
-          </p>
-        </div>{/if}
+                />
+              {/snippet}
+            </Field>{/each}
+          {#if !preview}<Button
+              type="submit"
+              variant="primary"
+              class="start"
+              disabled={busy ||
+                !current ||
+                values.some((v) => !v.trim() || bytes(v) > 512) ||
+                undefined}
+              reason={enabled ? undefined : off}
+            >
+              Preview script
+            </Button>{/if}
+        </form>
+        {#if preview}<section class="review" aria-label="Script preview">
+            <h3>Review exact remote command</h3>
+            <p>{host.username}@{host.address}:{host.port}</p>
+            <pre>{preview}</pre>
+            <Banner tone="warn">
+              Runs once with your remote user permissions and may change or
+              delete data. Do not enter secrets. A separate SSH terminal opens.
+            </Banner>
+            <div class="actions">
+              <Button
+                onclick={() => {
+                  generation++;
+                  preview = '';
+                }}
+              >
+                Cancel preview
+              </Button>
+              <Button
+                variant="primary"
+                icon={Play}
+                disabled={busy || !current || undefined}
+                reason={enabled ? undefined : off}
+                onclick={run}
+              >
+                Run script
+              </Button>
+            </div>
+          </section>{/if}
+      {:else if scripts.length}<EmptyState
+          icon={Terminal}
+          title="Choose a script"
+        >
+          Review the destination and exact command before every run.
+        </EmptyState>{:else}<EmptyState
+          icon={Code}
+          title="Your commands, ready to run"
+        >
+          Choose New script to save a command for this host. Review the
+          destination and command before each run.
+        </EmptyState>{/if}
     </div>
   </div>
 </section>
 
+<ConfirmDialog
+  open={removing && visible && !!selected}
+  title={`Delete ${selected?.name ?? 'script'}?`}
+  body={`This removes the saved script from ${host.name}. It cannot be undone. Nothing changes on the remote host.`}
+  verb="Delete script"
+  {busy}
+  error={removeError || undefined}
+  onconfirm={() => mutate(true)}
+  oncancel={() => (removing = false)}
+/>
+
 <style>
   .scripts-view {
-    padding: 16px;
-    overflow: auto;
-    height: 100%;
-    box-sizing: border-box;
-    font-size: 12px;
-  }
-  header {
-    display: flex;
-    gap: 10px;
-    align-items: center;
-  }
-  header div {
-    flex: 1;
-  }
-  .destination-line {
-    font-family: inherit;
-    color: var(--muted);
-    margin-bottom: 12px;
-  }
-  .scripts-layout {
-    display: grid;
-    grid-template-columns: minmax(190px, 230px) minmax(0, 1fr);
-    gap: 12px;
-  }
-  .scripts-layout.no-scripts {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .script-detail .empty-inline {
-    border: 0;
-    padding: 12px;
-  }
-  .script-list {
-    max-height: max(210px, calc(100dvh - 245px));
-    overflow-y: auto;
-    padding: 2px;
+    container: scripts / inline-size;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: var(--s-4);
+    height: 100%;
+    padding: var(--inset);
+    overflow: auto;
+    font: var(--fw-body) var(--fs-body) / var(--lh-body) var(--font-mono);
+    overflow-wrap: anywhere;
   }
-  .script-list button {
+  header,
+  .title,
+  .actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 12px;
-    text-align: left;
-    padding: 10px;
-    flex-shrink: 0;
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    background: var(--panel);
+    gap: var(--s-4);
   }
-  .scripts-view,
-  .script-list span,
-  .script-list strong {
-    overflow-wrap: anywhere;
-    min-width: 0;
+  .actions {
+    justify-content: flex-end;
   }
-  .script-list small {
-    display: block;
-    margin-top: 4px;
-    overflow-wrap: anywhere;
-    font-size: 11px;
-    line-height: 1.5;
-    opacity: 1;
-    color: var(--muted);
+  .lead {
+    display: inline-flex;
+    color: var(--c-text-2);
   }
-  .chosen {
-    outline: 1px solid #f59145;
+  .heading,
+  .title h2 {
+    flex: 1;
+    min-width: 8rem;
   }
-  form {
-    display: grid;
-    grid-template-columns: 140px minmax(0, 1fr);
-    gap: 10px 12px;
-    align-items: center;
-  }
-  pre {
-    padding: 16px;
-    background: #0c0d0b;
-    border: 1px solid #30312f;
-    border-radius: 4px;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    color: #fafafa;
-  }
-  textarea {
-    font-family: inherit;
-    min-height: 140px;
-    width: 100%;
-    box-sizing: border-box;
-    resize: vertical;
-    line-height: 1.55;
-  }
-  .script-detail {
-    min-width: 0;
-    padding: 12px;
-  }
-  .script-preview {
-    margin-top: 10px;
-    border-top: 1px solid var(--line);
-    padding-top: 8px;
-  }
-  .script-preview pre,
-  .script-detail > pre {
-    max-height: 32vh;
-    overflow-y: auto;
+  h1,
+  h2,
+  h3,
+  p {
+    margin: 0;
   }
   h1 {
-    font-size: 18px;
-    margin: 0 0 4px;
+    font: var(--fw-title) var(--fs-title) / var(--lh-title) var(--font-mono);
   }
-  h2 {
-    font-size: 15px;
-    margin: 0 0 8px;
-  }
+  h2,
   h3 {
-    font-size: 13px;
+    font: var(--fw-strong) var(--fs-strong) / var(--lh-strong) var(--font-mono);
   }
-  p {
-    line-height: 1.55;
-    margin: 8px 0;
+  .heading p,
+  .destination,
+  .muted {
+    color: var(--c-text-2);
   }
-  form > label {
-    line-height: 1.5;
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr);
+    gap: var(--s-5);
+    align-items: start;
   }
-  form > p,
-  form > .dialog-actions,
-  form > button {
-    grid-column: 1 / -1;
+  .layout.no-scripts {
+    grid-template-columns: minmax(0, 1fr);
   }
-  form > button {
-    justify-self: start;
+  .list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-2);
+    max-height: max(13rem, calc(100dvh - 16rem));
+    padding: var(--s-1);
+    overflow-y: auto;
   }
-  form > input {
+  .list button {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: var(--s-4);
+    min-height: var(--row-two);
+    padding: var(--s-3) var(--s-4);
+    border: var(--border-width) solid var(--c-line);
+    border-left: 2px solid transparent;
+    border-radius: var(--r-2);
+    background: var(--c-panel);
+    color: var(--c-text);
+    text-align: left;
+  }
+  .list button.chosen {
+    border-left-color: var(--c-accent);
+    background: var(--c-selected);
+  }
+  .list span {
     min-width: 0;
-    width: 100%;
   }
-  .warning {
-    line-height: 1.55;
+  .list small {
+    display: block;
+    color: var(--c-text-2);
+    font: var(--fw-caption) var(--fs-caption) / var(--lh-caption)
+      var(--font-mono);
   }
-  @media (max-width: 870px) {
-    .script-list {
+  .list :global(svg) {
+    width: var(--icon-md);
+    height: var(--icon-md);
+  }
+  .detail,
+  form,
+  .review,
+  details {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-4);
+    min-width: 0;
+  }
+  details {
+    display: block;
+  }
+  .detail {
+    padding: var(--inset-narrow);
+    border: var(--border-width) solid var(--c-line);
+    border-radius: var(--r-2);
+    background: var(--c-panel);
+  }
+  summary {
+    min-height: var(--hit);
+    cursor: pointer;
+    color: var(--c-text-2);
+  }
+  pre {
+    margin: 0;
+    max-height: 32vh;
+    padding: var(--s-5);
+    overflow-y: auto;
+    border: var(--border-width) solid var(--c-line);
+    border-radius: var(--r-2);
+    background: var(--c-bg);
+    color: var(--c-text);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .detail :global(.start) {
+    align-self: flex-start;
+  }
+  @container scripts (max-width: 700px) {
+    .layout {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .list {
       max-height: 23vh;
-    }
-    .scripts-layout {
-      grid-template-columns: 1fr;
-    }
-    header {
-      flex-wrap: wrap;
-    }
-  }
-  @media (max-width: 600px) {
-    .scripts-view {
-      padding: 12px;
-    }
-    form {
-      grid-template-columns: 1fr;
-      gap: 6px;
-    }
-    form > label {
-      margin-top: 6px;
-    }
-    .script-detail {
-      padding: 10px;
     }
   }
 </style>

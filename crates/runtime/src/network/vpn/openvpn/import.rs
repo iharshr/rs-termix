@@ -47,7 +47,7 @@ const OLD_TLS: &str = "This file allows outdated encryption. rs-termix uses TLS 
 pub(crate) const NO_SERVER_CHECK: &str = "This file does not check that the server is really a server. Another user of this VPN could impersonate it.";
 const NO_REMOTE: &str = "The file names no server.";
 const NO_CA: &str = "The file has no certificate authority, so the server could not be verified.";
-// Cases for which the contract has no text.
+// Cases without a text of their own elsewhere.
 const UNSUPPORTED: &str =
     "This setting is not supported, and the VPN would not work or would be less secure without it.";
 const NO_PROTECTION: &str =

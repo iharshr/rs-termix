@@ -1,2 +1,3 @@
 * text=auto
 *.age binary
+*.sh text eol=lf

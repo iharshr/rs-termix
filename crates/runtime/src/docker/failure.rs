@@ -27,7 +27,32 @@ pub(super) enum Kind {
     NoImage,
     NoVolume,
     Timeout,
+    NoCompose,
+    InUse,
+    /// The name is taken.
+    Conflict,
     Other,
+}
+
+impl Kind {
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::NotInstalled => "not-installed",
+            Self::DaemonDown => "daemon-down",
+            Self::PermissionDenied => "permission-denied",
+            Self::SshHostKey => "ssh-host-key",
+            Self::SshAuth => "ssh-auth",
+            Self::SshConnection => "ssh-connection",
+            Self::NoContainer => "no-container",
+            Self::NoImage => "no-image",
+            Self::NoVolume => "no-volume",
+            Self::Timeout => "timeout",
+            Self::NoCompose => "no-compose",
+            Self::InUse => "in-use",
+            Self::Conflict => "conflict",
+            Self::Other => "docker",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -35,6 +60,8 @@ pub(super) struct Failure {
     pub(super) kind: Kind,
     /// Set when the built-in engine failed, for its code and host key details.
     pub(super) ssh: Option<SshError>,
+    /// Other engines to offer, when the account's own one does not answer.
+    pub(super) engines: Vec<super::resolve::Found>,
     message: String,
 }
 
@@ -65,7 +92,7 @@ impl Failure {
             Kind::NotInstalled => "Docker is not installed, or the docker command was not found on this machine. Install Docker or add it to PATH.".into(),
             Kind::DaemonDown => format!("The Docker daemon on {place} is not running or its socket is unreachable. Start Docker and try again."),
             Kind::PermissionDenied if stderr.to_ascii_lowercase().contains("pipe") => format!("Permission denied on the Docker engine pipe on {place}. Add the account to the docker-users group, which grants administrator-level control, and sign in again."),
-            Kind::PermissionDenied => format!("Permission denied on the Docker socket on {place}. Add the account to the docker group, which grants root-level control, and sign in again. Rootless Docker avoids that grant, but rs-termix does not connect to it yet."),
+            Kind::PermissionDenied => format!("Permission denied on the Docker socket on {place}. Add the account to the docker group, which grants root-level control, and sign in again. Rootless Docker avoids that grant."),
             Kind::SshHostKey => "SSH host key verification failed. Confirm the server key independently and update known_hosts.".into(),
             Kind::SshAuth => "SSH authentication failed. Check the username and the private key or agent. Password prompts are not supported here.".into(),
             Kind::SshConnection => "SSH connection failed. Check the address, port, network and that the SSH client is installed.".into(),
@@ -73,6 +100,9 @@ impl Failure {
             Kind::NoImage => "No such image on this engine. Refresh the list.".into(),
             Kind::NoVolume => "No such volume on this engine. Refresh the list.".into(),
             Kind::Timeout => "Docker timed out. Check that the engine and network are responding.".into(),
+            Kind::NoCompose => format!("Docker Compose is not available on {place}. Install the Compose plugin."),
+            Kind::InUse => "It is still in use. Remove what uses it first.".into(),
+            Kind::Conflict => "That name is already taken.".into(),
             Kind::Other => {
                 let excerpt = excerpt(stderr);
                 match (excerpt.is_empty(), action) {
@@ -94,6 +124,7 @@ impl Failure {
         Self {
             kind,
             ssh: None,
+            engines: Vec::new(),
             message,
         }
     }
@@ -120,6 +151,7 @@ impl Failure {
         Self {
             kind,
             ssh: Some(error),
+            engines: Vec::new(),
             message,
         }
     }
@@ -139,6 +171,14 @@ impl Failure {
     pub(super) fn append(&mut self, hint: &str) {
         self.message.push(' ');
         self.message.push_str(hint);
+    }
+
+    pub(super) fn offer(&mut self, engines: Vec<super::resolve::Found>) {
+        if let Some(first) = engines.first() {
+            self.message
+                .push_str(&format!(" Another engine was found: {}.", first.label));
+        }
+        self.engines = engines;
     }
 }
 
@@ -179,6 +219,20 @@ pub(super) fn classify(remote: bool, code: Option<i32>, stderr: &str) -> Kind {
         || has("error during connect")
     {
         Kind::DaemonDown
+    } else if has("is not a docker command") && has("compose") {
+        Kind::NoCompose
+    } else if has("volume is in use")
+        || has("is being used by")
+        || has("is using its referenced image")
+        || has("has active endpoints")
+        || has("image is in use")
+        || has("cannot remove running container")
+        || has("cannot remove a running container")
+        || has("as it is running")
+    {
+        Kind::InUse
+    } else if has("is already in use by") || (has("network") && has("already exists")) {
+        Kind::Conflict
     } else if has("no such container") {
         Kind::NoContainer
     } else if has("no such image") {

@@ -1,5 +1,77 @@
-use super::{Client, Host, MainWindow, rows};
+use super::notice::Notice as _;
+use super::{Client, Host, MainWindow, ScriptPanel, ScriptsUi, rows, tools::Panel};
 use rs_termix_core::{NewScript, Script, ScriptRun};
+use slint::{ComponentHandle, Model, ModelRc, SharedString};
+
+impl Panel for ScriptPanel {
+    fn read(ui: &MainWindow, id: &str) -> Self {
+        Self {
+            feedback: ui.get_status(),
+            id: id.into(),
+            script_names: ui.get_script_names(),
+            script_folders: ui.get_script_folders(),
+            script_target: ui.get_script_target(),
+            script_name: ui.get_script_name(),
+            script_command: ui.get_script_command(),
+            script_directory: ui.get_script_directory(),
+            script_parameters: ui.get_script_parameters(),
+            script_parameter_count: ui.get_script_parameter_count(),
+            script_v0: ui.get_script_v0(),
+            script_v1: ui.get_script_v1(),
+            script_v2: ui.get_script_v2(),
+            script_v3: ui.get_script_v3(),
+            script_preview: ui.get_script_preview(),
+            script_mode: ui.get_script_mode(),
+            script_delete: ui.get_script_delete(),
+            script_pristine: ui.global::<ScriptsUi>().get_pristine(),
+            script_discard: ui.global::<ScriptsUi>().get_discard(),
+            script_error: ui.global::<ScriptsUi>().get_error(),
+            script_delete_error: ui.global::<ScriptsUi>().get_delete_error(),
+            script_busy: ui.global::<ScriptsUi>().get_busy(),
+        }
+    }
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            ..Self::default()
+        }
+    }
+    fn write(&self, ui: &MainWindow) {
+        ui.set_script_names(self.script_names.clone());
+        ui.set_script_folders(self.script_folders.clone());
+        ui.set_script_target(self.script_target.clone());
+        ui.set_script_name(self.script_name.clone());
+        ui.set_script_command(self.script_command.clone());
+        ui.set_script_directory(self.script_directory.clone());
+        ui.set_script_parameters(self.script_parameters.clone());
+        ui.set_script_parameter_count(self.script_parameter_count);
+        ui.set_script_v0(self.script_v0.clone());
+        ui.set_script_v1(self.script_v1.clone());
+        ui.set_script_v2(self.script_v2.clone());
+        ui.set_script_v3(self.script_v3.clone());
+        ui.set_script_preview(self.script_preview.clone());
+        ui.set_script_mode(self.script_mode.clone());
+        ui.set_script_delete(self.script_delete);
+        let page = ui.global::<ScriptsUi>();
+        page.set_pristine(self.script_pristine.clone());
+        page.set_discard(self.script_discard.clone());
+        page.set_error(self.script_error.clone());
+        page.set_delete_error(self.script_delete_error.clone());
+        page.set_busy(self.script_busy);
+    }
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn feedback(&self) -> SharedString {
+        self.feedback.clone()
+    }
+    fn all(ui: &MainWindow) -> ModelRc<Self> {
+        ui.get_script_panels()
+    }
+    fn set_all(ui: &MainWindow, rows: ModelRc<Self>) {
+        ui.set_script_panels(rows);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Scripts {
@@ -13,6 +85,36 @@ pub(super) struct Scripts {
 }
 
 impl Client {
+    pub(super) fn install_scripts(&self, ui: &MainWindow) {
+        ui.global::<ScriptsUi>().on_action(self.handler(
+            |client, ui, panel, name, arg| match name {
+                "script-asks" => client.sync_script_question(ui),
+                "script-discard" => client.discard_draft(ui, panel),
+                _ => client.tool_action(ui, panel, name, arg),
+            },
+        ));
+    }
+    /// The draft goes, and what waited for that happens. Closing the tab is done
+    /// here, outside the tab's own scope.
+    fn discard_draft(&self, ui: &MainWindow, panel: &str) {
+        let close = ui
+            .get_script_panels()
+            .iter()
+            .any(|row| row.id == panel && row.script_discard == "close");
+        self.tool_action(ui, panel, "script-discard", "");
+        if close {
+            self.workspace_action(ui, "workspace-close", panel);
+            // The closed pane took the focus with it.
+            self.enter_pane(ui);
+        }
+    }
+    /// Whether a Scripts tab on the screen has a question open in its pane.
+    pub(super) fn sync_script_question(&self, ui: &MainWindow) {
+        let asks = ui.get_script_panels().iter().any(|row| {
+            (row.script_delete || !row.script_discard.is_empty()) && ui.invoke_tab_shown(row.id)
+        });
+        ui.set_script_asks(asks);
+    }
     pub(super) fn load_scripts(
         &self,
         ui: &MainWindow,
@@ -36,7 +138,7 @@ impl Client {
                 }
                 if ui.get_script_mode() == "edit" {
                     self.workspace_open_tool(ui, "scripts", &previous);
-                    ui.set_status("This host destination changed. Save or cancel the existing draft before reopening Scripts for the changed profile.".into());
+                    ui.failed("This host destination changed. Save or cancel the existing draft before reopening Scripts for the changed profile.".into());
                     return;
                 }
             }
@@ -59,7 +161,11 @@ impl Client {
         ui.set_script_names(rows(vec![]));
         ui.set_script_preview("".into());
         ui.set_script_mode("".into());
+        ui.set_script_delete(false);
         ui.set_script_folders(rows(vec![]));
+        clear_draft(ui);
+        clear_errors(ui);
+        ui.global::<ScriptsUi>().set_busy(true);
         ui.set_script_target(
             format!(
                 "{} · {}@{}:{}",
@@ -81,6 +187,7 @@ impl Client {
                     return;
                 }
                 this.scripts.borrow_mut().busy = false;
+                ui.global::<ScriptsUi>().set_busy(false);
                 match result {
                     Ok((items, bookmarks)) => {
                         ui.set_script_folders(rows(
@@ -94,7 +201,13 @@ impl Client {
                             ui.set_status("Choose a script to review, or create one.".into());
                         }
                     }
-                    Err(e) => ui.set_status(e.to_string().into()),
+                    Err(e) => fail(ui, e.to_string()),
+                }
+            },
+            move |this, ui| {
+                if this.scripts.borrow().epoch == epoch {
+                    this.scripts.borrow_mut().busy = false;
+                    ui.global::<ScriptsUi>().set_busy(false);
                 }
             },
         );
@@ -123,18 +236,60 @@ impl Client {
                 ui.set_script_mode("".into());
                 ui.set_script_folders(rows(vec![]));
                 ui.set_script_preview("".into());
+                ui.set_script_delete(false);
+                clear_draft(ui);
+                clear_errors(ui);
+                ui.global::<ScriptsUi>().set_busy(false);
                 ui.invoke_navigate("scripts".into());
-                ui.set_status("Select a saved host, then open Scripts.".into());
+                ui.note("Select a saved host, then open Scripts.".into());
             }
             return;
         }
         if self.scripts.borrow().busy {
             return;
         }
+        if action != "script-remove" {
+            ui.global::<ScriptsUi>().set_error("".into());
+        }
+        // A changed draft is not dropped without a question.
+        if matches!(action, "script-new" | "script-select" | "script-cancel")
+            && changed(
+                &ui.get_script_mode(),
+                &ui.global::<ScriptsUi>().get_pristine(),
+                [
+                    ui.get_script_name(),
+                    ui.get_script_command(),
+                    ui.get_script_directory(),
+                ],
+            )
+        {
+            ui.global::<ScriptsUi>()
+                .set_discard(format!("{action} {arg}").into());
+            return;
+        }
         match action {
+            "script-discard" => {
+                let then = ui.global::<ScriptsUi>().get_discard();
+                clear_draft(ui);
+                ui.set_script_mode("".into());
+                if let Some((action, arg)) = then.split_once(' ') {
+                    self.script_action_inner(ui, action, arg);
+                }
+            }
+            "script-reload" => {
+                let (host, directory) = {
+                    let state = self.scripts.borrow();
+                    (state.host.clone(), state.default_directory.clone())
+                };
+                if let Some(host) = host {
+                    let host = self.host(&host.id).unwrap_or(host);
+                    self.load_scripts_inner(ui, host, directory);
+                }
+            }
             "script-edit" => {
                 ui.set_script_preview("".into());
                 self.scripts.borrow_mut().review = None;
+                remember_draft(ui);
                 ui.set_script_mode("edit".into());
                 ui.set_script_delete(false);
             }
@@ -173,12 +328,7 @@ impl Client {
                 ui.set_script_parameters(rows(
                     selected
                         .as_ref()
-                        .map(|s| {
-                            s.parameters
-                                .iter()
-                                .map(|p| format!("RS_{p}").into())
-                                .collect()
-                        })
+                        .map(|s| s.parameters.iter().map(|p| p.as_str().into()).collect())
                         .unwrap_or_default(),
                 ));
                 ui.set_script_parameter_count(
@@ -191,9 +341,14 @@ impl Client {
                 ui.set_script_preview("".into());
                 ui.set_script_mode(if selected.is_some() { "review" } else { "edit" }.into());
                 ui.set_script_delete(false);
+                remember_draft(ui);
                 state.selected = selected;
                 state.review = None;
-                let review = state.selected.is_some();
+                // Inputs are filled in first; a script without any is shown at once.
+                let review = state
+                    .selected
+                    .as_ref()
+                    .is_some_and(|s| s.parameters.is_empty());
                 drop(state);
                 if review {
                     self.script_action(ui, "script-review", "");
@@ -217,10 +372,13 @@ impl Client {
                 };
                 drop(state);
                 if action == "script-remove" && !ui.get_script_delete() {
+                    ui.global::<ScriptsUi>().set_delete_error("".into());
                     ui.set_script_delete(true);
                     return;
                 }
                 let remove = action == "script-remove";
+                ui.global::<ScriptsUi>().set_delete_error("".into());
+                ui.global::<ScriptsUi>().set_busy(true);
                 let store = self.store.clone();
                 self.scripts.borrow_mut().busy = true;
                 let reload = host.clone();
@@ -246,14 +404,27 @@ impl Client {
                         if this.scripts.borrow().epoch != epoch {
                             return;
                         }
+                        ui.global::<ScriptsUi>().set_busy(false);
                         match result {
                             Ok(()) => this.load_scripts_inner(ui, reload, default_directory),
-                            Err(e) => ui.set_status(e.to_string().into()),
+                            // The question stays open and says why.
+                            Err(e) if remove => ui
+                                .global::<ScriptsUi>()
+                                .set_delete_error(e.to_string().into()),
+                            Err(e) => fail(ui, e.to_string()),
                         }
+                    },
+                    |this, ui| {
+                        this.scripts.borrow_mut().busy = false;
+                        ui.global::<ScriptsUi>().set_busy(false);
                     },
                 );
             }
-            "script-input" => self.script_action(ui, "script-review", ""),
+            // A changed input makes the review out of date.
+            "script-input" => {
+                self.scripts.borrow_mut().review = None;
+                ui.set_script_preview("".into());
+            }
             "script-folder" => {
                 ui.set_script_directory(arg.into());
             }
@@ -262,14 +433,14 @@ impl Client {
                 state.review = None;
                 ui.set_script_preview("".into());
                 let Some(script) = state.selected.as_ref() else {
-                    ui.set_status("Save this script before reviewing it.".into());
+                    fail(ui, "Save this script before reviewing it.".into());
                     return;
                 };
                 if script.command != ui.get_script_command().as_str()
                     || script.name != ui.get_script_name().as_str()
                     || script.directory != ui.get_script_directory().as_str()
                 {
-                    ui.set_status("Save your changes before reviewing.".into());
+                    fail(ui, "Save your changes before reviewing.".into());
                     return;
                 }
                 let mut values = vec![
@@ -290,7 +461,7 @@ impl Client {
                             preview,
                         });
                     }
-                    Err(e) => ui.set_status(e.to_string().into()),
+                    Err(e) => fail(ui, e.to_string()),
                 }
             }
             "script-run" => {
@@ -307,6 +478,64 @@ impl Client {
             _ => {}
         }
     }
+}
+
+/// The fields as an edit starts from them.
+fn remember_draft(ui: &MainWindow) {
+    ui.global::<ScriptsUi>().set_pristine(rows(vec![
+        ui.get_script_name(),
+        ui.get_script_command(),
+        ui.get_script_directory(),
+    ]));
+}
+
+fn clear_draft(ui: &MainWindow) {
+    let page = ui.global::<ScriptsUi>();
+    page.set_pristine(rows(vec![]));
+    page.set_discard("".into());
+}
+
+/// Whether an edit holds something that is not saved.
+fn changed(mode: &str, pristine: &ModelRc<SharedString>, fields: [SharedString; 3]) -> bool {
+    mode == "edit" && !pristine.iter().eq(fields)
+}
+
+pub(super) fn draft_changed(row: &ScriptPanel) -> bool {
+    changed(
+        &row.script_mode,
+        &row.script_pristine,
+        [
+            row.script_name.clone(),
+            row.script_command.clone(),
+            row.script_directory.clone(),
+        ],
+    )
+}
+
+/// For the question before the window closes, one sentence for each draft.
+pub(super) fn unsaved_drafts(ui: &MainWindow) -> impl Iterator<Item = String> {
+    ui.get_script_panels()
+        .iter()
+        .filter(draft_changed)
+        .map(|row| match row.script_pristine.row_data(0) {
+            Some(name) if !name.is_empty() => {
+                format!("Changes to {name} are not saved. Quitting discards them.")
+            }
+            _ => "The new script is not saved. Quitting discards it.".into(),
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+/// The page shows why it failed, in itself.
+fn fail(ui: &MainWindow, text: String) {
+    ui.global::<ScriptsUi>().set_error(text.into());
+}
+
+fn clear_errors(ui: &MainWindow) {
+    let page = ui.global::<ScriptsUi>();
+    page.set_error("".into());
+    page.set_delete_error("".into());
 }
 
 impl Scripts {

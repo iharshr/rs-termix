@@ -2,7 +2,8 @@ use super::{testing::*, *};
 use rs_termix_core::HostKey;
 use russh::keys::PrivateKey;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::{net::SocketAddr, sync::Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1489,6 +1490,332 @@ async fn full_connections_overflow_into_new_ones() {
     assert_eq!(server.accepted() - before, 2);
 }
 
+/// A sample as server stats take it: one command with its script as input.
+async fn sample(lease: &Lease) -> Result<String, SshError> {
+    let options = ExecOptions {
+        stdin: true,
+        stderr: StderrMode::Discard,
+    };
+    let mut exec = lease.exec("/bin/sh -s", options).await?;
+    let mut stdin = exec.stdin.take().unwrap();
+    let _ = stdin.write_all(b"collect").await;
+    drop(stdin);
+    let mut text = String::new();
+    let mut stdout = exec.stdout.take().unwrap();
+    stdout.read_to_string(&mut text).await.unwrap();
+    exec.wait().await?;
+    Ok(text)
+}
+fn answers_samples(server: &Server) {
+    server.on_exec(|line| match line {
+        "/bin/sh -s" => Reply {
+            stdin: true,
+            ..Reply::text("load")
+        },
+        _ => Reply {
+            exit: End::Hang,
+            ..Reply::default()
+        },
+    });
+}
+fn leases(lease: &Lease) -> usize {
+    lease.connection.leases.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn only_a_connection_that_is_in_use_can_be_borrowed() {
+    let server = Server::start(Account::password("right")).await;
+    answers_samples(&server);
+    let lab = Lab::new(options()).await;
+    let host = target(&lab.trusted(&server).await);
+    let user = lab.answer(agreeable("right"));
+    let pool = &lab.engine.inner.pool;
+    // Nothing is connected, and asking for it leaves nothing behind.
+    assert!(lab.engine.borrow(&host).await.is_none());
+    assert!(pool.idle());
+    assert_eq!((server.accepted(), user.asked()), (0, 0));
+
+    let lease = lab.engine.connect(&host, ASK).await.unwrap();
+    let asked = user.asked();
+    let borrowed = lab.engine.borrow(&host).await.unwrap();
+    assert!(borrowed.passive && borrowed.clone().passive && !lease.passive);
+    assert_eq!(borrowed.ask, Interaction::Silent);
+    assert!(Arc::ptr_eq(&borrowed.connection, &lease.connection));
+    assert_eq!(leases(&lease), 1);
+    assert_eq!(sample(&borrowed).await.unwrap(), "load");
+    // Another destination, even at the same server.
+    assert!(lab.engine.borrow(&server.target()).await.is_none());
+    // A channel is a use as well, and it is the only one here.
+    let options = ExecOptions {
+        stdin: false,
+        stderr: StderrMode::Discard,
+    };
+    let exec = lease.exec("wait", options).await.unwrap();
+    drop(lease);
+    assert!(lab.engine.borrow(&host).await.is_some());
+    drop(exec);
+    eventually("the last use to end", || leases(&borrowed) == 0).await;
+    // Pooled and alive, but nobody uses it. A passive lease is no use.
+    assert!(borrowed.closed().borrow().is_none());
+    assert!(lab.engine.borrow(&host).await.is_none());
+
+    let lease = lab
+        .engine
+        .connect(&host, Interaction::Silent)
+        .await
+        .unwrap();
+    assert!(lab.engine.borrow(&host).await.is_some());
+    server.drop_connections();
+    let mut closed = lease.closed();
+    closed.wait_for(Option::is_some).await.unwrap();
+    assert!(lab.engine.borrow(&host).await.is_none());
+    assert_eq!((server.accepted(), user.asked()), (1, asked));
+
+    let _lease = lab
+        .engine
+        .connect(&host, Interaction::Silent)
+        .await
+        .unwrap();
+    lab.engine.shutdown().await;
+    assert!(lab.engine.borrow(&host).await.is_none());
+}
+
+#[tokio::test]
+async fn borrowing_does_not_wait_for_a_sign_in() {
+    let server = Server::start(Account::password("right")).await;
+    let lab = Lab::new(options()).await;
+    let host = target(&lab.trusted(&server).await);
+    let (engine, to) = (lab.engine.clone(), host.clone());
+    let asking = tokio::spawn(async move { engine.connect(&to, ASK).await.map(drop) });
+    let prompts = lab.engine.prompts().clone();
+    eventually("the question", || prompts.list().len() == 1).await;
+    let borrowed = tokio::time::timeout(Duration::from_secs(2), lab.engine.borrow(&host));
+    assert!(borrowed.await.expect("waited for the dial").is_none());
+    assert_eq!((prompts.list().len(), server.accepted()), (1, 1));
+    asking.abort();
+    let pool = &lab.engine.inner.pool;
+    eventually("the entry to go", || pool.idle()).await;
+}
+
+#[tokio::test]
+async fn old_credentials_are_not_borrowed_and_not_kept_open() {
+    let server = Server::start(Account::password("right")).await;
+    answers_samples(&server);
+    // Edited while the connection stays in the pool, and retired by the engine.
+    for retired in [false, true] {
+        let lab = Lab::new(options()).await;
+        let host = target(&lab.trusted(&server).await);
+        let id = host.host_id.clone().unwrap();
+        let _user = lab.answer(agreeable("right"));
+        let lease = lab.engine.connect(&host, ASK).await.unwrap();
+        let borrowed = lab.engine.borrow(&host).await.unwrap();
+        let before = server.accepted();
+        if retired {
+            let change = AuthChange {
+                password: Some(owned("right")),
+                ..Default::default()
+            };
+            let saved = lab.engine.save_host(Some(&id), server.draft(), change);
+            saved.await.unwrap();
+        } else {
+            let (auth, engine) = (AuthPreference::Password, EngineChoice::Builtin);
+            let set = lab.engine.set_preferences(&id, auth, engine);
+            set.await.unwrap();
+        }
+        assert!(lab.engine.borrow(&host).await.is_none());
+        assert_eq!(server.accepted(), before);
+        // What was borrowed goes on while the old connection is in use.
+        assert_eq!(sample(&borrowed).await.unwrap(), "load");
+        let next = lab.engine.connect(&host, ASK).await.unwrap();
+        assert!(!Arc::ptr_eq(&next.connection, &lease.connection));
+        // The pool has forgotten it, so nothing else would close it.
+        let mut closed = borrowed.closed();
+        assert!(closed.borrow().is_none());
+        drop(lease);
+        let gone = closed.wait_for(Option::is_some);
+        let gone = tokio::time::timeout(Duration::from_secs(2), gone);
+        gone.await.expect("kept open by a passive lease").unwrap();
+        assert!(next.closed().borrow().is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_retargeted_host_is_not_borrowed() {
+    let server = Server::start(Account::password("right")).await;
+    let lab = Lab::new(options()).await;
+    let host = lab.trusted(&server).await;
+    let old = target(&host);
+    let _user = lab.answer(agreeable("right"));
+    let _lease = lab.engine.connect(&old, ASK).await.unwrap();
+    assert!(lab.engine.borrow(&old).await.is_some());
+    let mut draft = server.draft();
+    draft.username = "other".into();
+    let saved = lab
+        .engine
+        .save_host(Some(&host.id), draft, AuthChange::default());
+    let new = target(&saved.await.unwrap().host);
+    assert!(lab.engine.borrow(&old).await.is_none());
+    assert!(lab.engine.borrow(&new).await.is_none());
+    assert_eq!(server.accepted(), 1);
+}
+
+/// The server sees only the end of the socket either way, so count the bytes
+/// that the client sends while the pool closes.
+#[tokio::test]
+async fn closing_an_idle_connection_through_the_pool_says_goodbye() {
+    let server = Server::start(Account::password("right")).await;
+    let lab = Lab::new(options()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut through = server.target();
+    let port = through.port;
+    through.port = listener.local_addr().unwrap().port();
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = sent.clone();
+    // Signing in for the first time takes two connections.
+    let proxy = tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = tokio::net::TcpStream::connect(("127.0.0.1", port));
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.await.unwrap().into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+            let count = count.clone();
+            tokio::spawn(async move {
+                let mut data = [0; 4096];
+                while let Ok(n @ 1..) = from_client.read(&mut data).await {
+                    count.fetch_add(n, Ordering::SeqCst);
+                    if to_server.write_all(&data[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let _user = lab.answer(agreeable("right"));
+    drop(lab.engine.connect(&through, ASK).await.unwrap());
+    // Let what belongs to signing in arrive.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = sent.load(Ordering::SeqCst);
+    let pool = &lab.engine.inner.pool;
+    pool.close(Duration::from_secs(1), |_| true).await;
+    eventually("a goodbye", || sent.load(Ordering::SeqCst) > before).await;
+    proxy.abort();
+}
+
+#[tokio::test]
+async fn passive_leases_do_not_prolong_a_connection() {
+    let server = Server::start(Account::password("right")).await;
+    answers_samples(&server);
+    let mut short = options();
+    short.limits.idle = Duration::from_millis(1000);
+    let lab = Lab::new(short).await;
+    let lease = connected(&server, &lab).await;
+    let host = server.target();
+    let user = lab.answer(|_| None);
+    let borrowed = lab.engine.borrow(&host).await.unwrap();
+    // Neither a clone, a channel nor a sample is a use of the connection.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let since = lease.connection.idle_since();
+    drop(borrowed.clone());
+    sample(&borrowed).await.unwrap();
+    let options = ExecOptions {
+        stdin: false,
+        stderr: StderrMode::Discard,
+    };
+    let _hanging = borrowed.exec("wait", options).await.unwrap();
+    assert_eq!(leases(&lease), 1);
+    assert_eq!(lease.connection.idle_since(), since);
+    // Their sessions count.
+    assert_eq!(lease.connection.sessions.load(Ordering::SeqCst), 1);
+
+    drop(lease);
+    let ended = Instant::now();
+    let mut samples = 0;
+    // The hanging command and the samples go on, much more often than idle.
+    while borrowed.closed().borrow().is_none() {
+        assert!(ended.elapsed() < Duration::from_secs(4), "kept open");
+        samples += usize::from(sample(&borrowed).await.is_ok());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ended.elapsed() >= Duration::from_millis(900));
+    assert!(samples > 1, "{samples}");
+    eventually("the server to notice", || server.live() == 0).await;
+    let pool = &lab.engine.inner.pool;
+    eventually("the sweeper to end", || pool.idle()).await;
+    assert_eq!(leases(&borrowed), 0);
+    assert!(sample(&borrowed).await.is_err());
+    assert_eq!((server.accepted(), user.asked()), (1, 0));
+}
+
+#[tokio::test]
+async fn a_full_connection_refuses_a_passive_lease_without_dialing() {
+    // Our own limit, and one that only the server knows.
+    for allowed in [100, 2] {
+        let server = Server::start(Account::password("right")).await;
+        answers_samples(&server);
+        server.max_sessions(allowed);
+        let lab = Lab::new(options()).await;
+        let lease = connected(&server, &lab).await;
+        let user = lab.answer(|_| None);
+        let options = ExecOptions {
+            stdin: false,
+            stderr: StderrMode::Discard,
+        };
+        let mut running = vec![];
+        for _ in 0..allowed.min(pool::SESSIONS) {
+            running.push(lease.exec("wait", options).await.unwrap());
+        }
+        let borrowed = lab.engine.borrow(&server.target()).await.unwrap();
+        assert_eq!(sample(&borrowed).await, Err(SshError::ChannelRefused));
+        assert_eq!(borrowed.sftp().await.err(), Some(SshError::ChannelRefused));
+        assert_eq!((server.accepted(), user.asked()), (1, 0));
+        // Room again: it was only this sample that was skipped.
+        let closed = server.count("close");
+        running.pop();
+        eventually("the session to end", || server.count("close") > closed).await;
+        eventually("its place", || {
+            lease.connection.sessions.load(Ordering::SeqCst) == running.len()
+        })
+        .await;
+        assert_eq!(sample(&borrowed).await.unwrap(), "load");
+        assert_eq!((server.accepted(), user.asked()), (1, 0));
+
+        // With a second connection in use, the one with room is borrowed.
+        if allowed == 2 {
+            running.push(lease.exec("wait", options).await.unwrap());
+            drop(user);
+            let _user = lab.answer(agreeable("right"));
+            running.push(lease.exec("wait", options).await.unwrap());
+            assert_eq!(server.accepted(), 2);
+            let other = lab.engine.borrow(&server.target()).await.unwrap();
+            assert!(!Arc::ptr_eq(&other.connection, &lease.connection));
+            assert_eq!(sample(&other).await.unwrap(), "load");
+            assert_eq!(server.accepted(), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn show_load_asks_for_itself() {
+    let server = Server::start(Account::password("right")).await;
+    answers_samples(&server);
+    let lab = Lab::new(options()).await;
+    let host = target(&lab.trusted(&server).await);
+    let user = lab.answer(|prompt| {
+        let json = serde_json::to_value(prompt).unwrap();
+        assert_eq!(json["purpose"], "stats");
+        assert_eq!(json["kind"], "password");
+        Some(secret("right", false))
+    });
+    let ask = Interaction::Ask(Purpose::Stats);
+    let asked = lab.engine.connect(&host, ask).await.unwrap();
+    // The one that stays cannot ask, like for Docker.
+    let silent = lab.engine.connect(&host, Interaction::Silent);
+    let silent = silent.await.unwrap();
+    drop(asked);
+    assert_eq!(sample(&silent).await.unwrap(), "load");
+    assert_eq!((server.accepted(), user.asked()), (1, 1));
+}
+
 #[tokio::test]
 async fn shutdown_cancels_questions_and_closes_everything() {
     let server = Server::start(Account::password("right")).await;
@@ -1838,6 +2165,350 @@ async fn the_fixture_serves_a_directory_over_the_engine() {
     assert!(files.metadata("/dir").await.is_err());
     // Nothing outside the temporary directory.
     assert!(files.read("/../../etc/hostname").await.is_err());
+}
+
+/// An SFTP session on its own channel.
+async fn files(lease: &Lease) -> russh_sftp::client::RawSftpSession {
+    let stream = lease.sftp().await.unwrap();
+    let stream = tokio::io::join(stream.output, stream.input);
+    let files = russh_sftp::client::RawSftpSession::new(stream);
+    files.init().await.unwrap();
+    files
+}
+
+#[tokio::test]
+async fn the_fixture_counts_round_trips() {
+    let server = Server::start(Account::password("right")).await;
+    answers_samples(&server);
+    let lab = Lab::new(options()).await;
+    let lease = connected(&server, &lab).await;
+    assert_eq!(server.round_trips(), [0]);
+    let delay = Duration::from_millis(150);
+    server.latency(delay);
+    // The channel, the command and the end of its input.
+    let started = Instant::now();
+    assert_eq!(sample(&lease).await.unwrap(), "load");
+    assert_eq!(server.round_trips(), [3]);
+    assert!(started.elapsed() >= delay * 3);
+    // Three at a time take no more than one, and a second round adds to it.
+    for expected in [6, 9] {
+        let (a, b, c) = tokio::join!(sample(&lease), sample(&lease), sample(&lease));
+        assert!(a.is_ok() && b.is_ok() && c.is_ok());
+        assert_eq!(server.round_trips(), [expected]);
+    }
+    // By connection.
+    server.latency(Duration::ZERO);
+    let other = Lab::new(options()).await;
+    let lease = connected(&server, &other).await;
+    assert_eq!(server.round_trips(), [9, 0]);
+    sample(&lease).await.unwrap();
+    assert_eq!(server.round_trips(), [9, 3]);
+}
+
+#[tokio::test]
+async fn the_fixture_hangs_and_sends_a_mebibyte() {
+    let server = Server::start(Account::password("right")).await;
+    server.on_exec(|line| match line {
+        "large" => Reply {
+            stdout: vec![7; 1 << 20],
+            ..Reply::default()
+        },
+        _ => Reply {
+            stdin: true,
+            exit: End::Hang,
+            ..Reply::text("begin")
+        },
+    });
+    let lab = Lab::new(options()).await;
+    let lease = connected(&server, &lab).await;
+    let options = ExecOptions {
+        stdin: false,
+        stderr: StderrMode::Discard,
+    };
+    let mut large = lease.exec("large", options).await.unwrap();
+    let mut data = vec![];
+    let mut stdout = large.stdout.take().unwrap();
+    stdout.read_to_end(&mut data).await.unwrap();
+    assert!(data == vec![7; 1 << 20]);
+    assert_eq!(large.wait().await, Ok(Exit::Code(0)));
+
+    let mut hanging = lease.exec("hang", options).await.unwrap();
+    let mut begin = [0; 5];
+    let stdout = hanging.stdout.as_mut().unwrap();
+    stdout.read_exact(&mut begin).await.unwrap();
+    assert_eq!(&begin, b"begin");
+    let waited = tokio::time::timeout(Duration::from_millis(300), hanging.wait());
+    assert!(waited.await.is_err());
+    let closed = server.count("close");
+    drop(hanging);
+    eventually("the command to close", || server.count("close") > closed).await;
+}
+
+#[tokio::test]
+async fn the_fixture_answers_what_it_reads() {
+    let server = Server::start(Account::password("right")).await;
+    answers_samples(&server);
+    server.on_input(|line, input| {
+        assert_eq!(line, "/bin/sh -s");
+        Reply::text(&format!("ran {}", String::from_utf8_lossy(input)))
+    });
+    let lab = Lab::new(options()).await;
+    let lease = connected(&server, &lab).await;
+    assert_eq!(sample(&lease).await.unwrap(), "ran collect");
+}
+
+#[tokio::test]
+async fn the_fixture_streams_until_told_to_stop() {
+    let server = Server::start(Account::password("right")).await;
+    let (feed, pieces) = tokio::sync::mpsc::channel(4);
+    let (guarded_feed, guarded) = tokio::sync::mpsc::channel(4);
+    let (logs, job) = (
+        Reply::stream(pieces),
+        Reply {
+            stdin: true,
+            ..Reply::stream(guarded)
+        },
+    );
+    server.on_exec(move |line| match line {
+        "logs" => logs.clone(),
+        _ => job.clone(),
+    });
+    let lab = Lab::new(options()).await;
+    let lease = connected(&server, &lab).await;
+    let options = |stdin| ExecOptions {
+        stdin,
+        stderr: StderrMode::Pipe,
+    };
+    let mut exec = lease.exec("logs", options(false)).await.unwrap();
+    let (mut stdout, mut stderr) = (exec.stdout.take().unwrap(), exec.stderr.take().unwrap());
+    let mut text = [0; 3];
+    feed.send(Piece::Out(b"one".into())).await.unwrap();
+    stdout.read_exact(&mut text).await.unwrap();
+    assert_eq!(&text, b"one");
+    feed.send(Piece::Err(b"two".into())).await.unwrap();
+    stderr.read_exact(&mut text).await.unwrap();
+    assert_eq!(&text, b"two");
+    // Its input ended at once, which does not stop it.
+    eventually("the end of input", || server.count("eof logs") == 1).await;
+    feed.send(Piece::Out(b"six".into())).await.unwrap();
+    stdout.read_exact(&mut text).await.unwrap();
+    drop(feed);
+    assert_eq!(exec.wait().await, Ok(Exit::Code(0)));
+
+    // A job that stops when its input ends.
+    let mut exec = lease.exec("job", options(true)).await.unwrap();
+    guarded_feed.send(Piece::Out(b"one".into())).await.unwrap();
+    let mut stdout = exec.stdout.take().unwrap();
+    stdout.read_exact(&mut text).await.unwrap();
+    assert_eq!(server.count("eof job"), 0);
+    drop(exec.stdin.take());
+    assert_eq!(exec.wait().await, Ok(Exit::Code(143)));
+    assert_eq!(server.count("eof job"), 1);
+    // The command is gone, so nobody takes more output.
+    eventually("the job to end", || {
+        guarded_feed.try_send(Piece::Out(vec![])).is_ok()
+    })
+    .await;
+    // Closing the channel ends it as well.
+    let exec = lease.exec("job", options(true)).await.unwrap();
+    let closed = server.count("close");
+    drop(exec);
+    eventually("the job to close", || server.count("close") > closed).await;
+}
+
+#[tokio::test]
+async fn the_fixture_answers_sftp_requests_together_but_late() {
+    let server = Server::start(Account::password("right")).await;
+    let lab = Lab::new(options()).await;
+    let lease = connected(&server, &lab).await;
+    let files = files(&lease).await;
+    assert_eq!((server.requests(), server.outstanding_max()), (0, 0));
+    // The channel, the subsystem and the greeting.
+    assert_eq!(server.round_trips(), [3]);
+    let delay = Duration::from_millis(200);
+    server.delay_sftp(delay);
+    let started = Instant::now();
+    let results = futures_util::future::join_all((0..20).map(|_| files.stat("/"))).await;
+    assert!(results.iter().all(Result::is_ok));
+    let elapsed = started.elapsed();
+    assert!(elapsed >= delay && elapsed < delay * 5, "{elapsed:?}");
+    assert_eq!((server.requests(), server.outstanding_max()), (20, 20));
+    assert_eq!(server.round_trips(), [4]);
+    files.stat("/").await.unwrap();
+    assert_eq!((server.requests(), server.round_trips()), (21, vec![5]));
+    assert_eq!(server.outstanding_max(), 20);
+}
+
+#[tokio::test]
+async fn the_fixture_refuses_writes_or_cuts_after_some_bytes() {
+    use russh_sftp::protocol::{FileAttributes, OpenFlags};
+    let server = Server::start(Account::password("right")).await;
+    let lab = Lab::new(options()).await;
+    let lease = connected(&server, &lab).await;
+    let session = files(&lease).await;
+    let flags = OpenFlags::CREATE | OpenFlags::READ | OpenFlags::WRITE;
+    let new = FileAttributes::empty();
+    let file = session.open("/file", flags, new).await.unwrap().handle;
+    server.fail_after_bytes(1000);
+    session.write(&file, 0, vec![1; 600]).await.unwrap();
+    let refused = session.write(&file, 600, vec![1; 600]).await;
+    let refused = refused.err().unwrap().to_string();
+    assert!(refused.contains("Failure"), "{refused}");
+    // The session goes on, and reading is not limited.
+    assert_eq!(session.read(&file, 0, 4096).await.unwrap().data, [1; 600]);
+
+    server.fail_after_bytes(u64::MAX);
+    server.cut_after_bytes(1000);
+    session.write(&file, 0, vec![2; 600]).await.unwrap();
+    assert!(lease.closed().borrow().is_none());
+    // The request is lost with the connection, like its answer.
+    let write = session.write(&file, 600, vec![2; 600]);
+    let _ = tokio::time::timeout(Duration::from_millis(100), write).await;
+    let mut closed = lease.closed();
+    let gone = closed.wait_for(Option::is_some);
+    let gone = tokio::time::timeout(Duration::from_secs(5), gone);
+    gone.await.expect("not cut").unwrap();
+    assert_eq!(std::fs::read(server.root().join("file")).unwrap(), [2; 600]);
+    // Once only.
+    let lease = connected(&server, &lab).await;
+    let session = files(&lease).await;
+    let file = session.open("/file", flags, FileAttributes::empty());
+    let file = file.await.unwrap().handle;
+    session.write(&file, 0, vec![3; 5000]).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_fixture_lists_in_pages_and_with_any_name() {
+    let server = Server::start(Account::password("right")).await;
+    let lab = Lab::new(options()).await;
+    let lease = connected(&server, &lab).await;
+    std::fs::create_dir(server.root().join("many")).unwrap();
+    for n in 0..150 {
+        std::fs::write(server.root().join("many").join(format!("{n}")), "").unwrap();
+    }
+    std::fs::create_dir(server.root().join("odd")).unwrap();
+    let names: [&[u8]; 3] = [b"caf\xe9", b"a/b", b"line\nbreak"];
+    for name in names {
+        server.add_raw_name("/odd", name);
+    }
+    let session = files(&lease).await;
+    let many = session.opendir("/many").await.unwrap().handle;
+    for expected in [100, 50] {
+        let page = session.readdir(&many).await.unwrap();
+        assert_eq!(page.files.len(), expected);
+    }
+    assert!(session.readdir(&many).await.is_err());
+
+    // As bytes, because this client would replace them.
+    let mut stream = lease.sftp().await.unwrap();
+    let mut call = async |packet: &[u8]| {
+        let length = (packet.len() as u32).to_be_bytes();
+        stream.input.write_all(&length).await.unwrap();
+        stream.input.write_all(packet).await.unwrap();
+        let length = stream.output.read_u32().await.unwrap() as usize;
+        let mut reply = vec![0; length];
+        stream.output.read_exact(&mut reply).await.unwrap();
+        reply
+    };
+    call(&[1, 0, 0, 0, 3]).await;
+    let handle = call(b"\x0b\0\0\0\x01\0\0\0\x04/odd").await;
+    let read = [b"\x0c\0\0\0\x02", &handle[5..]].concat();
+    let listed = call(&read).await;
+    assert_eq!(listed[..9], [104, 0, 0, 0, 2, 0, 0, 0, 3]);
+    let mut rest = &listed[9..];
+    for name in names {
+        for _ in 0..2 {
+            assert_eq!(rest[..4], (name.len() as u32).to_be_bytes());
+            assert_eq!(&rest[4..4 + name.len()], name);
+            rest = &rest[4 + name.len()..];
+        }
+        assert_eq!(rest[..4], [0, 0, 0, 5]);
+        rest = &rest[16..];
+    }
+    assert!(rest.is_empty());
+    // Then the end of the list.
+    assert_eq!(call(&read).await[..9], [101, 0, 0, 0, 2, 0, 0, 0, 1]);
+}
+
+#[tokio::test]
+async fn the_fixture_knows_the_space() {
+    let server = Server::start(Account::password("right")).await;
+    let lab = Lab::new(options()).await;
+    let lease = connected(&server, &lab).await;
+    let session = files(&lease).await;
+    let space = session.statvfs("/").await.unwrap();
+    assert_eq!(space.fragment_size, SPACE[1]);
+    assert_eq!((space.blocks, space.blocks_avail), (SPACE[2], SPACE[4]));
+    assert!(session.statvfs("/missing").await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_fixture_knows_links_modes_and_pipes() {
+    use russh_sftp::protocol::{FileAttributes, OpenFlags};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let server = Server::start(Account::password("right")).await;
+    let lab = Lab::new(options()).await;
+    let lease = connected(&server, &lab).await;
+    let session = files(&lease).await;
+    let root = server.root();
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::fs::write(root.join("dir/file"), "data").unwrap();
+    symlink("dir", root.join("link")).unwrap();
+    symlink("nowhere", root.join("broken")).unwrap();
+    symlink("/", root.join("outside")).unwrap();
+    let name = async |path: &str| {
+        session
+            .realpath(path)
+            .await
+            .map(|n| n.files[0].filename.clone())
+    };
+    assert_eq!(name("/link/file").await.unwrap(), "/dir/file");
+    assert_eq!(name(".").await.unwrap(), "/");
+    assert_eq!(name("/dir/new").await.unwrap(), "/dir/new");
+    assert!(name("/outside").await.is_err());
+    let link = session.readlink("/link").await.unwrap();
+    assert_eq!(link.files[0].filename, "dir");
+    assert!(session.readlink("/dir").await.is_err());
+
+    let mode = |path: &str| {
+        let data = std::fs::metadata(root.join(path)).unwrap();
+        data.permissions().mode() & 0o7777
+    };
+    for (path, wanted) in [("/dir/file", 0o640), ("/dir", 0o750)] {
+        let mut attrs = FileAttributes::empty();
+        attrs.permissions = Some(wanted);
+        session.setstat(path, attrs).await.unwrap();
+        assert_eq!(mode(&path[1..]), wanted);
+    }
+    let missing = session.setstat("/missing", FileAttributes::empty());
+    assert!(missing.await.is_err());
+
+    // RENAME never replaces anything, not even a broken link.
+    for taken in ["/link", "/broken", "/dir"] {
+        assert!(session.rename("/dir/file", taken).await.is_err(), "{taken}");
+    }
+    session.rename("/dir/file", "/dir/moved").await.unwrap();
+    assert!(session.rmdir("/dir").await.is_err());
+    session.remove("/dir/moved").await.unwrap();
+    session.remove("/link").await.unwrap();
+    session.rmdir("/dir").await.unwrap();
+    assert!(!root.join("dir").exists());
+
+    let made = std::process::Command::new("mkfifo")
+        .arg(root.join("pipe"))
+        .status();
+    assert!(made.unwrap().success());
+    let kind = session.lstat("/pipe").await.unwrap().attrs;
+    assert!(kind.file_type().is_other());
+    assert_eq!(server.count("fifo"), 0);
+    let open = session.open("/pipe", OpenFlags::READ, FileAttributes::empty());
+    let open = tokio::time::timeout(Duration::from_millis(300), open).await;
+    assert!(open.is_err());
+    assert_eq!(server.count("fifo"), 1);
+    // It takes the whole session along.
+    let stat = tokio::time::timeout(Duration::from_millis(300), session.stat("/"));
+    assert!(stat.await.is_err());
 }
 
 /// Sends back what it receives, on loopback.
@@ -2645,6 +3316,110 @@ async fn vpn_questions_take_only_their_own_answers() {
     let late = ask(choice(), Some(Duration::from_millis(10)));
     assert_eq!(late.await.unwrap().err(), Some(AskError::Timeout));
     assert!(broker.list().is_empty());
+}
+
+#[tokio::test]
+async fn questions_keep_their_exact_form() {
+    let broker = Broker::new(Duration::from_secs(10));
+    let quick = Target {
+        host_id: None,
+        address: "host.invalid".into(),
+        port: 22,
+        username: "tester".into(),
+    };
+    let password = || PromptKind::Password {
+        retry: false,
+        can_remember: true,
+    };
+    let head = |purpose: &str| {
+        format!(
+            r#"{{"id":"ID","hostId":null,"target":"tester@host.invalid:22","purpose":"{purpose}","#
+        )
+    };
+    let flags = r#""retry":false,"canRemember":true,"expiresInMs":0}"#;
+    let mut cases = vec![];
+    for (purpose, name) in [
+        (Purpose::Terminal, "terminal"),
+        (Purpose::Files, "files"),
+        (Purpose::Tunnel, "tunnel"),
+        (Purpose::Docker, "docker"),
+        (Purpose::Test, "test"),
+        (Purpose::Vpn, "vpn"),
+        (Purpose::Stats, "stats"),
+    ] {
+        let expected = format!(r#""kind":"password",{flags}"#);
+        cases.push((purpose, name, password(), expected));
+    }
+    let field = Field {
+        label: "Code:".into(),
+        echo: false,
+    };
+    for (kind, expected) in [
+        (
+            PromptKind::HostKey {
+                algorithm: "ssh-ed25519".into(),
+                fingerprint: "SHA256:synthetic".into(),
+                openssh: OpensshRecord::None,
+            },
+            r#""kind":"host-key","algorithm":"ssh-ed25519","fingerprint":"SHA256:synthetic","openssh":"none","expiresInMs":0}"#.to_owned(),
+        ),
+        (
+            PromptKind::Passphrase {
+                retry: false,
+                can_remember: true,
+            },
+            format!(r#""kind":"passphrase",{flags}"#),
+        ),
+        (
+            PromptKind::Interactive {
+                title: "T".into(),
+                instructions: "I".into(),
+                fields: vec![field],
+            },
+            r#""kind":"interactive","title":"T","instructions":"I","fields":[{"label":"Code:","echo":false}],"expiresInMs":0}"#.to_owned(),
+        ),
+        (
+            PromptKind::Certificate {
+                server: "vpn.invalid".into(),
+                port: Some(443),
+                fingerprint: "F".into(),
+                reason: "R",
+                changed: false,
+                can_remember: true,
+            },
+            r#""kind":"certificate","server":"vpn.invalid","port":443,"fingerprint":"F","reason":"R","changed":false,"canRemember":true,"expiresInMs":0}"#.to_owned(),
+        ),
+        (
+            PromptKind::Choice {
+                title: "Group".into(),
+                choices: vec!["a".into()],
+                can_remember: true,
+            },
+            r#""kind":"choice","title":"Group","choices":["a"],"canRemember":true,"expiresInMs":0}"#.to_owned(),
+        ),
+    ] {
+        cases.push((Purpose::Terminal, "terminal", kind, expected));
+    }
+    for (purpose, name, kind, expected) in cases {
+        let (asker, quick) = (broker.clone(), quick.clone());
+        let asked = tokio::spawn(async move { asker.ask(&quick, purpose, kind).await });
+        eventually("the question", || broker.list().len() == 1).await;
+        let mut prompt = broker.list().remove(0);
+        // The limit is the same for every purpose.
+        assert!((1..=10_000).contains(&prompt.expires_in_ms), "{name}");
+        let id = std::mem::replace(&mut prompt.id, "ID".into());
+        prompt.expires_in_ms = 0;
+        let json = serde_json::to_string(&prompt).unwrap();
+        assert_eq!(json, head(name) + &expected);
+        if purpose == Purpose::Stats {
+            for wrong in ["x".repeat(1025), "a\0b".into()] {
+                let answer = broker.answer(&id, secret(&wrong, false));
+                assert_eq!(answer, Err(AnswerError::Invalid));
+            }
+        }
+        broker.answer(&id, Answer::Cancel).unwrap();
+        assert_eq!(asked.await.unwrap().err(), Some(SshError::Cancelled));
+    }
 }
 
 #[test]

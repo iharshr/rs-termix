@@ -104,7 +104,7 @@ pub(super) fn routing(routing: impl serde::Serialize) -> &'static str {
     }
 }
 
-/// The button of section 7.1 of the contract, and its action.
+/// The button that goes with a failure, and its action.
 pub(super) fn button(
     code: &str,
     kind: NetworkKind,

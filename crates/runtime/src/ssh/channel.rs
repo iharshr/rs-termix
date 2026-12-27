@@ -216,7 +216,8 @@ async fn open(lease: &Lease, kind: Kind) -> Result<Open, Unopened> {
     }
 }
 
-/// A session channel, on another connection if this one has no room.
+/// A session channel, on another connection if this one has no room. A passive
+/// lease has only its own connection, because another one could mean dialing.
 async fn session(lease: &Lease) -> Result<Open, SshError> {
     let mut lease = lease.clone();
     let mut tried = vec![];
@@ -236,6 +237,9 @@ async fn session(lease: &Lease) -> Result<Open, SshError> {
                 }
                 Err(Unopened::Failed(error)) => return Err(error),
             }
+        }
+        if lease.passive {
+            return Err(SshError::ChannelRefused);
         }
         tried.push(lease.connection.clone());
         lease = lease.another(&tried).await?;

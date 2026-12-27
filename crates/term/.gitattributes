@@ -1,0 +1,5 @@
+# Compared byte by byte. The streams contain CR, CR LF and other control bytes on
+# purpose, and a conversion of line ends would make the tests fail.
+testdata/*.vt -text
+testdata/*.txt -text
+tests/pixels.txt -text

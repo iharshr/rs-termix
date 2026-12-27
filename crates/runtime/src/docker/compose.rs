@@ -1,14 +1,20 @@
 //! Single-service Compose replacement. The original file stays untouched.
 //! A small, generated override pins the reviewed digest. The recovery tag and
 //! container labels survive a UI restart without recording environment values.
-use super::{Ended, Op, Row, Target, backup, engine, failure::Failure, ssh_error, valid_reference};
+use super::{
+    Op, Row, Target, backup, engine,
+    failure::Failure,
+    jobs::{self, Ended, Report, Stopped},
+    ssh_error,
+    stack::{HealthCheck, MIN_WAIT},
+    valid_reference,
+};
 use crate::ssh::SshError;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{oneshot, watch},
     time::{sleep, timeout},
 };
 
@@ -20,6 +26,8 @@ const FIELDS: &str = concat!(
     "{{index .Config.Labels \"com.docker.compose.config-hash\"}}\t",
     "{{index .Config.Labels \"io.rs-termix.track\"}}\t{{index .Config.Labels \"io.rs-termix.previous\"}}\t{{index .Config.Labels \"io.rs-termix.base-hash\"}}"
 );
+/// What the whole `up` may take beyond the wait for health.
+const SLACK: Duration = Duration::from_secs(90);
 const CHANGED: &str = "Compose service, file or settings changed. Refresh and review again.";
 const HEALTH: &str = "Service failed its health check or did not stay running.";
 const BUSY: &str = "Finishing service verification and any required rollback. Cancellation is disabled during replacement.";
@@ -50,11 +58,15 @@ fn name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-fn file_ok(file: &str) -> bool {
+pub(super) fn file_ok(file: &str) -> bool {
+    path_ok(file) && (file.ends_with(".yaml") || file.ends_with(".yml"))
+}
+
+/// [`file_ok`] without the extension rule, for a project's directory.
+pub(super) fn path_ok(file: &str) -> bool {
     (file.starts_with('/')
         || (cfg!(windows) && std::path::Path::new(file).is_absolute() && !file.starts_with('\\')))
         && file.len() <= 2048
-        && (file.ends_with(".yaml") || file.ends_with(".yml"))
         && !file.contains(',')
         && !file.chars().any(char::is_control)
         && !file.split(['/', '\\']).any(|p| p == ".." || p == ".")
@@ -225,6 +237,18 @@ async fn registry(t: &Target, track: &str) -> Result<String> {
     pinned(track, digest)
 }
 
+/// From the health check of the running container. The least wait if it has
+/// none or it cannot be read.
+async fn health_wait(t: &Target, id: &str) -> Duration {
+    let format = "{{json .Config.Healthcheck}}";
+    let args = ["container", "inspect", "--format", format, id];
+    let value = t.read(&args, false).await.ok();
+    let value = value.and_then(|text| serde_json::from_str(text.trim()).ok());
+    value
+        .and_then(|value| HealthCheck::parse(&value))
+        .map_or(MIN_WAIT, |check| check.wait())
+}
+
 async fn image_id(t: &Target, reference: &str) -> Result<String> {
     let value = t
         .read(
@@ -276,6 +300,8 @@ pub(super) struct Plan {
     revision: String,
     destination: String,
     backup: Option<(bool, bool)>,
+    /// How long Docker may take to call the new container healthy.
+    wait: Duration,
 }
 
 impl Plan {
@@ -331,11 +357,13 @@ impl Plan {
             );
             tag
         };
+        let wait = health_wait(t, &service.id).await;
         Ok(Self {
             service,
             revision,
             destination,
             backup,
+            wait,
         })
     }
 
@@ -358,8 +386,14 @@ impl Plan {
             None => "Roll back to the retained local image.".to_string(),
         };
         format!(
-            "Docker · {host} · {} / {}\nTrust this definition before approval: {}\nFile SHA-256 {}\nCurrent {}\nTarget {}\n{action}\nRecreate only this service. Expect downtime. Wait up to 60s for Docker health, otherwise check running state only. Failed verification triggers an image rollback. This does not restore data. Replacement and recovery cannot be cancelled.",
-            s.project, s.name, s.file, self.revision, s.image, self.destination
+            "Docker · {host} · {} / {}\nTrust this definition before approval: {}\nFile SHA-256 {}\nCurrent {}\nTarget {}\n{action}\nRecreate only this service. Expect downtime. Wait up to {}s for Docker health, otherwise check running state only. Failed verification triggers an image rollback. This does not restore data. Replacement and recovery cannot be cancelled.",
+            s.project,
+            s.name,
+            s.file,
+            self.revision,
+            s.image,
+            self.destination,
+            self.wait.as_secs()
         )
     }
 
@@ -383,7 +417,7 @@ impl Plan {
         Ok(())
     }
 
-    async fn prepare(&self, t: &Target, progress: &watch::Sender<&'static str>) -> Result<String> {
+    async fn prepare(&self, t: &Target, progress: &Report) -> Result<String> {
         let s = &self.service;
         self.check(t).await?;
         if self.backup.is_some() {
@@ -401,11 +435,11 @@ impl Plan {
         )
         .await?;
         if let Some((local, remote)) = self.backup {
-            progress.send_replace("Saving and verifying the running image…");
+            progress.phase("Saving and verifying the running image…");
             backup::save(t, &s.image, local, remote).await?;
-            progress.send_replace("Pulling the approved digest…");
-            t.run(
-                &mut t.docker(&["image", "pull", &self.destination])?,
+            progress.phase("Pulling the approved digest…");
+            t.pull(
+                &self.destination,
                 "Failed to pull the approved image. Service unchanged",
             )
             .await?;
@@ -434,6 +468,7 @@ impl Plan {
             "image":reference,
             "labels":{"io.rs-termix.track":s.track,"io.rs-termix.previous":previous,"io.rs-termix.base-hash":s.hash}
         }}});
+        let wait = self.wait.as_secs().to_string();
         let mut cmd = t.docker(&[
             "compose",
             "-p",
@@ -451,7 +486,7 @@ impl Plan {
             "--force-recreate",
             "--wait",
             "--wait-timeout",
-            "60",
+            &wait,
             "--scale",
             &format!("{}=1", s.name),
             &s.name,
@@ -510,47 +545,57 @@ impl Plan {
         self.replace(t, &keep, &s.image, &s.previous).await
     }
 
-    pub(super) async fn run(
-        self,
-        t: &Target,
-        mut cancel: oneshot::Receiver<()>,
-        progress: watch::Sender<&'static str>,
-    ) -> Ended {
-        progress.send_replace("Rechecking the approved Compose service and image…");
-        let candidate = tokio::select! {
-            _=&mut cancel=>return "Cancelled before service replacement. Check for any completed archives or pulls.".to_owned().into(),
-            r=timeout(Duration::from_secs(7200),self.prepare(t,&progress))=>match r{
-                Ok(Ok(id))=>id,
-                Ok(Err(e))=>return Ended::failed(format!("Failed. {e} Service replacement was not started."), &e),
-                Err(_)=>return "Timed out before Compose replacement. Check the backup list and engine.".to_owned().into()
+    pub(super) async fn run(self, t: &Target) -> Ended {
+        let progress = t.job.report.clone();
+        progress.phase("Rechecking the approved Compose service and image…");
+        let stopped = || {
+            Ended::stopped(
+                "Cancelled before service replacement. Check for any completed archives or pulls."
+                    .into(),
+            )
+        };
+        let prepare = async {
+            match self.prepare(t, &progress).await {
+                Ok(id) => Ok(id),
+                Err(e) if e.downcast_ref::<Stopped>() == Some(&Stopped::Cancelled) => {
+                    Err(stopped())
+                }
+                Err(e) => Err(Ended::failed(
+                    format!("Failed. {e} Service replacement was not started."),
+                    &e,
+                )),
             }
         };
-        cancel.close();
-        if cancel.try_recv().is_ok() {
-            return "Cancelled before service replacement.".to_owned().into();
+        let unconfirmed = Err(Ended::stopped(Stopped::Unconfirmed.to_string()));
+        let candidate = match jobs::drive(&t.job, Err(stopped()), unconfirmed, prepare).await {
+            Ok(id) => id,
+            Err(ended) => return ended,
+        };
+        // No cancel from here on.
+        if t.job.cancelled() {
+            return Ended::stopped("Cancelled before service replacement.".into());
         }
         if candidate == self.service.image {
-            return "Completed. The service already runs that image. No recreation needed."
-                .to_owned()
-                .into();
+            return Ended::done(
+                "Completed. The service already runs that image. No recreation needed.".into(),
+            );
         }
-        progress.send_replace(BUSY);
+        progress.phase(BUSY);
         let cause = match timeout(
-            Duration::from_secs(150),
+            self.wait + SLACK,
             self.replace(t, &self.destination, &candidate, &self.service.image),
         )
         .await
         {
             Ok(Ok(health)) => {
-                return format!(
+                return Ended::done(format!(
                     "Completed. {} · {health} · {candidate}",
                     if self.backup.is_some() {
                         "Updated"
                     } else {
                         "Rolled back"
                     }
-                )
-                .into();
+                ));
             }
             Ok(Err(e)) => {
                 // The disconnect notice can trail the failed command.
@@ -563,20 +608,19 @@ impl Plan {
                 e
             }
             Err(_) => {
-                return format!(
+                return Ended::stopped(format!(
                     "Timed out waiting for Compose. Outcome unknown. Inspect the service and retained image {} before recovery.",
                     recovery(&self.service.image)
-                )
-                .into();
+                ));
             }
         };
-        progress.send_replace("Update failed. Restoring the original image and verifying health…");
+        progress.phase("Update failed. Restoring the original image and verifying health…");
         // Recovery needs a live connection. Sign in outside its timeout.
         let fresh = t.reconnected().await;
         let t = fresh.as_ref().unwrap_or(t);
         let failure = cause.to_string();
         let failure = failure.trim_end_matches('.');
-        let detail = match timeout(Duration::from_secs(150), self.recover(t, &candidate)).await {
+        let detail = match timeout(self.wait + SLACK, self.recover(t, &candidate)).await {
             Ok(Ok("original container remained active")) => {
                 format!("Failed. {failure}. Original container remained active.")
             }

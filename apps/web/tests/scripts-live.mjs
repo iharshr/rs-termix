@@ -43,7 +43,7 @@ try {
   const button = (name) => page.getByRole('button', { name, exact: true });
   await page.goto(url);
   await button('Actions for Authenticated loopback fixture').click();
-  await button('Scripts for Authenticated loopback fixture').click();
+  await page.getByRole('menuitem', { name: 'Scripts', exact: true }).click();
   await button('New script').click();
   await page.getByLabel('Name', { exact: true }).fill('Project status');
   await page.locator('datalist option').first().waitFor({ state: 'attached' });

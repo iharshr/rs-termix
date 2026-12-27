@@ -1,0 +1,6 @@
+[1mbold[22m [2mdim[22m [3mitalic[23m [7mreverse[27m
+[8mhidden[28m [9mstrike[29m [1;2;3;7;9mall[0m
+[4msingle[24m [4:2mdouble[4:0m [21mbold off
+[4:3mcurly[4:4mdotted[4:5mdashed[4:1msingle[24m
+[4;58;5;9mindexed[58;2;1;2;3mtrue[58:2::4:5:6mcolon[59mplain[0m
+[5mblink[25m [4mover[4:3mwritten[m end

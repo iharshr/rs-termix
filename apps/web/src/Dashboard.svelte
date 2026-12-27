@@ -1,16 +1,11 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import {
     Activity as ActivityIcon,
-    ArrowDownAZ,
     ArrowRight,
     CircleHelp,
-    Clock3,
     FileTerminal,
     Folder,
-    HeartPulse,
-    LayoutDashboard,
-    Monitor,
+    Gauge,
     Pencil,
     Plus,
     Server,
@@ -19,69 +14,371 @@
     Upload,
     Zap,
   } from '@lucide/svelte';
-  import type { Host, Session, RuntimeInfo, Activity } from './types';
+  import { onMount, untrack } from 'svelte';
+  import HostStats, { type HostStat } from './HostStats.svelte';
+  import {
+    Button,
+    ConfirmDialog,
+    EmptyState,
+    openMenu,
+    Select,
+    Skeleton,
+    StatusDot,
+    TextInput,
+    tip,
+    VirtualList,
+  } from './lib';
+  import { dateTime, duration, plain, relativeTime } from './lib/format';
+  import { label } from './lib/keys';
+  import { slow } from './lib/slow.svelte';
+  import type { Api } from './transport';
+  import type {
+    Activity,
+    DashboardCallbacks,
+    Host,
+    RuntimeInfo,
+    Session,
+    StreamTicket,
+  } from './types';
 
   let {
     hosts,
     sessions,
     activity,
     runtime,
+    api,
     onadd,
     onimport,
     onquick,
     onconnect,
     onfiles,
     onscripts,
+    ondocker,
     onedit,
     onclear,
     onhelp,
+    loading: arriving = true,
+    onretry,
   }: {
     hosts: Host[];
     sessions: Session[];
     activity: Activity[];
     runtime: RuntimeInfo | null;
+    api: Api;
     onadd: () => void;
     onimport: () => void;
     onquick: () => void;
     onconnect: (h: Host) => void;
     onfiles: (h: Host) => void;
     onscripts: (h: Host) => void;
+    ondocker: DashboardCallbacks['ondocker'];
     onedit: (h: Host) => void;
     onclear: () => void;
     onhelp: () => void;
+    /** The first load is on its way. */
+    loading?: boolean;
+    onretry?: () => void;
   } = $props();
 
   let view = $state<'dashboard' | 'homepage'>('dashboard');
   let sort = $state('default');
+  let query = $state('');
   let folder = $state<string | null>(null);
+  let width = $state(0);
+  // Icons without text, and below that two lines for each host.
+  const compact = $derived(width > 0 && width < 640);
+  const narrow = $derived(width > 0 && width < 480);
+  const rowHeight = $derived(narrow ? 56 : 44);
+  // The hosts arrive together with `runtime`.
+  const unloaded = $derived(!runtime && !hosts.length);
+  const pending = $derived(unloaded && arriving);
+  const failed = $derived(unloaded && !arriving);
+  const waiting = slow(() => pending);
+
+  const terminalsEnabled = $derived(runtime?.terminalEnabled === true);
+  const off = $derived(
+    terminalsEnabled ? undefined : 'Terminal access is unavailable',
+  );
+
+  // --- In sight --------------------------------------------------------------
+
+  // Neither the stream nor the clock runs while nobody can see the page.
+  let inView = $state(false);
+  let pageHidden = $state(document.hidden);
+  const active = $derived(inView && !pageHidden);
+  function sight(node: HTMLElement) {
+    const observer = new IntersectionObserver((entries) => {
+      inView = entries.at(-1)?.isIntersecting ?? false;
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }
   let now = $state(Date.now());
-  let runtimeReceived = $state(Date.now());
-  let minute = $state(Math.floor(Date.now() / 60000));
   $effect(() => {
-    if (runtime) runtimeReceived = Date.now();
-  });
-  onMount(() => {
-    const timer = setInterval(() => {
-      now = Date.now();
-      minute = Math.floor(now / 60000);
-    }, 1000);
+    if (!active) return;
+    now = Date.now();
+    const timer = setInterval(() => (now = Date.now()), 1000);
     return () => clearInterval(timer);
   });
-  const terminalsEnabled = $derived(runtime?.terminalEnabled === true);
-  const openSessions = $derived(
-    sessions.filter((session) => session.status === 'Terminal open'),
-  );
+  const minute = $derived(Math.floor(now / 60000));
+  let runtimeReceived = Date.now();
+  $effect.pre(() => {
+    if (runtime) runtimeReceived = Date.now();
+  });
+  const about = $derived.by(() => {
+    if (!runtime) return 'Connecting to rs-termix…';
+    const seconds =
+      runtime.uptimeSeconds +
+      Math.max(0, minute * 60000 - runtimeReceived) / 1000;
+    const up = seconds < 60 ? 'under 1 min' : duration(seconds * 1000);
+    return `Version ${plain(runtime.version, 40)}, running for ${up.replace(/ \d+ s$/, '')}`;
+  });
+
+  // --- Server load -------------------------------------------------------------
+
+  // Every item replaces the earlier one of that host; `version` tells of it.
+  const stats = new Map<string, HostStat>();
+  let version = $state(0);
+  let connected = $state(false);
+  let stopped = $state('');
+  let attempt = $state(0);
+  // How far this browser's clock is ahead of the runtime's, which stamps the
+  // samples.
+  let skew = $state(0);
+  const statOf = (id: string) => (void version, stats.get(id));
+
+  /** Hosts the user asked for: they keep their card. */
+  let asked = $state.raw(new Set<string>());
+  let loading = $state.raw(new Set<string>());
+  let switching = $state.raw(new Set<string>());
+  let errors = $state.raw(new Map<string, string>());
+  let detail = $state('');
+  let asking = $state<Host>();
+  let askError = $state('');
+
+  const post = <T,>(body: object) =>
+    api.request<T>('/api/stats', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  const target = (host: Host) => ({
+    id: host.id,
+    address: host.address,
+    port: host.port,
+    username: host.username,
+  });
+  const without = <T,>(set: Set<T>, value: T) => {
+    const next = new Set(set);
+    next.delete(value);
+    return next;
+  };
+  function fail(id: string, message: string) {
+    const next = new Map(errors);
+    if (message) next.set(id, message);
+    else next.delete(id);
+    errors = next;
+  }
+
+  $effect(() => {
+    void attempt;
+    if (!active || !terminalsEnabled) return;
+    const stream = untrack(() => {
+      stopped = '';
+      // The sample times this connection has shown. One that moves on was
+      // taken just now; the first of a host may be old.
+      const seen = new Map<string, number>();
+      return api.stream(() => post<StreamTicket>({ action: 'watch' }), {
+        frame: (frame) => {
+          if (frame.type !== 'hosts') return;
+          let fresh = 0;
+          for (const item of (frame.items ?? []) as HostStat[]) {
+            const at = item.sample?.at;
+            if (at !== undefined) {
+              const before = seen.get(item.hostId);
+              if (item.state === 'live' && before !== undefined && at > before)
+                fresh = Math.max(fresh, at);
+              seen.set(item.hostId, at);
+            }
+            stats.set(item.hostId, item);
+            if (item.state === 'live' && errors.has(item.hostId))
+              fail(item.hostId, '');
+          }
+          if (fresh) skew = Date.now() - fresh * 1000;
+          version++;
+        },
+        live: (value) => {
+          connected = value;
+          if (!value) seen.clear();
+        },
+        end: (end) => {
+          connected = false;
+          stopped = plain(end.message, 300) || 'Server load stopped.';
+        },
+      });
+    });
+    return () => {
+      stream.close();
+      connected = false;
+    };
+  });
+
+  async function load(host: Host) {
+    if (off || loading.has(host.id)) return;
+    asked = new Set(asked).add(host.id);
+    loading = new Set(loading).add(host.id);
+    fail(host.id, '');
+    try {
+      await post({ action: 'connect', target: target(host) });
+    } catch (error) {
+      fail(host.id, plain((error as Error).message, 300));
+    } finally {
+      loading = without(loading, host.id);
+    }
+  }
+
+  // Monitor keeps a connection, so the first time for a server it asks.
+  const CONSENT = 'termix-monitor-asked';
+  function consented(): string[] {
+    try {
+      const list = JSON.parse(localStorage.getItem(CONSENT) || '[]');
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  }
+  async function setMonitor(host: Host, on: boolean) {
+    switching = new Set(switching).add(host.id);
+    fail(host.id, '');
+    try {
+      await post({ action: 'monitor', target: target(host), on });
+      // The stream says it too; the switch should not wait for it.
+      const item = stats.get(host.id);
+      if (item) stats.set(host.id, { ...item, monitor: on });
+      else {
+        asked = new Set(asked).add(host.id);
+      }
+      version++;
+      return '';
+    } catch (error) {
+      // The card says why, also when the question came from a row's menu.
+      asked = new Set(asked).add(host.id);
+      return plain((error as Error).message, 300);
+    } finally {
+      switching = without(switching, host.id);
+    }
+  }
+  async function monitor(host: Host, on: boolean) {
+    if (on && !consented().includes(host.id)) {
+      askError = '';
+      asking = host;
+      return;
+    }
+    fail(host.id, await setMonitor(host, on));
+  }
+  async function confirmMonitor() {
+    const host = asking;
+    if (!host) return;
+    askError = await setMonitor(host, true);
+    if (askError) return;
+    try {
+      localStorage.setItem(
+        CONSENT,
+        JSON.stringify([...consented(), host.id].slice(-200)),
+      );
+    } catch {}
+    asked = new Set(asked).add(host.id);
+    asking = undefined;
+  }
+
+  // --- Hosts -------------------------------------------------------------------
+
   const openHostIds = $derived(
-    new Set(openSessions.map((session) => session.host.id)),
+    new Set(
+      sessions
+        .filter((session) => session.status === 'Terminal open')
+        .map((session) => session.host.id),
+    ),
   );
-  const pinnedCount = $derived(hosts.filter((host) => host.pinned).length);
-  const dateLabel = $derived(
-    new Date(now).toLocaleDateString('en-US', {
-      weekday: 'long',
-      month: 'long',
-      day: 'numeric',
-    }),
+  const HELD = new Set([
+    'connecting',
+    'live',
+    'waiting',
+    'signIn',
+    'unavailable',
+  ]);
+  const names = new Intl.Collator();
+  const cards = $derived.by(() => {
+    void version;
+    return hosts
+      .filter((host) => {
+        const item = stats.get(host.id);
+        return (
+          asked.has(host.id) ||
+          item?.monitor ||
+          (item && HELD.has(item.state)) ||
+          (item?.state === 'engine' && openHostIds.has(host.id))
+        );
+      })
+      .sort(
+        (a, b) =>
+          Number(b.pinned) - Number(a.pinned) || names.compare(a.name, b.name),
+      );
+  });
+  const hasConnection = (id: string) =>
+    openHostIds.has(id) || (connected && statOf(id)?.state === 'live');
+
+  const sorted = $derived.by(() => {
+    if (sort === 'name')
+      return [...hosts].sort((a, b) => names.compare(a.name, b.name));
+    if (sort === 'open')
+      return [...hosts].sort(
+        (a, b) => Number(openHostIds.has(b.id)) - Number(openHostIds.has(a.id)),
+      );
+    return hosts;
+  });
+  const searchable = $derived(
+    sorted.map((host) => ({
+      host,
+      text: `${host.name}\n${host.username}@${host.address}:${host.port}\n${host.folder}\n${host.tags?.join('\n') ?? ''}`.toLowerCase(),
+    })),
   );
+  const found = $derived.by(() => {
+    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return sorted;
+    return searchable
+      .filter((entry) => terms.every((term) => entry.text.includes(term)))
+      .map((entry) => entry.host);
+  });
+  const total = $derived(
+    `${hosts.length.toLocaleString()} ${hosts.length === 1 ? 'host' : 'hosts'}`,
+  );
+
+  function rowMenu(host: Host, at: { x: number; y: number }) {
+    const on = stats.get(host.id)?.monitor ?? false;
+    openMenu(
+      at,
+      [
+        {
+          label: 'Show load',
+          icon: Gauge,
+          reason: off,
+          disabled: off ? true : undefined,
+          run: () => void load(host),
+        },
+        {
+          label: on ? 'Stop monitoring' : 'Monitor',
+          icon: ActivityIcon,
+          reason: off,
+          disabled: off ? true : undefined,
+          run: () => void monitor(host, !on),
+        },
+      ],
+      `Actions for ${plain(host.name, 200)}`,
+    );
+  }
+
+  // --- Homepage and activity ---------------------------------------------------
+
   const folderCounts = $derived.by(() => {
     const counts = new Map<string, number>();
     for (const host of hosts) {
@@ -90,1192 +387,681 @@
     }
     return counts;
   });
-  const orderedHosts = $derived.by(() => {
-    if (sort === 'name')
-      return [...hosts].sort((a, b) => a.name.localeCompare(b.name));
-    if (sort === 'open')
-      return [...hosts].sort(
-        (a, b) => Number(openHostIds.has(b.id)) - Number(openHostIds.has(a.id)),
-      );
-    return hosts;
-  });
-  const recent = $derived([...activity].sort((a, b) => b.at - a.at));
-  const folders = $derived(
-    [...new Set(hosts.map((host) => host.folder || 'Unfiled'))].sort(),
-  );
+  const folders = $derived([...folderCounts.keys()].sort(names.compare));
   const launchHosts = $derived(
     folder === null
       ? hosts.filter((host) => host.pinned)
       : hosts.filter((host) => (host.folder || 'Unfiled') === folder),
   );
-  const uptime = $derived(
-    runtime
-      ? Math.max(
-          0,
-          Math.floor(runtime.uptimeSeconds + (now - runtimeReceived) / 1000),
-        )
-      : null,
+  const recent = $derived(
+    [...activity]
+      .sort((a, b) => b.at - a.at)
+      .map((item, index) => ({ ...item, key: String(index) })),
   );
-  function duration(seconds: number) {
-    if (seconds >= 86400)
-      return `${Math.floor(seconds / 86400)}d ${Math.floor((seconds % 86400) / 3600)}h`;
-    if (seconds >= 3600)
-      return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
-    return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-  }
-  function relative(at: number) {
-    const seconds = Math.max(0, Math.floor((minute * 60000 - at) / 1000));
-    if (seconds < 60) return 'just now';
-    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
-    if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
-    return `${Math.floor(seconds / 86400)}d ago`;
-  }
+  const dateLabel = $derived(
+    new Date(minute * 60000).toLocaleDateString(undefined, {
+      weekday: 'long',
+      month: 'long',
+      day: 'numeric',
+    }),
+  );
+  onMount(() => {
+    now = Date.now();
+  });
+  const rows = (count: number, most: number) =>
+    `calc(${Math.min(count, most)} * var(--row-two))`;
 </script>
 
-<div class="dashboard">
+<svelte:document onvisibilitychange={() => (pageHidden = document.hidden)} />
+
+{#snippet notLoaded()}
+  <p class="empty-line" role="alert">
+    The hosts could not be loaded.
+    <Button size="sm" onclick={() => onretry?.()}>Retry</Button>
+  </p>
+{/snippet}
+
+<div class="dashboard" {@attach sight}>
   <header class="dashboard-header">
-    <LayoutDashboard size={16} class="accent" />
-    <div class="view-switch" aria-label="Dashboard view">
-      <button
-        class={{ active: view === 'dashboard' }}
-        aria-pressed={view === 'dashboard'}
+    <Button variant="ghost" size="sm" {@attach tip(about)}>rs-termix</Button>
+    <div class="view-switch" role="group" aria-label="Dashboard view">
+      <Button
+        size="sm"
+        pressed={view === 'dashboard'}
         onclick={() => (view = 'dashboard')}
       >
         Dashboard
-      </button>
-      <button
-        class={{ active: view === 'homepage' }}
-        aria-pressed={view === 'homepage'}
+      </Button>
+      <Button
+        size="sm"
+        pressed={view === 'homepage'}
         onclick={() => (view = 'homepage')}
       >
         Homepage
-      </button>
+      </Button>
     </div>
-    <span class="date">
-      {dateLabel}
+    <span class="date">{dateLabel}</span>
+    <span class="help">
+      <Button
+        iconOnly
+        variant="ghost"
+        size="sm"
+        icon={CircleHelp}
+        label="Help and documentation"
+        onclick={onhelp}
+      />
     </span>
-    <button
-      class="icon-button help"
-      aria-label="Help and documentation"
-      title="Help and documentation"
-      onclick={onhelp}
-    >
-      <CircleHelp size={15} />
-    </button>
   </header>
 
-  <div class="metrics" aria-label="Workspace overview">
-    <div class="metric">
-      <span class="metric-label"><Monitor size={13} />Version</span><strong
-        class="version"
-      >
-        {runtime ? `v${runtime.version}` : '—'}
-      </strong><span class="metric-note">This device</span>
-    </div>
-    <div class="metric">
-      <span class="metric-label"><Clock3 size={13} />Uptime</span><strong>
-        {uptime === null ? '—' : duration(uptime)}
-      </strong><span class="metric-note">
-        {runtime ? 'Since launch' : 'Connecting…'}
-      </span>
-    </div>
-    <div class="metric">
-      <span class="metric-label">
-        <Server size={13} />Saved hosts
-      </span><strong class="saved-count">{hosts.length}</strong><span
-        class="metric-note"
-      >
-        {pinnedCount} pinned
-      </span>
-    </div>
-    <div class="metric">
-      <span class="metric-label">
-        <SquareTerminal size={13} />Open terminals
-      </span><strong>{openSessions.length}</strong><span class="metric-note">
-        {runtime
-          ? terminalsEnabled
-            ? 'Access enabled'
-            : 'Access disabled'
-          : 'Connecting…'}
-      </span>
-    </div>
-  </div>
+  {#if !runtime}
+    {#if !failed}<p class="notice" role="status">
+        Waiting for runtime information…
+      </p>{/if}
+  {:else if !terminalsEnabled}
+    <p class="notice">
+      Terminal access is disabled. Start with <code>--enable-terminal</code> to connect.
+    </p>
+  {/if}
 
-  <div class={['workspace', { quiet: !recent.length }]}>
+  <div class="columns">
     <div class="main-column">
       {#if view === 'dashboard'}
-        <section class="host-panel">
-          {#if !runtime}
-            <p class="access-notice" role="status">
-              <Clock3 size={13} />Waiting for runtime information…
-            </p>
-          {:else if !terminalsEnabled}
-            <p class="access-notice disabled">
-              <SquareTerminal size={13} /><span>
-                Terminal access is disabled. Start with <code>
-                  --enable-terminal
-                </code> to connect.
+        {#if hosts.length}
+          <section class="servers" aria-label="Servers">
+            <h2>Servers</h2>
+            {#if stopped}
+              <p class="notice" role="alert">
+                {stopped}
+                <Button size="sm" onclick={() => attempt++}>Retry</Button>
+              </p>
+            {/if}
+            {#if cards.length}
+              <div class="cards">
+                {#each cards as host (host.id)}
+                  <HostStats
+                    {host}
+                    stat={statOf(host.id)}
+                    {api}
+                    now={now - skew}
+                    {connected}
+                    {active}
+                    {off}
+                    open={detail === host.id}
+                    busy={loading.has(host.id)}
+                    switching={switching.has(host.id)}
+                    error={errors.get(host.id) ?? ''}
+                    onopen={() => (detail = detail === host.id ? '' : host.id)}
+                    onload={() => void load(host)}
+                    onmonitor={(on) => void monitor(host, on)}
+                    onconnect={() => onconnect(host)}
+                    onfiles={() => onfiles(host)}
+                    ondocker={() => ondocker(host)}
+                  />
+                {/each}
+              </div>
+            {:else}
+              <p class="empty-line">
+                Choose Show load on a host below, or turn on Monitor for it.
+              </p>
+            {/if}
+          </section>
+        {/if}
+        <section class="host-panel" aria-label="Hosts" bind:clientWidth={width}>
+          <div class="host-toolbar">
+            <h2>Hosts</h2>
+            {#if !unloaded}
+              <span class="count">
+                {query.trim()
+                  ? `${found.length.toLocaleString()} of ${total}`
+                  : total}
               </span>
-            </p>
-          {/if}
-          <div class="panel-heading host-toolbar">
-            <h2>
-              <HeartPulse size={14} />Host status
-              <span class="count">{hosts.length}</span>
-            </h2>
-            {#if hosts.length}<label class="sort">
-                <ArrowDownAZ size={12} /><select
+            {/if}
+            {#if hosts.length}
+              <div class="filter">
+                <TextInput
+                  size="sm"
+                  type="search"
+                  clearable
+                  aria-label="Filter dashboard hosts"
+                  placeholder="Filter"
+                  bind:value={query}
+                />
+              </div>
+              <div class="sort">
+                <Select
+                  size="sm"
                   aria-label="Host sort order"
+                  options={[
+                    { value: 'default', label: 'Default Order' },
+                    { value: 'name', label: 'Name A–Z' },
+                    { value: 'open', label: 'Open first' },
+                  ]}
                   bind:value={sort}
-                >
-                  <option value="default">Default Order</option><option
-                    value="name"
-                  >
-                    Name A–Z
-                  </option><option value="open">Open first</option>
-                </select>
-              </label>{/if}
+                />
+              </div>
+            {/if}
             <div
               class="quick-actions"
               role="group"
               aria-label="Workspace quick actions"
             >
-              <button onclick={onquick} aria-label="Quick Connect">
-                <Zap size={13} />Quick<span>Connect</span>
-              </button>
-              <button onclick={onimport} aria-label="Import Termix">
-                <Upload size={13} />Import<span>Termix</span>
-              </button>
-              <button class="primary" onclick={onadd}>
-                <Plus size={13} />Add Host
-              </button>
+              <Button size="sm" icon={Zap} onclick={onquick}>
+                Quick Connect
+              </Button>
+              <Button size="sm" icon={Upload} onclick={onimport}>
+                Import Termix
+              </Button>
+              <Button size="sm" variant="primary" icon={Plus} onclick={onadd}>
+                Add Host
+              </Button>
             </div>
           </div>
-          <div class="host-list">
-            {#each orderedHosts as host (host.id)}
-              <div class="host-row">
-                <span
-                  class={['status-dot', { opened: openHostIds.has(host.id) }]}
-                  title={openHostIds.has(host.id)
-                    ? 'Terminal open. Host health is not monitored.'
-                    : 'Saved profile. Host health is not monitored.'}
-                ></span>
-                <span class="host-name" title={host.name}>{host.name}</span>
-                <span
-                  class="host-address"
-                  title={`${host.username}@${host.address}:${host.port}`}
-                >
-                  {host.username}@{host.address}{#if host.port !== 22}<span
-                      class="port"
+          {#if failed}
+            {@render notLoaded()}
+          {:else if pending}
+            {#if waiting.current === 'message'}
+              <p class="empty-line" role="status">Still working…</p>
+            {/if}
+            <Skeleton rows={4} height={rowHeight} label="Loading hosts" />
+          {:else if !hosts.length}
+            <EmptyState icon={Server} title="No hosts yet">
+              <p>Add a host or import your Termix profiles to get started.</p>
+              <p>
+                <kbd>/</kbd> Search hosts ·
+                <kbd>{label('palette', 'page')}</kbd> Commands
+              </p>
+            </EmptyState>
+          {:else if !found.length}
+            <EmptyState compact title={`No items match ${plain(query, 80)}`}>
+              {#snippet actions()}
+                <Button size="sm" onclick={() => (query = '')}>
+                  Clear filter
+                </Button>
+              {/snippet}
+            </EmptyState>
+          {:else}
+            <div
+              class="host-list"
+              style:height={`min(${(Math.min(found.length, 12) * rowHeight) / 16}rem, 55vh)`}
+            >
+              <VirtualList
+                as="grid"
+                label="Hosts"
+                items={found}
+                key={(host) => host.id}
+                text={(host) => host.name}
+                height={rowHeight}
+                overscan={4}
+                oncontext={rowMenu}
+              >
+                {#snippet row(host)}
+                  {const name = $derived(plain(host.name, 200))}
+                  {const address = $derived(
+                    plain(`${host.username}@${host.address}`, 300),
+                  )}
+                  <div class={['host-row', { narrow }]}>
+                    <span class="dot">
+                      {#if hasConnection(host.id)}
+                        <StatusDot state="on" label="Connected" hideLabel />
+                      {/if}
+                    </span>
+                    <span class="host-name" title={name}>{name}</span>
+                    <span
+                      class="host-address"
+                      title={`${address}:${host.port}`}
                     >
-                      :{host.port}
-                    </span>{/if}
-                </span>
-                {#if host.folder}<span class="host-folder" title={host.folder}>
-                    {host.folder}
-                  </span>{:else}<span class="host-folder">—</span>{/if}
-                <span class={['badge', { open: openHostIds.has(host.id) }]}>
-                  {openHostIds.has(host.id) ? 'Open' : 'Saved'}
-                </span>
-                <button
-                  class="icon-button connect"
-                  disabled={!terminalsEnabled}
-                  aria-label={`Connect to ${host.name}`}
-                  title={terminalsEnabled
-                    ? `Connect to ${host.name}`
-                    : 'Terminal access is unavailable'}
-                  onclick={() => onconnect(host)}
-                >
-                  <SquareTerminal size={14} /><span>Connect</span>
-                </button>
-                <button
-                  class="icon-button"
-                  aria-label={`Browse files on ${host.name}`}
-                  title="Open files"
-                  onclick={() => onfiles(host)}
-                >
-                  <Folder size={14} />
-                </button>
-                <button
-                  class="icon-button"
-                  aria-label={`View scripts on ${host.name}`}
-                  title="Review scripts"
-                  onclick={() => onscripts(host)}
-                >
-                  <FileTerminal size={14} />
-                </button>
-                <button
-                  class="icon-button"
-                  aria-label={`Edit ${host.name}`}
-                  title={`Edit ${host.name}`}
-                  onclick={() => onedit(host)}
-                >
-                  <Pencil size={13} />
-                </button>
-              </div>
-            {:else}
-              <div class="empty-state">
-                <Server size={25} strokeWidth={1.25} />
-                <h3>No hosts yet</h3>
-                <p>Add a host or import your Termix profiles to get started.</p>
-                <div class="first-steps">
-                  <kbd>/</kbd> Search hosts <span class="tip-divider">·</span>
-                  <kbd>Ctrl / ⌘ K</kbd> Commands
-                </div>
-              </div>
-            {/each}
-          </div>
-          <div class="panel-footer">
-            <span class="small-dot"></span>Profile and terminal state · no host
-            monitoring
-          </div>
+                      {address}{#if host.port !== 22}:{host.port}{/if}
+                    </span>
+                    {#if !narrow}
+                      <span class="host-folder">
+                        {plain(host.folder, 100) || '—'}
+                      </span>
+                    {/if}
+                    <span class="row-actions">
+                      {#if compact}
+                        <Button
+                          iconOnly
+                          variant="ghost"
+                          size="sm"
+                          icon={SquareTerminal}
+                          label={`Connect to ${name}`}
+                          disabled={off ? true : undefined}
+                          reason={off}
+                          onclick={() => onconnect(host)}
+                        />
+                        <Button
+                          iconOnly
+                          variant="ghost"
+                          size="sm"
+                          icon={Gauge}
+                          label={`Show load on ${name}`}
+                          busy={loading.has(host.id)}
+                          disabled={off ? true : undefined}
+                          reason={off}
+                          onclick={() => void load(host)}
+                        />
+                      {:else}
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          icon={SquareTerminal}
+                          aria-label={`Connect to ${name}`}
+                          disabled={off ? true : undefined}
+                          reason={off}
+                          onclick={() => onconnect(host)}
+                        >
+                          Connect
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          icon={Gauge}
+                          aria-label={`Show load on ${name}`}
+                          busy={loading.has(host.id)}
+                          disabled={off ? true : undefined}
+                          reason={off}
+                          onclick={() => void load(host)}
+                        >
+                          Show load
+                        </Button>
+                      {/if}
+                      <Button
+                        iconOnly
+                        variant="ghost"
+                        size="sm"
+                        icon={Folder}
+                        label={`Browse files on ${name}`}
+                        onclick={() => onfiles(host)}
+                      />
+                      <Button
+                        iconOnly
+                        variant="ghost"
+                        size="sm"
+                        icon={FileTerminal}
+                        label={`View scripts on ${name}`}
+                        onclick={() => onscripts(host)}
+                      />
+                      <Button
+                        iconOnly
+                        variant="ghost"
+                        size="sm"
+                        icon={Pencil}
+                        label={`Edit ${name}`}
+                        onclick={() => onedit(host)}
+                      />
+                    </span>
+                  </div>
+                {/snippet}
+              </VirtualList>
+            </div>
+          {/if}
         </section>
       {:else}
         <section class="launch-panel">
-          <div class="panel-heading">
-            <h2><Zap size={14} />Quick launch</h2>
-            <button class="text-button" onclick={onadd}>
-              <Plus size={12} />Add Host
-            </button>
+          <div class="heading">
+            <h2>Quick launch</h2>
+            <Button size="sm" variant="ghost" icon={Plus} onclick={onadd}>
+              Add Host
+            </Button>
           </div>
           <div class="launch-actions">
-            <button onclick={onquick}>
-              <SquareTerminal size={17} /><span>
-                Quick Connect<small>Connect to an SSH destination</small>
-              </span><ArrowRight size={14} />
-            </button><button onclick={onimport}>
-              <Upload size={17} /><span>
-                Import Termix<small>Review and import saved hosts</small>
-              </span><ArrowRight size={14} />
-            </button>
+            <Button icon={SquareTerminal} onclick={onquick}>
+              Quick Connect
+            </Button>
+            <Button icon={Upload} onclick={onimport}>Import Termix</Button>
           </div>
-          <div class="panel-heading">
+          <div class="heading">
             <h2>
-              <Star size={14} />{folder === null ? 'Pinned hosts' : folder}
+              <Star size={14} />{folder === null
+                ? 'Pinned hosts'
+                : plain(folder, 100)}
             </h2>
-            {#if folder !== null}<button
-                class="text-button"
-                onclick={() => (folder = null)}
-              >
+            {#if folder !== null}
+              <Button size="sm" variant="ghost" onclick={() => (folder = null)}>
                 Show pinned
-              </button>{/if}
+              </Button>
+            {/if}
           </div>
-          <div class="launch-hosts">
-            {#each launchHosts as host (host.id)}
-              <div class="launch-host">
-                <Server size={15} />
-                <div>
-                  <strong>{host.name}</strong><small>
-                    {host.username}@{host.address}:{host.port}
-                  </small>
-                </div>
-                <button
-                  class="icon-button connect"
-                  disabled={!terminalsEnabled}
-                  title={terminalsEnabled
-                    ? `Connect to ${host.name}`
-                    : 'Terminal access is unavailable'}
-                  aria-label={`Connect to ${host.name}`}
-                  onclick={() => onconnect(host)}
-                >
-                  <SquareTerminal size={15} />
-                </button><button
-                  class="icon-button"
-                  title={`Edit ${host.name}`}
-                  aria-label={`Edit ${host.name}`}
-                  onclick={() => onedit(host)}
-                >
-                  <Pencil size={13} />
-                </button>
-              </div>
-            {:else}
-              <div class="compact-empty">
-                <Star size={20} strokeWidth={1.25} />
-                <p>
-                  {folder === null
-                    ? 'Pin hosts in the host editor for quick access here.'
-                    : 'No hosts in this folder.'}
-                </p>
-              </div>
-            {/each}
-          </div>
-          <div class="panel-heading">
-            <h2><Folder size={14} />Folders</h2>
+          {#if failed}
+            {@render notLoaded()}
+          {:else if pending}
+            <Skeleton rows={2} height={52} label="Loading hosts" />
+          {:else if launchHosts.length}
+            <div style:height={rows(launchHosts.length, 6)}>
+              <VirtualList
+                as="list"
+                label="Launch hosts"
+                items={launchHosts}
+                key={(host) => host.id}
+                height={52}
+              >
+                {#snippet row(host)}
+                  {const name = $derived(plain(host.name, 200))}
+                  <div class="launch-host">
+                    <span>
+                      <strong>{name}</strong>
+                      <small>
+                        {plain(
+                          `${host.username}@${host.address}`,
+                          300,
+                        )}:{host.port}
+                      </small>
+                    </span>
+                    <Button
+                      iconOnly
+                      variant="ghost"
+                      size="sm"
+                      icon={SquareTerminal}
+                      label={`Connect to ${name}`}
+                      disabled={off ? true : undefined}
+                      reason={off}
+                      onclick={() => onconnect(host)}
+                    />
+                    <Button
+                      iconOnly
+                      variant="ghost"
+                      size="sm"
+                      icon={Pencil}
+                      label={`Edit ${name}`}
+                      onclick={() => onedit(host)}
+                    />
+                  </div>
+                {/snippet}
+              </VirtualList>
+            </div>
+          {:else}
+            <p class="empty-line">
+              {folder === null
+                ? 'Pin hosts in the host editor for quick access here.'
+                : 'No hosts in this folder.'}
+            </p>
+          {/if}
+          <div class="heading">
+            <h2>Folders</h2>
             <span class="count">{folders.length}</span>
           </div>
-          <div class="folders">
-            {#each folders as name}<button
-                class={{ selected: folder === name }}
-                onclick={() => (folder = folder === name ? null : name)}
+          {#if unloaded}
+            <!-- Said once, above. -->
+          {:else if folders.length}
+            <div style:height={`${Math.min(folders.length, 6) * 2.5}rem`}>
+              <VirtualList
+                as="list"
+                label="Folders"
+                items={folders}
+                key={(name) => name}
+                height={40}
               >
-                <Folder size={14} /><span>{name}</span><span class="count">
-                  {folderCounts.get(name) || 0}
-                </span><ArrowRight size={12} />
-              </button>{:else}<p class="folder-empty">
-                Folders appear here as you organize your hosts.
-              </p>{/each}
-          </div>
-          <div class="panel-footer">
-            <button class="text-button" onclick={onhelp}>
-              <CircleHelp size={12} />Workspace help
-            </button>
-          </div>
+                {#snippet row(name)}
+                  <Button
+                    variant="ghost"
+                    icon={Folder}
+                    pressed={folder === name}
+                    onclick={() => (folder = folder === name ? null : name)}
+                  >
+                    {plain(name, 100)} ({folderCounts.get(name)})
+                  </Button>
+                {/snippet}
+              </VirtualList>
+            </div>
+          {:else}
+            <p class="empty-line">
+              Folders appear here as you organize your hosts.
+            </p>
+          {/if}
+          <Button size="sm" variant="ghost" icon={ArrowRight} onclick={onhelp}>
+            Workspace help
+          </Button>
         </section>
       {/if}
     </div>
     <section class="activity-panel">
-      {#if recent.length}<div class="panel-heading">
-          <h2><ActivityIcon size={14} />Recent activity</h2>
-          <button
-            class="text-button clear"
-            onclick={onclear}
-            disabled={activity.length === 0}
-          >
-            Clear
-          </button>
-        </div>{/if}
-      <div class="activity-list" aria-label="Recent workspace activity">
-        {#each recent as item}
-          <div class="activity-row">
-            <span class="activity-dot"></span>
-            <div class="activity-content">
-              <strong title={item.name}>{item.name}</strong>
-              <div class="activity-detail">
-                {#if /connect|terminal|session/i.test(item.action)}<SquareTerminal
-                    size={12}
-                  />{:else if /import/i.test(item.action)}<Upload
-                    size={12}
-                  />{:else if /edit|updat/i.test(item.action)}<Pencil
-                    size={12}
-                  />{:else}<ActivityIcon size={12} />{/if}<span
-                  title={item.action}
-                >
-                  {item.action}
-                </span>
-              </div>
-            </div>
-            <time
-              datetime={new Date(item.at).toISOString()}
-              title={new Date(item.at).toLocaleString()}
-            >
-              {relative(item.at)}
-            </time>
-          </div>
-        {:else}
-          <div class="activity-empty">
-            <ActivityIcon size={14} /><span>
-              Recent activity will appear here.
-            </span>
-          </div>
-        {/each}
+      <div class="heading">
+        <h2>Recent activity</h2>
+        {#if recent.length}
+          <Button size="sm" variant="ghost" onclick={onclear}>Clear</Button>
+        {/if}
       </div>
-      <div class="panel-footer"><Clock3 size={11} />This browser session</div>
+      {#if recent.length}
+        <div
+          aria-label="Recent workspace activity"
+          role="group"
+          style:height={rows(recent.length, 8)}
+        >
+          <VirtualList
+            as="list"
+            label="Activity"
+            items={recent}
+            key={(item) => item.key}
+            height={52}
+          >
+            {#snippet row(item)}
+              <div class="activity-row">
+                <strong title={plain(item.name, 200)}>
+                  {plain(item.name, 200)}
+                </strong>
+                <span>{plain(item.action, 200)}</span>
+                <time
+                  datetime={new Date(item.at).toISOString()}
+                  title={dateTime(item.at)}
+                >
+                  {relativeTime(item.at, minute * 60000 + 59999)}
+                </time>
+              </div>
+            {/snippet}
+          </VirtualList>
+        </div>
+      {:else}
+        <p class="empty-line">Recent activity will appear here.</p>
+      {/if}
+      <p class="footnote">This browser session</p>
     </section>
   </div>
 </div>
+
+<ConfirmDialog
+  open={!!asking}
+  title={`Monitor ${plain(asking?.name ?? '', 200)}?`}
+  body="rs-termix stays signed in to this server while it is open and reads its load once a minute. It never asks for a password and stops if sign-in fails."
+  verb="Monitor"
+  tone="default"
+  busy={!!asking && switching.has(asking.id)}
+  error={askError}
+  onconfirm={() => void confirmMonitor()}
+  oncancel={() => (asking = undefined)}
+/>
 
 <style>
   .dashboard {
     display: flex;
     flex-direction: column;
+    gap: var(--s-5);
     height: 100%;
-    min-height: 0;
     min-width: 0;
+    min-height: 0;
+    padding: var(--inset);
     overflow: auto;
-    color: var(--text, #fafafa);
-    background: var(--bg, #0c0d0b);
-    font-family: 'JetBrains Mono Variable', 'JetBrains Mono', monospace;
-    font-size: 11px;
+    color: var(--c-text);
+    background: var(--c-bg);
+    font: var(--fw-body) var(--fs-body) / var(--lh-body) var(--font-mono);
+    container: dashboard / inline-size;
   }
-  button,
-  select {
-    font: inherit;
-  }
-  button {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    border: 1px solid var(--line, #2b2c29);
-    border-radius: 3px;
-    color: var(--text, #fafafa);
-    background: var(--field, #1d1e1c);
-    cursor: pointer;
-  }
-  button:hover:not(:disabled) {
-    background: #292a26;
-    color: var(--accent, #f59145);
-  }
-  button:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
-  }
-  button:focus-visible,
-  select:focus-visible {
-    outline: 1px solid var(--accent, #f59145);
-    outline-offset: -1px;
-  }
-  :global(.dashboard svg) {
-    flex-shrink: 0;
-    stroke-width: 1.5;
-  }
-  :global(.dashboard .accent) {
-    color: var(--accent, #f59145);
-  }
-  .dashboard-header {
+  .dashboard-header,
+  .heading,
+  .host-toolbar {
     display: flex;
-    flex-shrink: 0;
-    align-items: center;
-    gap: 12px;
-    min-height: 44px;
-    padding: 6px 16px;
     flex-wrap: wrap;
-    border-bottom: 1px solid var(--line, #2b2c29);
-    background: var(--sidebar, #151614);
+    align-items: center;
+    gap: var(--s-4);
+    min-width: 0;
   }
   .view-switch {
     display: flex;
-    padding: 0;
-    border: 1px solid var(--line, #2b2c29);
-    background: var(--bg, #0c0d0b);
+    gap: var(--s-2);
   }
-  .view-switch button {
-    height: 29px;
-    padding: 0 10px;
-    border-color: transparent;
-    background: transparent;
-    color: var(--muted, #a4a4a4);
-    font-size: 11px;
+  .date,
+  .count,
+  .footnote,
+  .empty-line,
+  .host-address,
+  .host-folder,
+  time,
+  small {
+    color: var(--c-text-2);
+    font: var(--fw-caption) var(--fs-caption) / var(--lh-caption)
+      var(--font-mono);
   }
-  .view-switch button.active {
-    color: var(--accent, #f59145);
-    background: #f591451a;
-    border-color: transparent;
-  }
-  .date {
-    text-transform: uppercase;
-    padding-left: 14px;
-    border-left: 1px solid var(--line, #2b2c29);
-    color: var(--muted, #a4a4a4);
-    font-size: 11px;
-    letter-spacing: 1px;
-  }
-  .icon-button {
-    width: 28px;
-    height: 28px;
-    padding: 0;
-    flex-shrink: 0;
-    border-color: transparent;
-    background: transparent;
-    color: var(--muted, #a4a4a4);
-  }
-  .help {
+  .help,
+  .heading > :global(.ui-btn:last-child) {
     margin-left: auto;
   }
-  .metrics {
+  .notice {
+    margin: 0;
+    color: var(--c-warn);
+    overflow-wrap: anywhere;
+  }
+  .columns {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    flex-shrink: 0;
-    border-bottom: 1px solid var(--line, #2b2c29);
-    background: var(--panel, #181917);
+    grid-template-columns: minmax(0, 1fr) minmax(13rem, 18rem);
+    align-items: start;
+    gap: var(--s-6);
   }
-  .metric {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    align-content: center;
-    align-items: baseline;
-    gap: 4px 10px;
-    min-width: 0;
-    min-height: 66px;
-    padding: 8px 16px;
-    border-right: 1px solid var(--line, #2b2c29);
-  }
-  .metric:last-child {
-    border-right: 0;
-  }
-  .metric-label {
-    grid-column: 1 / -1;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--muted, #a4a4a4);
-    font-size: 11px;
-  }
-  .metric strong {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 20px;
-    font-weight: 700;
-    line-height: 1.2;
-  }
-  .metric .version {
-    font-size: 20px;
-  }
-  .metric-note {
-    color: #a1a39a;
-    font-size: 11px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .workspace {
-    display: grid;
-    grid-template-columns: minmax(0, 1.95fr) minmax(220px, 1fr);
-    flex: 1;
-    min-height: 0;
-  }
-  .main-column {
-    min-width: 0;
-    min-height: 0;
+  .main-column,
+  .servers,
+  .host-panel,
+  .launch-panel,
+  .activity-panel {
     display: flex;
     flex-direction: column;
-    border-right: 1px solid var(--line, #2b2c29);
-  }
-  section {
+    gap: var(--s-4);
     min-width: 0;
   }
-  .panel-heading {
-    height: 38px;
-    min-height: 38px;
-    padding: 0 15px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    border-bottom: 1px solid var(--line, #2b2c29);
-    background: var(--sidebar, #151614);
+  .main-column {
+    gap: var(--s-6);
   }
   h2 {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--s-3);
     margin: 0;
-    color: #c0c1bb;
-    font-size: 11px;
-    font-weight: 500;
-    text-transform: uppercase;
-    letter-spacing: 1px;
+    font: var(--fw-strong) var(--fs-strong) / var(--lh-strong) var(--font-mono);
   }
-  h2 :global(svg) {
-    color: #92968a;
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+    align-items: start;
+    gap: var(--s-4);
   }
-  .count {
-    color: #a1a39a;
-    font-size: 11px;
-    letter-spacing: 0;
-  }
-  .access-notice {
-    padding: 7px 14px;
-    background: #f5914509;
-    border-bottom: 1px solid var(--line);
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    line-height: 1.5;
-  }
-  .access-notice :global(svg) {
-    flex-shrink: 0;
-  }
-  .access-notice.disabled {
-    color: var(--accent);
-  }
-  h3 {
-    margin: 0 0 6px;
-    color: #dedfd9;
-    font-size: 12px;
-    font-weight: 600;
-  }
-  p {
+  .empty-line,
+  .footnote {
     margin: 0;
-    color: #a4a79c;
-    font-size: 11px;
-    line-height: 1.7;
   }
-  code {
-    font-size: 11px;
-    color: #c3c6bb;
+  .filter {
+    flex: 1 1 8rem;
+    min-width: 0;
   }
   .quick-actions {
     display: flex;
-    gap: 6px;
-    margin-left: auto;
-  }
-  .quick-actions button {
-    height: 30px;
-    padding: 0 9px;
-    font-size: 11px;
-    gap: 0;
-    white-space: nowrap;
-  }
-  .quick-actions button span {
-    margin-inline-start: 1ch;
-  }
-  .quick-actions button :global(svg) {
-    margin-right: 5px;
-  }
-  .quick-actions .primary {
-    background: var(--accent);
-    color: #19130e;
-    border-color: var(--accent);
-  }
-  .quick-actions .primary:not(:disabled):hover {
-    background: #ffac6d;
-    color: #19130e;
-  }
-  .host-panel {
-    container-type: inline-size;
-    container-name: hosts;
-  }
-  .host-toolbar {
-    height: auto;
-    padding-block: 6px;
-    flex-shrink: 0;
     flex-wrap: wrap;
+    gap: var(--s-3);
   }
-  .host-folder {
-    flex: 0.65;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--muted);
-  }
-  .host-row .connect {
-    width: auto;
-    padding-inline: 5px;
-  }
-  .host-row .connect span {
-    font-size: 11px;
-  }
-  .host-panel,
-  .activity-panel {
-    display: flex;
-    flex-direction: column;
-    flex: 1;
-    min-height: 0;
-  }
-  .sort {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    color: #a4a79c;
-  }
-  .sort select {
-    max-width: 130px;
-    padding: 3px 0;
-    border: 0;
-    color: #a4a79d;
-    background: var(--sidebar, #151614);
-    font-size: 11px;
-    cursor: pointer;
-  }
-  .host-list,
-  .activity-list {
-    flex: 1;
-    min-height: 0;
-    overflow: auto;
-    scrollbar-width: thin;
-    scrollbar-color: #3c3e36 transparent;
+  .host-list {
+    min-height: var(--row-two);
   }
   .host-row {
-    display: flex;
+    display: grid;
+    grid-template-columns:
+      0.75rem minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 0.6fr)
+      auto;
     align-items: center;
-    gap: 8px;
-    min-height: 34px;
-    padding: 2px 10px 2px 15px;
-    border-bottom: 1px solid #23251f;
+    gap: var(--s-3);
+    height: 100%;
+    min-width: 0;
+    padding: 0 var(--s-3);
+    border-bottom: var(--border-width) solid var(--c-line);
   }
-  .host-row:hover {
-    background: #181a15;
-  }
-  .status-dot,
-  .small-dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--accent, #f59145);
-    flex-shrink: 0;
-  }
-  .status-dot.opened {
-    background: #c1d68a;
+  .host-name,
+  .host-address,
+  .host-folder,
+  .activity-row strong,
+  .activity-row span,
+  .launch-host strong,
+  .launch-host small {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .host-name {
-    flex: 0.85;
-    font-weight: 600;
-    min-width: 45px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 11px;
+    font-weight: var(--fw-strong);
   }
-  .host-address {
-    flex: 1;
-    min-width: 0;
-    color: #a4a79e;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 11px;
+  .dot {
+    display: inline-flex;
   }
-  .port {
-    color: #92978a;
-  }
-  .badge {
-    border: 1px solid #33362c;
-    padding: 2px 5px;
-    color: #e9aa74;
-    background: #f591450b;
-    border-color: #f5914538;
-    font-size: 10px;
-    line-height: 1.1;
-  }
-  .badge.open {
-    color: var(--accent, #f59145);
-    border-color: #f5914566;
-    background: #f5914519;
-  }
-  .connect {
-    color: var(--accent, #f59145);
-  }
-  .empty-state {
+  .row-actions {
     display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    min-height: 124px;
-    height: 100%;
-    padding: 20px 16px;
-    text-align: center;
-    color: #565b4d;
+    gap: var(--s-1);
   }
-  .empty-state h3 {
-    margin-top: 13px;
-    color: #a6aa9e;
+  .host-row.narrow {
+    grid-template-columns: 0.75rem minmax(0, 1fr) auto;
+    grid-template-rows: 1fr 1fr;
+    gap: 0 var(--s-2);
+    padding: var(--s-2) 0;
   }
-  .empty-state p {
-    max-width: 260px;
+  .host-row.narrow .dot {
+    grid-area: 1 / 1 / 3 / 2;
   }
-  .text-button {
-    height: 24px;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: #a0a498;
-    font-size: 11px;
+  .host-row.narrow .host-name {
+    grid-area: 1 / 2;
+    align-self: end;
   }
-  .text-button:hover:not(:disabled) {
-    background: transparent;
+  .host-row.narrow .host-address {
+    grid-area: 2 / 2;
+    align-self: start;
   }
-  .panel-footer {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-    min-height: 30px;
-    padding: 0 14px;
-    border-top: 1px solid var(--line, #2b2c29);
-    color: #94998b;
-    font-size: 11px;
-  }
-  .activity-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-height: 40px;
-    padding: 8px 14px;
-    border-bottom: 1px solid #23251f;
-  }
-  .activity-dot {
-    height: 5px;
-    width: 5px;
-    flex-shrink: 0;
-    margin-top: 0;
-    border-radius: 50%;
-    background: var(--accent, #f59145);
-  }
-  .activity-content {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .activity-content strong {
-    flex: 0 1 auto;
-    max-width: 46%;
-    display: block;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 11px;
-    font-weight: 500;
-    color: #c3c7ba;
-  }
-  .activity-detail {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    margin-top: 0;
-    color: #a0a596;
-    font-size: 11px;
-    line-height: 1.5;
-    overflow-wrap: anywhere;
-  }
-  .activity-detail span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .activity-detail :global(svg) {
-    margin-top: 0;
-  }
-  time {
-    flex-shrink: 0;
-    color: #9da393;
-    font-size: 11px;
-    line-height: 15px;
-  }
-  .activity-empty {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 7px 16px;
-    color: var(--muted);
-    line-height: 1.5;
-  }
-  .workspace.quiet {
-    display: flex;
-    flex-direction: column;
-  }
-  .quiet .main-column {
-    flex: 1;
-    border-right: 0;
-  }
-  .quiet .activity-panel {
-    flex: 0 0 auto;
-    min-height: 0;
-    border-top: 1px solid var(--line);
-  }
-  .quiet .activity-list {
-    flex: 0 0 auto;
-  }
-  .quiet .activity-panel .panel-footer {
-    display: none;
-  }
-  .launch-panel {
-    flex: 1;
-    min-height: 0;
-    overflow: auto;
-    scrollbar-width: thin;
+  .host-row.narrow .row-actions {
+    grid-area: 1 / 3 / 3 / 4;
+    gap: 0;
   }
   .launch-actions {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-  }
-  .launch-actions button {
-    justify-content: flex-start;
-    gap: 10px;
-    padding: 12px 16px;
-    border: 0;
-    border-bottom: 1px solid var(--line, #2b2c29);
-    background: transparent;
-    text-align: left;
-  }
-  .launch-actions button:first-child {
-    border-right: 1px solid var(--line, #2b2c29);
-  }
-  .launch-actions button > :global(svg:first-child) {
-    color: var(--accent, #f59145);
-  }
-  .launch-actions button > :global(svg:last-child) {
-    margin-left: auto;
-    color: #94998b;
-  }
-  .launch-actions span {
-    font-size: 11px;
-  }
-  small {
-    display: block;
-    color: #a0a596;
-    font-size: 11px;
-    line-height: 1.6;
-  }
-  .launch-actions small {
-    margin-top: 5px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s-4);
   }
   .launch-host {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 8px 12px;
-    border-bottom: 1px solid #23251f;
-    color: #a0a596;
+    gap: var(--s-3);
+    height: 100%;
+    border-bottom: var(--border-width) solid var(--c-line);
   }
-  .launch-host > div {
+  .launch-host > span {
+    display: flex;
     flex: 1;
+    flex-direction: column;
     min-width: 0;
   }
-  .launch-host strong,
-  .launch-host small {
-    display: block;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .activity-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-content: center;
+    height: 100%;
+    border-bottom: var(--border-width) solid var(--c-line);
   }
-  .launch-host strong {
-    color: #c3c7ba;
-    font-size: 11px;
-    font-weight: 500;
-  }
-  .compact-empty {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 8px;
-    padding: 18px 16px;
-    color: #565b4d;
-    text-align: center;
-  }
-  .folders button {
-    display: flex;
-    width: 100%;
-    justify-content: flex-start;
-    gap: 10px;
-    min-height: 34px;
-    padding: 8px 15px;
-    border: 0;
-    border-bottom: 1px solid #23251f;
-    background: transparent;
-    color: #a0a498;
-    font-size: 11px;
-  }
-  .folders button .count {
-    margin-left: auto;
-  }
-  .folders button.selected {
-    color: var(--accent, #f59145);
-    background: #f591450c;
-  }
-  .folder-empty {
-    padding: 20px 15px;
-  }
-  .dashboard {
-    container-type: inline-size;
-    container-name: dashboard;
-  }
-  .view-switch button {
-    font-size: 12px;
-    padding: 0 12px;
-  }
-  .view-switch button + button {
-    border-left: 1px solid var(--line);
-  }
-  .metric strong.saved-count {
-    color: var(--accent);
-  }
-  .host-name {
-    font-size: 12px;
-  }
-  .host-address {
-    flex: 1.25;
-  }
-  .activity-content strong,
-  .launch-host strong {
-    font-size: 12px;
-    color: #e2e4dc;
-  }
-  .metric-label {
-    color: #c1c4b8;
-  }
-  .first-steps {
-    margin-top: 12px;
-    font-size: 11px;
-    color: #b3b7aa;
-    line-height: 1.8;
+  .activity-row strong {
+    grid-column: 1 / -1;
   }
   kbd {
+    padding: 0 var(--s-2);
+    border: var(--border-width) solid var(--c-line-strong);
+    border-radius: var(--r-1);
     font: inherit;
-    font-size: 10px;
-    border: 1px solid #363a2e;
-    padding: 1px 4px;
-    color: #c4ccb7;
   }
-  .tip-divider {
-    margin: 0 7px;
-  }
-  .empty-state h3 {
-    color: #d8ddcf;
-    font-size: 13px;
-  }
-  .panel-footer {
-    font-size: 10px;
-  }
-  @container dashboard (max-width:760px) {
-    .workspace {
-      display: flex;
-      flex-direction: column;
-      flex: 1 0 auto;
-      min-height: 0;
-    }
-    .main-column {
-      border-right: 0;
-      min-height: 0;
-      flex: 1 0 auto;
-    }
-    .host-list {
-      max-height: max(290px, calc(100dvh - 275px));
-    }
-    .activity-panel {
-      border-top: 1px solid var(--line);
-      min-height: 150px;
-      flex-shrink: 0;
-    }
-    .activity-list {
-      max-height: 300px;
-    }
-    .metrics {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-    .metric:nth-child(2) {
-      border-right: 0;
-    }
-    .metric:nth-child(-n + 2) {
-      border-bottom: 1px solid var(--line);
+  @container dashboard (max-width: 1040px) {
+    .columns {
+      grid-template-columns: minmax(0, 1fr);
     }
     .date {
       display: none;
-    }
-  }
-  @container dashboard (max-width: 600px) {
-    .dashboard-header {
-      padding: 0 12px;
-    }
-    .metric-note {
-      font-size: 10px;
-    }
-    .metric strong,
-    .metric .version {
-      font-size: 16px;
-    }
-    .metric {
-      gap: 4px 6px;
-      padding: 6px 9px;
-      min-height: 52px;
-    }
-    .launch-actions {
-      grid-template-columns: 1fr;
-    }
-    .launch-actions button:first-child {
-      border-right: 0;
-    }
-    .launch-panel {
-      overflow: visible;
-    }
-  }
-  @container dashboard (max-width: 325px) {
-    .metric-note {
-      display: none;
-    }
-    .dashboard-header {
-      gap: 6px;
-      padding-inline: 6px;
-    }
-    .view-switch button {
-      padding-inline: 8px;
-    }
-  }
-  @container dashboard (max-width:760px) {
-    .workspace.quiet {
-      flex: 1 1 auto;
-      min-height: 315px;
-    }
-    .quiet .host-list {
-      max-height: none;
-    }
-  }
-  @container hosts (max-width:740px) {
-    .host-folder,
-    .host-row .connect span {
-      display: none;
-    }
-  }
-  @container hosts (max-width:625px) {
-    .sort {
-      margin-left: auto;
-    }
-    .quick-actions {
-      flex-basis: 100%;
-      margin-left: 0;
-    }
-    .quick-actions button {
-      flex: 1;
-    }
-    .badge {
-      display: none;
-    }
-    .host-row {
-      gap: 3px;
-      padding-inline: 8px;
-    }
-  }
-  @container hosts (max-width:430px) {
-    .host-toolbar {
-      padding-inline: 9px;
-      gap: 4px;
-    }
-    .quick-actions button span {
-      display: none;
-    }
-    .quick-actions button {
-      padding-inline: 4px;
-      min-height: 34px;
-    }
-    .host-row {
-      min-height: 44px;
-      display: grid;
-      grid-template-columns: 6px minmax(0, 1fr) repeat(4, 30px);
-      gap: 0 4px;
-    }
-    .host-row .status-dot,
-    .host-row .icon-button {
-      grid-row: 1 / span 2;
-    }
-    .host-row .host-name {
-      min-width: 0;
-      grid-column: 2;
-      grid-row: 1;
-      align-self: end;
-    }
-    .host-row .host-address {
-      grid-column: 2;
-      grid-row: 2;
-      align-self: start;
-    }
-    .host-row .icon-button {
-      height: 34px;
-      width: 30px;
-    }
-  }
-  @media (max-height: 600px) and (min-width: 851px) {
-    .workspace {
-      flex: 1 0 280px;
-      min-height: 280px;
-    }
-    .host-panel {
-      min-height: 124px;
-    }
-    .host-list {
-      min-height: 100px;
-    }
-  }
-  @media (prefers-reduced-motion: no-preference) {
-    button {
-      transition:
-        color 100ms,
-        background-color 100ms;
     }
   }
 </style>

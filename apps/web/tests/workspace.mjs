@@ -1,6 +1,7 @@
 import { chromium } from 'playwright-core';
 import { createServer } from 'vite';
 import assert from 'node:assert/strict';
+import { closeButton, until } from './harness.mjs';
 const server = await createServer({ server: { host: '127.0.0.1', port: 0 } });
 await server.listen();
 const browser = await chromium.launch({
@@ -88,9 +89,7 @@ try {
   await page.getByRole('button', { name: 'Stack panes', exact: true }).click();
   const stacked = await page.locator('#panel-network').boundingBox();
   assert.ok(stacked.y > dimensions.y);
-  await page
-    .getByRole('button', { name: 'Close Account & sync tab', exact: true })
-    .click();
+  await closeButton(page, 'Account & sync').click();
   assert.equal(
     await page.locator('.workspace-content > .workspace-panel:visible').count(),
     3,
@@ -219,6 +218,8 @@ try {
     pinned: false,
   }));
   const connections = [];
+  // Opening Files connects; restoring a layout never does.
+  let filesCalls = 0;
   await page.route('**/api/**', (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/layouts') return layoutRoute(route);
@@ -236,7 +237,15 @@ try {
       return route.fulfill({ json: { scripts: [] } });
     if (path === '/api/bookmarks')
       return route.fulfill({ json: { paths: [] } });
-    if (path === '/api/files' || path === '/api/terminal-ticket') {
+    if (path === '/api/files/v2') {
+      // An answer: an aborted request would mark the runtime as lost.
+      filesCalls++;
+      return route.fulfill({
+        status: 400,
+        json: { error: 'Synthetic', code: 'other' },
+      });
+    }
+    if (path === '/api/terminal-ticket') {
       connections.push(path);
       return route.abort();
     }
@@ -250,7 +259,7 @@ try {
     await button('Browse files on ' + name).click();
     await page
       .locator('#panel-files-' + name)
-      .getByLabel('Starting folder', { exact: true })
+      .getByLabel('Filter this folder')
       .fill('/preview-' + name);
     await tab('Dashboard').click();
     await button('View scripts on ' + name).click();
@@ -260,6 +269,8 @@ try {
       .getByLabel('Name', { exact: true })
       .fill('draft-' + name);
   }
+  await until(() => filesCalls === hosts.length, 'the opened Files connect');
+  const opened = filesCalls;
   await tab('Files · east').click();
   for (const title of ['Scripts · east', 'Files · west', 'Scripts · west']) {
     await tab(title).click({ modifiers: ['Shift'] });
@@ -283,16 +294,19 @@ try {
     assert.equal(
       await page
         .locator('#panel-files-' + name)
-        .getByLabel('Starting folder', { exact: true })
+        .getByLabel('Filter this folder')
         .inputValue(),
       '/preview-' + name,
     );
   }
+  assert.equal(filesCalls, opened);
   await page.reload();
   await button('Browse files on east').waitFor();
   await button('All tabs').click();
   await button('Restore Two hosts').click();
   assert.equal(await page.getByRole('tabpanel').count(), 4);
+  await page.locator('#panel-files-east').getByText('Not connected').waitFor();
+  assert.equal(filesCalls, opened);
   hosts[1].address = 'replacement.invalid';
   await page.reload();
   await button('Browse files on east').waitFor();
@@ -300,6 +314,7 @@ try {
   await button('Restore Two hosts').click();
   assert.equal(await page.getByRole('tabpanel').count(), 2);
   assert.equal(await tab('Scripts · west').count(), 0);
+  assert.equal(filesCalls, opened);
   await button('All tabs').click();
   await page
     .getByRole('checkbox', { name: 'Restore last workspace on startup' })
@@ -307,6 +322,7 @@ try {
   await page.reload();
   await tab('Files · east').waitFor();
   assert.equal(await tab('Scripts · west').count(), 0);
+  assert.equal(filesCalls, opened);
   const last = await page.evaluate(() =>
     JSON.parse(localStorage.getItem('termix-last-workspace')),
   );
@@ -322,6 +338,7 @@ try {
   await page.reload();
   await button('Browse files on east').waitFor();
   assert.equal(await tab('Files · east').count(), 0);
+  assert.equal(filesCalls, opened);
   await page.evaluate(() =>
     localStorage.setItem(
       'termix-workspace-layouts',
@@ -362,12 +379,25 @@ try {
   await button('Restore Old browser layout').waitFor();
   assert.deepEqual(savedLayouts['Old browser layout'].visible, [1]);
   assert.equal(savedLayouts['Old browser layout'].split, 0.45);
-  await button('Delete layout Old browser layout').click();
+  await button('More for Old browser layout').click();
+  await page.getByRole('menuitem', { name: 'Delete layout…' }).click();
+  const deleting = page.getByRole('dialog', {
+    name: 'Delete layout Old browser layout?',
+  });
+  await deleting.waitFor();
   assert.ok(Object.hasOwn(savedLayouts, 'Old browser layout'));
-  await button('Confirm delete Old browser layout').click();
+  // A confirmation is modal: no palette and no host search over it.
+  await page.keyboard.press('Control+k');
+  await page.keyboard.press('/');
+  assert.equal(await page.locator('#palette-query').count(), 0);
+  assert.equal(await page.locator('#host-search:focus').count(), 0);
+  await deleting
+    .getByRole('button', { name: 'Delete layout', exact: true })
+    .click();
   await button('Restore Old browser layout').waitFor({ state: 'hidden' });
   assert.ok(!Object.hasOwn(savedLayouts, 'Old browser layout'));
   assert.deepEqual(connections, []);
+  assert.equal(filesCalls, opened);
   // Desktop ratios use split on the primary axis and cross on the secondary axis.
   await page.setViewportSize({ width: 1440, height: 900 });
   for (const count of [3, 4]) {
@@ -455,6 +485,7 @@ try {
   await afterRestart.waitFor();
   assert.equal(await afterRestart.getAttribute('aria-valuenow'), '45');
   assert.deepEqual(connections, []);
+  assert.equal(filesCalls, opened);
   console.log(
     'Mixed workspace selection, splits, close, unsplit and touch selection passed',
   );

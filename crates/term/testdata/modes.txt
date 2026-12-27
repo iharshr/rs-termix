@@ -1,0 +1,16 @@
+size 40x10
+history 0
+title Some(Some("second; part"))
+modes {APP_CURSOR, APP_KEYPAD, BRACKETED_PASTE, FOCUS, MOUSE_DRAG, SGR_MOUSE, NEWLINE}
+cursor (5, 0) Some(Cursor { column: 5, shape: Bar, wide: false }) blinks=true
+replies ""
+ 0 |modes                                   |
+ 1 |                                        |
+ 2 |                                        |
+ 3 |                                        |
+ 4 |                                        |
+ 5 |                                        |
+ 6 |                                        |
+ 7 |                                        |
+ 8 |                                        |
+ 9 |                                        |

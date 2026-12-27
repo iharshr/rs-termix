@@ -1,6 +1,6 @@
 //! No project tooling runs during discovery or source editing.
 use super::{
-    Reply, Request, ToolError, id,
+    Reply, Request, ToolError, deps, id,
     output::Log,
     process::{self, Control},
     runner, source, tools,
@@ -9,16 +9,18 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    sync::Mutex,
+    time::{Duration, SystemTime},
 };
 use tokio::process::Command;
 
 pub(super) const MAX_SOURCE: usize = 256 * 1024;
-const FILE_ERROR: &str =
+pub(super) const FILE_ERROR: &str =
     "Project file unavailable or unsafe. Check the folder, permissions and links.";
 const TOO_LARGE: &str = "Project too large. Select a smaller project or subdirectory.";
 const GIT_ERROR: &str = "GitHub checkout failed. Check Git, network, branch and repository access.";
@@ -36,7 +38,7 @@ fn source_file(name: &str) -> bool {
     ) || matches!(name, "hosts" | "inventory")
 }
 
-fn no_link(meta: &fs::Metadata) -> bool {
+pub(super) fn no_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -53,7 +55,7 @@ fn regular(path: &Path) -> Result<fs::Metadata> {
     Ok(meta)
 }
 
-fn check_root(root: &Path) -> Result<()> {
+pub(super) fn check_root(root: &Path) -> Result<()> {
     ensure!(
         root.parent().is_some()
             && root.canonicalize().context(FILE_ERROR)? == root
@@ -149,7 +151,7 @@ fn write_reviewed(root: &Path, req: &Request) -> Result<()> {
     result
 }
 
-fn frame(h: &mut Sha256, bytes: &[u8]) {
+pub(super) fn frame(h: &mut Sha256, bytes: &[u8]) {
     h.update((bytes.len() as u64).to_le_bytes());
     h.update(bytes);
 }
@@ -164,14 +166,13 @@ fn digest_file(h: &mut Sha256, path: &Path, remaining: &mut u64) -> Result<()> {
     Ok(())
 }
 
-// Bound both the directory traversal and the number of results. Execution
-// fingerprints also cover non-editor files, lockfiles, inventories and modules.
-fn walk(root: &Path, mut hasher: Option<&mut Sha256>) -> Result<Vec<String>> {
+// Bound both the directory traversal and the number of results. Runs are
+// fingerprinted by `deps::hash_tree`, which covers much more than this listing.
+fn walk(root: &Path) -> Result<Vec<String>> {
     check_root(root)?;
     let mut todo = vec![String::new()];
     let mut files = Vec::new();
     let mut entries = 0usize;
-    let mut remaining = 2 * 1024 * 1024 * 1024u64;
     while let Some(prefix) = todo.pop() {
         let path = root.join(&prefix);
         ensure!(
@@ -187,13 +188,10 @@ fn walk(root: &Path, mut hasher: Option<&mut Sha256>) -> Result<Vec<String>> {
                 .file_name()
                 .into_string()
                 .map_err(|_| anyhow::anyhow!(FILE_ERROR))?;
-            if name == ".git"
-                || (hasher.is_none()
-                    && matches!(
-                        name.as_str(),
-                        ".terraform" | ".venv" | "node_modules" | "__pycache__"
-                    ))
-            {
+            if matches!(
+                name.as_str(),
+                ".git" | ".terraform" | ".venv" | "venv" | "node_modules" | "__pycache__"
+            ) {
                 continue;
             }
             ensure!(
@@ -209,22 +207,12 @@ fn walk(root: &Path, mut hasher: Option<&mut Sha256>) -> Result<Vec<String>> {
                 rel.len() <= 2048 && rel.matches('/').count() <= 32,
                 TOO_LARGE
             );
-            let file = root.join(&rel);
-            let meta = fs::symlink_metadata(&file).context(FILE_ERROR)?;
+            let meta = fs::symlink_metadata(root.join(&rel)).context(FILE_ERROR)?;
             if !no_link(&meta) || !(meta.is_file() || meta.is_dir()) {
-                ensure!(
-                    hasher.is_none(),
-                    "Run blocked by a link or special file. Select a self-contained project."
-                );
                 continue;
             }
             if meta.is_dir() {
                 todo.push(format!("{rel}/"));
-                continue;
-            }
-            if let Some(h) = hasher.as_deref_mut() {
-                frame(h, rel.as_bytes());
-                digest_file(h, &file, &mut remaining)?;
             } else if !name.starts_with('.') && source_file(&name) {
                 files.push(rel);
                 ensure!(files.len() <= 1000, TOO_LARGE);
@@ -233,6 +221,35 @@ fn walk(root: &Path, mut hasher: Option<&mut Sha256>) -> Result<Vec<String>> {
     }
     files.sort_unstable();
     Ok(files)
+}
+
+/// Hashes of installed tools by path, so that a large binary is read once for
+/// as long as its size and modification time stay.
+type ToolHashes = BTreeMap<PathBuf, (u64, SystemTime, [u8; 32])>;
+static TOOL_HASHES: Mutex<ToolHashes> = Mutex::new(BTreeMap::new());
+
+fn tool_hash(path: &Path) -> Result<[u8; 32]> {
+    let meta = regular(path)?;
+    let seen = (meta.len(), meta.modified().context(FILE_ERROR)?);
+    let lock = || {
+        TOOL_HASHES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some((size, time, hash)) = lock().get(path)
+        && (*size, *time) == seen
+    {
+        return Ok(*hash);
+    }
+    let mut h = Sha256::new();
+    digest_file(&mut h, path, &mut (512 * 1024 * 1024))?;
+    let hash: [u8; 32] = h.finalize().into();
+    let mut hashes = lock();
+    if hashes.len() >= 16 {
+        hashes.clear();
+    }
+    hashes.insert(path.to_owned(), (seen.0, seen.1, hash));
+    Ok(hash)
 }
 
 fn executable(name: &str, root: &Path, dirs: &[PathBuf]) -> Result<PathBuf> {
@@ -288,11 +305,10 @@ impl Project {
             let mut h = Sha256::new();
             let tool = executable(cli, &root, &dirs)?;
             frame(&mut h, tool.as_os_str().as_encoded_bytes());
-            digest_file(
+            frame(
                 &mut h,
-                &tool.canonicalize().context(FILE_ERROR)?,
-                &mut (512 * 1024 * 1024),
-            )?;
+                &tool_hash(&tool.canonicalize().context(FILE_ERROR)?)?,
+            );
             for (key, value) in runner::environment() {
                 frame(&mut h, key.as_bytes());
                 frame(&mut h, value.as_bytes());
@@ -300,7 +316,7 @@ impl Project {
             if !inventory.is_empty() {
                 selected(&root, &inventory)?;
             }
-            walk(&root, Some(&mut h))?;
+            deps::hash_tree(&root, &mut h)?;
             ensure!(
                 hash(read_file(&selected(&root, &file)?)?.as_bytes()) == revision,
                 "Source changed during review"
@@ -330,28 +346,88 @@ pub(super) struct Plan {
 }
 impl Plan {
     pub fn new() -> Result<Self> {
-        let directory = std::env::temp_dir().join(format!("rs-termix-plan-{}", id()));
+        let directory = std::env::temp_dir().join(format!("{PLAN_PREFIX}{}", id()));
         private_dir(&directory)?;
         Ok(Self {
             path: directory.join("plan"),
         })
     }
     pub async fn digest(&self) -> Result<String> {
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut h = Sha256::new();
-            digest_file(&mut h, &path, &mut (512 * 1024 * 1024))?;
-            Ok(format!("{:x}", h.finalize()))
-        })
-        .await
-        .context("Could not verify saved plan")?
+        digest_of(self.path.clone()).await
     }
+}
+/// The digest of a saved plan file.
+pub(super) async fn digest_of(path: PathBuf) -> Result<String> {
+    tokio::task::spawn_blocking(move || {
+        let mut h = Sha256::new();
+        digest_file(&mut h, &path, &mut (512 * 1024 * 1024))?;
+        Ok(format!("{:x}", h.finalize()))
+    })
+    .await
+    .context("Could not verify saved plan")?
 }
 impl Drop for Plan {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
         if let Some(parent) = self.path.parent() {
             let _ = fs::remove_dir(parent);
+        }
+    }
+}
+
+const PLAN_PREFIX: &str = "rs-termix-plan-";
+
+/// Remove saved plan folders that an earlier run left in `temp`: ours by name
+/// and owner, and older than `age`.
+pub(super) fn sweep(temp: &Path, age: Duration) {
+    let Ok(entries) = fs::read_dir(temp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let ours = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(PLAN_PREFIX))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        // Does not follow a link.
+        let Ok(meta) = entry.metadata() else { continue };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|elapsed| elapsed > age);
+        if ours && old && meta.is_dir() && no_link(&meta) && owned(&meta) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn owned(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == rustix::process::getuid().as_raw()
+}
+
+#[cfg(target_os = "macos")]
+fn owned(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: getuid has no preconditions.
+    meta.uid() == unsafe { libc::getuid() }
+}
+
+/// The temporary folder of Windows belongs to one account. Elsewhere the owner
+/// cannot be told, so nothing is removed.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn owned(_: &fs::Metadata) -> bool {
+    cfg!(windows)
+}
+
+/// A new checkout, removed again unless the project was opened.
+struct Checkout(Option<PathBuf>);
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_dir_all(path);
         }
     }
 }
@@ -386,7 +462,7 @@ fn github_repo(input: &str, branch: &str) -> Result<String> {
     Ok(input.to_string())
 }
 
-async fn clone_github(base: &Path, req: &Request, dirs: &[PathBuf]) -> Result<(PathBuf, String)> {
+async fn clone_github(base: &Path, req: &Request, dirs: &[PathBuf]) -> Result<(Checkout, String)> {
     let repo = github_repo(req.source.trim(), req.branch.trim())?;
     fs::create_dir_all(base).context("Cannot create the projects directory")?;
     ensure!(
@@ -396,6 +472,7 @@ async fn clone_github(base: &Path, req: &Request, dirs: &[PathBuf]) -> Result<(P
     let base = base.canonicalize().context(FILE_ERROR)?;
     let dir = base.join(format!("{}-{}", repo.replace('/', "-"), &id()[..12]));
     private_dir(&dir)?;
+    let checkout = Checkout(Some(dir.clone()));
     let mut command = Command::new(executable("git", &dir, dirs)?);
     command.current_dir(&base).env_clear();
     let base_keys = ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"];
@@ -461,7 +538,7 @@ async fn clone_github(base: &Path, req: &Request, dirs: &[PathBuf]) -> Result<(P
         }
         .into());
     }
-    Ok((dir, control.output()))
+    Ok((checkout, control.output()))
 }
 
 pub(super) async fn connect(
@@ -476,20 +553,23 @@ pub(super) async fn connect(
         "Choose a local directory or GitHub repository"
     );
     let local = Path::new(input).is_absolute();
-    let (root, output) = if local {
+    let (mut checkout, output) = if local {
         ensure!(
             req.branch.trim().is_empty(),
             "Clear the GitHub branch to open a local folder"
         );
-        (PathBuf::from(input), String::new())
+        (Checkout(None), String::new())
     } else {
         clone_github(base, req, dirs).await?
     };
+    let root = checkout.0.clone().unwrap_or_else(|| PathBuf::from(input));
     tokio::task::spawn_blocking(move || {
         let root = root
             .canonicalize()
             .context("Cannot open the project directory on this machine")?;
-        let files = walk(&root, None)?;
+        let files = walk(&root)?;
+        // Opened: the checkout stays.
+        checkout.0.take();
         let from = if local {
             "Local folder"
         } else {
@@ -566,10 +646,10 @@ mod tests {
         fs::write(dir.join("infra/main.tf"), "").unwrap();
         fs::write(dir.join("hosts"), "[local]").unwrap();
         fs::write(dir.join("config.tpl"), "v1").unwrap();
-        assert_eq!(walk(dir, None).unwrap(), ["hosts", "infra/main.tf"]);
+        assert_eq!(walk(dir).unwrap(), ["hosts", "infra/main.tf"]);
         let stamp = || {
             let mut h = Sha256::new();
-            walk(dir, Some(&mut h)).unwrap();
+            deps::hash_tree(dir, &mut h).unwrap();
             h.finalize()
         };
         let before = stamp();
@@ -588,8 +668,8 @@ mod tests {
         let untrusted = Temp::new();
         fs::write(untrusted.0.join("secret.tf"), "outside").unwrap();
         std::os::unix::fs::symlink(&untrusted.0, dir.0.join("alias")).unwrap();
-        assert!(walk(&dir.0, None).unwrap().is_empty());
-        assert!(walk(&dir.0, Some(&mut Sha256::new())).is_err());
+        assert!(walk(&dir.0).unwrap().is_empty());
+        assert!(deps::hash_tree(&dir.0, &mut Sha256::new()).is_err());
         assert!(selected(&dir.0, "alias/secret.tf").is_err());
         assert!(
             write_reviewed(
@@ -668,5 +748,40 @@ mod tests {
         assert!(manager.request(req.clone()).await.is_ok());
         assert!(manager.request(req).await.is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "# draft\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_old_plan_folders_of_ours_are_swept() {
+        let temp = Temp::new();
+        let stale = temp.0.join(format!("{PLAN_PREFIX}{}", id()));
+        let other = temp.0.join(format!("{PLAN_PREFIX}mine"));
+        for dir in [&stale, &other] {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join("plan"), "x").unwrap();
+        }
+        let link = temp.0.join(format!("{PLAN_PREFIX}{}", id()));
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        sweep(&temp.0, Duration::from_secs(3600));
+        assert!(stale.exists());
+        std::thread::sleep(Duration::from_millis(50));
+        sweep(&temp.0, Duration::from_millis(10));
+        assert!(!stale.exists() && other.join("plan").exists() && link.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_clone_leaves_no_folder() {
+        let temp = Temp::new();
+        let (bin, base) = (temp.0.join("bin"), temp.0.join("checkouts"));
+        fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink("/bin/false", bin.join("git")).unwrap();
+        let req = Request {
+            source: "example/infra".into(),
+            ..Default::default()
+        };
+        let error = connect(&base, &req, &[bin]).await.err().unwrap();
+        assert!(error.is::<ToolError>(), "{error}");
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
     }
 }

@@ -1,24 +1,45 @@
 //! The desktop entry point owns the window and calls services directly.
 //! Launching this mode never starts the HTTP server.
 mod account;
+#[cfg(test)]
+mod account_tests;
 mod background;
 mod catalog;
+mod command_palette;
+mod dashboard;
+#[cfg(test)]
+mod dashboard_tests;
 mod destinations;
 mod docker;
+#[cfg(test)]
+mod docker_tests;
+#[cfg(test)]
+mod files_tests;
+#[cfg(test)]
+mod hosts_tests;
+mod keys;
+#[cfg(test)]
+mod keys_tests;
 mod manager;
+mod mcp;
 mod network;
+mod notice;
 mod projects;
 mod prompts;
-mod screen;
 mod scripts;
 mod sessions;
 #[cfg(test)]
 mod ssh_tests;
+mod term;
+#[cfg(test)]
+mod terminal_tests;
 #[cfg(test)]
 mod tests;
 mod tools;
 mod workspace;
 
+use keys::quits;
+use notice::Notice as _;
 use rs_termix_core::{Host, Store};
 use slint::winit_030::{
     EventResult, WinitWindowAccessor,
@@ -27,9 +48,10 @@ use slint::winit_030::{
         keyboard::{Key, ModifiersState},
     },
 };
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -65,10 +87,15 @@ struct Client {
     ssh_state: Rc<prompts::State>,
     destinations: Rc<destinations::Destinations>,
     workspace: Rc<RefCell<workspace::Workspace>>,
+    // Tabs that wait for a yes to be closed.
+    closing_tabs: Rc<RefCell<Vec<String>>>,
     sessions: Rc<RefCell<Vec<sessions::Tab>>>,
+    // By tab id, kept while the session is open, so that a pane that moves or
+    // comes back shows the same rows. See `show_panes`.
+    terminal_rows: Rc<RefCell<HashMap<String, TerminalRows>>>,
     manager: Rc<RefCell<manager::Manager>>,
     tools: Rc<RefCell<tools::Tools>>,
-    clipboard: Rc<RefCell<Option<arboard::Clipboard>>>,
+    palette: Rc<RefCell<command_palette::State>>,
     chat_epoch: Rc<Cell<u64>>,
     chat_cancel: Rc<RefCell<Option<tokio::sync::oneshot::Sender<()>>>>,
     db: PathBuf,
@@ -91,6 +118,17 @@ struct Client {
     account_generation: Rc<Cell<Option<u64>>>,
     // The user confirmed closing while a project changes infrastructure.
     closing: Rc<Cell<bool>>,
+    files: crate::files::Manager,
+    stats: crate::stats::Manager,
+    dashboard_state: Rc<RefCell<dashboard::State>>,
+}
+
+/// What one terminal keeps beside its entry in `panes`: the row images of its
+/// screen, one model for as long as the session is open, and where it stands.
+#[derive(Default)]
+struct TerminalRows {
+    lines: Rc<VecModel<slint::Image>>,
+    view: TermView,
 }
 
 fn rows<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
@@ -110,8 +148,7 @@ impl Client {
         db: PathBuf,
         ssh: crate::ssh::Engine,
     ) -> Self {
-        ui.on_project_clones(|source| projects::clones(&source));
-        Self {
+        let client = Self {
             ui: ui.as_weak(),
             store: store.clone(),
             hosts: Rc::new(RefCell::new(hosts)),
@@ -121,10 +158,12 @@ impl Client {
             ssh_state: Default::default(),
             destinations: Rc::new(destinations::Destinations::open(&db)),
             workspace: Default::default(),
+            closing_tabs: Default::default(),
             sessions: Default::default(),
+            terminal_rows: Default::default(),
             manager: Default::default(),
             tools: Default::default(),
-            clipboard: Default::default(),
+            palette: Default::default(),
             chat_epoch: Default::default(),
             chat_cancel: Default::default(),
             scripts: Default::default(),
@@ -144,50 +183,107 @@ impl Client {
             account_settings: Default::default(),
             account_generation: Default::default(),
             closing: Default::default(),
+            files: crate::files::Manager::new(ssh.clone()),
+            stats: crate::stats::Manager::new(ssh.clone()),
+            dashboard_state: Default::default(),
             ssh,
             db,
-        }
+        };
+        notice::install(ui);
+        client.install_files(ui);
+        client.install_docker(ui);
+        client.install_dashboard(ui);
+        client.install_projects(ui);
+        client.install_scripts(ui);
+        client.install_hosts(ui);
+        client.install_editor(ui);
+        client.install_account(ui);
+        client.install_assistant(ui);
+        client.install_terminal(ui);
+        client.install_palette(ui);
+        client.install_keys(ui);
+        client
+    }
+
+    /// Replace the pane list. The only place that adds, removes or moves panes, so
+    /// `pane-lines` and `pane-views` keep its length and order.
+    fn show_panes(&self, ui: &MainWindow, panes: Vec<PaneInfo>) {
+        let mut kept = self.terminal_rows.borrow_mut();
+        let open = self.sessions.borrow();
+        kept.retain(|id, _| open.iter().any(|tab| &tab.id == id));
+        let (lines, views): (Vec<ModelRc<slint::Image>>, Vec<TermView>) = panes
+            .iter()
+            .map(|pane| {
+                if pane.page != "terminal" {
+                    return Default::default();
+                }
+                let terminal = kept.entry(pane.id.to_string()).or_default();
+                (terminal.lines.clone().into(), terminal.view.clone())
+            })
+            .unzip();
+        drop((open, kept));
+        ui.set_pane_lines(rows(lines));
+        ui.set_pane_views(rows(views));
+        ui.set_panes(rows(panes));
+        self.sync_terminals(ui);
     }
 
     // Run network and database operations on Tokio. Only the Slint thread
     // touches widget handles, the PTY display or other view state.
+    // `failed` runs instead of `done` when the work panics or is cancelled. It
+    // clears what the caller set to show that the work runs.
     fn task<T: Send + 'static>(
         &self,
         work: impl Future<Output = T> + Send + 'static,
         done: impl FnOnce(&Self, &MainWindow, T) + 'static,
+        failed: impl FnOnce(&Self, &MainWindow) + 'static,
     ) {
         let job = tokio::spawn(work);
         let client = self.clone();
         slint::spawn_local(async move {
             let result = job.await;
             if let Some(ui) = client.ui.upgrade() {
-                match result {
-                    Ok(output) => done(&client, &ui, output),
-                    Err(_) => ui.set_status("Operation interrupted".into()),
-                }
+                settle(
+                    result,
+                    |output| done(&client, &ui, output),
+                    || {
+                        ui.failed("Operation interrupted".into());
+                        failed(&client, &ui);
+                    },
+                );
             }
         })
         .expect("Slint UI thread");
     }
 
-    fn copy(&self, ui: &MainWindow, text: String) {
-        let mut slot = self.clipboard.borrow_mut();
-        if slot.is_none() {
-            *slot = arboard::Clipboard::new().ok();
-        }
-        let clipboard = slot.as_mut();
-        ui.set_status(
-            if clipboard.is_some_and(|c| c.set_text(text).is_ok()) {
-                "Copied to clipboard"
-            } else {
-                "Clipboard unavailable"
+    /// The handler of a pane's `action`, which gets the panel, the name and the
+    /// argument for as long as the window exists.
+    fn handler(
+        &self,
+        run: impl Fn(&Client, &MainWindow, &str, &str, &str) + 'static,
+    ) -> impl FnMut(SharedString, SharedString, SharedString) + 'static {
+        let client = self.clone();
+        move |panel, name, arg| {
+            if let Some(ui) = client.ui.upgrade() {
+                run(&client, &ui, &panel, &name, &arg);
             }
-            .into(),
-        );
+        }
+    }
+
+    /// For a pane whose names are those of the window's own actions.
+    fn forward(&self) -> impl FnMut(SharedString, SharedString, SharedString) + 'static {
+        self.handler(|client, ui, _, name, arg| client.action(ui, name, arg))
+    }
+
+    /// Through the terminal's clipboard, which on Wayland is the window's own.
+    fn copy(&self, ui: &MainWindow, text: String) {
+        self.put(ui, text, "Copied to clipboard");
     }
 
     fn action(&self, ui: &MainWindow, action: &str, arg: &str) {
         match action {
+            "palette" => self.open_palette(ui),
+            "pane-answered" => self.next_dialog(ui),
             "startup-preference" => self.startup_preference(ui, arg == "on"),
             "layout-list" | "layout-load" | "layout-save" | "layout-delete" => {
                 self.layouts(ui, action, arg)
@@ -195,13 +291,12 @@ impl Client {
             "workspace-select" | "workspace-split" | "workspace-close" => {
                 self.workspace_action(ui, action, arg)
             }
+            a if a.starts_with("tab-") => self.workspace_action(ui, action, arg),
             "key-paste" | "key-file" | "key-remove" | "key-keep" | "editor-cancel" => {
                 self.catalog_action(ui, action, arg)
             }
             "new-host" | "edit" | "pin" | "save" | "save-connect" | "delete" | "confirm-delete"
-            | "quick-save" | "search" | "hosts-prev" | "hosts-next" | "import" => {
-                self.catalog_action(ui, action, arg)
-            }
+            | "quick-save" | "search" | "import" => self.catalog_action(ui, action, arg),
             "connect" | "connect-confirm" | "connect-cancel" | "quick-connect"
             | "select-session" | "close-session" | "disconnect" | "reconnect" | "resume"
             | "terminal-host-key" | "split" | "split-direction" | "copy-terminal"
@@ -216,69 +311,9 @@ impl Client {
             "window-close" => self.close_confirmed(ui),
             "window-open" => self.open_window(ui),
             "app-quit" => self.quit(ui, false),
-            "copy-mcp" => self.copy(ui, ui.get_mcp_command().to_string()),
-            "ai-send" => self.ask(ui),
-            "ai-stop" => self.stop_ai(ui),
-            "ai-provider" => {
-                if !ui.get_ai_busy() {
-                    if ui.get_ai_provider() == arg {
-                        return;
-                    }
-                    ui.set_ai_key("".into());
-                    ui.set_ai_provider(arg.into());
-                    ui.set_status(
-                        match arg {
-                            "codex" => "Use codex login on this device to sign in",
-                            "claude" => "Use claude auth login on this device to sign in",
-                            "deepseek" => {
-                                "Sends to https://api.deepseek.com with a dedicated DeepSeek key"
-                            }
-                            _ => "Sends to the HTTPS endpoint shown below",
-                        }
-                        .into(),
-                    );
-                }
-            }
-            "ai-preview" => {
-                let store = self.store.clone();
-                let epoch = self.chat_epoch.get();
-                self.task(
-                    async move { crate::mcp_server::summary_text(&store).await },
-                    move |this, ui, result| {
-                        if epoch != this.chat_epoch.get() {
-                            return;
-                        }
-                        match result {
-                            Ok(summary) => {
-                                let current = ui.get_ai_prompt();
-                                let draft = if current.is_empty() {
-                                    summary
-                                } else {
-                                    format!("{current}\n\n{summary}")
-                                };
-                                if draft.len() <= 16_000 {
-                                    ui.set_ai_prompt(draft.into());
-                                } else {
-                                    ui.set_status(
-                                        "Shorten your prompt before inserting the counts".into(),
-                                    );
-                                }
-                            }
-                            Err(_) => ui.set_status("Could not preview workspace counts".into()),
-                        }
-                    },
-                );
-            }
-            "mcp-config" => {
-                ui.set_mcp_client(arg.into());
-                self.refresh_mcp(ui);
-            }
-            "mcp-scope" => self.refresh_mcp(ui),
-            "clear-chat" => {
-                self.stop_ai(ui);
-                ui.set_ai_transcript("".into());
-                ui.set_ai_prompt("".into());
-                ui.set_ai_key("".into());
+            "copy-mcp" | "clear-chat" => self.assistant_action(ui, action, arg),
+            a if a.starts_with("ai-") || a.starts_with("mcp-") => {
+                self.assistant_action(ui, action, arg)
             }
             _ => self.file_action(ui, action, arg),
         }
@@ -314,167 +349,80 @@ impl Client {
                 ui.set_diagnostics_notice(notice.as_str().into());
                 ui.set_status(notice.into());
             },
+            |_, ui| {
+                ui.set_diagnostics_busy(false);
+                ui.set_diagnostics_notice("".into());
+            },
         );
     }
 
     /// After a dialog that returned nothing: say so if none could open at all.
     fn check_chooser(&self, show: impl FnOnce(&MainWindow, &str) + 'static) {
-        self.task(chooser_missing(), move |_, ui, missing| {
-            if missing {
-                show(ui, NO_CHOOSER);
-            }
-        });
-    }
-
-    /// Whether the window may close now. While a project changes infrastructure
-    /// the user confirms first. A termination signal does not come here.
-    fn may_close(&self, ui: &MainWindow) -> bool {
-        let running = self.project_state.borrow().changing();
-        match running {
-            Some(action) if !self.closing.get() => {
-                let (text, button) = projects::closing(action, projects::CAN_INTERRUPT);
-                ui.set_close_warning_text(text.into());
-                ui.set_close_warning_button(button.into());
-                ui.set_close_warning(action.into());
-                false
-            }
-            _ => true,
-        }
-    }
-
-    fn stop_ai(&self, ui: &MainWindow) {
-        self.chat_epoch.set(self.chat_epoch.get().wrapping_add(1));
-        if let Some(cancel) = self.chat_cancel.borrow_mut().take() {
-            let _ = cancel.send(());
-        }
-        ui.set_ai_busy(false);
-        ui.set_status("Request stopped".into());
-    }
-
-    fn refresh_mcp(&self, ui: &MainWindow) {
-        let result = std::env::current_exe()
-            .map_err(anyhow::Error::from)
-            .and_then(|exe| {
-                crate::mcp_server::client_config(
-                    &exe,
-                    &self.db,
-                    &ui.get_mcp_client(),
-                    ui.get_mcp_summary_only(),
-                )
-            });
-        match result {
-            Ok(config) => ui.set_mcp_command(config.into()),
-            Err(_) => {
-                ui.set_mcp_command("".into());
-                ui.set_status("Could not generate MCP configuration".into());
-            }
-        }
-    }
-
-    fn ask(&self, ui: &MainWindow) {
-        let prompt = ui.get_ai_prompt().to_string();
-        if ui.get_ai_busy() {
-            return;
-        }
-        if prompt.trim().is_empty() || prompt.len() > 16000 {
-            ui.set_status("Enter a message up to 16,000 bytes".into());
-            return;
-        }
-        let provider = ui.get_ai_provider().to_string();
-        let ai = match provider.as_str() {
-            "codex" | "claude" => {
-                let found = crate::ai::runners::lookup(&provider);
-                if !matches!(found, crate::ai::runners::Found::Usable(_)) {
-                    ui.set_status(
-                        if found == crate::ai::runners::Found::Exposed {
-                            "CLI found but not used: other users can write to it or its folder"
-                        } else if provider == "codex" {
-                            "Install Codex CLI, then run codex login"
-                        } else {
-                            "Install Claude Code, then run claude auth login"
-                        }
-                        .into(),
-                    );
-                    return;
-                }
-                None
-            }
-            "deepseek" => match crate::ai::deepseek(
-                ui.get_ai_key().to_string(),
-                ui.get_ai_deepseek_model().to_string(),
-            ) {
-                Ok(ai) => Some(ai),
-                Err(e) => {
-                    ui.set_status(e.into());
-                    return;
-                }
-            },
-            _ => {
-                let endpoint = ui.get_ai_endpoint().trim().trim_end_matches('/').to_owned();
-                let model = ui.get_ai_model().trim().to_owned();
-                let mut key = ui.get_ai_key().to_string();
-                if key.is_empty() && endpoint == ai_base().trim_end_matches('/') {
-                    key = std::env::var("RS_TERMIX_AI_API_KEY").unwrap_or_default();
-                }
-                if key.trim().is_empty() || model.is_empty() {
-                    ui.set_status("Enter a model and API key for this endpoint".into());
-                    return;
-                }
-                match crate::make_ai(key, endpoint, model) {
-                    Ok(ai) => Some(ai),
-                    Err(_) => {
-                        ui.set_status("Use a valid HTTPS chat API base URL".into());
-                        return;
-                    }
-                }
-            }
-        };
-        let epoch = self.chat_epoch.get().wrapping_add(1);
-        self.chat_epoch.set(epoch);
-        let (cancel, cancelled) = tokio::sync::oneshot::channel();
-        *self.chat_cancel.borrow_mut() = Some(cancel);
-        ui.set_ai_busy(true);
-        ui.set_ai_prompt("".into());
-        ui.set_status(format!("Waiting for {}…", ui.get_ai_provider_label()).into());
-        let history = ui.get_ai_transcript();
-        let log = if history.len() > 128_000 {
-            ""
-        } else {
-            history.as_str()
-        };
-        ui.set_ai_transcript(
-            format!("{log}You → {}\n{prompt}\n\n", ui.get_ai_provider_label()).into(),
-        );
         self.task(
-            async move {
-                tokio::select! {
-                    biased;
-                    _ = cancelled => None,
-                    result = async {
-                        if let Some(ai) = ai { crate::ai::ask(&ai, &prompt).await }
-                        else { crate::ai::runners::ask(&provider, &prompt).await }
-                    } => Some(result),
+            chooser_missing(),
+            move |_, ui, missing| {
+                if missing {
+                    show(ui, NO_CHOOSER);
                 }
             },
-            move |this, ui, result| {
-                if this.chat_epoch.get() != epoch {
-                    return;
-                }
-                this.chat_cancel.borrow_mut().take();
-                ui.set_ai_busy(false);
-                let Some(result) = result else {
-                    return;
-                };
-                let (answer, label) = match result {
-                    Ok(s) => (s, "Assistant"),
-                    Err(e) => (e.to_string(), "Provider error"),
-                };
-                ui.set_ai_transcript(
-                    format!("{}{label}\n{answer}\n\n", ui.get_ai_transcript()).into(),
-                );
-                ui.set_status(label.into());
-            },
+            // No busy state.
+            |_, _| {},
         );
+    }
+
+    /// Whether the window may close now. While a project changes infrastructure,
+    /// or a transfer, a Docker job or another project run would be stopped, the
+    /// user confirms first. A termination signal does not come here.
+    fn may_close(&self, ui: &MainWindow) -> bool {
+        if self.closing.get() {
+            return true;
+        }
+        let changing = self.project_state.borrow().changing();
+        let mut busy = self.files.busy();
+        busy.extend(self.tools.borrow().transfers());
+        busy.extend(self.docker.busy());
+        // An apply or a playbook has its own warning, which says more.
+        if changing.is_none() {
+            busy.extend(self.projects.busy());
+        }
+        let others = crate::busy::sentence(&busy).map(|s| format!("{s} Quitting stops them."));
+        let others = match (self.unsaved_editor(ui), others) {
+            (Some(editor), Some(others)) => Some(format!("{editor} {others}")),
+            (editor, others) => editor.or(others),
+        };
+        // A draft of the Files editor.
+        let others = match (self.unsaved_files(ui), others) {
+            (Some(editor), Some(others)) => Some(format!("{editor} {others}")),
+            (editor, others) => editor.or(others),
+        };
+        let (kind, text, button) = match (changing, others) {
+            (Some(action), others) => {
+                let (text, button) = projects::closing(action, projects::CAN_INTERRUPT);
+                let text = match others {
+                    Some(others) => format!("{text} {others}"),
+                    None => text.into(),
+                };
+                (action, text, button)
+            }
+            (None, Some(others)) => ("busy", others, "Quit anyway"),
+            (None, None) => return true,
+        };
+        ui.set_close_warning_text(text.into());
+        ui.set_close_warning_button(button.into());
+        ui.set_close_warning(kind.into());
+        false
+    }
+}
+
+/// How a task ended: with its output, or by a panic or a cancellation.
+fn settle<T>(
+    result: Result<T, tokio::task::JoinError>,
+    done: impl FnOnce(T),
+    failed: impl FnOnce(),
+) {
+    match result {
+        Ok(output) => done(output),
+        Err(_) => failed(),
     }
 }
 
@@ -525,10 +473,6 @@ fn diagnostics_notice(saved: Option<std::io::Result<PathBuf>>) -> String {
     }
 }
 
-fn ai_base() -> String {
-    std::env::var("RS_TERMIX_AI_BASE_URL").unwrap_or_else(|_| "https://api.deepseek.com".into())
-}
-
 /// Before the window system is used, so for a start that cannot go on.
 #[cfg(not(windows))]
 pub(super) fn show_error(text: &str) {
@@ -570,17 +514,6 @@ fn raise(ui: &MainWindow) {
     });
 }
 
-/// Ctrl+Q, which a remote program may need: in a terminal it takes Shift as well. On macOS
-/// the menu of the application has Cmd+Q.
-fn quits(key: &str, modifiers: ModifiersState, terminal: bool) -> bool {
-    let held = if terminal {
-        ModifiersState::CONTROL | ModifiersState::SHIFT
-    } else {
-        ModifiersState::CONTROL
-    };
-    !cfg!(target_os = "macos") && key.eq_ignore_ascii_case("q") && modifiers == held
-}
-
 pub(super) async fn run(
     store: Store,
     db: PathBuf,
@@ -596,16 +529,13 @@ pub(super) async fn run(
         .map_err(|e| anyhow::anyhow!("Could not start window system: {e}"))?;
     let ui = MainWindow::new().map_err(|e| anyhow::anyhow!("Could not open rs-termix: {e}"))?;
     let client = Client::new(&ui, store.clone(), hosts, std::path::absolute(&db)?);
-    client.show_hosts(&ui, "", 0);
+    client.show_hosts(&ui, "");
     client.workspace_action(&ui, "open-page", "dashboard");
     ui.set_version_text(concat!("v", env!("CARGO_PKG_VERSION")).into());
-    client.count_uptime(&ui);
     if let Ok(settings) = settings {
         client.set_desktop_settings(&ui, settings);
     }
-    ui.set_activity("Your activity appears here as you work.".into());
-    ui.set_status("Local workspace  ·  SQLite".into());
-    ui.set_ai_endpoint(ai_base().into());
+    ui.set_ai_endpoint(mcp::ai_base().into());
     ui.set_ai_model(
         std::env::var("RS_TERMIX_AI_MODEL")
             .unwrap_or_else(|_| "deepseek-flash".into())
@@ -652,14 +582,7 @@ pub(super) async fn run(
             controller.action(&window, &action, &arg);
         }
     });
-    let controller = client.clone();
-    ui.on_tool_action(move |id, action, arg| {
-        if let Some(window) = controller.ui.upgrade() {
-            controller.tool_action(&window, &id, &action, &arg);
-        }
-    });
     client.account_action(&ui, "account-poll", "");
-    client.install_terminal_input(&ui);
     client.watch_prompts();
     client.install_network(&ui);
     // Without an icon the program still works.
@@ -698,17 +621,39 @@ pub(super) async fn run(
                     let p = position.to_logical::<f32>(window.window().scale_factor().into());
                     pointer.set(Some((p.x, p.y)));
                 }
-                WindowEvent::CursorLeft { .. } | WindowEvent::HoveredFileCancelled => {
+                WindowEvent::CursorLeft { .. } => pointer.set(None),
+                WindowEvent::HoveredFile(_) => {
+                    controller.file_hover(&window, pointer.get(), true);
+                }
+                WindowEvent::HoveredFileCancelled => {
                     pointer.set(None);
+                    controller.file_hover(&window, None, false);
+                }
+                // A click anywhere in a pane makes it the one in use.
+                WindowEvent::MouseInput { state, .. } if state.is_pressed() => {
+                    if let Some((x, y)) = pointer.get()
+                        && !window.invoke_dialog_shown()
+                        && let Some(index) = window
+                            .get_panes()
+                            .iter()
+                            .position(|p| window.invoke_inside_pane(p.id, x, y))
+                    {
+                        window.set_focused_pane(index as i32);
+                    }
                 }
                 WindowEvent::DroppedFile(path) => {
+                    controller.file_hover(&window, None, false);
                     if controller.for_network(&window, path, pointer.get()) {
                         controller.network_dropped(&window, path.clone());
                     } else {
                         controller.dropped(&window, path.clone(), pointer.get());
                     }
                 }
-                WindowEvent::RedrawRequested => controller.draw_terminals(&window),
+                // A terminal that nobody sees draws nothing.
+                WindowEvent::Occluded(occluded) => {
+                    controller.terminals_occluded(&window, *occluded);
+                }
+                WindowEvent::Focused(_) => controller.sync_terminals(&window),
                 _ => {}
             }
         }
@@ -742,7 +687,10 @@ pub(super) async fn run(
             let _ = cancel.send(());
         }
         client.network.shutdown().await;
+        client.files.shutdown().await;
+        client.stats.shutdown().await;
         client.sessions.borrow_mut().clear();
+        term::join_workers();
         client.ssh.shutdown().await;
         anyhow::bail!(
             "rs-termix stopped after an unexpected error. A crash report was saved in the logs folder of its data directory."
@@ -763,8 +711,33 @@ pub(super) async fn run(
     };
     client.stop_ai(&ui);
     client.network.shutdown().await;
+    client.files.shutdown().await;
+    client.stats.shutdown().await;
     client.sessions.borrow_mut().clear();
+    term::join_workers();
     client.ssh.shutdown().await;
     startup_saved?;
     result.map_err(|e| anyhow::anyhow!("Desktop event loop failed: {e}"))
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::settle;
+
+    async fn ran(job: tokio::task::JoinHandle<u8>) -> (Option<u8>, bool) {
+        let (mut done, mut failed) = (None, false);
+        settle(job.await, |n| done = Some(n), || failed = true);
+        (done, failed)
+    }
+
+    #[tokio::test]
+    async fn only_a_task_that_panics_or_is_cancelled_runs_failed() {
+        let finished = tokio::spawn(async { 7 });
+        assert_eq!(ran(finished).await, (Some(7), false));
+        let panics = tokio::spawn(async { panic!("synthetic panic") });
+        assert_eq!(ran(panics).await, (None, true));
+        let cancelled = tokio::spawn(std::future::pending());
+        cancelled.abort();
+        assert_eq!(ran(cancelled).await, (None, true));
+    }
 }

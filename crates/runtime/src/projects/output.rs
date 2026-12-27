@@ -4,19 +4,28 @@
 //! values that span lines, known values, short provider tokens and command flags.
 use std::collections::VecDeque;
 
+use crate::streams::{End, Feed, Reader};
+
 const HEAD: usize = 64 * 1024;
 const TAIL: usize = 192 * 1024;
 pub(super) const MAX_LINE: usize = 32 * 1024;
 const MASK: &str = "[redacted]";
+/// What a stream keeps for a page that attaches or lags.
+const FEED: usize = 2 * 1024 * 1024;
+/// The most that is kept of what was printed since `mark`.
+const MARKED: usize = 64 * 1024;
 
-/// Keeps the first and last whole lines of a run.
-#[derive(Default)]
+/// Keeps the first and last whole lines of a run, and hands every line on to
+/// the streams that follow it.
 pub(super) struct Log {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     past_head: bool,
     omitted: bool,
     redactor: Redactor,
+    /// Lines are redacted before they get here, and are never changed later.
+    feed: Feed<String>,
+    since_mark: String,
 }
 
 impl Log {
@@ -33,12 +42,37 @@ impl Log {
             .collect();
         secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            past_head: false,
+            omitted: false,
             redactor: Redactor {
                 secrets,
                 hiding: Hiding::Nothing,
             },
-            ..Default::default()
+            feed: Feed::new(FEED),
+            since_mark: String::new(),
         }
+    }
+
+    /// Whole redacted lines with their numbers, from `from` or all that is kept.
+    pub fn subscribe(&self, from: Option<u64>) -> Reader<String> {
+        self.feed.read(from)
+    }
+
+    /// No more lines follow.
+    pub fn close(&self) {
+        self.feed.close(End::new("done", "The job ended."));
+    }
+
+    /// Start to collect what one step of a job prints.
+    pub fn mark(&mut self) {
+        self.since_mark.clear();
+    }
+
+    /// The end of what was printed since `mark`.
+    pub fn since_mark(&self) -> String {
+        self.since_mark.clone()
     }
 
     /// One line without its terminator. An overlong line is cut at whitespace so
@@ -56,12 +90,23 @@ impl Log {
         // recognized even when its first line does not survive.
         for line in plain(line).split('\n') {
             if let Some(line) = self.redactor.line(line) {
-                self.store(line.as_bytes());
+                self.store(&line);
             }
         }
     }
 
-    fn store(&mut self, line: &[u8]) {
+    fn store(&mut self, line: &str) {
+        self.feed.push(line.to_owned(), line.len() + 1);
+        self.since_mark.push_str(line);
+        self.since_mark.push('\n');
+        if self.since_mark.len() > MARKED {
+            let mut cut = self.since_mark.len() - MARKED;
+            while !self.since_mark.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.since_mark.drain(..cut);
+        }
+        let line = line.as_bytes();
         if !self.past_head && self.head.len() + line.len() < HEAD {
             self.head.extend_from_slice(line);
             self.head.push(b'\n');

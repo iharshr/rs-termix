@@ -40,6 +40,10 @@ export type SaveResult =
   | { host: Host; error?: undefined }
   | { host?: undefined; error: string; code?: string };
 export type RuntimeInfo = {
+  /** The command that started this runtime, shell-quoted and without token. */
+  command?: string | null;
+  /** The shell the command is quoted for, when only one reads it. */
+  commandShell?: string | null;
   version: string;
   uptimeSeconds: number;
   terminalEnabled: boolean;
@@ -63,6 +67,20 @@ export type Session = {
   directory?: string;
   status?: string;
   takeScript?: () => ScriptRun | undefined;
+  /** The connection failed, a question waits, or output nobody has seen. */
+  failed?: boolean;
+  question?: boolean;
+  unseen?: boolean;
+  /**
+   * A shell in a container, not an SSH connection: `host` is only a
+   * placeholder, and the session is never saved or opened again by itself.
+   */
+  shell?: {
+    container: string;
+    ticket: StreamTicket;
+    title: string;
+    again: () => Promise<StreamTicket>;
+  };
 };
 export type Activity = {
   at: number;
@@ -213,4 +231,26 @@ export type SaveVpn = {
   passphrase?: string;
   remember: boolean;
   connect: boolean;
+};
+
+/** What the reply to a request for a stream or a container shell holds. */
+export type StreamTicket = { id: string; ticket: string };
+/** What would be lost if this browser tab were closed now. */
+export type PageState = { uploading: boolean; dirty: boolean };
+export type FilesCallbacks = {
+  onstate: (state: PageState) => void;
+  onscripts: (host: Host, folder: string) => void;
+  onterminal: (host: Host, folder: string) => void;
+};
+export type DockerCallbacks = {
+  /** Opens a shell in a container as a workspace tab. */
+  onshell: (
+    ticket: StreamTicket,
+    title: string,
+    again: () => Promise<StreamTicket>,
+    container: string,
+  ) => void;
+};
+export type DashboardCallbacks = {
+  ondocker: (host: Host) => void;
 };

@@ -1,15 +1,21 @@
 <script lang="ts">
   import { onDestroy, tick } from 'svelte';
   import type { RuntimeInfo } from './types';
+  import type { Api } from './transport';
+  import { Banner, Button, Checkbox, Field, Select, TextArea } from './lib';
+  import AccessCard from './shell/AccessCard.svelte';
   let {
     runtime,
-    request,
+    api,
     prompt = $bindable(''),
   }: {
     runtime: RuntimeInfo | null;
-    request: <T>(url: string, options?: RequestInit) => Promise<T>;
+    api: Api;
     prompt?: string;
   } = $props();
+  function request<T>(url: string, options?: RequestInit) {
+    return api.request<T>(url, options);
+  }
   const providers = $derived(
     runtime?.aiProviders?.length
       ? runtime.aiProviders
@@ -19,9 +25,13 @@
             name: 'Compatible API',
             enabled: !!runtime?.aiConfigured,
             detail:
-              'Runtime-configured endpoint and model · provider API billing',
+              'Endpoint and model set on the computer running rs-termix · provider API billing',
           },
         ],
+  );
+  // Only the runtime knows: its detail then names the flag.
+  const runnersOff = $derived(
+    providers.some((p) => p.detail.includes('--enable-ai-runners')),
   );
   let selected = $state('');
   const provider = $derived(
@@ -119,8 +129,9 @@
       contextBusy = false;
     }
   }
-  let mcpOpen = $state(false),
-    client = $state('claude'),
+  // What takes the place of the conversation, behind its button.
+  let panel = $state<'' | 'setup' | 'mcp'>('');
+  let client = $state('claude'),
     summaryOnly = $state(true);
   let config = $state(''),
     mcpError = $state(''),
@@ -145,6 +156,23 @@
       if (current === configGeneration) mcpBusy = false;
     }
   }
+  function show(next: 'setup' | 'mcp') {
+    panel = panel === next ? '' : next;
+    if (panel === 'mcp') loadConfig();
+  }
+  // A hidden transcript cannot scroll, so a reply that came meanwhile is shown
+  // when the panel closes.
+  $effect(() => {
+    if (!panel) void showLatest(generation);
+  });
+  // Enter sends, Shift+Enter starts a new line.
+  function composer(event: KeyboardEvent) {
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+    event.preventDefault();
+    if (event.repeat) return;
+    panel = '';
+    ask();
+  }
   async function copyConfig() {
     try {
       await navigator.clipboard.writeText(config);
@@ -157,295 +185,252 @@
 </script>
 
 <div class="assistant">
-  <p class="notice">
-    Only your prompt is sent. Keep secrets out and review suggested commands.
-  </p>
-  <div class="providers" aria-label="Assistant providers">
-    {#each providers as p}<button
-        type="button"
-        class={{ chosen: provider.id === p.id }}
-        disabled={busy}
-        aria-pressed={provider.id === p.id}
+  <div class="providers" role="group" aria-label="Assistant providers">
+    {#each providers as p}<Button
+        size="sm"
+        pressed={provider.id === p.id}
+        disabled={busy || undefined}
         onclick={() => {
           stop();
           selected = p.id;
           error = '';
         }}
       >
-        <strong>{p.name}</strong><small>
-          {p.enabled
-            ? p.id === 'claude' || p.id === 'codex'
-              ? 'CLI installed'
-              : 'API configured'
-            : 'Setup required'}
-        </small>
-      </button>{/each}
+        <span class="provider">
+          <strong>{p.name}</strong>
+          <small>
+            {p.enabled
+              ? p.id === 'claude' || p.id === 'codex'
+                ? 'CLI installed'
+                : 'API configured'
+              : 'Setup required'}
+          </small>
+        </span>
+      </Button>{/each}
   </div>
-  <div class="destination">
-    <strong>Send to {provider.name}</strong>
-    <p>{provider.detail}</p>
+  <p class="destination">
+    <strong>Send to {provider.name}</strong> · {provider.detail}
     {#if provider.enabled && (provider.id === 'claude' || provider.id === 'codex')}
-      <small>Managed CLI settings can also apply.</small>
+      Managed CLI settings can also apply.
     {/if}
+  </p>
+  <div class="tools">
+    <Button
+      variant="ghost"
+      size="sm"
+      expanded={panel === 'setup'}
+      onclick={() => show('setup')}
+    >
+      Provider setup
+    </Button>
+    <Button
+      variant="ghost"
+      size="sm"
+      expanded={panel === 'mcp'}
+      onclick={() => show('mcp')}
+    >
+      MCP · connect your local assistant
+    </Button>
   </div>
   {#if runtime && !runtime.aiConfigured}<h2>
       Assistant is not configured
     </h2>{/if}
-  <details class="setup">
-    <summary>Provider setup</summary>
-    <p>
-      Sign in on the runtime machine using <code>claude auth login</code> or
-      <code>codex login</code>, then start with
-      <code>serve --enable-ai-runners</code> to allow local CLI runners. Usage follows
-      your CLI account and plan.
-    </p>
-    <p>
-      For DeepSeek, set <code>RS_TERMIX_DEEPSEEK_API_KEY</code> on the runtime.
-      Compatible APIs use <code>RS_TERMIX_AI_API_KEY</code>. Restart the runtime
-      after configuration. Credentials stay on the runtime. Never enter them
-      here.
-    </p>
-  </details>
+  {#if panel === 'setup'}
+    <section class="panel" aria-label="Provider setup">
+      <p>
+        Sign in on the computer running rs-termix using
+        <code>claude auth login</code>
+        or <code>codex login</code>. Usage follows your CLI account and plan.
+      </p>
+      {#if runnersOff}<AccessCard
+          title="Local CLI runners are off"
+          reason="Claude Code and Codex run on the computer running rs-termix."
+          flag="--enable-ai-runners"
+        />{/if}
+      <p>
+        For DeepSeek, set <code>RS_TERMIX_DEEPSEEK_API_KEY</code> for rs-termix.
+        Compatible APIs use <code>RS_TERMIX_AI_API_KEY</code>. Restart rs-termix
+        after configuration. Credentials stay on that computer. Never enter them
+        here.
+      </p>
+    </section>
+  {:else if panel === 'mcp'}
+    <section class="panel" aria-label="MCP integration">
+      <p>
+        Local read-only tools let Claude Code or Codex inspect workspace
+        information. Summary-only mode limits output to counts. Review the
+        configuration before adding it to your client.
+      </p>
+      <Field label="Client">
+        {#snippet children(control)}
+          <Select
+            {...control}
+            bind:value={client}
+            onchange={() => loadConfig()}
+            options={[
+              { value: 'claude', label: 'Claude Code · JSON' },
+              { value: 'codex', label: 'Codex · TOML' },
+            ]}
+          />
+        {/snippet}
+      </Field>
+      <Checkbox
+        label="Summary only"
+        bind:checked={summaryOnly}
+        onchange={() => loadConfig()}
+      />
+      {#if mcpBusy}<p role="status">Loading configuration…</p>{/if}
+      {#if config}<Field
+          label={client === 'claude'
+            ? 'Claude JSON configuration'
+            : 'Codex TOML configuration'}
+          id="mcp-config"
+        >
+          {#snippet children(control)}
+            <TextArea {...control} readonly value={config} rows={8} />
+          {/snippet}
+        </Field>
+        <Button class="start" onclick={copyConfig}>
+          {copied ? 'Copied' : 'Copy configuration'}
+        </Button>{/if}
+      {#if mcpError}<Banner tone="bad">{mcpError}</Banner>{/if}
+    </section>
+  {/if}
   <div
-    class="history"
+    class={['history', { hidden: panel }]}
     bind:this={transcript}
+    role="log"
     aria-label="Session messages"
-    aria-live="polite"
   >
     {#each messages as m}<article>
         <strong>{m.role}</strong>
         <p>{m.text}</p>
       </article>{/each}
   </div>
-  <p class="muted">
-    Temporary replies · each prompt is independent · last 20 entries kept.
-  </p>
   {#if busy}<p role="status">Waiting for the provider…</p>{/if}
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
+  {#if error}<Banner tone="bad">{error}</Banner>{/if}
   <form
     onsubmit={(e) => {
       e.preventDefault();
+      panel = '';
       ask();
     }}
   >
-    <label for="ai-prompt">Your prompt</label>
-    <textarea
-      id="ai-prompt"
-      aria-label="Your question for the assistant"
-      bind:value={prompt}
-      maxlength="8000"
-      required
-      placeholder="How do SSH aliases work?"></textarea>
+    <p class="note">
+      Only your prompt is sent. Keep secrets out and review suggested commands.
+      Each prompt is independent; the last 20 entries are kept.
+    </p>
+    <Field label="Your prompt" id="ai-prompt" hideLabel>
+      {#snippet children(control)}
+        <TextArea
+          {...control}
+          aria-label="Your question for the assistant"
+          bind:value={prompt}
+          maxlength={8000}
+          required
+          rows={3}
+          spellcheck={true}
+          onkeydown={composer}
+          placeholder="How do SSH aliases work? Enter sends, Shift+Enter adds a line."
+        />
+      {/snippet}
+    </Field>
     <div class="actions">
-      <button class="primary" disabled={busy || !prompt.trim()}>
-        Send prompt
-      </button>{#if busy}<button type="button" onclick={stop}>
-          Stop
-        </button>{/if}<button
-        type="button"
-        disabled={contextBusy || busy}
-        onclick={preview}
+      <Button
+        type="submit"
+        variant="primary"
+        disabled={busy || !prompt.trim() || undefined}
       >
+        Send prompt
+      </Button>
+      {#if busy}<Button onclick={stop}>Stop</Button>{/if}
+      <Button disabled={contextBusy || busy || undefined} onclick={preview}>
         {contextBusy ? 'Loading counts…' : 'Preview workspace counts in prompt'}
-      </button><button type="button" onclick={clear}>Clear</button>
+      </Button>
+      <Button variant="ghost" onclick={clear}>Clear</Button>
     </div>
   </form>
-  <section class="mcp" aria-label="MCP integration">
-    <button
-      type="button"
-      aria-expanded={mcpOpen}
-      onclick={() => {
-        mcpOpen = !mcpOpen;
-        if (mcpOpen) loadConfig();
-      }}
-    >
-      MCP · connect your local assistant
-    </button>
-    {#if mcpOpen}<p>
-        Local read-only tools let Claude Code or Codex inspect workspace
-        information. Summary-only mode limits output to counts. Review the
-        configuration before adding it to your client.
-      </p>
-      <div class="actions">
-        <label>
-          Client <select
-            aria-label="Client"
-            value={client}
-            onchange={(event) => {
-              client = event.currentTarget.value;
-              loadConfig();
-            }}
-          >
-            <option value="claude">Claude Code · JSON</option><option
-              value="codex"
-            >
-              Codex · TOML
-            </option>
-          </select>
-        </label><label>
-          <input
-            type="checkbox"
-            checked={summaryOnly}
-            onchange={(event) => {
-              summaryOnly = event.currentTarget.checked;
-              loadConfig();
-            }}
-          /> Summary only
-        </label>
-      </div>
-      {#if mcpBusy}<p role="status">Loading configuration…</p>{/if}
-      {#if config}<label for="mcp-config">
-          {client === 'claude'
-            ? 'Claude JSON configuration'
-            : 'Codex TOML configuration'}
-        </label><textarea id="mcp-config" readonly value={config} rows="8"
-        ></textarea><button type="button" onclick={copyConfig}>
-          {copied ? 'Copied' : 'Copy configuration'}
-        </button>{/if}
-      {#if mcpError}<p role="alert" class="error">{mcpError}</p>{/if}
-    {/if}
-  </section>
 </div>
 
 <style>
   .assistant {
-    container-type: inline-size;
-    width: 100%;
-    padding: 20px;
-    border: 1px solid var(--line);
-    border-radius: 5px;
-    box-sizing: border-box;
-    background: var(--panel);
-    color: var(--text);
-    max-width: 1120px;
+    display: flex;
+    flex: 1 0 0;
+    flex-direction: column;
+    gap: var(--s-4);
+    min-width: 0;
+    min-height: 26rem;
+    color: var(--c-text);
+    font: var(--fw-body) var(--fs-body) / var(--lh-body) var(--font-prose);
   }
-  p {
-    line-height: 1.55;
+  p,
+  h2 {
+    margin: 0;
     overflow-wrap: anywhere;
-    margin: 8px 0;
   }
-  small,
-  .muted {
-    font-size: 11px;
-    line-height: 1.55;
-    color: var(--muted);
-  }
-  .notice {
-    padding: 12px;
-    background: #f591450a;
-    border-left: 2px solid var(--accent);
-    font-size: 12px;
+  h2 {
+    font: var(--fw-strong) var(--fs-strong) / var(--lh-strong) var(--font-mono);
   }
   .providers {
-    gap: 8px;
-    margin: 12px 0 8px;
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(9rem, 100%), 1fr));
+    gap: var(--s-4);
   }
-  .providers button {
+  .provider {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
     text-align: left;
-    overflow-wrap: anywhere;
-    gap: 4px;
-    height: auto;
-    border-color: var(--line);
-    min-width: 0;
-    padding: 8px 10px;
   }
-  .providers button.chosen {
-    border-color: var(--accent);
-    background: #f5914512;
+  .provider small,
+  .destination,
+  .note {
+    color: var(--c-text-2);
+    font-size: var(--fs-caption);
+    line-height: var(--lh-caption);
   }
-  .destination {
-    padding: 12px;
-    border: 1px solid var(--line);
-    border-radius: 5px;
-    font-size: 12px;
+  .destination strong {
+    color: var(--c-text);
   }
-  .destination p {
-    margin: 4px 0;
-  }
-  .setup,
-  .mcp {
-    margin-top: 10px;
-    padding: 10px 0;
-    border-top: 1px solid var(--line);
-    font-size: 12px;
-  }
-  summary {
-    cursor: pointer;
-    color: var(--accent);
+  .tools,
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s-4);
   }
   code {
+    font-family: var(--font-mono);
     overflow-wrap: anywhere;
-    color: #e7ba91;
   }
-  .history {
+  .history,
+  .panel {
     position: relative;
-    max-height: 240px;
+    flex: 1 1 0;
+    min-height: 6rem;
     overflow: auto;
   }
+  .panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-4);
+  }
+  .panel > :global(*) {
+    flex-shrink: 0;
+  }
+  .panel :global(.start) {
+    align-self: flex-start;
+  }
   article {
-    padding: 10px 0;
-    border-bottom: 1px solid var(--line);
-    font-size: 12px;
+    padding: var(--s-4) 0;
+    border-bottom: var(--border-width) solid var(--c-line);
   }
   article p {
     white-space: pre-wrap;
   }
   form {
-    margin-top: 10px;
-  }
-  textarea {
-    display: block;
-    width: 100%;
-    resize: vertical;
-    margin: 8px 0;
-    line-height: 1.6;
-    box-sizing: border-box;
-    min-height: 76px;
-    max-height: 40vh;
-  }
-  .actions {
     display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
-    align-items: center;
-    margin: 14px 0 4px;
-  }
-  .actions button {
-    min-height: 36px;
-  }
-  .actions label {
-    flex-basis: 100%;
-  }
-  .actions button:not(.primary),
-  .mcp button {
-    border-color: var(--line);
-    padding: 5px 9px;
-  }
-  .actions label {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-  }
-  h2 {
-    font-size: 15px;
-    margin: 12px 0;
-  }
-  @media (max-width: 600px) {
-    .assistant {
-      padding: 12px;
-    }
-    .actions button {
-      flex-grow: 1;
-    }
-  }
-  @container (max-width: 560px) {
-    .providers {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
+    flex-direction: column;
+    gap: var(--s-4);
   }
 </style>

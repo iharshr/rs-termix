@@ -1,840 +1,523 @@
 <script lang="ts">
-  import { untrack, tick } from 'svelte';
-  import type { Host } from './types';
-  import { sshCause, type SshCause } from './ssh';
+  import { untrack } from 'svelte';
+  import { ChevronDown, RotateCw } from '@lucide/svelte';
+  import Badge from './lib/Badge.svelte';
+  import Banner from './lib/Banner.svelte';
+  import Button from './lib/Button.svelte';
+  import EmptyState from './lib/EmptyState.svelte';
+  import Field from './lib/Field.svelte';
+  import Menu from './lib/Menu.svelte';
+  import Select from './lib/Select.svelte';
+  import Tabs from './lib/Tabs.svelte';
+  import { plain } from './lib/format';
+  import { toast } from './lib/toast.svelte';
   import SshActions from './SshActions.svelte';
-  type Row = {
-    kind: string;
-    id: string;
-    name: string;
-    image: string;
-    status: string;
-    file?: string;
-    recovery?: boolean;
-  };
-  type Reply = {
-    rows: Row[];
-    detail: string;
-    ticket: string | null;
-    job: string | null;
-    running: boolean;
-  };
-  type Op = {
-    action: string;
-    id?: string;
-    image?: string;
-    local?: boolean;
-    remote?: boolean;
-    file?: string;
-    job?: string;
-    name?: string;
-    live?: boolean;
-  };
+  import type { Api } from './transport';
+  import type { Host } from './types';
+  import type { Found, Tab } from './docker/api';
+  import Backups from './docker/Backups.svelte';
+  import Cleanup from './docker/Cleanup.svelte';
+  import Compose from './docker/Compose.svelte';
+  import Confirm from './docker/Confirm.svelte';
+  import Containers from './docker/Containers.svelte';
+  import Detail from './docker/Detail.svelte';
+  import Images from './docker/Images.svelte';
+  import Networks from './docker/Networks.svelte';
+  import {
+    DockerPage,
+    offline,
+    type Failure,
+    type ShellHooks,
+  } from './docker/page.svelte';
+  import Volumes from './docker/Volumes.svelte';
+
   let {
+    reconnects = 0,
     hosts,
-    request,
+    api,
+    startingHost,
     visible,
     onprepare,
-    ondownload,
+    onjob = () => {},
+    onshell,
+    openShells,
+    onshowshell,
+    onterminal,
   }: {
+    /** The runtime was gone and is back: what is listed is read again. */
+    reconnects?: number;
     hosts: Host[];
-    request: <T>(url: string, options?: RequestInit) => Promise<T>;
+    api: Api;
+    /** Where the Dashboard asked to look. */
+    startingHost?: Host;
     visible: boolean;
     onprepare: (draft: string) => void;
-    ondownload?: (file: string) => Promise<void>;
+    /** Says what runs, for the status bar. */
+    onjob?: (text: string | null) => void;
+    /** Opens a container shell as a workspace tab. Without it there are none. */
+    onshell?: ShellHooks['onshell'];
+    /** The shell tabs that are open, and how to show one. */
+    openShells?: ReturnType<ShellHooks['list']>;
+    onshowshell?: (id: string) => void;
+    /** Opens a terminal on a saved host. Without it none is offered. */
+    onterminal?: (host?: Host) => void;
   } = $props();
-  // What can be done about the message in `error`.
-  let cause = $state<
-    (SshCause & { message: string; again?: () => void }) | null
-  >(null);
-  // `again` must only read: a change may already have reached the server.
-  function fail(e: unknown, fallback: string, again?: () => void) {
-    error = e instanceof Error ? e.message : fallback;
-    cause = { ...sshCause(e), message: error, again };
-  }
-  function reload() {
-    error = '';
-    void load();
-  }
-  let hostId = $state(''),
-    rows = $state<Row[]>([]),
-    backups = $state<Row[]>([]),
-    error = $state(''),
-    detail = $state(''),
-    busy = $state(false),
-    image = $state(''),
-    local = $state(true),
-    remote = $state(false),
-    serviceRows = $state<Row[]>([]),
-    volumeRows = $state<Row[]>([]),
-    trusted = $state<Record<string, boolean>>({}),
-    restoreNames = $state<Record<string, string>>({}),
-    live = $state(false);
-  let review = $state<{ op: Op; ticket: string; detail: string } | null>(null),
-    job = $state<string | null>(null);
-  let generation = 0,
-    loadGeneration = 0;
-  let loading = $state(false),
-    loaded = $state(false),
-    section = $state('containers');
-  let reviewElement = $state<HTMLElement>(),
-    resultElement = $state<HTMLElement>();
-  function cancelReview() {
-    review = null;
-    detail = '';
-  }
-  function tagged(name: string) {
-    return (
-      !name.includes(',') &&
-      !name.includes('<none>') &&
-      /^[a-zA-Z0-9][a-zA-Z0-9._:/-]*:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/.test(
-        name,
-      ) &&
-      !name.includes('@') &&
-      name.lastIndexOf(':') > name.lastIndexOf('/')
-    );
-  }
-  const host = $derived(hosts.find((h) => h.id === hostId));
-  const uid = $props.id();
-  function api(op: Op, ticket?: string) {
-    if (hostId && !host)
-      throw new Error(
-        'Selected host was removed. Select another Docker runtime.',
-      );
-    return request<Reply>('/api/docker', {
-      method: 'POST',
-      body: JSON.stringify({
-        host: host
-          ? {
-              id: host.id,
-              address: host.address,
-              port: host.port,
-              username: host.username,
-            }
-          : null,
-        op,
-        ...(ticket ? { ticket } : {}),
-      }),
+
+  let hostId = $state(untrack(() => startingHost?.id ?? ''));
+  $effect.pre(() => {
+    const asked = startingHost;
+    untrack(() => {
+      if (asked && hosts.some((h) => h.id === asked.id)) hostId = asked.id;
     });
-  }
-  async function load() {
-    if (loading) return;
-    trusted = {};
-    serviceRows = [];
-    volumeRows = [];
-    live = false;
-    loading = true;
-    const current = generation,
-      sequence = ++loadGeneration;
-    try {
-      const result = await api({ action: 'list' });
-      if (current !== generation || sequence !== loadGeneration) return;
-      rows = result.rows;
-      loaded = true;
-      backups = [];
-      const saved = await api({ action: 'backups' });
-      if (current !== generation || sequence !== loadGeneration) return;
-      backups = saved.rows;
-      if (section === 'compose' || section === 'volumes') {
-        const extra = await api({ action: section });
-        if (current !== generation || sequence !== loadGeneration) return;
-        if (section === 'compose') {
-          serviceRows = extra.rows;
-          trusted = {};
-        } else volumeRows = extra.rows;
-      }
-    } catch (e) {
-      if (current === generation && sequence === loadGeneration)
-        fail(e, 'Could not load Docker.', reload);
-    } finally {
-      if (current === generation && sequence === loadGeneration)
-        loading = false;
-    }
-  }
-  async function act(op: Op, ticket?: string) {
-    if (busy || (job && op.action !== 'cancel')) return;
-    busy = true;
-    loadGeneration++;
-    loading = false;
-    error = '';
-    review = null;
-    detail = '';
-    const current = generation;
-    try {
-      const result = await api(op, ticket);
-      if (current !== generation) return;
-      if (op.action === 'diagnose') {
-        onprepare(result.detail);
-        return;
-      }
-      detail = result.detail;
-      if (result.ticket) {
-        review = { op, ticket: result.ticket, detail: result.detail };
-        await tick();
-        reviewElement?.scrollIntoView({ block: 'nearest' });
-      } else {
-        await tick();
-        resultElement?.scrollIntoView({ block: 'nearest' });
-      }
-      if (!result.ticket && result.job && result.running) job = result.job;
-      else if (!result.ticket && (ticket || op.action === 'cancel')) {
-        job = null;
-        await load();
-      }
-    } catch (e) {
-      if (current === generation)
-        fail(
-          e,
-          'Docker operation failed.',
-          op.action === 'logs' || op.action === 'diagnose'
-            ? () => void act(op)
-            : undefined,
-        );
-    } finally {
-      if (current === generation) busy = false;
-    }
-  }
-  async function download(file: string) {
-    busy = true;
-    error = '';
-    try {
-      await ondownload?.(file);
-    } catch (e) {
-      if (!(e instanceof DOMException && e.name === 'AbortError'))
-        error = e instanceof Error ? e.message : 'Download failed.';
-    } finally {
-      busy = false;
-    }
-  }
-  async function poll() {
-    if (!job || busy) return;
-    busy = true;
-    const current = generation;
-    try {
-      const result = await api({ action: 'status', job });
-      if (current !== generation) return;
-      detail = result.detail;
-      if (!result.running) {
-        job = null;
-        await load();
-      }
-    } catch (e) {
-      if (current === generation) {
-        fail(e, 'Could not check operation.', reload);
-        job = null;
-      }
-    } finally {
-      if (current === generation) busy = false;
-    }
-  }
-  let pageVisible = $state(true);
+  });
+  const host = $derived(hosts.find((h) => h.id === hostId));
+  const page = untrack(
+    () =>
+      new DockerPage(
+        api,
+        () => ({ id: hostId, host }),
+        (draft) => onprepare(draft),
+        onshell && {
+          onshell: (...shell) => onshell?.(...shell),
+          list: () => openShells ?? [],
+          show: (id) => onshowshell?.(id),
+        },
+      ),
+  );
+  // Compared as text: the list of hosts is read again now and then.
+  const target = $derived(
+    JSON.stringify([hostId, host?.address, host?.port, host?.username]),
+  );
+  $effect.pre(() => {
+    const key = target;
+    untrack(() => page.retarget(key));
+  });
+
+  let shownPage = $state(!document.hidden);
   $effect(() => {
-    const update = () => {
-      pageVisible = !document.hidden;
-    };
+    const update = () => (shownPage = !document.hidden);
     document.addEventListener('visibilitychange', update);
     return () => document.removeEventListener('visibilitychange', update);
   });
+  const watching = $derived(visible && shownPage);
+  $effect.pre(() => {
+    page.watching = watching;
+  });
+  // One statistics stream, only while something on screen shows it.
+  const wantsStats = $derived(
+    watching &&
+      !page.stats.error &&
+      !page.failed.containers &&
+      (page.detail?.tab === 'stats' ||
+        (page.tab === 'containers' &&
+          !!page.data.containers?.containers?.some(
+            (c) => c.state === 'running',
+          ))),
+  );
   $effect(() => {
-    hostId;
-    host?.address;
-    host?.port;
-    host?.username;
+    void target;
+    if (wantsStats) return untrack(() => page.stats.open());
+  });
+
+  // A tab loads when it is shown, and reads again when it is shown once more.
+  // After a failure only the user asks again.
+  $effect(() => {
+    void target;
+    const tab = page.tab;
+    if (!watching) return;
     untrack(() => {
-      generation++;
-      loadGeneration++;
-      loading = false;
-      loaded = false;
-      rows = [];
-      backups = [];
-      review = null;
-      detail = '';
-      error = '';
-      job = null;
-      busy = false;
-      remote = false;
-      serviceRows = [];
-      volumeRows = [];
-      trusted = {};
-      restoreNames = {};
-      live = false;
+      if (!page.failed[tab]) void page.load(tab, true);
     });
   });
+  let seenTarget = '';
   $effect(() => {
-    hostId;
-    host?.address;
-    host?.port;
-    host?.username;
-    if (!visible || !pageVisible) return;
-    untrack(() => {
-      if (!loaded) void load();
-    });
+    const key = target;
+    if (!watching || key === seenTarget) return;
+    seenTarget = key;
+    untrack(() => void page.findJobs());
   });
   $effect(() => {
-    if (!visible || !pageVisible || !job) return;
-    const timer = setInterval(() => void poll(), 1500);
+    if (!watching) return;
+    const timer = setInterval(() => {
+      // Locked rows do not stop this: a job can run for many minutes.
+      const quiet = !page.failed[page.tab] && !page.review && !page.asking;
+      if (quiet) void page.load(page.tab, true);
+    }, 10_000);
     return () => clearInterval(timer);
   });
+  let seenReconnects = untrack(() => reconnects);
+  $effect(() => {
+    if (reconnects === seenReconnects) return;
+    seenReconnects = reconnects;
+    untrack(() => {
+      page.failed = {};
+      // A hidden page loads when it is shown.
+      if (watching) {
+        void page.load();
+        void page.findJobs();
+      }
+    });
+  });
+  // A hidden panel still watches its job; a hidden window does not.
+  $effect(() => {
+    if (!shownPage || !page.jobs.length) return;
+    const timer = setInterval(() => void page.poll(), 1500);
+    return () => clearInterval(timer);
+  });
+  $effect(() => {
+    const text = page.jobText;
+    untrack(() => onjob(text));
+  });
+  // Closing the page stops the watching, not the job.
+  $effect(() => () => onjob(null));
+
+  const job = $derived(page.jobs[0]);
+  const progress = $derived(job?.view?.progress);
+  const failed = $derived(page.failed[page.tab]);
+  const rows = $derived(page.data[page.tab]);
+  /** Why there is no engine to talk to. */
+  const causes: Record<string, { title: string; command?: string }> = {
+    'not-installed': { title: 'Docker was not found' },
+    'daemon-down': {
+      title: 'Docker is not running',
+      command: 'sudo systemctl start docker',
+    },
+    'permission-denied': {
+      title: 'No permission to use Docker',
+      command: 'dockerd-rootless-setuptool.sh install',
+    },
+    'unsupported-engine': { title: 'This engine cannot be used' },
+  };
+  const noEngine = $derived(
+    failed?.code && !rows ? causes[failed.code] : undefined,
+  );
+  async function copy(command: string) {
+    try {
+      await navigator.clipboard.writeText(command);
+      toast({ text: 'Command copied', tone: 'ok' });
+    } catch {
+      toast({ text: `Copy it yourself: ${command}`, tone: 'bad' });
+    }
+  }
+  const use = (found: Found) => `Use ${plain(found.label, 80)}`;
+  function retry() {
+    page.notice = undefined;
+    page.failed = { ...page.failed, [page.tab]: undefined };
+    void page.load();
+  }
+  async function refresh() {
+    page.notice = undefined;
+    page.output = '';
+    page.failed = {};
+    page.stats.error = '';
+    void page.findJobs();
+    // The engine is asked after the list, so that sign-in asks only once.
+    await page.load();
+    if (!page.failed[page.tab]) await page.probe();
+  }
+  const counts = $derived({
+    containers: page.data.containers?.containers?.length ?? 0,
+    images: page.data.images?.images?.length ?? 0,
+    volumes:
+      page.data.volumes?.volumes?.length ?? page.data.volumes?.rows.length,
+    networks: page.data.networks?.networks?.length ?? 0,
+    compose:
+      page.data.compose?.stacks?.length ?? page.data.compose?.rows.length,
+    backups:
+      page.data.backups?.backups?.length ?? page.data.backups?.rows.length,
+  });
+  const tabs = $derived(
+    (
+      [
+        ['containers', 'Containers'],
+        ['images', 'Images'],
+        ['volumes', 'Volumes'],
+        ['networks', 'Networks'],
+        ['compose', 'Compose'],
+        ['backups', 'Backups'],
+      ] satisfies [Tab, string][]
+    ).map(([id, label]) => ({
+      id,
+      label,
+      count: page.data[id] ? counts[id] : undefined,
+    })),
+  );
 </script>
+
+{#snippet next(cause: Failure)}
+  <SshActions
+    code={cause.code}
+    hostKey={cause.hostKey}
+    onsignin={retry}
+    onretry={retry}
+  />
+{/snippet}
 
 <section class="docker-view">
   <header>
-    <div>
-      <h1>Docker</h1>
-      <p>Containers, images, Compose services and backups</p>
+    <h1>Docker</h1>
+    <div class="target">
+      <Field label="Docker runtime" hideLabel>
+        {#snippet children(control)}
+          <Select
+            {...control}
+            size="sm"
+            bind:value={hostId}
+            options={[
+              { value: '', label: 'This device' },
+              ...hosts.map((h) => ({
+                value: h.id,
+                label: `${h.name} · ${h.username}@${h.address}`,
+              })),
+            ]}
+          />
+        {/snippet}
+      </Field>
     </div>
-    <button
-      class="secondary"
-      disabled={busy || loading || !!job}
-      onclick={() => {
-        error = '';
-        cancelReview();
-        void load();
-      }}
+    <Menu
+      label="Docker engine"
+      items={() =>
+        page.engines.length
+          ? page.engines.map((found) => ({
+              label: plain(found.label, 80),
+              run: () => void page.use(found),
+            }))
+          : [{ label: 'No other engine found', disabled: true, run() {} }]}
     >
-      Refresh
-    </button>
+      {#snippet trigger(props)}
+        <Button size="sm" variant="ghost" icon={ChevronDown} {...props}>
+          {page.engine
+            ? `${plain(page.engine.label, 60)} ${plain(page.engine.version, 30)}`
+            : 'Engine'}
+        </Button>
+      {/snippet}
+    </Menu>
+    {#if page.unencrypted}<Badge tone="warn">Unencrypted connection</Badge>{/if}
+    <Button size="sm" icon={RotateCw} onclick={refresh}>Refresh</Button>
+    <Button size="sm" onclick={() => (page.cleaning = true)}>Clean up…</Button>
+    {#if job}
+      <div class="job" role="group" aria-label="Running operation">
+        <span role="status">
+          {page.jobText}…
+          {plain(progress?.line || progress?.phase || '', 120)}
+        </span>
+        {#if job.view?.stalled}
+          <span>No progress for 5 minutes</span>
+          <Button
+            size="sm"
+            onclick={() => void page.jobRequest('keepwaiting', job.id)}
+          >
+            Keep waiting
+          </Button>
+        {/if}
+        <Button
+          size="sm"
+          onclick={() => void page.jobRequest('cancel', job.id)}
+        >
+          Cancel operation
+        </Button>
+      </div>
+    {/if}
   </header>
-  <label for={`${uid}-host`}>Docker runtime</label>
-  <select
-    id={`${uid}-host`}
-    bind:value={hostId}
-    disabled={busy || loading || !!job}
-  >
-    <option value="">Local runtime machine</option>{#each hosts as h}<option
-        value={h.id}
-      >
-        {h.name} · {h.username}@{h.address}
-      </option>{/each}
-  </select>
-  <p class="muted">
+  <p class="where">
     {host
       ? `Docker runs over SSH on ${host.address}.`
-      : 'Docker runs on the machine hosting rs-termix, which may differ from this browser.'}
+      : 'Docker runs on the computer running rs-termix, which may differ from this browser.'}
   </p>
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
-  {#if error && cause?.message === error}
-    <SshActions
-      code={cause.code}
-      hostKey={cause.hostKey}
-      disabled={busy || loading || !!job}
-      onsignin={reload}
-      onretry={cause.again}
-    />
-  {/if}
-  <nav class="sections" aria-label="Docker sections">
-    {#each ['containers', 'images', 'compose', 'volumes', 'backups'] as name}<button
-        class={{ chosen: section === name }}
-        disabled={busy || loading || !!job}
-        aria-pressed={section === name}
-        onclick={() => {
-          if (review) cancelReview();
-          section = name;
-          if (name === 'compose' || name === 'volumes') void load();
-        }}
-      >
-        {name === 'containers'
-          ? 'Containers'
-          : name === 'images'
-            ? 'Images'
-            : name === 'compose'
-              ? 'Compose'
-              : name === 'volumes'
-                ? 'Volumes'
-                : 'Backups'}<span>
-          {name === 'backups'
-            ? backups.length
-            : name === 'compose'
-              ? serviceRows.length
-              : name === 'volumes'
-                ? volumeRows.length
-                : rows.filter(
-                    (r) =>
-                      r.kind === (name === 'images' ? 'image' : 'container'),
-                  ).length}
-        </span>
-      </button>{/each}
-  </nav>
-  {#if loading}<p role="status">Refreshing Docker…</p>{/if}
-  {#if ['images', 'compose', 'volumes'].includes(section)}
-    <fieldset disabled={busy || loading || !!job}>
-      <legend>Save backups to</legend><label>
-        <input type="checkbox" bind:checked={local} onchange={cancelReview} /> Runtime
-        machine
-      </label>{#if host}<label>
-          <input
-            type="checkbox"
-            bind:checked={remote}
-            onchange={cancelReview}
-          /> Selected SSH server
-        </label>{/if}
-    </fieldset>
-  {/if}
-  <div class={['section-card', { hidden: section !== 'images' }]}>
-    <div class="pull">
-      <label for={`${uid}-image`}>Image reference</label><input
-        id={`${uid}-image`}
-        bind:value={image}
-        oninput={() => {
-          if (review) cancelReview();
-        }}
-        disabled={busy || loading || !!job}
-        placeholder="nginx:stable"
-      /><button
-        class="primary"
-        disabled={busy || loading || !!job || !image.trim()}
-        onclick={() => act({ action: 'pull', image: image.trim() })}
-      >
-        Pull image
-      </button>
-    </div>
-    <p class="muted">
-      Pull downloads an image. It does not deploy or create a container.
-    </p>
-  </div>
-  <div class={['section-card', { hidden: section !== 'containers' }]}>
-    <h2>Containers</h2>
-    {#each rows.filter((r) => r.kind === 'container') as row (row.id)}<article>
-        <div>
-          <strong>{row.name || row.id}</strong><small>
-            {row.image} · {row.status}
-          </small>
-        </div>
-        <div class="actions">
-          {#each ['start', 'stop', 'restart'] as action}<button
-              class="secondary"
-              disabled={busy || loading || !!job}
-              onclick={() => act({ action, id: row.id })}
-            >
-              {action}
-            </button>{/each}<button
-            class="secondary"
-            disabled={busy || loading || !!job}
-            onclick={() => act({ action: 'logs', id: row.id })}
-          >
-            Logs
-          </button><button
-            class="secondary"
-            disabled={busy || loading || !!job}
-            onclick={() => act({ action: 'diagnose', id: row.id })}
-          >
-            Prepare AI diagnosis
-          </button>
-        </div>
-      </article>{:else}<p class="muted">No containers listed.</p>{/each}
-    <p class="muted">
-      Prepare AI diagnosis copies a redacted health, restart and exit status
-      summary into the editable Assistant prompt. Review the text and click Send
-      to share it.
-    </p>
-  </div>
-  <div class={['section-card', { hidden: section !== 'images' }]}>
-    <h2>Images</h2>
-    <p class="muted">
-      Back up &amp; pull saves the exact current image first, then pulls its
-      tag. It never deploys a container.
-    </p>
 
-    <p class="muted">
-      Image archives contain image layers only. Container writable files,
-      volumes and application data need separate backups.
-    </p>
-    {#each rows.filter((r) => r.kind === 'image') as row (row.id)}<article>
-        <div>
-          <strong>{row.name || row.id}</strong><small>{row.status}</small>
-        </div>
-        <button
-          class="secondary"
-          disabled={busy || loading || !!job || (!local && !remote)}
-          onclick={() => act({ action: 'backup', id: row.id, local, remote })}
-        >
-          Back up image
-        </button>{#if tagged(row.name)}<button
-            class="primary"
-            disabled={busy || loading || !!job || (!local && !remote)}
-            onclick={() =>
-              act({
-                action: 'update',
-                id: row.id,
-                image: row.name,
-                local,
-                remote,
-              })}
-          >
-            Back up &amp; pull
-          </button>{/if}
-      </article>{:else}<p class="muted">No images listed.</p>{/each}
-  </div>
-  <div class={['section-card', { hidden: section !== 'compose' }]}>
-    <h2>Compose services</h2>
-    <p class="muted">
-      Back up &amp; update pulls the reviewed digest, recreates this service and
-      checks Docker health. If verification fails, rs-termix attempts to restore
-      the previous image. Volume data stays separate. Without a health check,
-      only running state is checked.
-    </p>
-    <p class="muted">
-      Review only Compose files you trust. They can run code and mount host
-      files.
-    </p>
-    {#each serviceRows as row (row.id)}
-      <article>
-        <div>
-          <strong>{row.name}</strong><small>{row.image} · {row.status}</small>
-        </div>
-        <p>
-          Compose file: <strong>
-            {row.file || 'No single Compose file reported'}
-          </strong>
-        </p>
-        <label>
-          <input
-            type="checkbox"
-            bind:checked={trusted[row.id]}
-            onchange={cancelReview}
-            disabled={busy || loading || !!job}
-          />
-          I trust this exact Compose file for {row.name}
-        </label>
-        <button
-          class="primary"
-          disabled={busy ||
-            loading ||
-            !!job ||
-            !trusted[row.id] ||
-            !row.file ||
-            (!local && !remote)}
+  {#if page.notice}
+    <Banner tone="bad" ondismiss={() => (page.notice = undefined)}>
+      <span class="lines">{page.notice.message}</span>
+      {@render next(page.notice!)}
+      {#snippet actions()}
+        {#each page.notice?.engines ?? [] as found}
+          <Button size="sm" onclick={() => void page.use(found)}>
+            {use(found)}
+          </Button>
+        {/each}
+      {/snippet}
+    </Banner>
+  {/if}
+  {#if failed && !noEngine}
+    <Banner
+      tone={offline(failed) && rows ? 'warn' : 'bad'}
+      title={offline(failed) && rows ? 'Connection lost' : undefined}
+    >
+      <span class="lines">{failed.message}</span>
+      {@render next(failed)}
+      {#snippet actions()}
+        <Button size="sm" onclick={retry}>
+          {rows && offline(failed) ? 'Reconnect' : 'Retry'}
+        </Button>
+      {/snippet}
+    </Banner>
+  {/if}
+  {#if page.partial}
+    <Banner tone="warn" ondismiss={() => page.dismissPartial()}>
+      A failed restore left the volume {plain(page.partial, 255)}.
+      {#snippet actions()}
+        <Button
+          size="sm"
           onclick={() =>
-            act({
-              action: 'deploy',
-              id: row.id,
-              file: row.file,
-              local,
-              remote,
-            })}
+            void page.ask({ action: 'partial', volume: page.partial })}
         >
-          Back up &amp; update
-        </button>
-        {#if row.recovery}<button
-            class="secondary"
-            disabled={busy || loading || !!job || !trusted[row.id] || !row.file}
-            onclick={() =>
-              act({ action: 'rollback', id: row.id, file: row.file })}
-          >
-            Roll back
-          </button>{/if}
-      </article>
-    {:else}<p class="muted">No Compose services listed.</p>{/each}
-  </div>
-  <div class={['section-card', { hidden: section !== 'volumes' }]}>
-    <h2>Named volumes</h2>
-    <p class="muted">
-      Stop writers before backup for consistency. Live archives may be
-      inconsistent; databases need application-aware backups. Restore creates a
-      new named volume and does not attach it to a container.
-    </p>
-    <label>
-      <input
-        type="checkbox"
-        bind:checked={live}
-        onchange={cancelReview}
-        disabled={busy || loading || !!job}
-      /> Allow live volume backup
-    </label>
-    {#each volumeRows as row (row.id)}<article>
-        <div>
-          <strong>{row.name}</strong><small>{row.image} · {row.status}</small>
-        </div>
-        <button
-          class="primary"
-          disabled={busy || loading || !!job || (!local && !remote)}
-          onclick={() =>
-            act({
-              action: 'volumebackup',
-              name: row.name,
-              local,
-              remote,
-              live,
-            })}
-        >
-          Back up volume
-        </button>
-      </article>{:else}<p class="muted">No named volumes listed.</p>{/each}
-  </div>
-  <div class={['section-card', { hidden: section !== 'backups' }]}>
-    <h2>Image and volume backups</h2>
-    {#each backups as row (`${row.kind}-${row.id}`)}<article>
-        <div>
-          <strong>{row.name || row.id}</strong><small>
-            {row.kind === 'remote' || row.kind === 'vol_remote'
-              ? 'Selected SSH server'
-              : 'Runtime machine'} ·
-            {row.status} · {row.id}
-          </small>
-        </div>
-        {#if (row.kind === 'local' || row.kind === 'vol_local') && ondownload}<button
-            class="secondary"
-            disabled={busy || loading || !!job}
-            onclick={() => download(row.id)}
-          >
-            Download archive
-          </button>{/if}
-        {#if row.kind === 'vol_local' || row.kind === 'vol_remote'}
-          <label>
-            New volume name for {row.id}<input
-              bind:value={restoreNames[`${row.kind}-${row.id}`]}
-              oninput={cancelReview}
-              disabled={busy || loading || !!job}
-              placeholder="New volume name"
-            />
-          </label>
-          <button
-            class="secondary"
-            disabled={busy ||
-              loading ||
-              !!job ||
-              !restoreNames[`${row.kind}-${row.id}`]?.trim()}
-            onclick={() =>
-              act({
-                action: 'volumerestore',
-                file: row.id,
-                remote: row.kind === 'vol_remote',
-                name: restoreNames[`${row.kind}-${row.id}`].trim(),
-              })}
-          >
-            Restore to new volume
-          </button>
-        {:else}
-          <button
-            class="secondary"
-            disabled={busy || loading || !!job}
-            onclick={() =>
-              act({
-                action: 'restore',
-                file: row.id,
-                remote: row.kind === 'remote',
-              })}
-          >
-            Restore image
-          </button>
+          Remove partial volume…
+        </Button>
+      {/snippet}
+    </Banner>
+  {/if}
+  {#if page.output}
+    <Banner tone="info" ondismiss={() => (page.output = '')}>
+      <span class="lines">{page.output}</span>
+    </Banner>
+  {/if}
+
+  {#if noEngine && failed}
+    <EmptyState title={noEngine.title}>
+      <p class="lines">{failed.message}</p>
+      {#snippet actions()}
+        {#if failed.engines.length}
+          <Button variant="primary" onclick={() => page.use(failed.engines[0])}>
+            {use(failed.engines[0])}
+          </Button>
+        {:else if noEngine.command}
+          <code>{noEngine.command}</code>
+          <Button onclick={() => copy(noEngine.command!)}>Copy command</Button>
         {/if}
-      </article>{:else}<p class="muted">No saved archives.</p>{/each}
-    <p class="muted">
-      Restore image loads an image into the selected Docker runtime without
-      recreating containers. Volume restore extracts into a new named volume; it
-      never overwrites an existing volume. Load only trusted archives.
-    </p>
-  </div>
-  {#if review}<section
-      bind:this={reviewElement}
-      class="review"
-      aria-label="Review Docker operation"
-    >
-      <h2>Review Docker operation</h2>
-      <pre>{review.detail}</pre>
-      <button
-        class="primary"
-        disabled={busy}
-        onclick={() => {
-          if (review) void act(review.op, review.ticket);
-        }}
+        <!-- To start the engine there. This device has its own terminals. -->
+        {#if onterminal && host}
+          <Button onclick={() => onterminal(host)}>Open terminal</Button>
+        {/if}
+        <Button onclick={retry}>Retry</Button>
+      {/snippet}
+    </EmptyState>
+  {:else}
+    <div class={['body', { open: page.detail }]}>
+      <Tabs
+        class="docker-tabs"
+        label="Docker sections"
+        {tabs}
+        bind:active={() => page.tab, (tab) => (page.tab = tab as Tab)}
       >
-        Confirm operation
-      </button><button class="secondary" onclick={cancelReview}>
-        Cancel review
-      </button>
-    </section>{:else if detail}<pre
-      bind:this={resultElement}
-      role="status">{detail}</pre>{/if}
-  {#if job}<p role="status">
-      Docker operation running… Refresh after cancelling to check the outcome.
-    </p>
-    <button
-      class="secondary"
-      disabled={busy}
-      onclick={() => act({ action: 'cancel', job: job ?? undefined })}
-    >
-      Cancel operation
-    </button>{/if}
+        {#snippet panel(tab)}
+          <div class="tab">
+            <!-- Nothing typed or trusted goes over to another target. -->
+            {#key target}
+              {#if tab === 'containers'}
+                <Containers {page} />
+              {:else if tab === 'images'}
+                <Images {page} ssh={!!host} />
+              {:else if tab === 'volumes'}
+                <Volumes {page} ssh={!!host} />
+              {:else if tab === 'networks'}
+                <Networks {page} />
+              {:else if tab === 'compose'}
+                <Compose {page} ssh={!!host} />
+              {:else}
+                <Backups {page} />
+              {/if}
+            {/key}
+          </div>
+        {/snippet}
+      </Tabs>
+      {#if page.detail}
+        <Detail {page} />
+      {/if}
+    </div>
+  {/if}
 </section>
 
+<Confirm {page} />
+{#if page.cleaning}
+  <Cleanup
+    {page}
+    server={host?.name ?? 'this device'}
+    onclose={() => (page.cleaning = false)}
+  />
+{/if}
+
 <style>
-  .hidden {
-    display: none;
-  }
-  .sections {
-    display: flex;
-    gap: 8px;
-    margin: 12px 0;
-    border-bottom: 1px solid var(--line);
-    padding-bottom: 8px;
-    flex-wrap: wrap;
-  }
-  .sections button {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-    background: transparent;
-    text-transform: capitalize;
-  }
-  .sections button.chosen {
-    background: var(--accent-dim, #293023);
-    border-color: var(--accent, #b1c59b);
-    color: var(--text);
-  }
-  .sections span {
-    font-size: 11px;
-    border-radius: 5px;
-    padding: 2px 7px;
-    background: #ffffff0c;
-  }
-  .section-card {
-    border: 1px solid var(--line);
-    border-radius: 5px;
-    padding: 12px;
-    margin-bottom: 12px;
-    background: var(--panel, #171916);
-  }
-  .section-card h2 {
-    margin-top: 0;
-  }
-  .primary {
-    background: var(--accent, #b1c59b);
-    color: #11150e;
-    border-color: transparent;
-    font-weight: 600;
-  }
   .docker-view {
-    padding: 16px;
-    height: 100%;
-    overflow: auto;
-    min-width: 0;
-    box-sizing: border-box;
-    font-size: 12px;
-  }
-  header,
-  article,
-  .actions {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: var(--s-4);
+    height: 100%;
+    min-width: 0;
+    padding: var(--inset);
+    box-sizing: border-box;
+    overflow: auto;
   }
-  header p,
-  .muted,
-  small {
-    color: var(--muted);
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s-4);
   }
   h1 {
     margin: 0;
-    font-size: 18px;
+    font: var(--fw-title) var(--fs-title) / var(--lh-title) var(--font-mono);
   }
-  h2 {
-    font-size: 14px;
-    margin-top: 16px;
-    margin-bottom: 8px;
+  .target {
+    flex: 0 1 20rem;
+    min-width: 10rem;
   }
-  article {
-    padding: 10px;
-    border: 1px solid var(--line);
-    margin: 8px 0;
-    border-radius: 5px;
-  }
-  article div {
+  .job {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s-3);
     min-width: 0;
-  }
-  strong,
-  small {
-    display: block;
     overflow-wrap: anywhere;
   }
-  select {
-    width: 100%;
-    max-width: 520px;
+  .where {
+    margin: 0;
+    color: var(--c-text-2);
   }
-  label {
-    display: block;
-    margin: 8px 0;
-  }
-  fieldset {
-    border: 1px solid var(--line);
-    border-radius: 5px;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px 20px;
-    padding: 6px 12px;
-    margin: 0 0 12px;
-  }
-  fieldset label {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-    margin: 4px 0;
-  }
-  .pull {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-    flex-wrap: wrap;
-  }
-  input {
-    min-width: 0;
-  }
-  input[type='checkbox'] {
-    width: auto;
-  }
-  pre {
+  .lines {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    padding: 16px;
-    border: 1px solid var(--line);
-    background: #0c0d0b;
-    max-height: 42vh;
-    overflow: auto;
-    line-height: 1.55;
   }
-  .review {
-    border-top: 1px solid var(--line);
-    margin-top: 12px;
-    padding-top: 8px;
+  .body {
+    display: flex;
+    flex: 1 0 24rem;
+    gap: var(--s-5);
+    min-width: 0;
+    min-height: 0;
   }
-  .review button {
-    margin-right: 8px;
+  .body :global(.docker-tabs) {
+    flex: 1;
   }
-  p {
-    line-height: 1.55;
-    margin: 8px 0;
+  .body > :global(.detail) {
+    flex: 0 1 44rem;
+    width: 50%;
+    padding-left: var(--s-4);
+    border-left: var(--border-width) solid var(--c-line);
   }
-  small {
-    font-size: 11px;
-    margin-top: 4px;
-  }
-  article > div:first-child {
-    flex: 1 1 220px;
-  }
-  .actions {
-    justify-content: flex-start;
-  }
-  .pull input {
-    flex: 1 1 180px;
-  }
-  @media (max-width: 600px) {
-    .sections {
-      gap: 6px;
+  /* A narrow pane shows the container alone. */
+  @container (max-width: 60rem) {
+    .body.open :global(.docker-tabs) {
+      display: none;
     }
-    .sections button {
-      padding: 5px 8px;
+    .body > :global(.detail) {
+      flex: 1;
+      width: auto;
+      padding-left: 0;
+      border-left: 0;
     }
-    .docker-view {
-      padding: 12px;
-    }
-    article .actions {
-      width: 100%;
-    }
-    .pull label {
-      flex-basis: 100%;
-      margin: 0;
-    }
+  }
+  .docker-view :global(.docker-tabs > .panel) {
+    display: flex;
+    flex-direction: column;
+  }
+  .docker-view :global(.docker-tabs > .panel[hidden]) {
+    display: none;
+  }
+  .tab {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    gap: var(--s-4);
+    min-height: 0;
+    padding-top: var(--s-4);
   }
 </style>

@@ -1,0 +1,202 @@
+// The dialogs that block a connection until the user decides. The frame is the
+// kit's `Dialog`; `trap` is above 0 while the dialog is the topmost one, and a
+// new value takes the focus again.
+import {
+    Button, ButtonSize, ButtonVariant, CheckBox, Dialog, DialogSize, Label, LineEdit, Muted, RadioGroup, RadioOption,
+    Select, Strong, Theme
+} from "widgets.slint";
+import { SshField } from "types.slint";
+
+// A question of the SSH engine. The caller sends the answer and shows the next one.
+export component SshPromptDialog inherits Dialog {
+    in property <string> prompt-id;
+    in property <string> kind;
+    in property <string> target;
+    in property <string> detail;
+    in property <string> fingerprint;
+    in property <string> notice;
+    in property <bool> conflict;
+    in property <bool> warn;
+    in property <bool> can-remember;
+    in-out property <bool> remember;
+    in property <[SshField]> fields;
+    in property <[RadioOption]> choices;
+    in property <[string]> options;
+    in-out property <int> choice;
+    in property <int> count;
+    in property <int> trap;
+    callback trust();
+    callback trust-once();
+    callback submit();
+    callback dismissed();
+    private property <int> focused;
+    private property <int> field-ticket;
+    private property <bool> certificate:root.kind=="certificate";
+    private property <bool> trusting:root.kind=="host-key" || root.certificate;
+    function focus-field(index:int) { root.focused=index; root.field-ticket+=1; }
+    // A certificate that can be trusted once or for good has three answers. The
+    // frame has room for two, so these three are a row of their own, in the
+    // order that Tab takes them.
+    private property <bool> three:root.certificate && !root.conflict && root.can-remember;
+    // Trusting a key is never the default. It takes a click or Tab.
+    function begin() {
+        if root.fields.length>0 || root.kind=="choice" {root.focus-field(0);}
+        else if root.three {keep-out.focus();}
+        else {root.focus-cancel();}
+    }
+    open:root.trap>0;
+    size:DialogSize.md;
+    dirty:true;
+    danger:root.trusting && root.conflict;
+    cancel-text:root.three ? "" : "Cancel";
+    action:root.three ? "" : root.certificate ? (root.conflict ? "Trust the new certificate" : "Trust once") :
+        root.trusting ? (root.conflict ? "Trust anyway" : "Trust & connect") : root.kind=="passphrase" ? "Unlock" : "Continue";
+    focus-first=>{ root.begin(); }
+    focus-last=>{ if root.three {keep-in.focus();} else {root.focus-action();} }
+    closed(why)=>{ root.dismissed(); }
+    confirmed=>{
+        if root.certificate && !root.can-remember {root.trust-once();} else if root.trusting {root.trust();} else {root.submit();}
+    }
+    changed trap => { if root.trap>0 {root.begin();} }
+    // While the dialog closes, the focus already belongs to something else.
+    changed prompt-id => { if root.prompt-id!="" && root.trap>0 { root.begin(); } }
+    if root.count>1: Muted { text:"1 of "+root.count; horizontal-alignment:right; }
+    Strong { text:root.target; wrap:word-wrap; color:Theme.accent-text; }
+    if root.detail!="": Muted { text:root.detail; wrap:word-wrap; color:root.conflict || root.warn ? Theme.bad : Theme.text-2; }
+    if root.fingerprint!="": Rectangle {
+        background:Theme.bg; border-width:Theme.border-width; border-color:Theme.line; border-radius:Theme.r-2;
+        VerticalLayout { padding:Theme.s-4; Label { text:root.fingerprint; wrap:char-wrap; } }
+    }
+    for field[index] in root.fields: VerticalLayout {
+        spacing:Theme.s-1;
+        private property <int> ticket:root.field-ticket;
+        changed ticket => { if root.focused==index && root.prompt-id!="" { input.focus(); } }
+        Muted { text:field.label; wrap:word-wrap; }
+        input := LineEdit {
+            height:Theme.h-md;
+            text<=>field.value;
+            input-type:field.echo ? InputType.text : InputType.password;
+            accessible-label:field.label;
+            init=>{if index==0 && root.trap>0 {self.focus();}}
+            // An input method does not send its text as keys.
+            edited=>{if root.typed() {field.value="";}}
+            changed has-focus => { if self.has-focus { root.focused=index; } }
+            accepted=>{
+                if index<root.fields.length - 1 { root.focus-field(index+1); }
+                else { root.submit(); }
+            }
+        }
+    }
+    if root.kind=="choice": FocusScope {
+        focus-on-click:false; focus-on-tab-navigation:false;
+        // Enter sends what is marked, as in a field.
+        key-pressed(event)=>{if event.text==Key.Return {if !event.repeat {root.submit();} return accept;} return reject;}
+        VerticalLayout {
+            if root.choices.length>0: RadioGroup {
+                private property <int> ticket:root.field-ticket;
+                changed ticket => { self.focus(); }
+                init=>{if root.trap>0 {self.focus();}}
+                label:root.detail; options:root.choices; current<=>root.choice;
+            }
+            // Too many to see at once.
+            if root.choices.length==0: Select {
+                private property <int> ticket:root.field-ticket;
+                changed ticket => { self.focus(); }
+                init=>{if root.trap>0 {self.focus();}}
+                label:root.detail; hide-label:true; options:root.options; current<=>root.choice;
+            }
+        }
+    }
+    if root.can-remember && root.kind!="certificate": CheckBox { text:root.kind=="choice" ? "Remember this choice" : "Remember on this device"; checked<=>root.remember; }
+    // Always has its place, so that no button moves when it appears.
+    Muted { text:root.notice; wrap:word-wrap; overflow:elide; color:Theme.warn; height:2 * Theme.lh-body; }
+    HorizontalLayout {
+        alignment:end;
+        spacing:Theme.s-4;
+        height:root.three ? Theme.h-md : 0px;
+        keep-out := Button { text:"Cancel"; visible:root.three; clicked=>{root.dismissed();} }
+        Button { text:"Trust once"; visible:root.three; clicked=>{root.trust-once();} }
+        keep-in := Button {
+            text:"Trust & remember"; variant:ButtonVariant.primary; visible:root.three;
+            clicked=>{root.trust();}
+        }
+    }
+}
+// A changed host key is never a question. Forgetting the old one takes two steps,
+// and neither is the default. The button of the second step is somewhere else, so that
+// a double click cannot reach it: there the button that keeps the key stands.
+export component ChangedKeyDialog inherits Dialog {
+    in property <string> server;
+    in property <string> offered;
+    in property <string> stored;
+    in property <bool> confirm;
+    in property <int> trap;
+    callback forget();
+    callback forget-confirmed();
+    callback keep();
+    callback dismissed();
+    // Keeping the key has the focus in both steps.
+    function begin() { if root.confirm {root.focus-action();} else {root.focus-cancel();} }
+    open:root.trap>0;
+    size:DialogSize.md;
+    dirty:true;
+    danger:!root.confirm;
+    title:root.confirm ? "Forget the old key?" : "WARNING: host key changed";
+    action:root.confirm ? "Keep the old key" : "Forget old key…";
+    cancel-text:root.confirm ? "" : "Close";
+    focus-first=>{ if root.confirm {forget-now.focus();} else {root.focus-cancel();} }
+    closed(why)=>{ root.dismissed(); }
+    confirmed=>{ if root.confirm {root.keep();} else {root.forget();} }
+    changed trap => { if root.trap>0 {root.begin();} }
+    changed confirm => { if root.trap>0 {root.begin();} }
+    init => { if root.open {root.begin();} }
+    Strong { text:root.server; wrap:word-wrap; color:Theme.accent-text; }
+    // Both texts take the place of the longer one, so that no button moves.
+    GridLayout {
+        Muted {
+            row:0; col:0; visible:!root.confirm;
+            text:"This server presented a different key than before, so the connection was refused. Someone may be intercepting it, or the server was reinstalled. Ask the server's administrator for the new fingerprint.";
+            wrap:word-wrap;
+        }
+        Muted {
+            row:0; col:0; visible:root.confirm;
+            text:"Only continue if the server's administrator confirmed the new fingerprint. This closes open connections to the server. The next connection asks you to check its key like a new server.";
+            wrap:word-wrap;
+        }
+    }
+    Muted { text:"Trusted until now"; }
+    Label { text:root.stored; wrap:char-wrap; }
+    Muted { text:"Presented now"; }
+    Label { text:root.offered; wrap:char-wrap; color:Theme.bad; }
+    HorizontalLayout {
+        alignment:start;
+        forget-now := Button {
+            text:"Forget old key"; variant:ButtonVariant.danger; visible:root.confirm;
+            clicked=>{root.forget-confirmed();}
+        }
+    }
+}
+// A saved host that points somewhere else than when it was last used.
+export component MovedHostDialog inherits Dialog {
+    in property <string> name;
+    in property <string> from;
+    in property <string> to;
+    in property <int> trap;
+    callback confirm();
+    callback dismissed();
+    open:root.trap>0;
+    size:DialogSize.md;
+    dirty:true;
+    title:"Connect to the new destination?";
+    action:"Connect";
+    start-on-cancel:true;
+    closed(why)=>{ root.dismissed(); }
+    confirmed=>{ root.confirm(); }
+    changed trap => { if root.trap>0 {root.focus-cancel();} }
+    Strong { text:root.name; wrap:word-wrap; color:Theme.accent-text; }
+    Muted { text:"This saved host changed since you last used it here, for example through sync. Check the destination before you connect."; wrap:word-wrap; }
+    Muted { text:"Until now"; }
+    Label { text:root.from; wrap:char-wrap; }
+    Muted { text:"New destination"; }
+    Label { text:root.to; wrap:char-wrap; color:Theme.accent-text; }
+}

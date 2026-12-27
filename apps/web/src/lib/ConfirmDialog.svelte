@@ -12,6 +12,7 @@
     title,
     body,
     verb,
+    cancel = 'Cancel',
     tone = 'danger',
     items,
     checkbox = $bindable(),
@@ -31,10 +32,12 @@
     body: string | Snippet;
     /** The final button: "Delete file". */
     verb: string;
+    /** The safe button, where "Cancel" would not say what stays. */
+    cancel?: string;
     tone?: 'danger' | 'default';
     items?: string[];
     /** Bind it to read the answer. Set `checked` again before each question. */
-    checkbox?: { label: string; checked: boolean };
+    checkbox?: { label: string; checked: boolean; disabled?: boolean };
     /** A name that has to be typed first. */
     typeToConfirm?: string;
     busy?: boolean;
@@ -90,7 +93,7 @@
     {#if checkbox}
       <Checkbox
         label={checkbox.label}
-        disabled={busy}
+        disabled={busy || checkbox.disabled}
         bind:checked={
           () => checkbox!.checked,
           (checked) => (checkbox = { ...checkbox!, checked })
@@ -98,16 +101,11 @@
       />
     {/if}
     {#if typeToConfirm}
-      <!-- Enter needs no pause, also with `guard`: a name typed in full in this
-        field was meant for it. -->
+      <!-- Enter in this field does nothing: it never confirms a destructive
+        question. -->
       <Field label="Type {typeToConfirm} to confirm">
         {#snippet children(control)}
-          <TextInput
-            {...control}
-            bind:value={typed}
-            readonly={busy}
-            onenter={confirm}
-          />
+          <TextInput {...control} bind:value={typed} readonly={busy} />
         {/snippet}
       </Field>
     {/if}
@@ -115,7 +113,7 @@
   </div>
   {#snippet footer({ armed, deliberate })}
     <Button data-autofocus="" disabled={busy} onclick={() => oncancel()}>
-      Cancel
+      {cancel}
     </Button>
     <Button
       variant={tone === 'danger' ? 'danger' : 'primary'}

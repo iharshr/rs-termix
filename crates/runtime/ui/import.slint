@@ -1,0 +1,134 @@
+// The Termix import in the side panel: choose an export, look at what it holds, then
+// import it. `sidebar.slint` holds the state and `R/desktop/catalog.rs` fills it.
+import {
+    Banner, Button, Checkbox, List, ListKind, ListRow, Muted, Prose, Strong, Theme
+} from "widgets.slint";
+import { Entry } from "areas.slint";
+
+export struct ImportRow { name: string, detail: string }
+
+export component ImportView inherits Rectangle {
+    in-out property <bool> keys;
+    in property <bool> busy;
+    in property <string> error;
+    // A preview is shown.
+    in property <bool> ready;
+    in property <string> summary;
+    in property <string> key-summary;
+    in property <string> warnings;
+    in property <[ImportRow]> rows;
+    in property <string> verb;
+    in property <bool> allowed;
+    callback choose();
+    callback keys-changed();
+    callback apply();
+    callback cancel();
+    callback close();
+
+    // Escape drops the preview first and leaves the view second.
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if !event.repeat { if root.ready { root.cancel(); } else { root.close(); } }
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: Theme.s-5;
+            spacing: Theme.s-4;
+            Entry { name: "area:1"; }
+            Strong { text: "Import from Termix"; }
+            // Gives its room to the preview, so the buttons stay in a small window.
+            if !root.ready: Prose {
+                text: "Use host JSON or a plaintext Termix user export up to 16 MiB. Passwords and unsupported fields are excluded.";
+                color: Theme.text-2;
+            }
+            Checkbox {
+                label: "Include SSH keys";
+                hint: root.ready ? "" : "Supported private keys from this export, stored on this device.";
+                checked <=> root.keys;
+                enabled: !root.busy;
+                toggled(checked) => { root.keys-changed(); }
+            }
+            chooser := Button {
+                text: "Choose Termix JSON export";
+                variant: root.ready ? secondary : primary;
+                busy: root.busy;
+                busy-label: "Processing export";
+                init => { self.focus(); }
+                clicked => { root.choose(); }
+            }
+            if root.error != "": Banner { tone: bad; text: root.error; }
+            if root.ready: VerticalLayout {
+                spacing: Theme.s-4;
+                vertical-stretch: 1;
+                Strong {
+                    text: root.summary;
+                    wrap: word-wrap;
+                }
+                if root.key-summary != "": Prose { text: root.key-summary; }
+                // A list of its own, so that the keys can scroll a long note.
+                if root.warnings != "": List {
+                    label: "Import warnings";
+                    kind: ListKind.list;
+                    count: 1;
+                    row-height: Theme.row-normal;
+                    height: 64px;
+                    vertical-stretch: 0;
+                    for note in [root.warnings]: ListRow {
+                        index: 0;
+                        label: note;
+                        height: words.preferred-height;
+                        words := VerticalLayout {
+                            horizontal-stretch: 1;
+                            Prose {
+                                text: note;
+                                color: Theme.text-2;
+                                accessible-role: none;
+                            }
+                        }
+                    }
+                }
+                List {
+                    label: "Profiles to import";
+                    kind: ListKind.list;
+                    count: root.rows.length;
+                    row-height: Theme.row-two;
+                    vertical-stretch: 1;
+                    min-height: Theme.row-two;
+                    for row[index] in root.rows: ListRow {
+                        index: index;
+                        label: row.name;
+                        description: row.detail;
+                        height: Theme.row-two;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Strong { text: row.name; overflow: elide; accessible-role: none; }
+                            Muted { text: row.detail; overflow: elide; accessible-role: none; }
+                        }
+                    }
+                }
+                Button {
+                    text: root.verb;
+                    variant: primary;
+                    enabled: root.allowed && !root.busy;
+                    clicked => { root.apply(); }
+                }
+                Button {
+                    text: "Cancel preview";
+                    clicked => { root.cancel(); }
+                }
+            }
+            if !root.ready: Rectangle { vertical-stretch: 1; }
+            if !root.ready: Button {
+                text: "Close import";
+                variant: ghost;
+                clicked => { root.close(); }
+            }
+        }
+    }
+}

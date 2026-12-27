@@ -1,0 +1,574 @@
+// GitHub account, encrypted sync and the diagnostics report, as cards with one
+// primary action for each state. The words are those of the web page.
+import {
+    Banner, Button, ButtonVariant, Checkbox, ConfirmDialog, Muted, Prose, ScrollView, Spinner, Strong, TextField,
+    Theme, Title, Tone
+} from "widgets.slint";
+import { HeldRow } from "types.slint";
+
+// GitHub sign-in, sync and diagnostics. `R/desktop/account.rs` fills it and answers
+// `action`.
+export global AccountUi {
+    callback action(panel: string, name: string, arg: string);
+    out property <bool> working: root.busy || root.request-busy;
+    // The user's own request from the click to the answer. Status polls do not count.
+    in-out property <string> acting;
+    // Why the last action failed. It stays until the next action of the user.
+    in-out property <string> failure;
+    // The failure came from a check the page makes by itself; a good answer ends it.
+    in-out property <bool> failure-passing;
+    // A decision met a change that was different by then.
+    in-out property <bool> stale;
+    in-out property <string> client-id;
+    in-out property <string> token;
+    in-out property <string> passphrase;
+    in-out property <string> repo;
+    in-out property <string> ticket;
+    in-out property <string> login;
+    in-out property <string> code;
+    in-out property <string> detail;
+    in-out property <string> last-sync: "Never synced";
+    in-out property <bool> configured: false;
+    in-out property <bool> managed: false;
+    in-out property <bool> choose-oauth: false;
+    in-out property <bool> oauth: false;
+    in-out property <bool> cli-available: false;
+    in-out property <int> checks-left: 0;
+    in-out property <bool> needs-setup: false;
+    in-out property <bool> automatic: false;
+    in-out property <bool> remembered: false;
+    in-out property <bool> remember: false;
+    in-out property <bool> busy: false;
+    in-out property <bool> request-busy: false;
+    in-out property <[HeldRow]> held;
+    // What to ask about each held change, in the order of `held`: keep title (empty
+    // if keeping removes nothing), keep body, accept title, accept body, accept verb,
+    // "1" if accepting removes or replaces something.
+    in-out property <[[string]]> questions;
+    // The open question: title, body, verb, "1" for danger, action, review.
+    in-out property <[string]> question;
+    // "keep:REVIEW" or "accept:REVIEW" while that question is open.
+    in-out property <string> hold-confirm;
+    // The change of the last question went away, and its card with it.
+    in-out property <bool> question-gone;
+    in-out property <bool> diagnostics-busy;
+    in-out property <string> diagnostics-notice;
+}
+
+component Card inherits Rectangle {
+    in property <color> edge: Theme.line;
+    background: Theme.panel;
+    border-width: Theme.border-width;
+    border-color: root.edge;
+    border-radius: Theme.r-2;
+    VerticalLayout {
+        padding: Theme.inset-narrow;
+        spacing: Theme.s-5;
+        alignment: start;
+        @children
+    }
+}
+
+// Keeps a button at its own width.
+component Start inherits HorizontalLayout {
+    alignment: start;
+    spacing: Theme.s-4;
+    @children
+}
+
+// An action of the page: it shows that it runs, and the others wait.
+component Act inherits Button {
+    in property <string> name;
+    in property <bool> ready: true;
+    busy: root.name != "" && AccountUi.acting == root.name;
+    enabled: root.busy || (root.ready && !AccountUi.working);
+}
+
+export component AccountPane inherits Rectangle {
+    property <bool> token-open;
+    // Tickets: a new value moves the focus.
+    property <int> closed-count;
+    property <int> to-held;
+    // The card button that asked, which gets the focus back.
+    property <string> back-to;
+    property <string> armed-for;
+    property <bool> armed: root.armed-for == AccountUi.hold-confirm;
+    property <bool> signed-out: AccountUi.login == "";
+    property <bool> needs-repo: AccountUi.needs-setup && !AccountUi.oauth;
+    property <bool> reviewed: AccountUi.ticket != "";
+    property <bool> use-oauth: AccountUi.managed && AccountUi.choose-oauth;
+
+    clip: true;
+    // A question does not wait out of sight and come back.
+    init => { AccountUi.hold-confirm = ""; }
+
+    scroll := ScrollView {
+        VerticalLayout {
+            width: min(parent.visible-width, 768px);
+            padding: Theme.inset-narrow;
+            spacing: Theme.s-5;
+            alignment: start;
+
+            VerticalLayout {
+                Title { text: "GitHub account & sync"; wrap: word-wrap; }
+                Prose { text: "Bring your workspace to your other devices."; color: Theme.text-2; }
+            }
+
+            Card {
+                // Where the focus goes when the button that asked is gone.
+                FocusScope {
+                    property <int> go: root.closed-count;
+                    changed go => { if root.back-to == "" || AccountUi.question-gone { self.focus(); } }
+                    height: 0px;
+                    focus-on-tab-navigation: false;
+                    focus-on-click: false;
+                    accessible-role: text;
+                    accessible-label: heading.text;
+                }
+                HorizontalLayout {
+                    spacing: Theme.s-4;
+                    heading := Strong {
+                        text: root.signed-out ? "Connect GitHub" : "Signed in as " + AccountUi.login;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                    if AccountUi.held.length > 0: Button {
+                        text: AccountUi.held.length == 1 ? "1 change waiting" : AccountUi.held.length + " changes waiting";
+                        size: sm;
+                        clicked => {
+                            root.to-held += 1;
+                            scroll.content-y = 0px;
+                        }
+                    }
+                }
+                if AccountUi.failure != "": Banner {
+                    tone: bad;
+                    text: AccountUi.failure;
+                    dismissable: true;
+                    dismissed => { AccountUi.failure = ""; }
+                }
+                if AccountUi.acting != "" || AccountUi.busy: HorizontalLayout {
+                    spacing: Theme.s-4;
+                    alignment: start;
+                    VerticalLayout { alignment: center; Spinner { } }
+                    Muted {
+                        text: "Working…";
+                        accessible-role: text;
+                        accessible-live-region: AccessibleLiveness.polite;
+                    }
+                }
+                if AccountUi.detail != "" && AccountUi.detail != AccountUi.failure && !root.reviewed: Prose {
+                    text: AccountUi.detail;
+                    color: Theme.text-2;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                    accessible-live-region: AccessibleLiveness.polite;
+                }
+                if AccountUi.stale: Prose {
+                    text: AccountUi.held.length > 0
+                        ? "That change was updated in the meantime, so nothing was applied. Review the current list before deciding."
+                        : "That change is no longer waiting. Nothing was applied.";
+                    color: Theme.warn;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                    accessible-live-region: AccessibleLiveness.polite;
+                }
+                if AccountUi.held.length > 0: VerticalLayout {
+                    spacing: Theme.s-4;
+                    FocusScope {
+                        property <int> go: root.to-held;
+                        changed go => { self.focus(); }
+                        height: 0px;
+                        focus-on-tab-navigation: false;
+                        focus-on-click: false;
+                        accessible-role: text;
+                        accessible-label: "Changes waiting for your decision";
+                    }
+                    Strong { text: "Changes waiting for your decision"; wrap: word-wrap; }
+                    Prose { text: "This device keeps its version until you decide. Everything else syncs."; color: Theme.text-2; }
+                    for held[index] in AccountUi.held: Card {
+                        edge: Theme.warn;
+                        Strong { text: held.title; wrap: word-wrap; }
+                        Prose { text: held.theirs; }
+                        if held.mine != "": Prose { text: held.mine; }
+                        Prose { text: held.accept-loss; color: Theme.text-2; }
+                        if held.keep-loss != "": Prose { text: held.keep-loss; color: Theme.text-2; }
+                        Start {
+                            Button {
+                                property <string> me: "keep:" + held.review;
+                                property <int> back: root.closed-count;
+                                changed back => { if root.back-to == self.me && !AccountUi.question-gone { self.focus(); } }
+                                text: "Keep mine";
+                                label: self.text + " · " + held.title;
+                                enabled: !AccountUi.working;
+                                clicked => {
+                                    if AccountUi.questions[index][0] == "" {
+                                        AccountUi.action("", "account-keep-mine", held.review);
+                                    } else {
+                                        AccountUi.question = [
+                                            AccountUi.questions[index][0], AccountUi.questions[index][1],
+                                            "Remove and keep mine", "1", "account-keep-mine", held.review
+                                        ];
+                                        root.back-to = self.me;
+                                        root.armed-for = "";
+                                        AccountUi.question-gone = false;
+                                        AccountUi.hold-confirm = self.me;
+                                    }
+                                }
+                            }
+                            Button {
+                                property <string> me: "accept:" + held.review;
+                                property <int> back: root.closed-count;
+                                changed back => { if root.back-to == self.me && !AccountUi.question-gone { self.focus(); } }
+                                text: "Accept theirs";
+                                label: self.text + " · " + held.title;
+                                enabled: !AccountUi.working;
+                                clicked => {
+                                    AccountUi.question = [
+                                        AccountUi.questions[index][2], AccountUi.questions[index][3],
+                                        AccountUi.questions[index][4], AccountUi.questions[index][5],
+                                        "account-accept-theirs", held.review
+                                    ];
+                                    root.back-to = self.me;
+                                    root.armed-for = "";
+                                    AccountUi.question-gone = false;
+                                    AccountUi.hold-confirm = self.me;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.signed-out: VerticalLayout {
+                    spacing: Theme.s-5;
+                    alignment: start;
+                    if AccountUi.managed && AccountUi.code == "": VerticalLayout {
+                        spacing: Theme.s-4;
+                        Start {
+                            Button {
+                                text: "Restricted · GitHub App";
+                                toggle: true;
+                                pressed: !AccountUi.choose-oauth;
+                                enabled: !AccountUi.working;
+                                clicked => { AccountUi.choose-oauth = false; }
+                            }
+                        }
+                        Start {
+                            Button {
+                                text: "Automatic setup · OAuth";
+                                toggle: true;
+                                pressed: AccountUi.choose-oauth;
+                                enabled: !AccountUi.working;
+                                clicked => { AccountUi.choose-oauth = true; }
+                            }
+                        }
+                        Prose {
+                            text: AccountUi.choose-oauth
+                                ? "rs-termix Automatic Sync creates or reuses your private rs-termix-config repository. No CLI or GitHub App installation is needed."
+                                : "Install rs-termix-sync on your private rs-termix-config repository only. GitHub grants Administration and Contents access there. First-time setup may require creating the repository.";
+                        }
+                        if AccountUi.choose-oauth: Prose {
+                            text: "GitHub’s OAuth repo scope grants read and write access to all accessible public and private repositories. rs-termix uses it for this sync repository only.";
+                            color: Theme.warn;
+                        }
+                        Prose { text: "Your workspace stays on this device until you approve a preview."; color: Theme.text-2; }
+                    }
+                    if !AccountUi.managed && !AccountUi.configured: VerticalLayout {
+                        spacing: Theme.s-4;
+                        TextField {
+                            label: "GitHub App client ID";
+                            value <=> AccountUi.client-id;
+                        }
+                        Prose {
+                            text: "Create or configure a GitHub App at https://github.com/settings/apps with Device flow enabled and Contents read/write permission for your selected private configuration repository.";
+                            color: Theme.text-2;
+                        }
+                    }
+                    if AccountUi.code == "": VerticalLayout {
+                        spacing: Theme.s-4;
+                        Prose { text: "Sign in copies a one-time code and opens GitHub. Paste the code and authorize this device."; }
+                        Start {
+                            Act {
+                                name: root.use-oauth ? "account-login-oauth" : "account-login";
+                                text: root.use-oauth ? "Sign in with GitHub OAuth" : "Sign in with GitHub";
+                                variant: primary;
+                                ready: AccountUi.configured || AccountUi.client-id != "";
+                                reason: AccountUi.configured || AccountUi.client-id != "" ? "" : "Enter the client ID first.";
+                                clicked => { AccountUi.action("", self.name, ""); }
+                            }
+                        }
+                    }
+                    if AccountUi.code != "": VerticalLayout {
+                        spacing: Theme.s-4;
+                        if AccountUi.oauth: Prose {
+                            text: "Authorize rs-termix Automatic Sync only if you accept access to all your accessible public and private repositories.";
+                            color: Theme.warn;
+                        }
+                        Prose { text: "Enter this code at https://github.com/login/device. This screen updates when GitHub confirms."; }
+                        Title {
+                            text: AccountUi.code;
+                            font-size: Theme.fs-code-large;
+                            line: Theme.lh-code-large;
+                            color: Theme.accent-text;
+                        }
+                        Start {
+                            Button {
+                                text: "Copy code & open GitHub";
+                                variant: primary;
+                                clicked => { AccountUi.action("", "account-device-link", ""); }
+                            }
+                        }
+                    }
+                    Start {
+                        Button {
+                            text: "Use a fine-grained access token";
+                            variant: ghost;
+                            expandable: true;
+                            expanded: root.token-open;
+                            clicked => { root.token-open = !root.token-open; }
+                        }
+                    }
+                    if root.token-open: VerticalLayout {
+                        spacing: Theme.s-4;
+                        Prose { text: "Grant Contents read/write access only to your dedicated private configuration repository."; }
+                        TextField {
+                            label: "GitHub access token";
+                            value <=> AccountUi.token;
+                            secret: true;
+                            revealable: false;
+                            accepted => {
+                                if AccountUi.token != "" && !AccountUi.working { AccountUi.action("", "account-token", ""); }
+                            }
+                        }
+                        Start {
+                            Act {
+                                name: "account-token";
+                                text: "Connect with token";
+                                ready: AccountUi.token != "";
+                                reason: AccountUi.token != "" ? "" : "Enter the token first.";
+                                clicked => { AccountUi.action("", self.name, ""); }
+                            }
+                        }
+                    }
+                }
+
+                if !root.signed-out: VerticalLayout {
+                    spacing: Theme.s-5;
+                    alignment: start;
+                    Prose {
+                        text: (AccountUi.automatic ? "Automatic encrypted sync is on." : "Automatic sync is paused.")
+                            + (AccountUi.remembered ? " This device can restore sync using the system credential store." : "");
+                    }
+                    if AccountUi.oauth: VerticalLayout {
+                        spacing: Theme.s-4;
+                        Prose {
+                            text: "OAuth sync repository · " + AccountUi.repo
+                                + "\nSigning out clears this device. To revoke access for all devices, review the authorized OAuth Apps on GitHub.";
+                        }
+                        Start {
+                            Button {
+                                text: "Authorized OAuth Apps on GitHub";
+                                variant: ghost;
+                                clicked => { AccountUi.action("", "account-oauth-link", ""); }
+                            }
+                        }
+                    }
+                    Muted { text: AccountUi.last-sync + (AccountUi.remembered ? " · Remembered on this device" : " · Session only"); wrap: word-wrap; }
+                    if AccountUi.automatic: Start {
+                        Act {
+                            name: "account-sync";
+                            text: "Sync now";
+                            variant: primary;
+                            clicked => { AccountUi.action("", self.name, ""); }
+                        }
+                        Act {
+                            name: "account-pause";
+                            text: "Pause sync";
+                            clicked => { AccountUi.action("", self.name, ""); }
+                        }
+                    }
+                    if !AccountUi.automatic && AccountUi.needs-setup && AccountUi.oauth: Start {
+                        Act {
+                            name: "account-setup";
+                            text: "Retry OAuth setup";
+                            variant: primary;
+                            clicked => { AccountUi.action("", self.name, ""); }
+                        }
+                    }
+                    if !AccountUi.automatic && root.needs-repo: VerticalLayout {
+                        spacing: Theme.s-4;
+                        Strong { text: "Finish repository setup"; wrap: word-wrap; }
+                        Prose {
+                            text: "If missing, create " + AccountUi.login + "/rs-termix-config as private with a README. Install rs-termix-sync on just that repository. Access is checked automatically.";
+                        }
+                        Start {
+                            Button {
+                                text: "Create private repository on GitHub";
+                                clicked => { AccountUi.action("", "account-repo-link", ""); }
+                            }
+                        }
+                        Start {
+                            Button {
+                                text: "Install or configure rs-termix-sync";
+                                clicked => {
+                                    AccountUi.checks-left = 18;
+                                    AccountUi.action("", "account-install-link", "");
+                                }
+                            }
+                        }
+                        if AccountUi.checks-left > 0: Muted { text: "Checking GitHub for access automatically…"; wrap: word-wrap; }
+                        Start {
+                            Act {
+                                name: "account-setup";
+                                text: "Retry private repository setup";
+                                variant: primary;
+                                clicked => { AccountUi.action("", self.name, ""); }
+                            }
+                        }
+                        if AccountUi.cli-available: Start {
+                            Act {
+                                name: "account-setup-cli";
+                                text: "Optional · Create with my matching GitHub CLI login";
+                                clicked => { AccountUi.action("", self.name, ""); }
+                            }
+                        }
+                    }
+                    if !AccountUi.automatic && !(AccountUi.needs-setup && AccountUi.oauth): VerticalLayout {
+                        spacing: Theme.s-5;
+                        if !AccountUi.needs-setup: Prose {
+                            text: AccountUi.managed && AccountUi.repo != ""
+                                ? "Use the same passphrase on every device. Save it in your password manager. GitHub cannot recover it."
+                                : "Use an existing, dedicated private repository. On another device, sign in and use the same repository and passphrase.";
+                        }
+                        if !AccountUi.managed: Start {
+                            Button {
+                                text: "Create a private configuration repository";
+                                variant: ghost;
+                                clicked => { AccountUi.action("", "account-repo-link", ""); }
+                            }
+                        }
+                        if !AccountUi.oauth: TextField {
+                            label: "Configuration repository";
+                            placeholder: "owner/rs-termix-config";
+                            value <=> AccountUi.repo;
+                            enabled: !AccountUi.working;
+                            edited => { AccountUi.action("", "account-edit", ""); }
+                        }
+                        TextField {
+                            label: "Sync passphrase";
+                            value <=> AccountUi.passphrase;
+                            secret: true;
+                            revealable: false;
+                            enabled: !AccountUi.working;
+                            edited => { AccountUi.action("", "account-edit", ""); }
+                            accepted => {
+                                if AccountUi.passphrase.character-count >= 12 && !AccountUi.working {
+                                    AccountUi.action("", "account-preview", "");
+                                }
+                            }
+                        }
+                        Prose {
+                            text: "Sync includes settings, SSH profiles, saved scripts with literal text, remote bookmarks, tunnels, VPN definitions and named workspace layouts. Review embedded secrets. The local SQLite database remains decrypted. Deletions propagate. Sync excludes temporary credentials and never runs scripts, tunnels or VPNs. Startup restore preferences stay on this device.";
+                            color: Theme.warn;
+                        }
+                        Start {
+                            Act {
+                                name: "account-preview";
+                                text: "Preview encrypted sync";
+                                variant: AccountUi.needs-setup || root.reviewed ? ButtonVariant.secondary : ButtonVariant.primary;
+                                ready: AccountUi.passphrase.character-count >= 12;
+                                reason: AccountUi.passphrase.character-count >= 12 ? "" : "Enter a passphrase of at least 12 characters.";
+                                clicked => { AccountUi.action("", self.name, ""); }
+                            }
+                        }
+                    }
+                    if root.reviewed: Card {
+                        Strong { text: "Review before enabling"; wrap: word-wrap; }
+                        Prose {
+                            text: AccountUi.detail;
+                            accessible-role: text;
+                            accessible-label: self.text;
+                        }
+                        Checkbox {
+                            label: "Remember on this device using the OS credential store (optional)";
+                            checked <=> AccountUi.remember;
+                        }
+                        Muted { text: "Windows and macOS use the system credential store. Linux uses secret-tool."; wrap: word-wrap; }
+                        Start {
+                            Act {
+                                name: "account-enable";
+                                text: "Apply reviewed changes & enable automatic sync";
+                                variant: primary;
+                                clicked => { AccountUi.action("", self.name, ""); }
+                            }
+                        }
+                    }
+                }
+
+                Start {
+                    Button {
+                        text: "Refresh status";
+                        variant: ghost;
+                        busy: AccountUi.acting == "account-poll";
+                        enabled: self.busy || !AccountUi.request-busy;
+                        clicked => { AccountUi.action("", "account-poll", "user"); }
+                    }
+                    if !root.signed-out || AccountUi.code != "" || AccountUi.remembered: Act {
+                        name: "account-logout";
+                        text: !root.signed-out || AccountUi.remembered ? "Sign out & forget device" : "Cancel sign-in";
+                        clicked => { AccountUi.action("", self.name, ""); }
+                    }
+                }
+            }
+
+            Card {
+                Strong { text: "Diagnostics"; }
+                Prose {
+                    text: "A text report for troubleshooting. Known secrets are removed and nothing is sent. It can still include local paths, your account name and host details, so read it before sharing.";
+                }
+                Start {
+                    Button {
+                        text: "Export diagnostics";
+                        busy: AccountUi.diagnostics-busy;
+                        busy-label: "Exporting";
+                        clicked => { AccountUi.action("", "diagnostics", ""); }
+                    }
+                }
+                if AccountUi.diagnostics-notice != "": Prose {
+                    text: AccountUi.diagnostics-notice;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                    accessible-live-region: AccessibleLiveness.polite;
+                }
+            }
+        }
+    }
+
+    // A moment before the verb works, so the second click of a double click on the
+    // card cannot answer.
+    Timer {
+        interval: 500ms;
+        running: AccountUi.hold-confirm != "" && !root.armed;
+        triggered => { root.armed-for = AccountUi.hold-confirm; }
+    }
+    ConfirmDialog {
+        width: parent.width;
+        height: parent.height;
+        open: AccountUi.hold-confirm != "" && AccountUi.question.length == 6;
+        title: AccountUi.question[0];
+        text: AccountUi.question[1];
+        verb: AccountUi.question[2];
+        danger: AccountUi.question[3] == "1";
+        action-enabled: root.armed && !AccountUi.working;
+        confirmed => {
+            root.back-to = "";
+            root.armed-for = "";
+            AccountUi.action("", AccountUi.question[4], AccountUi.question[5]);
+        }
+        closed(why) => {
+            root.armed-for = "";
+            AccountUi.hold-confirm = "";
+        }
+        restore-focus => { root.closed-count += 1; }
+    }
+}

@@ -1,0 +1,20 @@
+// The structs that Rust fills and reads.
+export struct ProjectField { label:string, value:string, block:bool }
+export struct HeldRow { review:string, title:string, theirs:string, mine:string, accept-loss:string, keep-loss:string }
+export struct PaneInfo {
+    id:string, page:string, host-id:string, title:string, status:string, live:bool, notice:string, notice-action:string, notice-fix:string
+}
+// Where one terminal's screen stands, beside its row images.
+export struct TermView {
+    cell-w:int, cell-h:int, cols:int, rows:int, cursor-x:int, cursor-y:int,
+    offset:int, history:int, matches:int, match:int, line:string
+}
+export struct SshField { label:string, echo:bool, value:string }
+export struct WorkspaceTab {
+    id:string, title:string,
+    // 1 new output, 2 connected, 3 busy, 4 failed, 5 needs an answer.
+    marker:int, state:string, terminal:bool
+}
+export struct SessionRow {
+    id:string, title:string, state:string
+}

@@ -23,7 +23,8 @@ try {
   };
   let scripts = [],
     tickets = [],
-    enabled = true;
+    enabled = true,
+    failRemove = false;
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   await page.route('**/api/**', async (route) => {
@@ -67,6 +68,13 @@ try {
             parameters: input.command.includes('RS_name') ? ['name'] : [],
           },
         ];
+      if (input.action === 'remove' && failRemove) {
+        failRemove = false;
+        return route.fulfill({
+          status: 409,
+          json: { error: 'Synthetic remove failure' },
+        });
+      }
       if (input.action === 'remove') scripts = [];
       body =
         input.action === 'preview'
@@ -85,6 +93,9 @@ try {
     } else if (path === '/api/network') {
       // The top bar asks once whether there is a VPN.
       body = { rows: [] };
+    } else if (path === '/api/stats') {
+      // The dashboard asks for server load; this suite has none.
+      return route.fulfill({ status: 404, json: { error: 'No load here' } });
     } else throw new Error(`Unexpected endpoint ${path}`);
     await route.fulfill({ json: body });
   });
@@ -96,9 +107,7 @@ try {
       .getByRole('button', { expanded: false })
       .first()
       .click();
-    await page
-      .getByRole('button', { name: 'Scripts for Scripts test', exact: true })
-      .click();
+    await page.getByRole('menuitem', { name: 'Scripts', exact: true }).click();
   }
   await open();
   await page.getByRole('button', { name: 'New script', exact: true }).click();
@@ -157,28 +166,43 @@ try {
   await page.getByLabel('Name', { exact: true }).fill('Updated script');
   await page.getByRole('button', { name: 'Save script', exact: true }).click();
   await page.getByRole('button', { name: /Updated script/ }).click();
+  const text = page.locator('details', { hasText: 'Script text' });
+  assert.equal(await text.getAttribute('open'), '', 'Shown in a wide pane');
   await page.setViewportSize({ width: 390, height: 844 });
   await page
     .getByRole('button', { name: 'Close sidebar', exact: true })
     .click();
+  await page.waitForFunction(
+    () => !document.querySelector('.scripts-view details').open,
+  );
   assert.ok(
     await page.evaluate(
       () => document.documentElement.scrollWidth <= innerWidth,
     ),
   );
-  await page
-    .getByRole('button', { name: 'Remove script', exact: true })
-    .click();
-  await page
-    .getByRole('button', { name: 'Cancel removal', exact: true })
-    .click();
+  const askDelete = async () => {
+    await page
+      .getByRole('button', { name: 'Script actions', exact: true })
+      .click();
+    await page
+      .getByRole('menuitem', { name: 'Delete script…', exact: true })
+      .click();
+  };
+  const dialog = page.getByRole('dialog', { name: 'Delete Updated script?' });
+  await askDelete();
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await dialog.waitFor({ state: 'hidden' });
   assert.equal(scripts.length, 1);
-  await page
-    .getByRole('button', { name: 'Remove script', exact: true })
-    .click();
-  await page
-    .getByRole('button', { name: 'Confirm remove script', exact: true })
-    .click();
+  await askDelete();
+  const confirmDelete = dialog.getByRole('button', {
+    name: 'Delete script',
+    exact: true,
+  });
+  failRemove = true;
+  await confirmDelete.click();
+  await dialog.getByText('Synthetic remove failure').waitFor();
+  assert.equal(scripts.length, 1);
+  await confirmDelete.click();
   await page
     .getByText('Your commands, ready to run', { exact: true })
     .waitFor();

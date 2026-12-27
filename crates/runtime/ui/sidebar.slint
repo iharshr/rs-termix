@@ -1,0 +1,721 @@
+// The panel beside the rail: the saved hosts as a tree, Quick Connect, or what is
+// connected now.
+import {
+    Button, ButtonVariant, Checkbox, DotState, EmptyState, IconButton, List, ListKind, ListRow, Menu,
+    MenuButton, Muted, ScrollView, Select, StatusDot, Strong, TextField, Theme
+} from "widgets.slint";
+import { SessionRow } from "types.slint";
+import { Entry } from "areas.slint";
+import { TerminalUi } from "terminal.slint";
+import { NetworkUi } from "network.slint";
+import { ImportRow, ImportView } from "import.slint";
+
+// A folder or a host in the tree. `key` is the folder's path or the host's id.
+export struct TreeRow {
+    folder: bool, key: string, name: string, address: string, tags: string, depth: int, count: int,
+    open: bool, pinned: bool,
+    // 0 no session, 1 connected, 2 connecting, 3 lost or failed, 4 disconnected.
+    state: int
+}
+// An open terminal in the Connections view.
+export struct ConnectionRow { id: string, name: string, detail: string, state: int, live: bool }
+
+// The saved hosts, as every pane sees them. `R/desktop/catalog.rs` fills it and
+// answers `action`.
+export global HostsUi {
+    callback action(panel: string, name: string, arg: string);
+    // The first row from the active one on whose name starts with the text.
+    callback find(text: string) -> int;
+    in-out property <string> selected-host;
+    in-out property <string> search;
+    in-out property <int> host-count;
+    in-out property <int> pinned-count;
+    // The panel's own rows: every folder and host that the search and filters leave.
+    in-out property <[TreeRow]> tree;
+    in-out property <int> active;
+    in-out property <int> sort;
+    in-out property <bool> pinned-only;
+    in-out property <[string]> tags: ["All tags"];
+    in-out property <int> tag;
+    in-out property <[ConnectionRow]> connections;
+    in-out property <string> quick-address;
+    in-out property <string> quick-user;
+    in-out property <string> quick-port: "22";
+    // What the address itself names. Empty if it does not.
+    in-out property <string> quick-named-user;
+    in-out property <string> quick-named-port;
+    // The import view.
+    in-out property <bool> import-keys;
+    in-out property <bool> import-busy;
+    in-out property <string> import-error;
+    in-out property <bool> import-ready;
+    in-out property <string> import-summary;
+    in-out property <string> import-key-summary;
+    in-out property <string> import-warnings;
+    in-out property <[ImportRow]> import-rows;
+    in-out property <string> import-verb;
+    in-out property <bool> import-allowed;
+}
+
+component HostTreeRow inherits ListRow {
+    in property <TreeRow> entry;
+    in property <bool> selected-row;
+    in property <bool> menu-open;
+    in property <int> menu-ticket;
+    // Where its menu belongs, in window coordinates.
+    callback menu(x: length, y: length);
+    callback connect();
+    property <bool> actions: !root.entry.folder
+        && (root.has-hover || slot.has-hover || root.selected-row || (root.active && root.state.ring));
+    property <int> ticket: root.menu-ticket;
+    changed ticket => {
+        if root.active && !root.entry.folder {
+            root.menu(root.absolute-position.x + Theme.s-8, root.absolute-position.y + root.height);
+        }
+    }
+    height: root.entry.folder ? Theme.row-normal : Theme.row-two;
+    label: root.entry.name;
+    description: root.entry.folder ? root.entry.count + (root.entry.count == 1 ? " host" : " hosts")
+        : root.entry.address + (root.entry.tags == "" ? "" : ", " + root.entry.tags)
+            + (root.entry.pinned ? ", pinned" : "")
+            + (root.entry.state == 1 ? ", connected" : root.entry.state == 2 ? ", connecting"
+                : root.entry.state == 3 ? ", connection lost" : root.entry.state == 4 ? ", disconnected" : "");
+    level: root.entry.depth;
+    expandable: root.entry.folder;
+    expanded: root.entry.open;
+    selected: root.selected-row;
+    context(x, y) => {
+        if !root.entry.folder { root.menu(root.absolute-position.x + x, root.absolute-position.y + y); }
+    }
+    focus-controls => {
+        if !root.entry.folder {
+            if root.actions { connect-button.focus(); } else { more.focus(); }
+        }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        HorizontalLayout {
+            spacing: Theme.s-3;
+            if root.entry.state != 0: StatusDot {
+                state: root.entry.state == 1 ? DotState.on : root.entry.state == 2 ? DotState.busy
+                    : root.entry.state == 3 ? DotState.bad : DotState.off;
+                label: root.entry.state == 1 ? "Connected" : root.entry.state == 2 ? "Connecting"
+                    : root.entry.state == 3 ? "Connection lost" : "Disconnected";
+                hide-label: true;
+            }
+            Strong {
+                text: root.entry.name;
+                overflow: elide;
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+            if root.entry.folder: Muted { text: root.entry.count; accessible-role: none; }
+            if root.entry.pinned && !root.entry.folder: Image {
+                width: Theme.icon-sm;
+                source: @image-url("pin.svg");
+                colorize: Theme.accent-text;
+                accessible-role: none;
+            }
+        }
+        if !root.entry.folder: Muted {
+            text: root.entry.tags == "" ? root.entry.address : root.entry.address + "  " + root.entry.tags;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+    // Keeps its place, and its hover, so that the button does not move away
+    // from under the pointer.
+    VerticalLayout {
+        alignment: center;
+        visible: !root.entry.folder;
+        width: root.entry.folder ? 0px : Theme.h-sm;
+        slot := TouchArea {
+            width: Theme.h-sm;
+            height: Theme.h-sm;
+            connect-button := IconButton {
+                visible: root.actions;
+                label: "Connect to " + root.entry.name;
+                icon: @image-url("quick.svg");
+                size: sm;
+                variant: ghost;
+                tab-stop: false;
+                ring-inset: true;
+                clicked => { root.connect(); }
+                key-pressed(event) => {
+                    if event.text == Key.RightArrow { more.focus(); return accept; }
+                    return reject;
+                }
+            }
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        visible: !root.entry.folder;
+        width: root.entry.folder ? 0px : Theme.h-sm;
+        more := IconButton {
+            label: "Actions for " + root.entry.name;
+            icon: @image-url("more.svg");
+            size: sm;
+            variant: ghost;
+            tab-stop: false;
+            ring-inset: true;
+            expandable: true;
+            expanded: root.menu-open;
+            clicked => {
+                root.menu(self.absolute-position.x, self.absolute-position.y + self.height);
+            }
+            key-pressed(event) => {
+                if event.text == Key.LeftArrow && root.actions { connect-button.focus(); return accept; }
+                return reject;
+            }
+        }
+    }
+}
+
+// The search, the filters and the tree of saved hosts.
+component HostsView inherits Rectangle {
+    property <bool> filters;
+    property <string> menu-id;
+    property <string> menu-name;
+    property <bool> menu-pinned;
+    property <int> menu-ticket;
+
+    function open-menu(row: TreeRow, x: length, y: length) {
+        root.menu-id = row.key;
+        root.menu-name = row.name;
+        root.menu-pinned = row.pinned;
+        HostsUi.selected-host = row.key;
+        menu.open-at(x - root.absolute-position.x, y - root.absolute-position.y);
+    }
+    function act(index: int) {
+        HostsUi.action("", index == 0 ? "connect" : index == 1 ? "copy-ssh" : index == 2 ? "scripts"
+            : index == 3 ? "files" : index == 4 ? "edit" : index == 5 ? "pin" : "ask-delete", root.menu-id);
+    }
+    public function focus-search() { search.focus(); }
+
+    // As the kit's own rows are asked: a row that was scrolled out of view has to
+    // be there before the number changes, or it would not notice.
+    ask-menu := Timer {
+        interval: 0ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.menu-ticket += 1;
+        }
+    }
+
+    VerticalLayout {
+        spacing: 0px;
+        // Where the focus goes in this panel: the search.
+        Entry { name: root.visible ? "area:1" : ""; }
+        HorizontalLayout {
+            padding: Theme.s-3;
+            spacing: Theme.s-2;
+            search := TextField {
+                // The buttons beside it keep their words in a narrow panel.
+                min-width: 48px;
+                label: "Search hosts";
+                hide-label: true;
+                placeholder: "Search hosts…";
+                size: sm;
+                clearable: true;
+                value <=> HostsUi.search;
+                edited(text) => { HostsUi.action("", "search", text); }
+                key-pressed(event) => {
+                    if event.text == Key.DownArrow && HostsUi.tree.length > 0 { list.focus(); return accept; }
+                    return reject;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: HostsUi.sort == 0 ? "A-Z" : HostsUi.sort == 1 ? "Z-A" : "Pin";
+                    label: "Sort hosts: " + (HostsUi.sort == 0 ? "A to Z" : HostsUi.sort == 1 ? "Z to A" : "pinned first");
+                    size: sm;
+                    variant: ghost;
+                    clicked => { HostsUi.action("", "sort", ""); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Filter";
+                    label: "Filter hosts";
+                    size: sm;
+                    variant: HostsUi.pinned-only || HostsUi.tag > 0 ? ButtonVariant.secondary : ButtonVariant.ghost;
+                    expandable: true;
+                    expanded: root.filters;
+                    clicked => { root.filters = !root.filters; }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                MenuButton {
+                    label: "More host actions";
+                    icon: @image-url("more.svg");
+                    icon-only: true;
+                    size: sm;
+                    variant: ghost;
+                    items: [
+                        { label: "Import Termix" },
+                        { label: "Expand all folders" },
+                        { label: "Collapse all folders" },
+                        { label: "Reset sidebar width" },
+                    ];
+                    selected(index) => {
+                        HostsUi.action("", index == 0 ? "import" : index == 1 ? "expand-all"
+                            : index == 2 ? "collapse-all" : "reset-width", "");
+                    }
+                }
+            }
+        }
+        if root.filters: VerticalLayout {
+            padding: Theme.s-3;
+            spacing: Theme.s-3;
+            Checkbox {
+                label: "Pinned hosts only";
+                checked <=> HostsUi.pinned-only;
+                toggled(checked) => { HostsUi.action("", "filters", ""); }
+            }
+            Select {
+                label: "Filter by tag";
+                hide-label: true;
+                size: sm;
+                options: HostsUi.tags;
+                current <=> HostsUi.tag;
+                selected(index) => { HostsUi.action("", "filters", ""); }
+            }
+            if HostsUi.pinned-only || HostsUi.tag > 0: Button {
+                text: "Clear filters";
+                size: sm;
+                variant: ghost;
+                clicked => { HostsUi.action("", "clear-filters", ""); }
+            }
+        }
+        if HostsUi.tree.length == 0: EmptyState {
+            compact: true;
+            title: HostsUi.host-count == 0 ? "No saved hosts" : "No matching hosts";
+            text: HostsUi.host-count == 0 ? "Use + to add a host, or import a Termix export." : "Try another name, address, folder or tag.";
+        }
+        list := List {
+            label: "Saved hosts";
+            kind: ListKind.tree;
+            count: HostsUi.tree.length;
+            active <=> HostsUi.active;
+            searchable: true;
+            row-height: Theme.row-two;
+            find(text) => { return HostsUi.find(text); }
+            activated(index) => {
+                HostsUi.action("", HostsUi.tree[index].folder ? "folder" : "connect", HostsUi.tree[index].key);
+            }
+            toggled(index) => {
+                if HostsUi.tree[index].folder {
+                    HostsUi.action("", "folder", HostsUi.tree[index].key);
+                } else {
+                    HostsUi.selected-host = HostsUi.tree[index].key;
+                }
+            }
+            context(index) => { ask-menu.start(); }
+            for row[index] in HostsUi.tree: HostTreeRow {
+                index: index;
+                state: list.state;
+                entry: row;
+                selected-row: !row.folder && HostsUi.selected-host == row.key;
+                menu-open: menu.is-open && root.menu-id == row.key;
+                menu-ticket: root.menu-ticket;
+                clicked(shift, control) => {
+                    list.press(index, shift, control);
+                    if row.folder {
+                        HostsUi.action("", "folder", row.key);
+                    } else {
+                        HostsUi.selected-host = row.key;
+                    }
+                }
+                activated => { if !row.folder { HostsUi.action("", "connect", row.key); } }
+                expand(open) => { HostsUi.action("", open ? "folder-open" : "folder-close", row.key); }
+                connect => { HostsUi.action("", "connect", row.key); }
+                menu(x, y) => { root.open-menu(row, x, y); }
+                leave => { list.focus(); }
+            }
+        }
+    }
+    menu := Menu {
+        x: 0px;
+        y: 0px;
+        label: "Actions for " + root.menu-name;
+        items: [
+            { label: "Connect" },
+            { label: "Copy SSH command" },
+            { label: "Scripts" },
+            { label: "Files" },
+            { label: "Edit" },
+            { label: root.menu-pinned ? "Unpin" : "Pin" },
+            { label: "Delete…", danger: true, separator: true },
+        ];
+        selected(index) => { root.act(index); }
+        restore-focus => { list.focus(); }
+    }
+}
+
+component Connection inherits Rectangle {
+    in property <string> name;
+    in property <string> detail;
+    in property <int> state;
+    in property <string> state-label;
+    in property <string> open-label;
+    callback opened();
+    min-height: Theme.row-two;
+    background: area.has-hover ? Theme.hover : transparent;
+    area := TouchArea { clicked => { root.opened(); } }
+    // The controls share the name's line, so that the address and the state get
+    // the whole width.
+    VerticalLayout {
+        padding: Theme.s-2;
+        padding-left: Theme.s-5;
+        padding-right: Theme.s-3;
+        spacing: Theme.s-1;
+        HorizontalLayout {
+            spacing: Theme.s-2;
+            // A long name is cut off here and does not push the controls out.
+            Rectangle {
+                clip: true;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                height: open.height;
+                // The name is the way to it by keyboard.
+                open := Button {
+                    x: 0px;
+                    width: self.min-width;
+                    text: root.name;
+                    label: root.open-label;
+                    variant: ghost;
+                    size: sm;
+                    ring-inset: true;
+                    clicked => { root.opened(); }
+                }
+            }
+            @children
+        }
+        HorizontalLayout {
+            padding-left: Theme.s-4;
+            spacing: Theme.s-3;
+            StatusDot {
+                state: root.state == 1 ? DotState.on : root.state == 2 ? DotState.busy
+                    : root.state == 3 ? DotState.bad : DotState.off;
+                label: root.state-label;
+                hide-label: true;
+            }
+            Muted {
+                text: root.detail;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+        }
+    }
+}
+
+export component SidePanel inherits Rectangle {
+    in property <string> sidebar;
+    // The width that was chosen; a narrow window shows its own.
+    in property <int> sidebar-width;
+    in-out property <bool> sidebar-open;
+    in-out property <bool> rail-hover;
+    background: Theme.panel;
+    border-width: 1px;
+    border-color: Theme.line;
+    accessible-role: complementary;
+    accessible-label: root.title;
+    private property <string> title: root.sidebar == "quick" ? "Quick Connect"
+        : root.sidebar == "connections" ? "Connections" : root.sidebar == "import" ? "Import" : "Hosts";
+    // The terminals and tunnels report what changes through these.
+    property <[SessionRow]> sessions: TerminalUi.sessions;
+    changed sessions => { HostsUi.action("", "sessions", ""); }
+    // A preview does not outlive its view.
+    property <bool> importing: root.sidebar == "import";
+    changed importing => { if !self.importing { HostsUi.action("", "import-drop", ""); } }
+    property <string> address: HostsUi.quick-address;
+    changed address => { HostsUi.action("", "quick-parse", ""); }
+
+    VerticalLayout {
+        spacing: 0px;
+        HorizontalLayout {
+            height: Theme.bar-tabs;
+            padding-left: Theme.s-5;
+            padding-right: Theme.s-4;
+            spacing: Theme.s-2;
+            Strong {
+                text: root.title;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    label: "Connections";
+                    icon: @image-url("network.svg");
+                    size: sm;
+                    variant: ghost;
+                    toggle: true;
+                    pressed: root.sidebar == "connections";
+                    clicked => { HostsUi.action("", "show-connections", ""); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: root.sidebar-open ? "‹" : "›";
+                    label: root.sidebar-open ? "Collapse sidebar" : "Keep sidebar open";
+                    size: sm;
+                    variant: ghost;
+                    clicked => {
+                        root.rail-hover = false;
+                        root.sidebar-open = !root.sidebar-open;
+                        HostsUi.action("", "account-settings", "");
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "+";
+                    label: "Add host";
+                    size: sm;
+                    clicked => { HostsUi.action("", "new-host", ""); }
+                }
+            }
+        }
+
+        hosts-view := HostsView {
+            visible: root.sidebar == "hosts";
+            vertical-stretch: 1;
+            min-height: 0px;
+            max-height: root.sidebar == "hosts" ? 100000px : 0px;
+        }
+
+        if root.sidebar == "quick": VerticalLayout {
+            vertical-stretch: 1;
+            Entry { name: "area:1"; }
+            VerticalLayout {
+                padding: Theme.s-5;
+                spacing: Theme.s-4;
+                alignment: start;
+                Muted { text: "One-time SSH connection"; }
+                TextField {
+                    label: "Address";
+                    placeholder: "user@host[:port]";
+                    value <=> HostsUi.quick-address;
+                    accepted(text) => { HostsUi.action("", "quick-connect", ""); }
+                }
+                if HostsUi.quick-named-user == "": TextField {
+                    label: "Username";
+                    value <=> HostsUi.quick-user;
+                    accepted(text) => { HostsUi.action("", "quick-connect", ""); }
+                }
+                if HostsUi.quick-named-user != "": TextField {
+                    label: "Username";
+                    value: HostsUi.quick-named-user;
+                    read-only: true;
+                }
+                if HostsUi.quick-named-port == "": TextField {
+                    label: "Port";
+                    value <=> HostsUi.quick-port;
+                    accepted(text) => { HostsUi.action("", "quick-connect", ""); }
+                }
+                if HostsUi.quick-named-port != "": TextField {
+                    label: "Port";
+                    value: HostsUi.quick-named-port;
+                    read-only: true;
+                }
+                Button {
+                    text: "Connect to Terminal";
+                    variant: primary;
+                    clicked => { HostsUi.action("", "quick-connect", ""); }
+                }
+                Button {
+                    text: "Save as Host";
+                    clicked => { HostsUi.action("", "quick-save", ""); }
+                }
+                Muted {
+                    text: "You are asked for a password or passphrase only if the server needs one. Nothing is saved.";
+                    wrap: word-wrap;
+                }
+            }
+            Rectangle { }
+        }
+
+        if root.sidebar == "connections": VerticalLayout {
+            vertical-stretch: 1;
+            Entry { name: "area:1"; }
+            ScrollView {
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 1px;
+                    if HostsUi.connections.length == 0 && !NetworkUi.active: EmptyState {
+                        compact: true;
+                        title: "No active connections";
+                        text: "Connect to a host to see your terminal sessions here.";
+                    }
+                    for c in HostsUi.connections: Connection {
+                        name: c.name;
+                        detail: c.detail;
+                        state: c.state;
+                        state-label: c.state == 1 ? "Connected" : c.state == 2 ? "Connecting"
+                            : c.state == 3 ? "Connection lost" : "Disconnected";
+                        open-label: "Switch to " + c.name;
+                        opened => { HostsUi.action("", "show-session", c.id); }
+                        if c.live: VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: "Disconnect";
+                                label: "Disconnect " + c.name;
+                                size: sm;
+                                variant: ghost;
+                                clicked => { HostsUi.action("", "disconnect", c.id); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: "×";
+                                label: "Close connection " + c.name;
+                                size: sm;
+                                variant: ghost;
+                                clicked => { HostsUi.action("", "tab-close", c.id); }
+                            }
+                        }
+                    }
+                    for v in NetworkUi.vpns: VerticalLayout {
+                        if v.on || v.busy: Connection {
+                            name: v.name;
+                            detail: "VPN · " + v.state;
+                            state: v.busy ? 2 : 1;
+                            state-label: v.busy ? "Connecting" : "Connected";
+                            open-label: "Open " + v.name + " in Network";
+                            opened => { HostsUi.action("", "network-open", ""); }
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Disconnect";
+                                    label: "Disconnect VPN " + v.name;
+                                    size: sm;
+                                    variant: ghost;
+                                    clicked => { HostsUi.action("", "network-vpn-switch", v.id); }
+                                }
+                            }
+                        }
+                    }
+                    for t in NetworkUi.tunnels: VerticalLayout {
+                        if t.on || t.busy: Connection {
+                            name: t.name;
+                            detail: "Tunnel · " + t.state;
+                            state: t.busy ? 2 : 1;
+                            state-label: t.busy ? "Starting" : "Running";
+                            open-label: "Open " + t.name + " in Network";
+                            opened => { HostsUi.action("", "network-open", ""); }
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: "Stop";
+                                    label: "Stop tunnel " + t.name;
+                                    size: sm;
+                                    variant: ghost;
+                                    clicked => { HostsUi.action("", "network-tunnel-switch", t.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.sidebar == "import": ImportView {
+            vertical-stretch: 1;
+            keys <=> HostsUi.import-keys;
+            busy: HostsUi.import-busy;
+            error: HostsUi.import-error;
+            ready: HostsUi.import-ready;
+            summary: HostsUi.import-summary;
+            key-summary: HostsUi.import-key-summary;
+            warnings: HostsUi.import-warnings;
+            rows: HostsUi.import-rows;
+            verb: HostsUi.import-verb;
+            allowed: HostsUi.import-allowed;
+            choose => { HostsUi.action("", "import-choose", ""); }
+            keys-changed => { HostsUi.action("", "import-drop", ""); }
+            apply => { HostsUi.action("", "import-apply", ""); }
+            cancel => { HostsUi.action("", "import-drop", ""); }
+            close => { HostsUi.action("", "import-close", ""); }
+        }
+
+        Rectangle {
+            height: Theme.bar-status;
+            border-width: 1px;
+            border-color: Theme.line;
+            Muted {
+                x: Theme.s-5;
+                height: parent.height;
+                text: root.sidebar == "connections"
+                    ? HostsUi.connections.length + (HostsUi.connections.length == 1 ? " connection" : " connections")
+                    : HostsUi.host-count + (HostsUi.host-count == 1 ? " host" : " hosts") + " · " + HostsUi.pinned-count + " pinned";
+            }
+        }
+    }
+
+    // The edge: drag it to resize, double click it for the usual width. With the
+    // focus, Left and Right step and Home goes back to the usual width.
+    edge := Rectangle {
+        x: parent.width - self.width;
+        y: Theme.bar-tabs;
+        width: 4px;
+        height: parent.height - self.y;
+        property <bool> by-pointer;
+        background: scope.has-focus && !self.by-pointer ? Theme.accent : transparent;
+        forward-focus: scope;
+        accessible-role: slider;
+        accessible-label: "Resize side panel";
+        accessible-value: root.sidebar-width;
+        accessible-value-minimum: 230;
+        accessible-value-maximum: 460;
+        accessible-value-step: 10;
+        accessible-action-increment => { root.resize(10); }
+        accessible-action-decrement => { root.resize(-10); }
+        accessible-action-set-value(text) => {
+            if text.is-float() { root.resize(round(text.to-float()) - root.sidebar-width); }
+        }
+        scope := FocusScope {
+            focus-lost => { edge.by-pointer = false; }
+            key-pressed(event) => {
+                edge.by-pointer = false;
+                if event.text == Key.RightArrow { root.resize(10); return accept; }
+                if event.text == Key.LeftArrow { root.resize(-10); return accept; }
+                if event.text == Key.Home { HostsUi.action("", "reset-width", ""); return accept; }
+                return reject;
+            }
+            TouchArea {
+                mouse-cursor: col-resize;
+                moved => {
+                    if self.pressed { HostsUi.action("", "resize", round((self.mouse-x - self.pressed-x) / 1px)); }
+                }
+                pointer-event(event) => {
+                    if event.button != PointerEventButton.left { return; }
+                    if event.kind == PointerEventKind.down {
+                        edge.by-pointer = true;
+                        scope.focus();
+                    } else if event.kind == PointerEventKind.up {
+                        HostsUi.action("", "account-settings", "");
+                    }
+                }
+                double-clicked => { HostsUi.action("", "reset-width", ""); }
+            }
+        }
+    }
+
+    // As a drag does it, and saved at once.
+    function resize(by: int) {
+        HostsUi.action("", "resize", by);
+        HostsUi.action("", "account-settings", "");
+    }
+    public function focus-search() { hosts-view.focus-search(); }
+}

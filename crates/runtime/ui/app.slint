@@ -1,691 +1,85 @@
 import "../fonts/JetBrainsMono-Regular.ttf";
-import {
-    Palette, ScrollView, LineEdit, TextEdit, CheckBox, ComboBox
-}
-from "std-widgets.slint";
-import { NetworkPage, NetworkQuestion, VpnChip, NetworkUi } from "network.slint";
-import { RadioGroup, RadioOption, Select, TipHost } from "widgets.slint";
+import { Palette } from "std-widgets.slint";
+import { NetworkPage, NetworkQuestion, NetworkUi } from "network.slint";
+import { ConfirmDialog, FocusEdge, RadioOption, Theme, TipHost, ToastHost, ToastItem } from "widgets.slint";
 export { NetworkUi, NetRow, NeededFile, Tray, TrayMark, TrayVpn } from "network.slint";
-export { DotState, RadioOption } from "widgets.slint";
-export struct ProjectField { label:string, value:string, block:bool }
-export struct HeldRow { review:string, title:string, theirs:string, mine:string, accept-loss:string, keep-loss:string }
-export struct DockerRow { kind:string, id:string, name:string, image:string, status:string, file:string, recovery:bool, can-update:bool }
-export struct HostRow {
-    id:string, name:string, address:string, username:string, port:string, folder:string, tags:string, pinned:bool, group:string
-}
-export struct PaneInfo {
-    id:string, page:string, host-id:string, frame:image, title:string, status:string, live:bool, notice:string, notice-action:string, notice-fix:string,
-    // Empty space below the cursor.
-    room:length
-}
-export struct SshField { label:string, echo:bool, value:string }
-export struct WorkspaceTab { id:string, title:string }
-export struct SessionRow {
-    id:string, title:string, state:string
-}
-export struct FileRow {
-    name:string, detail:string, directory:bool
-}
-component Label inherits Text {
-    color:#e4e5df;
-    font-size:12px;
-    vertical-alignment:center;
-}
-component Muted inherits Label {
-    color:#a5a79e;
-    font-size:11px;
-}
-component Btn inherits Rectangle {
-    in property <bool> enabled:true;
-    opacity:root.enabled ? 1 : 0.45;
-    in property <string> text;
-    in property <string> label:text;
-    in property <bool> accent:false;
-    in property <bool> primary:false;
-    in property <bool> danger:false;
-    in property <bool> flat:false;
-    in property <TextHorizontalAlignment> text-alignment: center;
-    in property <image> icon;
-    in property <length> icon-left:(self.width - 16px)/2;
-    callback clicked;
-    callback selected(bool);
-    accessible-role:button;
-    accessible-label:root.label;
-    accessible-action-default=>{if root.enabled { root.selected(false); root.clicked(); }}
-    forward-focus:button-focus;
-    button-focus := FocusScope {
-        key-pressed(event)=>{if root.enabled && (event.text=="\n" || event.text==" ") {root.selected(event.modifiers.shift);root.clicked();return accept;}return reject;}
-    }
-    min-width:28px;
-    height:30px;
-    horizontal-stretch:0;
-    border-radius:5px;
-    border-width:root.primary && button-focus.has-focus ? 2px : root.flat && !button-focus.has-focus ? 0px : 1px;
-    border-color:button-focus.has-focus ? (root.primary ? #fff1e2 : #ffb478) : root.primary ? #f59145 : root.danger ? #97412e : accent ? #784b29 : #383a35;
-    background:root.primary ? (touch.pressed ? #da7932 : touch.has-hover ? #ffac6d : #f59145) :
-        root.danger ? (touch.pressed ? #59261c : touch.has-hover ? #4a2119 : #341a15) :
-        touch.pressed ? #3a342d : touch.has-hover ? #2c2e29 : accent ? #302217 : root.flat ? transparent : #20211e;
-    HorizontalLayout {
-        padding-left:root.text!="" && root.icon.width>0 ? 28px : root.flat ? 4px : 9px;
-        padding-right:root.flat ? 4px : 9px;
-        Label { text:root.text; font-size:root.text=="×" ? 17px : 12px;
-            color:root.primary ? #19130e : root.danger ? #ff977b : root.accent ? #ffab66 : #d8dad2;
-            overflow:elide; horizontal-alignment:root.text-alignment; }
-    }
-    // The ring of the other buttons would not show on this background.
-    if root.primary && button-focus.has-focus: Rectangle { x:2px; y:2px; width:parent.width - 4px; height:parent.height - 4px; border-radius:3px; border-width:1px; border-color:#19130e; }
-    Image { source:root.icon; width:16px; height:16px; x:root.icon-left; y:(parent.height - self.height)/2; }
-    touch := TouchArea { enabled:root.enabled; mouse-cursor:pointer; pointer-event(event)=>{if event.kind==PointerEventKind.down && event.button==PointerEventButton.left { root.selected(event.modifiers.shift); }} clicked=>{button-focus.focus();root.clicked();} }
-}
-// Takes the focus at the edge of a dialog and hands it on. The hand-over runs after
-// the key, so this also keeps a second Tab that arrives before it.
-component FocusEdge inherits FocusScope {
-    callback reached();
-    width:0px; height:1px;
-    focus-on-click:false;
-    changed has-focus => { if self.has-focus {root.reached();} }
-    key-pressed(event)=>{return event.text==Key.Tab || event.text==Key.Backtab ? accept : reject;}
-}
-// The backdrop of a modal dialog. Tab and Shift+Tab stay inside, Escape dismisses it.
-component Modal inherits Rectangle {
-    // Above 0 while this is the topmost dialog. A new value takes the focus again.
-    in property <int> trap;
-    // Focus something for the user. Without it, the first Tab goes to the first control.
-    callback enter();
-    callback first();
-    callback last();
-    callback dismissed();
-    callback backdrop();
-    // True if the key came too soon to be meant for this dialog.
-    callback typed()->bool;
-    function take() { if root.trap>0 {scope.focus();root.enter();} }
-    changed trap => { root.take(); }
-    init => { root.take(); }
-    background:#040503bb;
-    TouchArea { clicked=>{root.backdrop();} }
-    // The dialog is inside the scope, so Escape also reaches it from a field.
-    scope := FocusScope {
-        focus-on-click:false;
-        focus-on-tab-navigation:false;
-        capture-key-pressed(event)=>{return root.typed() ? accept : reject;}
-        key-pressed(event)=>{
-            if event.text==Key.Escape {
-                // One long press must not close the dialog below as well.
-                if !event.repeat {root.dismissed();}
-                return accept;
-            }
-            if self.has-focus && (event.text==Key.Backtab || (event.text==Key.Tab && event.modifiers.shift)) {root.last();return accept;}
-            if self.has-focus && event.text==Key.Tab {root.first();return accept;}
-            return reject;
-        }
-        FocusEdge { reached=>{root.last();} }
-        @children
-        FocusEdge { reached=>{root.first();} }
-    }
-}
-component RailButton inherits Btn {
-    flat:true;
-    horizontal-stretch:1;
-    border-radius:0;
-    height:38px;
-    icon-left:12px;
-    background:self.accent ? #201b15 : touch.has-hover ? #212121 : transparent;
-    Rectangle { x:0; width:2px; background:root.accent ? #ff9633 : transparent; }
-    if root.width>60px: Label {
-        x:42px; width:parent.width - 50px; height:parent.height;
-        text:root.label;
-        color:root.accent ? #ff9633 : #e4e5df;
-        overflow:elide;
-    }
-    touch := TouchArea {mouse-cursor:pointer;clicked=>{root.clicked();}}
-}
-component Metric inherits Rectangle {
-    in property <string> title;
-    in property <string> value;
-    in property <bool> accent:false;
-    background:#171815;
-    Rectangle { x:0px; width:1px; background:#2c2d28; }
-    VerticalLayout {
-        padding-left:14px; padding-right:8px; padding-top:7px; padding-bottom:7px; spacing:2px;
-        Muted { text:root.title; overflow:elide; }
-        Label { text:root.value; color:root.accent ? #f59145 : #f0f0e9; font-size:17px; font-weight:700; overflow:elide; }
-    }
-}
+export { DotState, RadioOption, ToastItem, Tone } from "widgets.slint";
+import {
+    ProjectField, HeldRow, PaneInfo,
+    SshField, WorkspaceTab, SessionRow, TermView
+} from "types.slint";
+export {
+    ProjectField, HeldRow, PaneInfo,
+    SshField, WorkspaceTab, SessionRow, TermView
+} from "types.slint";
+import { ChangedKeyDialog, MovedHostDialog, SshPromptDialog } from "prompts.slint";
+import { TerminalPane, TerminalUi } from "terminal.slint";
+import { AssistantPane, AssistantUi, McpPane } from "assistant.slint";
+import { ScriptPanel, ScriptsPane, ScriptsUi } from "scripts.slint";
+import { DestinationsPane, FilePanel, FilesPane, FilesUi } from "files.slint";
+import { AccountPane, AccountUi } from "account.slint";
+import { ProjectsPane, ProjectsUi } from "projects.slint";
+import { DockerPane, DockerUi } from "docker.slint";
+import { DashboardPane, DashboardUi } from "dashboard.slint";
+import { SidePanel, HostsUi } from "sidebar.slint";
+import { CloseDialog, DeleteHostDialog, EditorUi, HostEditor } from "editor.slint";
+import { Entry, KeyArea, ShellUi } from "areas.slint";
+import { CommandPalette, HelpSheet, PaletteUi } from "command_palette.slint";
+import { LayoutsPopover, NavRail, PaneHeader, StatusBar, TopBar } from "shell.slint";
+export { AccountUi } from "account.slint";
+export { AssistantUi } from "assistant.slint";
+export { DashboardUi } from "dashboard.slint";
+export { DashRow, ServerCard, ProcRow } from "dashboard.slint";
+export { DockerUi } from "docker.slint";
+export { DockerChart, DockerEntry, DockerGroup, DockerItem, DockerShell } from "docker.slint";
+export { MenuAction } from "widgets.slint";
+export { EditorUi } from "editor.slint";
+export { ConflictItem, Crumb, FileItem, FilePanel, FilesUi, HostChoice, SavedFolder, TransferItem } from "files.slint";
+export { ProjectsUi } from "projects.slint";
+export { PlanRow } from "projects.slint";
+export { ScriptPanel, ScriptsUi } from "scripts.slint";
+export { HostsUi } from "sidebar.slint";
+export { HelpRow, ShellUi } from "areas.slint";
+export { PaletteRow, PaletteUi } from "command_palette.slint";
+export { TerminalUi } from "terminal.slint";
 
-component Field inherits VerticalLayout {
-    in property <string> label;
-    in-out property <string> value;
-    in property <bool> secret:false;
-    in property <string> placeholder;
-    callback focused();
-    forward-focus:input;
-    spacing:3px;
-    Muted {
-        text:root.label;
-        height:16px;
-    }
-    input := LineEdit {
-        changed has-focus => { if self.has-focus {root.focused();} }
-        text<=>root.value;
-        placeholder-text:root.placeholder;
-        accessible-label:root.label;
-        input-type:root.secret ? InputType.password : InputType.text;
-        min-width:0px;
-        height:30px;
-    }
-}
-// The tab owns both hit targets. Dragging never selects, closes or starts a session.
-component TabChip inherits Rectangle {
-    in property <string> title;
-    in property <string> tool;
-    private property <string> full-title:root.tool=="" ? root.title : root.tool+" · "+root.title;
-    in property <bool> active;
-    in property <bool> target;
-    in property <int> index;
-    in property <int> last-index;
-    in property <length> stride;
-    private property <bool> shift;
-    private property <bool> dragging;
-    private property <int> destination;
-    callback select(bool);
-    callback close();
-    callback hint(int);
-    callback reorder(int);
-    border-radius:5px;
-    border-width:1px;
-    border-color:root.target || key-focus.has-focus ? #fcad6a : root.active ? #81502c : hover.has-hover ? #4c4d45 : #30322e;
-    background:root.target ? #52331c : root.active ? #302217 : hover.has-hover ? #292a26 : #1d1e1b;
-    opacity:root.dragging ? 0.72 : 1;
-    accessible-role:button;
-    accessible-label:root.full-title+" · Shift-click to split, drag to reorder";
-    accessible-action-default=>{root.select(false);}
-    key-focus := FocusScope {
-        key-pressed(e)=>{
-            if e.text=="\n" || e.text==" " {root.select(e.modifiers.shift);return accept;}
-            if (e.modifiers.alt || e.modifiers.control) && (e.text==Key.LeftArrow || e.text==Key.RightArrow) {
-                root.reorder(clamp(root.index+(e.text==Key.LeftArrow ? -1 : 1),0,root.last-index));
-                return accept;
-            }
-            return reject;
-        }
-    }
-    if root.tool!="": Image {
-        x:8px; y:8px; width:14px; height:14px;
-        source:root.tool=="Files" ? @image-url("files.svg") : @image-url("scripts.svg");
-    }
-    Label {
-        x:root.tool=="" ? 10px : 27px;
-        width:max(0px,parent.width - self.x - 30px); text:root.title; overflow:elide;
-        color:root.active ? #ffae6b : #dadbd3;
-    }
-    hover := TouchArea {
-        width:parent.width - 29px; mouse-cursor:root.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
-        pointer-event(e)=>{
-            if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {
-                key-focus.focus();root.shift=e.modifiers.shift;root.dragging=false;root.destination=root.index;
-            }
-            if e.kind==PointerEventKind.up && e.button==PointerEventButton.left {
-                root.hint(-1);
-                if root.dragging {
-                    root.dragging=false;
-                    if root.destination!=root.index {root.reorder(root.destination);}
-                } else {root.select(root.shift);}
-            }
-            if e.kind==PointerEventKind.cancel {root.hint(-1);root.dragging=false;}
-        }
-        moved=>{
-            if self.pressed && (root.dragging || abs(self.mouse-x - self.pressed-x)>6px) {
-                root.dragging=true;
-                root.destination=clamp(root.index+round((self.mouse-x - self.pressed-x)/root.stride),0,root.last-index);
-                root.hint(root.destination);
-            }
-        }
-    }
-    Btn {
-        x:parent.width - 28px; y:2px; height:26px; width:26px;
-        flat:true; text:"×"; label:"Close "+root.full-title; clicked=>{root.close();}
-    }
-}
-
-component TerminalPane inherits Rectangle {
-    in property <image> frame;
-    in property <string> title;
-    in property <string> status;
-    private property <bool> offline:root.status=="Ready to connect";
-    callback key(KeyEvent)->EventResult;
-    in property <int> focus-ticket;
-    out property <bool> focused:focus.has-focus;
-    in property <string> notice;
-    in property <string> notice-action;
-    in property <string> notice-fix;
-    in property <length> room;
-    callback activated();
-    callback reconnect();
-    callback resume();
-    callback edit();
-    callback host-key();
-    changed focus-ticket => { if self.focus-ticket>0 {focus.focus();} }
-    init => { if self.focus-ticket>0 {focus.focus();} }
-    clip:true;
-    callback scroll(float);
-    out property <length> content-width:display.width;
-    out property <length> content-height:display.height;
-    background:#0b0d0b;
-    VerticalLayout {
-        spacing:0px;
-        Rectangle {
-            height:28px;
-            background:focus.has-focus ? #2b2016 : #191a17;
-            HorizontalLayout {
-                padding-left:12px;
-                padding-right:12px;
-                spacing:8px;
-                Label{
-                    text:root.title;
-                    color:focus.has-focus ? #ffa761 : #e4e5df;
-                    overflow:elide;
-                    horizontal-stretch:1;
-                }
-                Muted{
-                    text:root.offline ? "Offline" : root.status;
-                    overflow:elide;
-                    horizontal-alignment:right;
-                }
-            }
-        }
-        display := Rectangle {
-            background:#0f131c;
-            if !root.offline: Image {
-                // One frame pixel for each logical pixel. The rest stays background:
-                // stretching a whole number of columns to the pane smears the text.
-                x:0px; y:min(banner.height,root.room);
-                width:root.frame.width * 1px; height:root.frame.height * 1px;
-                source:root.frame;
-                image-fit:fill;
-            }
-            // Lies over the screen, so that the remote program sees no resize. A short
-            // screen moves down below it. A full one keeps its last lines visible.
-            // It comes before the terminal, which keeps Tab for the shell.
-            banner := Rectangle {
-                visible:root.notice!="";
-                x:0px; y:0px; width:100%;
-                height:self.visible ? min(parent.height,max(38px,words.preferred-height + 12px)) : 0px;
-                clip:true;
-                background:#261f18;
-                accessible-role:text;
-                accessible-label:root.notice;
-                Rectangle { y:parent.height - 1px; height:1px; background:#4a3522; }
-                HorizontalLayout {
-                    padding-left:12px; padding-right:4px; spacing:4px;
-                    words := Muted { text:root.notice; wrap:word-wrap; horizontal-stretch:1; color:#ffb276; }
-                    if root.notice-fix=="host-key": VerticalLayout { alignment:center; Btn { text:"Host key…"; danger:true; clicked=>{root.host-key();} } }
-                    if root.notice-fix=="edit": VerticalLayout { alignment:center; Btn { text:"Edit host"; accent:true; clicked=>{root.edit();} } }
-                    if root.notice-action=="retry": VerticalLayout { alignment:center; Btn { text:"Retry"; primary:true; clicked=>{root.activated();root.reconnect();} } }
-                    if root.notice-action=="resume": VerticalLayout { alignment:center; Btn { text:"Reconnect"; primary:true; clicked=>{root.activated();focus.focus();root.resume();} } }
-                }
-            }
-            focus := FocusScope {
-                y:banner.height; height:parent.height - self.y;
-                key-pressed(event)=>{
-                    return root.key(event);
-                }
-            }
-            TouchArea {
-                y:banner.height; height:parent.height - self.y;
-                clicked=>{
-                    root.activated(); focus.focus();
-                }
-                scroll-event(event)=>{
-                    root.scroll(event.delta-y / 1px);
-                    return accept;
-                }
-            }
-            if root.offline: Btn {
-                x:(parent.width - self.width)/2;
-                y:(parent.height - self.height)/2;
-                width:102px; icon:@image-url("scripts.svg"); icon-left:11px;
-                accent:true; text:"Connect"; label:"Connect to "+root.title;
-                clicked=>{root.activated(); root.reconnect();}
-            }
-        }
-    }
-}
-// A question of the SSH engine. The caller sends the answer and shows the next one.
-component SshPromptDialog inherits Modal {
-    in property <string> prompt-id;
-    in property <string> kind;
-    in property <string> target;
-    in property <string> title;
-    in property <string> detail;
-    in property <string> fingerprint;
-    in property <string> notice;
-    in property <bool> conflict;
-    in property <bool> warn;
-    in property <bool> can-remember;
-    in-out property <bool> remember;
-    in property <[SshField]> fields;
-    in property <[RadioOption]> choices;
-    in property <[string]> options;
-    in-out property <int> choice;
-    in property <int> count;
-    callback trust();
-    callback trust-once();
-    callback submit();
-    private property <int> focused;
-    private property <int> field-ticket;
-    function focus-field(index:int) { root.focused=index; root.field-ticket+=1; }
-    // Trusting a key is never the default. It takes a click or Tab.
-    enter=>{ if root.fields.length>0 || root.kind=="choice" {root.focus-field(0);} else {cancel-button.focus();} }
-    first=>{ root.enter(); }
-    last=>{ confirm-button.focus(); }
-    // While the dialog closes, the focus already belongs to something else.
-    changed prompt-id => { if root.prompt-id!="" && root.trap>0 { root.enter(); } }
-    Rectangle {
-        width:min(528px,parent.width - 40px);
-        height:min(parent.height - 24px,body.preferred-height + 62px);
-        x:(parent.width - self.width)/2;
-        y:(parent.height - self.height)/2;
-        background:#191a17; border-radius:5px; border-width:1px;
-        border-color:root.conflict ? #97412e : #946431;
-        accessible-role:groupbox;
-        accessible-label:root.title;
-        VerticalLayout {
-            ScrollView {
-                vertical-stretch:1;
-                body := VerticalLayout {
-                    width:parent.visible-width;
-                    padding:16px; spacing:10px; alignment:start;
-                    HorizontalLayout {
-                        Label { text:root.title; font-size:18px; wrap:word-wrap; horizontal-stretch:1; }
-                        if root.count>1: Muted { text:"1 of "+root.count; horizontal-alignment:right; }
-                    }
-                    Label { text:root.target; wrap:word-wrap; color:#ffab66; }
-                    if root.detail!="": Muted { text:root.detail; wrap:word-wrap; color:root.conflict || root.warn ? #ff977b : #a5a79e; }
-                    if root.fingerprint!="": Rectangle {
-                        background:#10110f; border-width:1px; border-color:#30312c; border-radius:4px;
-                        VerticalLayout { padding:9px; Label { text:root.fingerprint; wrap:char-wrap; } }
-                    }
-                    for field[index] in root.fields: VerticalLayout {
-                        spacing:3px;
-                        private property <int> ticket:root.field-ticket;
-                        changed ticket => { if root.focused==index && root.prompt-id!="" { input.focus(); } }
-                        Muted { text:field.label; wrap:word-wrap; }
-                        input := LineEdit {
-                            height:32px;
-                            text<=>field.value;
-                            input-type:field.echo ? InputType.text : InputType.password;
-                            accessible-label:field.label;
-                            init=>{if index==0 && root.trap>0 {self.focus();}}
-                            // An input method does not send its text as keys.
-                            edited=>{if root.typed() {field.value="";}}
-                            changed has-focus => { if self.has-focus { root.focused=index; } }
-                            accepted=>{
-                                if index<root.fields.length - 1 { root.focus-field(index+1); }
-                                else { root.submit(); }
-                            }
-                        }
-                    }
-                    if root.kind=="choice": FocusScope {
-                        focus-on-click:false; focus-on-tab-navigation:false;
-                        // Enter sends what is marked, as in a field.
-                        key-pressed(event)=>{if event.text==Key.Return {if !event.repeat {root.submit();} return accept;} return reject;}
-                        VerticalLayout {
-                            if root.choices.length>0: RadioGroup {
-                                private property <int> ticket:root.field-ticket;
-                                changed ticket => { self.focus(); }
-                                init=>{if root.trap>0 {self.focus();}}
-                                label:root.detail; options:root.choices; current<=>root.choice;
-                            }
-                            // Too many to see at once.
-                            if root.choices.length==0: Select {
-                                private property <int> ticket:root.field-ticket;
-                                changed ticket => { self.focus(); }
-                                init=>{if root.trap>0 {self.focus();}}
-                                label:root.detail; hide-label:true; options:root.options; current<=>root.choice;
-                            }
-                        }
-                    }
-                    if root.can-remember && root.kind!="certificate": CheckBox { text:root.kind=="choice" ? "Remember this choice" : "Remember on this device"; checked<=>root.remember; }
-                }
-            }
-            HorizontalLayout {
-                height:46px; padding:16px; padding-top:0px; spacing:10px;
-                // Always has its place, so that no button moves when it appears.
-                Muted { text:root.notice; wrap:word-wrap; overflow:elide; horizontal-stretch:1; color:#e8a858; }
-                cancel-button := Btn { text:"Cancel"; clicked=>{root.dismissed();} }
-                // A changed certificate has one way on, and a pin that cannot be saved too.
-                if root.kind=="certificate" && !root.conflict && root.can-remember: Btn { text:"Trust once"; clicked=>{root.trust-once();} }
-                confirm-button := Btn {
-                    private property <bool> certificate:root.kind=="certificate";
-                    private property <bool> trusting:root.kind=="host-key" || self.certificate;
-                    text:self.certificate ? (root.conflict ? "Trust the new certificate" : root.can-remember ? "Trust & remember" : "Trust once") :
-                        self.trusting ? (root.conflict ? "Trust anyway" : "Trust & connect") : root.kind=="passphrase" ? "Unlock" : "Continue";
-                    primary:!self.danger; danger:self.trusting && root.conflict;
-                    clicked=>{if self.certificate && !root.can-remember {root.trust-once();} else if self.trusting {root.trust();} else {root.submit();}}
-                }
-            }
-        }
-    }
-}
-// A changed host key is never a question. Forgetting the old one takes two steps,
-// and neither is the default. The button of the second step is somewhere else, so that
-// a double click cannot reach it.
-component ChangedKeyDialog inherits Modal {
-    in property <string> server;
-    in property <string> offered;
-    in property <string> stored;
-    in property <bool> confirm;
-    callback forget();
-    callback forget-confirmed();
-    callback keep();
-    enter=>{ close-button.focus(); }
-    first=>{ close-button.focus(); }
-    last=>{ forget-button.focus(); }
-    changed confirm => { if root.confirm && root.trap>0 { close-button.focus(); } }
-    Rectangle {
-        width:min(560px,parent.width - 40px);
-        height:min(parent.height - 24px,body.preferred-height + 62px);
-        x:(parent.width - self.width)/2;
-        y:(parent.height - self.height)/2;
-        background:#191a17; border-radius:5px; border-width:1px; border-color:#97412e;
-        accessible-role:groupbox;
-        accessible-label:"Host key changed";
-        VerticalLayout {
-            ScrollView {
-                vertical-stretch:1;
-                body := VerticalLayout {
-                    width:parent.visible-width;
-                    padding:16px; spacing:10px; alignment:start;
-                    Label { text:root.confirm ? "Forget the old key?" : "WARNING: host key changed"; font-size:18px; color:#ff977b; overflow:elide; }
-                    Label { text:root.server; wrap:word-wrap; color:#ffab66; }
-                    Muted {
-                        text:root.confirm ? "Only continue if the server's administrator confirmed the new fingerprint. This closes open connections to the server. The next connection asks you to check its key like a new server." :
-                            "This server presented a different key than before, so the connection was refused. Someone may be intercepting it, or the server was reinstalled. Ask the server's administrator for the new fingerprint.";
-                        wrap:word-wrap;
-                    }
-                    Muted { text:"Trusted until now"; }
-                    Label { text:root.stored; wrap:char-wrap; }
-                    Muted { text:"Presented now"; }
-                    Label { text:root.offered; wrap:char-wrap; color:#ff977b; }
-                }
-            }
-            Rectangle {
-                height:46px;
-                close-button := Btn {
-                    x:root.confirm ? parent.width - self.width - 16px : forget-button.x - self.width - 10px; y:0px;
-                    width:self.preferred-width;
-                    text:root.confirm ? "Keep the old key" : "Close"; accent:true;
-                    clicked=>{if root.confirm {root.keep();} else {root.dismissed();}}
-                }
-                forget-button := Btn {
-                    x:root.confirm ? 16px : parent.width - self.width - 16px; y:0px;
-                    width:self.preferred-width;
-                    text:root.confirm ? "Forget old key" : "Forget old key…"; danger:true;
-                    clicked=>{if root.confirm {root.forget-confirmed();} else {root.forget();}}
-                }
-            }
-        }
-    }
-}
-// A saved host that points somewhere else than when it was last used.
-component MovedHostDialog inherits Modal {
-    in property <string> name;
-    in property <string> from;
-    in property <string> to;
-    callback confirm();
-    enter=>{ cancel-button.focus(); }
-    first=>{ cancel-button.focus(); }
-    last=>{ connect-button.focus(); }
-    Rectangle {
-        width:min(528px,parent.width - 40px);
-        height:min(parent.height - 24px,body.preferred-height + 62px);
-        x:(parent.width - self.width)/2;
-        y:(parent.height - self.height)/2;
-        background:#191a17; border-radius:5px; border-width:1px; border-color:#946431;
-        accessible-role:groupbox;
-        accessible-label:"Destination changed";
-        VerticalLayout {
-            ScrollView {
-                vertical-stretch:1;
-                body := VerticalLayout {
-                    width:parent.visible-width;
-                    padding:16px; spacing:10px; alignment:start;
-                    Label { text:"Connect to the new destination?"; font-size:18px; overflow:elide; }
-                    Label { text:root.name; wrap:word-wrap; color:#ffab66; }
-                    Muted { text:"This saved host changed since you last used it here, for example through sync. Check the destination before you connect."; wrap:word-wrap; }
-                    Muted { text:"Until now"; }
-                    Label { text:root.from; wrap:char-wrap; }
-                    Muted { text:"New destination"; }
-                    Label { text:root.to; wrap:char-wrap; color:#ffab66; }
-                }
-            }
-            HorizontalLayout {
-                height:46px; padding:16px; padding-top:0px; spacing:10px;
-                Rectangle {}
-                cancel-button := Btn { text:"Cancel"; clicked=>{root.dismissed();} }
-                connect-button := Btn { text:"Connect"; primary:true; clicked=>{root.confirm();} }
-            }
-        }
-    }
-}
-// Offers values for the field next to it. It has no selection of its own.
-component PickList inherits ComboBox {
-    current-index:-1;
-    changed current-index => { if self.current-index!=-1 {self.current-index=-1;} }
-}
-component BusyBar inherits Rectangle {
-    clip:true;
-    background:#2c2d28;
-    accessible-role:progress-indicator;
-    accessible-label:"Working";
-    Rectangle {
-        width:parent.width * 0.3;
-        x:-self.width + (parent.width + self.width) * mod(animation-tick(),1.6s) / 1.6s;
-        background:#f59145;
-    }
-}
-// Tool output that follows its end until the user scrolls up.
-component OutputLog inherits TextEdit {
-    private property <length> last-height;
-    read-only:true;
-    width:100%; height:100%;
-    wrap:no-wrap;
-    font-size:12px;
-    accessible-label:"Tool output";
-    function show-end() {
-        // The text input scrolls back to its cursor, so the cursor moves too.
-        self.set-selection-offsets(1000000000,1000000000);
-        self.content-y=min(0px,self.visible-height - self.content-height);
-        self.last-height=self.content-height;
-    }
-    init => { root.show-end(); }
-    changed text => {
-        if self.text=="" || self.content-y <= self.visible-height - self.last-height + 24px { root.show-end(); }
-        self.last-height=self.content-height;
-    }
-}
-// Keep each tool usable when the user drags a divider past its controls.
-component ToolPane inherits ScrollView {
-    in property <length> usable-width:460px;
-    in property <length> usable-height:350px;
-    content-width:max(self.visible-width, root.usable-width);
-    content-height:max(self.visible-height, root.usable-height);
-}
-
-export struct ToolPanel {
-    feedback:string,
-    id:string,
-    page:string,
-    script-names:[string],
-    script-folders:[string],
-    script-target:string,
-    script-name:string,
-    script-command:string,
-    script-directory:string,
-    script-parameters:[string],
-    script-parameter-count:int,
-    script-v0:string,
-    script-v1:string,
-    script-v2:string,
-    script-v3:string,
-    script-preview:string,
-    script-mode:string,
-    script-delete:bool,
-    file-target:string,
-    conflict-message:string,
-    files:[FileRow],
-    bookmarks:[string],
-    bookmarks-open:bool,
-    file-protocol:string,
-    remote-path:string,
-    ftp-password:string,
-    local-path:string,
-    new-folder:string,
-    overwrite-open:bool,
-    upload-paused:bool,
-    upload-locked:bool,
-    keep-both-allowed:bool,
-    file-busy:bool,
-}
 export component MainWindow inherits Window {
-    in-out property <string> project-source;
-    in-out property <string> project-branch;
-    in-out property <[string]> project-files;
-    in-out property <[string]> project-recent;
-    in-out property <int> project-index:-1;
-    // A new list makes its ComboBox select the first file, although none is open.
-    changed project-index => { if root.project-index!=-1 && root.project-file=="" && !root.project-busy {root.project-index=-1;} }
-    in-out property <string> project-file;
-    in-out property <string> project-text;
-    in-out property <string> project-before;
-    in-out property <string> project-detail:"Open a local folder or clone a GitHub repository to get started.";
-    in-out property <string> project-review;
-    in-out property <string> project-review-action;
-    in-out property <[string]> project-inventories;
-    in-out property <[ProjectField]> project-fields;
-    in-out property <bool> project-busy;
-    in-out property <bool> project-trust;
-    in-out property <bool> project-form:true;
-    in-out property <string> project-inventory;
-    in-out property <string> project-limit:"all";
-    in-out property <string> project-tags;
-    in-out property <string> project-output;
-    in-out property <bool> project-show-output;
-    in property <string> project-running;
-    in property <string> project-running-name;
-    in-out property <bool> project-stopping;
-    in property <string> project-tool-status;
-    in property <bool> project-checking-tools;
-    in property <bool> project-no-terraform;
-    in property <bool> project-no-ansible;
-    in property <bool> project-no-git;
-    // Local folders open without Git.
-    pure callback project-clones(string)->bool;
+    in-out property <string> project-source <=> ProjectsUi.source;
+    in-out property <string> project-branch <=> ProjectsUi.branch;
+    in-out property <[string]> project-files <=> ProjectsUi.files;
+    in-out property <[string]> project-recent <=> ProjectsUi.recent;
+    in-out property <int> project-index <=> ProjectsUi.index;
+    in-out property <string> project-file <=> ProjectsUi.file;
+    in-out property <string> project-text <=> ProjectsUi.text;
+    in-out property <string> project-before <=> ProjectsUi.before;
+    in-out property <string> project-detail <=> ProjectsUi.detail;
+    in-out property <string> project-review <=> ProjectsUi.review;
+    in-out property <string> project-review-action <=> ProjectsUi.review-action;
+    in-out property <[string]> project-inventories <=> ProjectsUi.inventories;
+    in-out property <[ProjectField]> project-fields <=> ProjectsUi.fields;
+    in-out property <bool> project-busy <=> ProjectsUi.busy;
+    in-out property <bool> project-trust <=> ProjectsUi.trust;
+    in-out property <bool> project-form <=> ProjectsUi.form;
+    in-out property <string> project-inventory <=> ProjectsUi.inventory;
+    in-out property <string> project-limit <=> ProjectsUi.limit;
+    in-out property <string> project-tags <=> ProjectsUi.tags;
+    in-out property <string> project-output <=> ProjectsUi.output;
+    in-out property <bool> project-show-output <=> ProjectsUi.show-output;
+    in-out property <string> project-running <=> ProjectsUi.running;
+    in-out property <string> project-running-name <=> ProjectsUi.running-name;
+    in-out property <bool> project-stopping <=> ProjectsUi.stopping;
+    in-out property <string> project-tool-status <=> ProjectsUi.tool-status;
+    in-out property <bool> project-checking-tools <=> ProjectsUi.checking-tools;
+    in-out property <bool> project-no-terraform <=> ProjectsUi.no-terraform;
+    in-out property <bool> project-no-ansible <=> ProjectsUi.no-ansible;
+    in-out property <bool> project-no-git <=> ProjectsUi.no-git;
+    in-out property <bool> palette-open <=> PaletteUi.open;
+    in-out property <bool> help-open;
     in-out property <string> close-warning;
     in property <string> close-warning-text;
     in property <string> close-warning-button;
-    in property <bool> diagnostics-busy;
-    in property <string> diagnostics-notice;
+    in-out property <bool> diagnostics-busy <=> AccountUi.diagnostics-busy;
+    in-out property <string> diagnostics-notice <=> AccountUi.diagnostics-notice;
     init => { Palette.color-scheme = ColorScheme.dark; }
     // Elsewhere the rail and Ctrl+Q do this. Without it, macOS would end the program
     // itself, with a VPN still up.
@@ -700,39 +94,36 @@ export component MainWindow inherits Window {
     background:#0d0e0c;
     default-font-family:"JetBrains Mono";
     default-font-size:12px;
-    in-out property <[ToolPanel]> tool-panels;
-    callback tool-action(string,string,string);
-    in-out property <[string]> script-names;
-    in-out property <[string]> script-folders;
-    in-out property <string> script-target;
-    in-out property <string> script-name;
-    in-out property <string> script-command;
-    in-out property <string> script-directory;
-    in-out property <[string]> script-parameters;
-    in-out property <int> script-parameter-count;
-    in-out property <string> script-v0;
-    in-out property <string> script-v1;
-    in-out property <string> script-v2;
-    in-out property <string> script-v3;
-    in-out property <string> script-preview;
-    in-out property <string> script-mode;
-    in-out property <bool> script-delete;
+    in-out property <[FilePanel]> file-panels <=> FilesUi.panels;
+    in-out property <[ScriptPanel]> script-panels <=> ScriptsUi.panels;
+    in-out property <[string]> script-names <=> ScriptsUi.names;
+    in-out property <[string]> script-folders <=> ScriptsUi.folders;
+    in-out property <string> script-target <=> ScriptsUi.target;
+    in-out property <string> script-name <=> ScriptsUi.name;
+    in-out property <string> script-command <=> ScriptsUi.command;
+    in-out property <string> script-directory <=> ScriptsUi.directory;
+    in-out property <[string]> script-parameters <=> ScriptsUi.parameters;
+    in-out property <int> script-parameter-count <=> ScriptsUi.parameter-count;
+    in-out property <string> script-v0 <=> ScriptsUi.v0;
+    in-out property <string> script-v1 <=> ScriptsUi.v1;
+    in-out property <string> script-v2 <=> ScriptsUi.v2;
+    in-out property <string> script-v3 <=> ScriptsUi.v3;
+    in-out property <string> script-preview <=> ScriptsUi.preview;
+    in-out property <string> script-mode <=> ScriptsUi.mode;
+    in-out property <bool> script-delete <=> ScriptsUi.deleting;
     // No window is on the screen, so nothing has to be kept up to date for it.
     in property <bool> window-hidden;
-    in-out property <string> version-text;
-    in-out property <string> uptime-text;
-    in-out property <int> pinned-count;
-    in-out property <int> host-page:0;
-    in-out property <int> host-pages:1;
-    in-out property <string> file-target;
-    in-out property <string> conflict-message;
-    in-out property <[HostRow]> hosts;
-    in-out property <[SessionRow]> sessions;
-    in-out property <[FileRow]> files;
-    in-out property <[string]> bookmarks;
-    in-out property <bool> bookmarks-open:false;
+    in-out property <string> version-text <=> DashboardUi.version-text;
+    in-out property <string> uptime-text <=> DashboardUi.uptime-text;
+    in-out property <int> pinned-count <=> HostsUi.pinned-count;
+    in-out property <[SessionRow]> sessions <=> TerminalUi.sessions;
     in-out property <string> view:"dashboard";
-    in-out property <[PaneInfo]> panes;
+    in-out property <[PaneInfo]> panes <=> TerminalUi.panes;
+    // Beside `panes`, with the same index: a terminal's row images and where its
+    // screen stands, both empty for a page. Not part of PaneInfo, so that a new
+    // row does not evaluate the whole pane again.
+    in property <[[image]]> pane-lines;
+    in property <[TermView]> pane-views;
     out property <string> workspace-active:panes.length>0 ? panes[0].id : "dashboard";
     in-out property <[WorkspaceTab]> workspace-tabs;
     callback navigate(string);
@@ -745,7 +136,23 @@ export component MainWindow inherits Window {
     in-out property <[string]> layout-names;
     in-out property <string> layout-name;
     in-out property <string> layout-notice;
-    private property <string> delete-layout;
+    in-out property <string> delete-layout;
+    // Messages. `R/desktop/notice.rs` keeps the list and says them.
+    in property <[ToastItem]> toasts;
+    in property <string> toast-polite;
+    in property <string> toast-assertive;
+    callback toast-dismissed(id: string);
+    // The button of a message was pressed.
+    callback toast-acted(id: string);
+    // Tabs with a running session that wait for a yes to be closed.
+    in property <[string]> close-tab-names;
+    // The pane in use: its page is marked in the rail.
+    in-out property <int> focused-pane;
+    private property <string> focused-page: panes.length == 0 ? "" : panes[root.focused-pane < panes.length ? root.focused-pane : 0].page;
+    // The counts of the status bar, the second with the tab that a click opens.
+    in property <int> connected-count;
+    in property <int> transfer-count;
+    in property <string> transfer-tab;
     in-out property <bool> ai-open;
     private property <bool> ai-wide;
     private property <length> ai-width:min(root.workspace-width,root.ai-wide ? max(480px,root.workspace-width * 0.59) : 380px);
@@ -799,13 +206,15 @@ export component MainWindow inherits Window {
         root.sidebar=mode;
         root.sidebar-open=true;
         root.rail-hover=false;
+        // What the list of connections shows is read when it opens.
+        if mode=="connections" { HostsUi.action("","connections-shown",""); }
         root.action("account-settings","");
     }
-    in-out property <string> search;
-    in-out property <string> selected-host;
+    in-out property <string> search <=> HostsUi.search;
+    in-out property <string> selected-host <=> HostsUi.selected-host;
     in-out property <string> status:"Ready";
-    in-out property <string> activity;
-    in-out property <int> host-count;
+    in-out property <string> activity <=> DashboardUi.activity;
+    in-out property <int> host-count <=> HostsUi.host-count;
     out property <bool> split:panes.length>1;
     in-out property <bool> split-vertical:false;
     private property <bool> narrow-tools:workspace-body.width<880px && panes.length==2 && (panes[0].page!="terminal" || panes[1].page!="terminal");
@@ -814,79 +223,112 @@ export component MainWindow inherits Window {
     in-out property <float> cross-ratio:0.5;
     private property <length> divider-x:round(workspace-body.width * (root.stacked ? root.cross-ratio : root.split-ratio) / 1px) * 1px;
     private property <length> divider-y:round(workspace-body.height * (root.stacked ? root.split-ratio : root.cross-ratio) / 1px) * 1px;
-    in-out property <int> terminal-index;
+    in-out property <int> terminal-index <=> TerminalUi.index;
     private property <int> focus-ticket;
-    private property <PaneInfo> current-terminal:root.terminal-index<panes.length ? panes[root.terminal-index] : {id:"",page:"",host-id:"",frame:@image-url("quick.svg"),title:"",status:"",live:false,notice:"",notice-action:"",notice-fix:"",room:0px};
+    // Another pane was entered: a terminal that is made again must not take the keys.
+    private property <bool> terminal-waits;
+    public function leave-terminals() { root.terminal-waits=true; }
+    // Every pane of a split has a header. A terminal draws its own.
+    pure public function pane-top() -> length { return root.split ? Theme.bar-pane : 0px; }
     // The terminal that gets the keys, or -1.
     private property <int> terminal-focus:-1;
-    out property <bool> terminal-focused:root.terminal-focus>=0;
-    callback terminal-key(int,KeyEvent)->bool;
+    out property <bool> terminal-focused:root.terminal-focus>=0 && root.terminal-focus<root.panes.length && root.panes[root.terminal-focus].page=="terminal";
+    out property <int> terminal-focus-index:root.terminal-focus;
+    private property <string> job: ProjectsUi.running!="" ? ProjectsUi.running-name : DockerUi.running ? "Docker job running" : "";
+    private property <bool> sync-attention: root.account-held.length>0 || root.account-detail.starts-with("Sync needs attention");
+    // The areas in the order of Tab: rail, side panel, tabs, workspace, assistant,
+    // status bar, message.
+    public function area-present(area: int) -> bool {
+        return area == 1 ? root.sidebar-open || root.rail-hover : area == 4 ? root.ai-open
+            : area == 5 ? root.connected-count > 0 || NetworkUi.tunnel-count > 0 || root.transfer-count > 0 || root.job != "" || root.sync-attention
+            : area == 6 ? root.toasts.length > 0 : true;
+    }
+    // Escape from an area closes what lies over it. Otherwise it goes on.
+    public function escape(area: int) -> bool {
+        if root.ai-open && (area == 4 || (area == 3 && root.ai-overlay)) {
+            root.ai-open = false;
+            ShellUi.open-pane();
+            return true;
+        }
+        if root.rail-hover && (area == 0 || area == 1) {
+            root.rail-hover = false;
+            return true;
+        }
+        return false;
+    }
+    public function search-hosts() {
+        root.show-sidebar("hosts");
+        ShellUi.enter = "area:1";
+    }
+    public function show-quick() {
+        root.show-sidebar("quick");
+        ShellUi.enter = "area:1";
+    }
+    public function focus-message() { toast-host.focus-first-toast(); }
     callback focus-terminal(int);
-    focus-terminal(index)=>{root.terminal-index=index;root.focus-ticket+=1;}
-    callback terminal-scroll(int,float);
+    focus-terminal(index)=>{root.terminal-index=index;root.terminal-waits=false;root.focus-ticket+=1;}
     callback action(string,string);
-    in-out property <string> account-client-id;
-    in-out property <string> account-token;
-    in-out property <string> account-passphrase;
-    in-out property <string> account-repo;
-    in-out property <string> account-ticket;
-    in-out property <string> account-login;
-    in-out property <string> account-code;
-    in-out property <string> account-detail;
-    in-out property <string> account-last-sync:"Never synced";
-    in-out property <bool> account-configured:false;
-    in-out property <bool> account-managed:false;
-    in-out property <bool> account-choose-oauth:false;
-    in-out property <bool> account-oauth:false;
-    in-out property <bool> account-cli-available:false;
-    in-out property <int> account-checks-left:0;
-    in-out property <bool> account-needs-setup:false;
-    in-out property <bool> account-automatic:false;
-    in-out property <bool> account-remembered:false;
-    in-out property <bool> account-remember:false;
-    in-out property <bool> account-busy:false;
-    in-out property <bool> account-request-busy:false;
-    in property <[HeldRow]> account-held;
+    in-out property <string> account-client-id <=> AccountUi.client-id;
+    in-out property <string> account-token <=> AccountUi.token;
+    in-out property <string> account-passphrase <=> AccountUi.passphrase;
+    in-out property <string> account-repo <=> AccountUi.repo;
+    in-out property <string> account-ticket <=> AccountUi.ticket;
+    in-out property <string> account-login <=> AccountUi.login;
+    in-out property <string> account-code <=> AccountUi.code;
+    in-out property <string> account-detail <=> AccountUi.detail;
+    in-out property <string> account-last-sync <=> AccountUi.last-sync;
+    in-out property <bool> account-configured <=> AccountUi.configured;
+    in-out property <bool> account-managed <=> AccountUi.managed;
+    in-out property <bool> account-choose-oauth <=> AccountUi.choose-oauth;
+    in-out property <bool> account-oauth <=> AccountUi.oauth;
+    in-out property <bool> account-cli-available <=> AccountUi.cli-available;
+    in-out property <int> account-checks-left <=> AccountUi.checks-left;
+    in-out property <bool> account-needs-setup <=> AccountUi.needs-setup;
+    in-out property <bool> account-automatic <=> AccountUi.automatic;
+    in-out property <bool> account-remembered <=> AccountUi.remembered;
+    in-out property <bool> account-remember <=> AccountUi.remember;
+    in-out property <bool> account-busy <=> AccountUi.busy;
+    in-out property <bool> account-request-busy <=> AccountUi.request-busy;
+    in-out property <[HeldRow]> account-held <=> AccountUi.held;
     // "keep:" or "accept:" and the review that waits for a second click.
-    in-out property <string> account-hold-confirm;
-    private property <bool> account-working:root.account-busy || root.account-request-busy;
+    in-out property <string> account-hold-confirm <=> AccountUi.hold-confirm;
     // Both only show what the account does by itself.
     out property <bool> account-polls: !root.window-hidden
         && (root.page-shown("account") || root.account-automatic || root.account-busy || root.account-code!="");
     out property <bool> account-checks: !root.window-hidden
         && root.page-shown("account") && root.account-needs-setup && root.account-checks-left>0;
-    Timer { interval:root.account-busy || root.account-code!="" ? 5000ms : 15000ms; running:root.account-polls; triggered=>{root.action("account-poll","");} }
-    Timer { interval:10000ms; running:root.account-checks; triggered=>{root.account-checks-left -= 1; if !root.account-working {root.action("account-check-install","");}} }
+    Timer { interval:root.account-busy || root.account-code!="" ? 5000ms : 15000ms; running:root.account-polls; triggered=>{AccountUi.action("","account-poll","");} }
+    Timer { interval:10000ms; running:root.account-checks; triggered=>{root.account-checks-left -= 1; if !AccountUi.working {AccountUi.action("","account-check-install","");}} }
 
-    in-out property <bool> editor-open;
-    in-out property <string> edit-id;
-    in-out property <string> edit-name;
-    in-out property <string> edit-address;
-    in-out property <string> edit-port:"22";
-    in-out property <string> edit-user;
-    in-out property <string> edit-folder;
-    in-out property <string> edit-tags;
-    in-out property <string> edit-key;
-    in-out property <bool> edit-pinned;
-    in-out property <bool> edit-key-attached;
-    in-out property <bool> edit-key-new;
-    in-out property <bool> edit-key-remove;
-    in-out property <bool> delete-open;
-    in-out property <string> edit-password;
-    in-out property <string> edit-passphrase;
-    in-out property <bool> edit-remember;
-    in-out property <bool> edit-saved-password;
-    in-out property <bool> edit-saved-passphrase;
+    in-out property <bool> editor-open <=> EditorUi.open;
+    in-out property <string> edit-id <=> EditorUi.host-id;
+    in-out property <string> edit-name <=> EditorUi.name;
+    in-out property <string> edit-address <=> EditorUi.address;
+    in-out property <string> edit-port <=> EditorUi.port;
+    in-out property <string> edit-user <=> EditorUi.user;
+    in-out property <string> edit-folder <=> EditorUi.folder;
+    in-out property <string> edit-tags <=> EditorUi.tags;
+    in-out property <string> edit-key <=> EditorUi.key;
+    in-out property <bool> edit-pinned <=> EditorUi.pinned;
+    in-out property <bool> edit-key-attached <=> EditorUi.key-attached;
+    in-out property <bool> edit-key-new <=> EditorUi.key-new;
+    in-out property <bool> edit-key-remove <=> EditorUi.key-remove;
+    in-out property <bool> delete-open <=> EditorUi.delete-open;
+    in-out property <string> edit-password <=> EditorUi.password;
+    in-out property <string> edit-passphrase <=> EditorUi.passphrase;
+    in-out property <bool> edit-remember <=> EditorUi.remember;
+    in-out property <bool> edit-saved-password <=> EditorUi.saved-password;
+    in-out property <bool> edit-saved-passphrase <=> EditorUi.saved-passphrase;
     // 0 private key, 1 password, 2 ask every time or agent.
-    in-out property <int> edit-auth:2;
+    in-out property <int> edit-auth <=> EditorUi.auth;
     // 0 built-in, 1 system OpenSSH.
-    in-out property <int> edit-engine:0;
-    in property <bool> edit-loading;
-    in-out property <bool> edit-testing;
+    in-out property <int> edit-engine <=> EditorUi.engine;
+    in-out property <bool> edit-loading <=> EditorUi.loading;
+    in-out property <bool> edit-testing <=> EditorUi.testing;
     // The status text that reports a successful test.
-    in property <string> edit-test-passed;
+    in-out property <string> edit-test-passed <=> EditorUi.test-passed;
     // Checked again whenever the editor opens.
-    in property <bool> keyring-available:true;
+    in-out property <bool> keyring-available <=> EditorUi.keyring-available;
     // The oldest question of the SSH engine. An empty ID means there is none.
     in-out property <string> ssh-prompt-id;
     in-out property <string> ssh-prompt-kind;
@@ -919,390 +361,126 @@ export component MainWindow inherits Window {
     // Only the topmost dialog holds the focus. The order is the one they are drawn in.
     private property <string> open-dialog:root.close-warning!="" ? "close" : root.ssh-prompt-id!="" ? "prompt" :
         root.connect-review-to!="" ? "moved" : root.ssh-changed-server!="" ? "changed" : root.delete-open ? "delete" :
-        root.editor-open ? "editor" : root.layout-open ? "layout" : "";
+        root.editor-open ? "editor" : root.close-tab-names.length>0 ? "close-tabs" :
+        root.layout-open && root.delete-layout!="" ? "delete-layout" : root.layout-open ? "layout" :
+        root.help-open ? "help" : root.palette-open ? "palette" : "";
     // Quitting can be chosen in the menu of the system while a dialog is open, so that
     // question goes above it.
     private property <string> top-dialog:NetworkUi.ask=="quit" && root.open-dialog!="" && root.open-dialog!="close"
         ? "quit" : root.open-dialog;
+    // A Scripts tab on the screen has a question open. `R/desktop/scripts.rs` keeps it.
+    in property <bool> script-asks;
+    // A question inside a page is open: a script's, or one about a held change.
+    // A Files tab on the screen has a question open. `R/desktop/tools.rs` keeps it.
+    in property <bool> file-asks;
+    out property <bool> pane-asks: root.script-asks || root.file-asks || (root.page-shown("account") && AccountUi.hold-confirm!="")
+        || (root.page-shown("docker") && DockerUi.asks)
+        || (root.page-shown("dashboard") && DashboardUi.ask-id!="")
+        || (root.page-shown("projects") && (ProjectsUi.trust-ask!="" || (ProjectsUi.review!="" && ProjectsUi.review-action!="save")));
+    // What waited for it may be shown now.
+    changed pane-asks => { if !self.pane-asks { root.action("pane-answered",""); } }
     // Something is open that takes the keys.
-    pure public function dialog-shown()->bool { return root.top-dialog!="" || NetworkUi.ask!=""; }
+    pure public function dialog-shown()->bool { return root.top-dialog!="" || NetworkUi.ask!="" || root.pane-asks; }
     private property <int> dialog-ticket:1;
     pure function trap(dialog:string)->int { return root.top-dialog==dialog ? root.dialog-ticket : 0; }
-    in-out property <string> quick-address;
-    in-out property <string> quick-user;
-    in-out property <string> quick-port:"22";
-    in-out property <string> file-protocol:"SFTP";
-    in-out property <string> remote-path:".";
-    in-out property <string> ftp-password;
-    in-out property <string> local-path;
-    in-out property <string> new-folder;
-    in-out property <bool> overwrite-open;
-    in-out property <bool> upload-paused;
-    in-out property <bool> upload-locked;
-    in-out property <bool> keep-both-allowed;
-    in-out property <bool> file-busy;
-    in-out property <string> ai-prompt;
-    in-out property <string> ai-transcript;
-    in-out property <string> ai-endpoint;
+    in-out property <string> quick-address <=> HostsUi.quick-address;
+    in-out property <string> quick-user <=> HostsUi.quick-user;
+    in-out property <string> quick-port <=> HostsUi.quick-port;
+    in-out property <string> ai-prompt <=> AssistantUi.prompt;
+    in-out property <string> ai-transcript <=> AssistantUi.transcript;
+    in-out property <string> ai-endpoint <=> AssistantUi.endpoint;
     changed ai-endpoint => { root.ai-key = ""; }
-    in-out property <string> ai-model;
-    in-out property <string> ai-key;
-    in-out property <bool> ai-busy;
-    in-out property <string> ai-provider:"codex";
-    out property <string> ai-provider-label: root.ai-provider=="codex" ? "Codex" : root.ai-provider=="claude" ? "Claude Code" : root.ai-provider=="deepseek" ? "DeepSeek" : "Compatible API";
-    in-out property <string> ai-deepseek-model:"deepseek-flash";
-    in-out property <string> mcp-client:"codex";
-    in-out property <bool> mcp-summary-only:true;
-    in-out property <string> mcp-command;
-    in-out property <[DockerRow]> docker-rows;
-    in-out property <[string]> docker-hosts;
-    in-out property <int> docker-host-index:0;
-    in-out property <string> docker-image;
-    in-out property <string> docker-volume-name;
-    in-out property <bool> docker-live:false;
-    in-out property <string> docker-trusted-id;
-    in-out property <string> docker-detail;
-    in-out property <string> docker-review;
-    in-out property <bool> docker-local:true;
-    in-out property <bool> docker-remote:false;
-    in property <bool> docker-busy;
-    in property <bool> docker-running;
-    private property <bool> docker-working:root.docker-busy || root.docker-running;
-    in property <string> docker-tab:"containers";
-    Timer { interval:1500ms; running:root.docker-running; triggered=>{root.action("docker-poll","");} }
+    in-out property <string> ai-model <=> AssistantUi.model;
+    in-out property <string> ai-key <=> AssistantUi.key;
+    in-out property <bool> ai-busy <=> AssistantUi.busy;
+    in-out property <string> ai-provider <=> AssistantUi.provider;
+    out property <string> ai-provider-label: AssistantUi.provider-label;
+    in-out property <string> ai-deepseek-model <=> AssistantUi.deepseek-model;
+    in-out property <string> mcp-client <=> AssistantUi.mcp-client;
+    in-out property <bool> mcp-summary-only <=> AssistantUi.mcp-summary-only;
+    in-out property <string> mcp-command <=> AssistantUi.mcp-command;
+    in-out property <[string]> docker-hosts <=> DockerUi.hosts;
+    in-out property <int> docker-host-index <=> DockerUi.host-index;
+    in-out property <string> docker-image <=> DockerUi.image;
+    in-out property <string> docker-volume-name <=> DockerUi.volume-name;
+    in-out property <bool> docker-live <=> DockerUi.live;
+    in-out property <string> docker-trusted-id <=> DockerUi.trusted-id;
+    in-out property <string> docker-detail <=> DockerUi.detail;
+    in-out property <string> docker-review <=> DockerUi.review;
+    in-out property <bool> docker-local <=> DockerUi.local;
+    in-out property <bool> docker-remote <=> DockerUi.remote;
+    in-out property <bool> docker-busy <=> DockerUi.busy;
+    in-out property <bool> docker-running <=> DockerUi.running;
+    in-out property <string> docker-tab <=> DockerUi.tab;
+    Timer { interval:1500ms; running:root.docker-running; triggered=>{DockerUi.action("","poll","");} }
+    keys := FocusScope {
+        x:0px; y:0px; width:root.width; height:root.height;
+        focus-on-click:false;
+        focus-on-tab-navigation:false;
+        capture-key-pressed(event) => { return ShellUi.shortcut(event, -1) ? accept : reject; }
+        key-pressed(event) => { return ShellUi.shortcut(event, -2) ? accept : reject; }
     // Tab starts here when the focused control of a dialog disappeared.
     FocusEdge { x:0px; y:0px; enabled:root.top-dialog!=""; reached=>{root.dialog-ticket+=1;} }
-    Rectangle {
+    shell-area := Rectangle {
         x:0px; y:0px; width:root.width; height:root.height;
         // Hover floats above the workspace. Only docking changes terminal geometry.
+        // The labels open after a moment, so a pointer that only passes does not.
+        private property <bool> rail-waits;
+        Timer {
+            interval: 250ms;
+            running: shell-area.rail-waits;
+            triggered => { shell-area.rail-waits = false; root.rail-hover = true; }
+        }
+        // The rail and the panel are drawn over the workspace, and still come before
+        // it for Tab: a z that is not a constant leaves the order of the items.
         sidebar-zone := TouchArea {
             x:0; y:0;
-            z:1;
+            z:root.width > 0px ? 1 : 0;
             width:!root.sidebar-open && root.rail-hover ? 210px + root.panel-width : root.dock-width;
             height:parent.height;
             changed has-hover => { if !self.has-hover { root.rail-hover=false; } }
             rail-touch := TouchArea {
                 x:0; y:0;
-                z:1;
+                z:root.width > 0px ? 1 : 0;
                 width:root.rail-hover ? 210px : root.rail-dock;
                 height:parent.height;
                 changed has-hover => {
-                    if self.has-hover { root.rail-hover=true; }
-                    else if root.sidebar-open { root.rail-hover=false; }
+                    if self.has-hover { shell-area.rail-waits = !root.rail-hover; }
+                    else { shell-area.rail-waits = false; if root.sidebar-open { root.rail-hover=false; } }
                 }
-                Rectangle {
-                    background:#11120f;
-                    border-width:1px;
-                    border-color:#2c2d29;
-                    VerticalLayout {
-                        padding:0px;
-                        spacing:0px;
-                        RailButton{
-                            icon:@image-url("search.svg");
-                            height:40px;
-                            label:"Search hosts";
-                            clicked=>{
-                                root.show-sidebar("hosts");
-                                search-box.focus();
-                            }
-                        }
-                        RailButton{
-                            icon:@image-url("hosts.svg");
-                            label:"Saved hosts";
-                            accent:root.sidebar=="hosts" && (root.view=="dashboard" || root.view=="terminal");
-                            clicked=>{
-                                root.show-sidebar("hosts");
-                            }
-                        }
-                        RailButton{
-                            icon:@image-url("quick.svg");
-                            label:"Quick connect";
-                            accent:root.sidebar=="quick" && (root.view=="dashboard" || root.view=="terminal");
-                            clicked=>{
-                                root.show-sidebar("quick");
-                            }
-                        }
-                        Rectangle {
-                            height:1px;
-                            background:#2c2d29;
-                        }
-                        RailButton{
-                            icon:@image-url("files.svg");
-                            label:"File manager";
-                            accent:root.page-shown("files") || root.page-shown("destinations");
-                            clicked=>{
-                                root.rail-hover=false;
-                                root.action("files",root.selected-host);
-                            }
-                        }
-                        RailButton {
-                            icon:@image-url("scripts.svg"); label:"Scripts";
-                            accent:root.page-shown("scripts");
-                            clicked=>{root.rail-hover=false;root.action("scripts",root.selected-host);}
-                        }
-                        RailButton{
-                            icon:@image-url("ai.svg");
-                            label:"AI assistant";
-                            accent:root.ai-open;
-                            clicked=>{
-                                root.rail-hover=false;
-                                root.ai-open=!root.ai-open;
-                            }
-                        }
-                        RailButton{
-                            icon:@image-url("mcp.svg");
-                            label:"MCP setup";
-                            accent:root.page-shown("mcp");
-                            clicked=>{
-                                root.rail-hover=false;
-                                root.navigate("mcp");
-                            }
-                        }
-                        RailButton {
-                            icon:@image-url("network.svg"); label:"Network"; accent:root.page-shown("network");
-                            clicked=>{root.rail-hover=false;root.action("network-open","");}
-                        }
-                        RailButton {
-                            icon:@image-url("files.svg"); label:"Projects"; accent:root.page-shown("projects");
-                            clicked=>{root.rail-hover=false;root.action("project-open","");}
-                        }
-                        RailButton {
-                            icon:@image-url("docker.svg"); label:"Docker"; accent:root.page-shown("docker");
-                            clicked=>{root.rail-hover=false;root.action("docker-open","");}
-                        }
-                        RailButton {
-                            icon:@image-url("account.svg"); label:"Account & sync"; accent:root.page-shown("account");
-                            clicked=>{root.rail-hover=false;root.action("account-open","");}
-                        }
-                        Rectangle {
-                        }
-                        if root.width>=1100px: RailButton {
-                            icon:@image-url("pin.svg");
-                            label:root.rail-pinned ? "Unpin navigation" : "Pin navigation";
-                            accent:root.rail-pinned;
-                            clicked=>{
-                                root.rail-hover=false;
-                                root.rail-pinned=!root.rail-pinned;root.action("account-settings","");
-                            }
-                        }
-                        RailButton {
-                            icon:@image-url("quit.svg"); label:"Quit rs-termix";
-                            clicked=>{root.rail-hover=false;root.action("app-quit","");}
-                        }
-                        // The rail is full at the smallest height.
-                        if root.height>=600px: Muted{
-                            text:"RS";
-                            horizontal-alignment:center;
-                            height:25px;
-                        }
+                KeyArea {
+                    area:0; width:100%; height:100%;
+                Entry { name:"area:0"; }
+                NavRail {
+                    width:100%; height:100%;
+                    sidebar:root.sidebar; sidebar-open:root.sidebar-open; focused-page:root.focused-page;
+                    held:root.account-held.length; rail-hover<=>root.rail-hover; selected-host:root.selected-host;
+                    ai-open<=>root.ai-open; rail-pinned<=>root.rail-pinned;
+                    used=>{shell-area.rail-waits=false;}
+                    close-sidebar=>{root.sidebar-open=false;root.rail-hover=false;root.action("account-settings","");}
+                    action(name,arg)=>{
+                        root.action(name,arg);
+                        if name != "app-quit" && name != "account-settings" { ShellUi.open-pane(); }
                     }
+                    window-width:root.width; window-height:root.height;
+                    page-shown(page)=>{return root.page-shown(page);}
+                    show-sidebar(mode)=>{root.show-sidebar(mode);}
+                    navigate(page)=>{root.navigate(page); ShellUi.open-pane();}
+                    focus-search=>{side-panel.focus-search();}
+                }
                 }
             }
-            Rectangle {
+            KeyArea {
+                area:1;
                 x:root.sidebar-open ? root.rail-dock : 210px;
                 width:root.panel-width;
                 height:parent.height;
                 visible:root.sidebar-open || root.rail-hover;
-                background:#191a17;
-                border-width:1px;
-                border-color:#2d2e2a;
-                VerticalLayout {
-                    spacing:0px;
-                    Rectangle{
-                        height:38px;
-                        HorizontalLayout{
-                            padding-left:12px;
-                            padding-right:8px;
-                            padding-top:4px;
-                            padding-bottom:4px;
-                            spacing:4px;
-                            Label{
-                                text:root.sidebar=="quick" ? "Quick Connect" : "Hosts";
-                                font-size:13px;
-                                font-weight:700;
-                                horizontal-stretch:1;
-                            }
-                            Btn {
-                                width:28px;
-                                text:root.sidebar-open ? "‹" : "›";
-                                label:root.sidebar-open ? "Collapse sidebar" : "Keep sidebar open";
-                                clicked=>{
-                                    root.rail-hover=false;
-                                    root.sidebar-open=!root.sidebar-open;root.action("account-settings","");
-                                }
-                            }
-                            Btn{
-                                text:"+";
-                                label:"Add host";
-                                width:28px;
-                                accent:true;
-                                clicked=>{
-                                    root.action("new-host","");
-                                }
-                            }
-                        }
-                    }
-                    VerticalLayout {
-                        visible:root.sidebar=="hosts";
-                        min-height:0px;
-                        max-height:root.sidebar=="hosts" ? 100000px : 0px;
-                        spacing:0px;
-                        HorizontalLayout{
-                            padding:7px;
-                            search-box := LineEdit{
-                                height:30px;
-                                placeholder-text:"Search hosts…";
-                                text<=>root.search;
-                                edited=>{
-                                    root.action("search",self.text);
-                                }
-                            }
-                        }
-                        ScrollView {
-                            VerticalLayout {
-                                spacing:0px;
-                                for h in root.hosts: VerticalLayout {
-                                    spacing:0px;
-                                    if h.group!="": Rectangle { height:27px; background:#121310; HorizontalLayout {padding-left:12px;padding-right:12px;Label {text:"▱  "+h.group; overflow:elide; font-weight:700;} } }
-                                Rectangle {
-                                    height:(h.tags=="" ? 46px : 62px) + (root.selected-host==h.id ? 40px : 0px);
-                                    background:root.selected-host==h.id ? #26251e : host-touch.has-hover ? #21231f : #191a17;
-                                    Rectangle { y:0px; height:1px; background:#292a26; }
-                                    host-touch := TouchArea {
-                                        height:h.tags=="" ? 46px : 62px;
-                                        mouse-cursor:pointer;
-                                        clicked=>{root.selected-host=root.selected-host==h.id ? "" : h.id;}
-                                    }
-                                    HorizontalLayout {
-                                        spacing:0px;
-                                        Rectangle{
-                                            width:3px;
-                                            background:h.pinned || root.selected-host==h.id ? #f59145 : transparent;
-                                        }
-                                        VerticalLayout{
-                                            padding-left:9px;
-                                            padding-right:8px;
-                                            padding-top:6px;
-                                            padding-bottom:6px;
-                                            spacing:1px;
-                                            HorizontalLayout{
-                                                Label{
-                                                    text:h.name;
-                                                    overflow:elide;
-                                                    horizontal-stretch:1;
-                                                    color:#e7e7e1;
-                                                    font-weight:700;
-                                                }
-                                                Muted{
-                                                    text:root.selected-host==h.id ? "⌄" : h.pinned ? "◆" : "›";
-                                                    color:h.pinned || root.selected-host==h.id ? #f59145 : #a5a79e;
-                                                    horizontal-alignment:right;
-                                                    width:18px;
-                                                }
-                                            }
-                                            Muted{
-                                                text:h.username+"@"+h.address+":"+h.port;
-                                                overflow:elide;
-                                            }
-                                            if h.tags!="": Muted{
-                                                text:h.tags;
-                                                overflow:elide;
-                                            }
-                                            if root.selected-host==h.id: HorizontalLayout{
-                                                padding-top:5px; spacing:4px;
-                                                Btn{
-                                                    icon:@image-url("scripts.svg"); width:32px;
-                                                    label:"Connect to "+h.name;
-                                                    accent:true;
-                                                    clicked=>{
-                                                        root.action("connect",h.id);
-                                                    }
-                                                }
-                                                Btn { icon:@image-url("files.svg"); width:30px; label:"Files for "+h.name; clicked=>{root.action("files",h.id);} }
-                                                Btn { text:"Scripts"; horizontal-stretch:1; clicked=>{root.action("scripts",h.id);} }
-                                                Btn{
-                                                    icon:@image-url("edit.svg"); width:30px; label:"Edit "+h.name;
-                                                    clicked=>{
-                                                        root.action("edit",h.id);
-                                                    }
-                                                }
-                                                Btn{
-                                                    icon:@image-url("pin.svg"); width:30px; accent:h.pinned; label:(h.pinned ? "Unpin " : "Pin ")+h.name;
-                                                    clicked=>{
-                                                        root.action("pin",h.id);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }                            }
-
-                                if root.hosts.length==0: Muted{
-                                    text:root.host-count==0 ? "Use + to add a host." : "No matching hosts.";
-                                    horizontal-alignment:center;
-                                    wrap:word-wrap;
-                                    height:44px;
-                                }
-                                Rectangle{
-                                }
-                            }
-                        }
-                    }
-                    if root.sidebar=="quick": VerticalLayout{
-                        padding:12px;
-                        spacing:9px;
-                        Muted{
-                            text:"One-time SSH connection";
-                            height:18px;
-                        }
-                        Field{
-                            label:"Hostname / IP address";
-                            value<=>root.quick-address;
-                        }
-                        Field{
-                            label:"Username";
-                            value<=>root.quick-user;
-                        }
-                        Field{
-                            label:"Port";
-                            value<=>root.quick-port;
-                        }
-                        Btn{
-                            text:"Connect →";
-                            primary:true;
-                            clicked=>{
-                                root.action("quick-connect","");
-                            }
-                        }
-                        Btn{
-                            text:"Save as Host";
-                            clicked=>{
-                                root.action("quick-save","");
-                            }
-                        }
-                        Muted{
-                            text:"You are asked for a password or passphrase only if the server needs one. Nothing is saved.";
-                            wrap:word-wrap;
-                        }
-                        Rectangle{
-                        }
-                    }
-                    if root.sidebar=="hosts" && root.host-pages > 1: HorizontalLayout {
-                        padding:5px; spacing:5px; height:40px;
-                        Btn { text:"←"; label:"Previous page"; enabled:root.host-page>0; clicked=>{root.action("hosts-prev","");} }
-                        Muted { text:(root.host-page+1)+" / "+root.host-pages; horizontal-alignment:center; }
-                        Btn { text:"→"; label:"Next page"; enabled:root.host-page+1<root.host-pages; clicked=>{root.action("hosts-next","");} }
-                    }
-                    Rectangle{
-                        height:24px;
-                        border-width:1px;
-                        border-color:#2c2d29;
-                        Muted{
-                            x:11px;
-                            text:root.host-count+(root.host-count==1 ? " host" : " hosts")+" · "+root.pinned-count+" pinned";
-                        }
-                    }
-                }
+            side-panel := SidePanel {
+                sidebar-width:root.sidebar-width;
+                width:100%; height:100%;
+                sidebar:root.sidebar; sidebar-open<=>root.sidebar-open; rail-hover<=>root.rail-hover;
+            }
             }
         }
         VerticalLayout {
@@ -1310,967 +488,150 @@ export component MainWindow inherits Window {
             width:root.width - root.dock-width;
             height:root.height;
             spacing:0px;
-            Rectangle {
-                height:38px;
-                background:#141512;
-                Rectangle { y:parent.height - 1px; height:1px; background:#30312c; }
-                HorizontalLayout {
-                    padding:4px; padding-left:8px; padding-right:8px;
-                    spacing:4px;
-                    if !root.sidebar-open: Btn {
-                        label:"Open sidebar";
-                        text:"›";
-                        width:28px;
-                        clicked=>{root.show-sidebar(root.sidebar);}
-                    }
-                    Btn {
-                        // In a narrow window the VPN chip takes the room of the word.
-                        private property <bool> short:NetworkUi.chip!="" && root.workspace-width<600px;
-                        label:"Dashboard";
-                        text:self.short ? "▦" : "▦ Dashboard";
-                        width:self.short ? 30px : 102px;
-                        accent:root.page-shown("dashboard");
-                        selected(shift)=>{root.action(shift ? "workspace-split" : "workspace-select","dashboard");}
-                        flat:!self.accent;
-                    }
-                    tab-strip := Rectangle {
-                        clip:true;
-                        horizontal-stretch:1;
-                        property <int> first:0;
-                        property <int> target:-1;
-                        property <bool> overflow:root.workspace-tabs.length * 104px>self.width;
-                        property <length> area:max(1px,self.width - (self.overflow ? 54px : 0px));
-                        property <int> count:max(1,floor(self.area/104px));
-                        property <length> stride:min(174px,self.area/max(1,min(self.count,root.workspace-tabs.length)));
-                        property <int> last:max(0,root.workspace-tabs.length - self.count);
-                        // Fewer tabs or more room must not leave empty places at the end.
-                        changed last => { self.first=min(self.first,self.last); }
-                        function reveal(index:int) { self.first=clamp(self.first,max(0,index - self.count+1),min(index,self.last)); }
-                        if self.overflow: Btn {
-                            x:0px; width:24px; text:"‹"; flat:true; label:"Previous tabs"; enabled:tab-strip.first>0;
-                            clicked=>{tab-strip.first=max(0,tab-strip.first - 1);}
-                        }
-                        for tab[index] in root.workspace-tabs: TabChip {
-                            visible:index>=tab-strip.first && index<tab-strip.first+tab-strip.count;
-                            x:(tab-strip.overflow ? 27px : 0px)+(index - tab-strip.first)*tab-strip.stride;
-                            width:max(1px,tab-strip.stride - 3px); height:30px;
-                            title:tab.title; active:root.tab-shown(tab.id);
-                            tool:tab.id.starts-with("files:") ? "Files" : tab.id.starts-with("scripts:") ? "Scripts" : "";
-                            index:index; last-index:root.workspace-tabs.length - 1;
-                            // The strip follows the open tab, also when it gets narrower.
-                            private property <int> shown-in:self.active ? tab-strip.count : 0;
-                            changed shown-in => { if self.active {tab-strip.reveal(index);} }
-                            init => { if self.active {tab-strip.reveal(index);} }
-                            stride:tab-strip.stride; target:tab-strip.target==index;
-                            select(shift)=>{root.action(shift ? "workspace-split" : "workspace-select",tab.id);}
-                            close=>{root.action("workspace-close",tab.id);}
-                            hint(destination)=>{tab-strip.target=destination;}
-                            reorder(destination)=>{
-                                tab-strip.first=clamp(tab-strip.first,max(0,destination - tab-strip.count+1),min(destination,tab-strip.last));
-                                root.tab-move(index,destination);
-                            }
-                        }
-                        if self.overflow: Btn {
-                            x:parent.width - 25px; width:24px; text:"›"; flat:true; label:"Next tabs"; enabled:tab-strip.first<tab-strip.last;
-                            clicked=>{tab-strip.first=min(tab-strip.last,tab-strip.first+1);}
-                        }
-                    }
-                    if NetworkUi.chip!="": VpnChip { active:root.page-shown("network"); }
-                    Btn {
-                        label:"Saved layouts"; text:root.workspace-width>=840px ? "Layouts" : "";
-                        icon:@image-url("layouts.svg"); icon-left:7px; width:root.workspace-width>=840px ? 90px : 30px;
-                        flat:!self.accent;
-                        accent:root.layout-open;
-                        clicked=>{root.layout-open=true;root.delete-layout="";root.action("layout-list","");}
-                    }
-                    Btn {
-                        icon:@image-url("ai.svg"); icon-left:7px;
-                        width:root.workspace-width>=740px ? 54px : 30px;
-                        text:root.workspace-width>=740px ? "AI" : "";
-                        label:"AI assistant"; accent:root.ai-open;
-                        clicked=>{root.ai-open=!root.ai-open;}
-                    }
-                    Btn {
-                        icon:@image-url("account.svg"); icon-left:7px;
-                        width:root.workspace-width>=740px ? (root.account-held.length>0 ? 124px : root.account-login=="" ? 90px : 112px) : 30px;
-                        text:root.workspace-width>=740px ? (root.account-held.length>0 ? root.account-held.length+" to decide" : root.account-login=="" ? "Sign in" : root.account-login) : "";
-                        label:root.account-login=="" ? "Account · Sign in" : "Account · "+root.account-login+(root.account-held.length>0 ? " · "+root.account-held.length+" synced changes need a decision" : "");
-                        accent:root.page-shown("account") || root.account-held.length>0; clicked=>{root.action("account-open","");}
-                    }
-                    Rectangle { width:5px; Rectangle { x:2px; y:5px; width:1px; height:20px; background:#383a35; } }
-                    Btn {
-                        icon:@image-url("split.svg"); flat:true;
-                        label:root.split ? "Exit split" : "Split selected tabs · Shift-click a tab";
-                        width:30px;
-                        accent:root.split;
-                        enabled:root.workspace-tabs.length>0;
-                        clicked=>{root.action("split","");}
-                    }
-                    Btn {
-                        icon:@image-url("direction.svg"); flat:true;
-                        label:root.split && root.narrow-tools ? "Widen the window for side-by-side tools" : "Change split direction";
-                        width:30px;
-                        enabled:root.workspace-tabs.length>0 && !(root.split && root.narrow-tools);
-                        clicked=>{root.action("split-direction","");}
-                    }
-                }
+            TopBar {
+                sidebar-open:root.sidebar-open; sidebar:root.sidebar; workspace-width:root.workspace-width;
+                workspace-tabs:root.workspace-tabs; layout-open<=>root.layout-open;
+                ai-open<=>root.ai-open; account-held:root.account-held;
+                account-login:root.account-login; split:root.split; narrow-tools:root.narrow-tools;
+                current: root.panes.length == 0 ? "" : root.panes[root.focused-pane < root.panes.length ? root.focused-pane : 0].id;
+                action(name,arg)=>{root.action(name,arg);}
+                page-shown(page)=>{return root.page-shown(page);}
+                tab-shown(id)=>{return root.tab-shown(id);}
+                show-sidebar(mode)=>{root.show-sidebar(mode);}
+                tab-move(from,to)=>{root.tab-move(from,to);}
             }
             workspace-row := Rectangle {
                 min-height:0px; vertical-stretch:1; clip:true;
+            KeyArea {
+            area:3; x:0px; y:0px; width:parent.width; height:parent.height;
+            accessible-role: main;
+            accessible-label: "Workspace";
             workspace-body := Rectangle {
                 x:0px; y:0px; height:parent.height; width:parent.width - root.ai-reserved; clip:true;
+                for pane[index] in root.panes: PaneHeader {
+                    visible:root.split && pane.page!="terminal";
+                    x:root.page-x(pane.id); y:root.page-y(pane.id);
+                    width:root.page-width(pane.id); height:Theme.bar-pane;
+                    page:pane.page; title:pane.title; state:pane.status;
+                    current:root.focused-pane==index; closable:pane.id!="dashboard";
+                    close=>{root.action("tab-close",pane.id);}
+                }
             if root.page-shown("account"): Rectangle {
-                clip:true;
-                x:root.page-x("account"); y:root.page-y("account");
-                width:root.page-width("account"); height:root.page-height("account");
-                ScrollView { VerticalLayout {
-                min-width:460px;
-                padding:16px; spacing:8px; alignment:start;
-                Label { text:"Your workspace, across devices"; font-size:18px; font-weight:700; height:26px; }
-                Muted { text:"Encrypted configuration in your dedicated private GitHub repository."; wrap:word-wrap; }
-                Rectangle { height:1px; background:#30312c; }
-                Label { text:root.account-login=="" ? "1 · Connect GitHub" : "Connected as " + root.account-login + (root.account-oauth ? " · OAuth" : ""); color:#ff9633; height:24px; }
-                if root.account-login=="": VerticalLayout { spacing:8px; alignment:start; vertical-stretch:0;
-                    if root.account-managed && root.account-code=="": VerticalLayout { spacing:8px; alignment:start; vertical-stretch:0;
-                        HorizontalLayout { height:32px; spacing:8px;
-                            Btn {text:"Restricted · GitHub App"; accent:!root.account-choose-oauth; enabled:!root.account-working; clicked=>{root.account-choose-oauth=false;} }
-                            Btn {text:"Automatic setup · OAuth"; accent:root.account-choose-oauth; enabled:!root.account-working; clicked=>{root.account-choose-oauth=true;} }
-                            Rectangle { horizontal-stretch:1; }
-                        }
-                        if !root.account-choose-oauth: Muted { text:"Install rs-termix-sync on your private rs-termix-config repository only. GitHub grants Administration and Contents access there. First-time setup may require creating the repository."; wrap:word-wrap; }
-                        if root.account-choose-oauth: Muted { text:"rs-termix Automatic Sync creates or reuses your private rs-termix-config repository. GitHub’s OAuth repo scope grants read and write access to all accessible public and private repositories."; color:#ffb074; wrap:word-wrap; }
-                    }
-                    if root.account-code=="": Muted { text:"Sign in copies a one-time code and opens GitHub in your browser. Paste the code and authorize this device."; wrap:word-wrap; }
-                    if !root.account-configured: VerticalLayout { spacing:6px; alignment:start; vertical-stretch:0;
-                        Muted { text:"Set up a GitHub App at https://github.com/settings/apps. Enable Device flow and Contents read/write for the selected private config repository."; wrap:word-wrap; }
-                        Field { label:"Public GitHub App client ID"; value<=>root.account-client-id; }
-                    }
-                    if root.account-code=="": Btn { width:230px; text:root.account-working ? "Connecting…" : root.account-managed && root.account-choose-oauth ? "Sign in with GitHub OAuth" : "Sign in with GitHub"; accent:true; enabled:!root.account-working && (root.account-configured || root.account-client-id!=""); clicked=>{root.action(root.account-managed && root.account-choose-oauth ? "account-login-oauth" : "account-login","");} }
-                    if root.account-code!="": VerticalLayout { spacing:6px; alignment:start; vertical-stretch:0;
-                        if root.account-oauth: Muted { text:"Authorize rs-termix Automatic Sync only if you accept access to all your accessible public and private repositories."; color:#ffb074; wrap:word-wrap; }
-                        Label { text:root.account-code; font-size:24px; color:#ff9633; height:32px; }
-                        Muted { text:"Paste this code at https://github.com/login/device. This screen updates when GitHub confirms."; wrap:word-wrap; }
-                        Btn { text:"Copy code & open GitHub"; accent:true; clicked=>{root.action("account-device-link","");} }
-                        Btn { text:"Cancel sign-in"; clicked=>{root.action("account-logout","");} }
-                    }
-                    Muted { text:"Or use a fine-grained personal access token with Contents read/write on this private repository."; wrap:word-wrap; }
-                    Field { label:"Personal access token"; value<=>root.account-token; secret:true; }
-                    HorizontalLayout { height:30px; spacing:8px;
-                        Btn { text:"Use token"; enabled:!root.account-working && root.account-token!=""; clicked=>{root.action("account-token","");} }
-                        Rectangle { horizontal-stretch:1; }
-                    }
-                    if root.account-detail=="": Muted { text:"Choose a separate encryption passphrase after signing in. Your workspace stays on this device until you approve a preview."; wrap:word-wrap; }
-                }
-                if root.account-remembered && root.account-login=="": Btn { text:"Forget saved login"; enabled:!root.account-working; clicked=>{root.action("account-logout","");} }
-                if root.account-login!="": VerticalLayout { spacing:8px; alignment:start; vertical-stretch:0;
-                    Label { text:root.account-automatic ? "Automatic encrypted sync is on"+(root.account-held.length==0 ? "" : root.account-held.length==1 ? " · 1 change needs a decision" : " · "+root.account-held.length+" changes need a decision") : "2 · Review encrypted sync"; color:#ff9633; height:24px; }
-                    if root.account-held.length>0: Muted { text:"Another device changed or deleted hosts with data saved here. This device keeps its version until you choose. Everything else is in sync."; wrap:word-wrap; }
-                    for held in root.account-held: Rectangle {
-                        private property <bool> keeping:root.account-hold-confirm=="keep:"+held.review;
-                        private property <bool> accepting:root.account-hold-confirm=="accept:"+held.review;
-                        background:#251d14; border-color:#65401d; border-width:1px; border-radius:5px;
-                        VerticalLayout { padding:10px; spacing:4px;
-                            Label { text:held.title; font-weight:700; overflow:elide; }
-                            Muted { text:held.theirs; wrap:word-wrap; }
-                            Muted { text:held.mine; wrap:word-wrap; }
-                            if held.accept-loss!="": Muted { text:held.accept-loss; wrap:word-wrap; color:accepting ? #ff977b : #d3a77f; }
-                            if held.keep-loss!="": Muted { text:held.keep-loss; wrap:word-wrap; color:keeping ? #ff977b : #d3a77f; }
-                            // The confirmation takes the other button's place, so a double click cannot confirm.
-                            HorizontalLayout { height:36px; padding-top:6px; spacing:8px;
-                                Btn {
-                                    width:164px; enabled:!root.account-working; danger:accepting; accent:!accepting && !keeping;
-                                    text:accepting ? "Yes, accept theirs" : keeping ? "Cancel" : "Keep mine";
-                                    label:self.text+" · "+held.title;
-                                    clicked=>{
-                                        if accepting {root.action("account-accept-theirs",held.review);}
-                                        else if keeping {root.account-hold-confirm="";}
-                                        else if held.keep-loss=="" {root.action("account-keep-mine",held.review);}
-                                        else {root.account-hold-confirm="keep:"+held.review;}
-                                    }
-                                }
-                                Btn {
-                                    width:164px; enabled:!root.account-working; danger:keeping;
-                                    text:keeping ? "Yes, keep mine" : accepting ? "Cancel" : "Accept theirs";
-                                    label:self.text+" · "+held.title;
-                                    clicked=>{
-                                        if keeping {root.action("account-keep-mine",held.review);}
-                                        else if accepting {root.account-hold-confirm="";}
-                                        else if held.accept-loss=="" {root.action("account-accept-theirs",held.review);}
-                                        else {root.account-hold-confirm="accept:"+held.review;}
-                                    }
-                                }
-                                Rectangle { horizontal-stretch:1; }
-                            }
-                        }
-                    }
-                    if root.account-oauth: Muted { text:"OAuth sync repository · " + root.account-repo; wrap:word-wrap; }
-                    if root.account-oauth: Btn { text:"Review or revoke OAuth access on GitHub"; clicked=>{root.action("account-oauth-link","");} }
-                    if !root.account-oauth: LineEdit { text<=>root.account-repo; placeholder-text:"owner/rs-termix-config"; enabled:!root.account-working && !root.account-automatic; edited=>{root.action("account-edit","");} }
-                    if root.account-needs-setup && root.account-oauth: Btn { text:"Retry OAuth setup"; enabled:!root.account-working; clicked=>{root.action("account-setup","");} }
-                    if root.account-needs-setup && !root.account-oauth: VerticalLayout { spacing:6px; alignment:start; vertical-stretch:0;
-                        Muted { text:"If missing, create " + root.account-login + "/rs-termix-config as private with a README. Then install rs-termix-sync on just that repository."; wrap:word-wrap; }
-                        Btn { text:"Create private repository on GitHub"; clicked=>{root.action("account-repo-link","");} }
-                        Btn { text:"Install or configure rs-termix-sync"; accent:true; clicked=>{root.account-checks-left=18; root.action("account-install-link","");} }
-                        if root.account-checks-left>0: Muted {text:"Checking GitHub for access automatically…"; }
-                        Btn { text:"Retry private repository setup"; enabled:!root.account-working; clicked=>{root.action("account-setup","");} }
-                        if root.account-cli-available: Btn { text:"Optional · Create with my matching GitHub CLI login"; enabled:!root.account-working; clicked=>{root.action("account-setup-cli","");} }
-                    }
-                    if !root.account-automatic && !root.account-managed: Btn { text:"Create private repository manually…"; clicked=>{root.action("account-repo-link","");} }
-                    if !root.account-automatic && !(root.account-needs-setup && root.account-oauth): VerticalLayout { spacing:8px; alignment:start; vertical-stretch:0;
-                        Muted { text:"Use the same passphrase on every device. Save it in your password manager. GitHub cannot recover it."; wrap:word-wrap; }
-                        LineEdit { text<=>root.account-passphrase; input-type:InputType.password; placeholder-text:"Encryption passphrase (at least 12 characters)"; enabled:!root.account-working; edited=>{root.action("account-edit","");} }
-                        Btn { text:"Preview changes"; enabled:!root.account-working && root.account-passphrase!=""; clicked=>{root.action("account-preview","");} }
-                    }
-                    Muted { text:"Sync includes settings, named layouts, SSH profiles, saved scripts (including literal text), remote bookmarks, tunnels and VPN definitions. Review embedded secrets before enabling. Local SQLite stays decrypted. Sync can apply deletions. The startup restore preference stays on this device. Ephemeral credentials are excluded; nothing runs automatically."; wrap:word-wrap; }
-                    if root.account-ticket!="": VerticalLayout { spacing:8px; alignment:start; vertical-stretch:0;
-                        Label { text:"3 · Approve the reviewed changes"; color:#ff9633; height:24px; }
-                        TextEdit { text:root.account-detail; read-only:true; min-height:180px; }
-                        CheckBox { text:"Remember on this device using the system credential store"; checked<=>root.account-remember; }
-                        Btn { text:"Apply reviewed changes & enable automatic sync"; accent:true; enabled:!root.account-working; clicked=>{root.action("account-enable","");} }
-                    }
-                    HorizontalLayout { height:32px; spacing:8px;
-                        if root.account-automatic: Btn { text:"Sync now"; enabled:!root.account-working; clicked=>{root.action("account-sync","");} }
-                        if root.account-automatic: Btn { text:"Pause & forget credentials"; enabled:!root.account-working; clicked=>{root.action("account-pause","");} }
-                        Btn { text:"Sign out"; enabled:!root.account-working; clicked=>{root.action("account-logout","");} }
-                    }
-                    Muted { text:root.account-last-sync + (root.account-remembered ? " · Remembered on this device" : " · Session only"); wrap:word-wrap; }
-                }
-                if root.account-ticket=="" && root.account-detail!="": VerticalLayout { spacing:6px; alignment:start; vertical-stretch:0;
-                    Label { text:root.account-working ? "Working…" : "Sync status"; height:24px; }
-                    TextEdit { text:root.account-detail; read-only:true; min-height:120px; }
-                }
-                HorizontalLayout { height:30px; spacing:8px;
-                    Btn { text:"Refresh status"; enabled:!root.account-request-busy; clicked=>{root.action("account-poll","");} }
-                    Rectangle { horizontal-stretch:1; }
-                    Muted { text:"Sidebar width (230–460)"; }
-                    Btn { text:"−"; width:30px; clicked=>{root.sidebar-width=max(230,root.sidebar-width - 10);root.action("account-settings","");} }
-                    Label { text:root.sidebar-width; width:30px; horizontal-alignment:center; }
-                    Btn { text:"+"; width:30px; clicked=>{root.sidebar-width=min(460,root.sidebar-width + 10);root.action("account-settings","");} }
-                }
-                Rectangle { height:1px; background:#30312c; }
-                HorizontalLayout { height:44px; spacing:8px;
-                    Muted { text:root.diagnostics-notice!="" ? root.diagnostics-notice : "Save a report to share when something goes wrong. Known secrets are removed."; wrap:word-wrap; overflow:elide; horizontal-stretch:1; }
-                    VerticalLayout { alignment:center; Btn { width:164px; text:root.diagnostics-busy ? "Exporting…" : "Export diagnostics"; enabled:!root.diagnostics-busy; clicked=>{root.action("diagnostics","");} } }
-                }
-                Rectangle { vertical-stretch:1; }
-            } }
+                x:root.page-x("account"); y:root.page-y("account")+root.pane-top();
+                width:root.page-width("account"); height:root.page-height("account")-root.pane-top();
+                accessible-role: region;
+                accessible-label: "Account";
+                Entry { name:"pane:account"; }
+                AccountPane {
+                width:parent.width; height:parent.height;
+            }
             }
             if root.page-shown("projects"): Rectangle {
-                clip:true;
-                x:root.page-x("projects"); y:root.page-y("projects");
-                width:root.page-width("projects"); height:root.page-height("projects");
-                ScrollView { VerticalLayout {
-                min-width:460px;
-                min-height:root.project-review=="" ? 690px : 420px;
-                padding:16px; spacing:8px;
-                HorizontalLayout { height:30px; spacing:8px;
-                    Label { text:"Infrastructure projects"; font-size:18px; font-weight:700; }
-                    Muted { text:"Terraform · Ansible"; horizontal-alignment:right; }
-                }
-                if root.project-review=="": HorizontalLayout { height:32px; spacing:6px;
-                    LineEdit { text<=>root.project-source; placeholder-text:root.page-width("projects")<650px ? "/path or GitHub repo" : "Absolute folder path or GitHub owner/repository"; edited(v)=>{root.action("project-cancel","");} enabled:!root.project-busy; }
-                    Btn { text:"Folder…"; enabled:!root.project-busy; clicked=>{root.action("project-folder","");} }
-                    Btn { text:"File…"; enabled:!root.project-busy; clicked=>{root.action("project-picker","");} }
-                    Btn { text:"Open / clone"; accent:true; enabled:!root.project-busy && !(root.project-no-git && root.project-clones(root.project-source)); clicked=>{root.action("project-connect","");} }
-                }
-                if root.project-review=="" && root.project-recent.length>0 && root.project-files.length==0: HorizontalLayout { height:30px; spacing:8px;
-                    Muted { text:"Recent"; }
-                    PickList { model:root.project-recent; enabled:!root.project-busy; selected(i)=>{root.project-source=i;root.project-branch="";} }
-                }
-                if root.project-review=="": HorizontalLayout { height:32px; spacing:8px;
-                    Muted { text:"Branch"; }
-                    LineEdit { text<=>root.project-branch; placeholder-text:"Default branch"; edited(v)=>{root.action("project-cancel","");} width:160px; enabled:!root.project-busy; }
-                    Muted { text:"File"; }
-                    ComboBox { model:root.project-files; current-index<=>root.project-index; enabled:!root.project-busy; selected(i)=>{root.action("project-read",i);} }
-                }
-                if root.project-review=="": HorizontalLayout { height:32px; spacing:8px;
-                    Btn { text:root.project-form ? "View source" : "Visual editor"; clicked=>{root.project-form=!root.project-form;root.project-show-output=false;} }
-                    Btn { text:"Refresh form"; enabled:!root.project-busy; clicked=>{root.action("project-inspect","");} }
-                    Btn { text:"Review save"; enabled:!root.project-busy; accent:true; clicked=>{root.action("project-save","");} }
-                    Btn { text:"AI draft →"; enabled:!root.project-busy; clicked=>{root.action("project-ai","");} }
-                    Rectangle { horizontal-stretch:1; }
-                }
-                if root.project-review=="": Rectangle {
-                    vertical-stretch:1; background:#131410; border-width:1px; border-color:#30312b;
-                    if root.project-show-output: OutputLog { text:root.project-output; placeholder-text:root.project-running!="" ? "Waiting for output…" : "No output yet. Run a command to see it here."; }
-                    if !root.project-show-output && !root.project-form: TextEdit { text<=>root.project-text; enabled:!root.project-busy; wrap:no-wrap; }
-                    if !root.project-show-output && root.project-form: ScrollView { VerticalLayout { padding:12px; spacing:6px;
-                        if root.project-fields.length==0: Muted { text:"Open a file to edit its source and structured fields."; height:36px; }
-                        for field[i] in root.project-fields: HorizontalLayout { height:32px; spacing:12px;
-                            if field.block: Label { text:field.label; horizontal-stretch:1; overflow:elide; color:#ff9633; }
-                            if !field.block: Label { text:field.label; width:root.page-width("projects")<700px ? 150px : 260px; overflow:elide; color:#c6c8be; }
-                            if !field.block: LineEdit { text:field.value; enabled:!root.project-busy; edited(value)=>{root.action("project-field",i+"\n"+value);} }
-                        }
-                    } }
-                }
-                if root.project-review!="": VerticalLayout { vertical-stretch:1; spacing:6px;
-                    Label { text:"Approve · " + root.project-review-action; color:#ff9633; height:24px; }
-                    TextEdit { text:root.project-review; read-only:true; vertical-stretch:1; }
-                    if root.project-review-action=="save": HorizontalLayout { spacing:8px; vertical-stretch:1;
-                        VerticalLayout { Muted {text:"BEFORE · saved source";} TextEdit { text:root.project-before; read-only:true; wrap:no-wrap; } }
-                        VerticalLayout { Muted {text:"AFTER · current draft";} TextEdit { text:root.project-text; read-only:true; wrap:no-wrap; } }
-                    }
-                    HorizontalLayout { height:32px; spacing:8px;
-                        Btn { text:"Approve reviewed action"; accent:true; danger:root.project-review-action=="apply" || root.project-review-action=="run"; enabled:!root.project-busy; clicked=>{root.action("project-approve","");} }
-                        Btn { text:"Back to editor"; enabled:!root.project-busy; clicked=>{root.action("project-cancel","");} }
-                    }
-                }
-                if root.project-review=="": HorizontalLayout { height:30px; spacing:8px;
-                    CheckBox { text:"I trust this project to run local commands"; checked<=>root.project-trust; enabled:!root.project-busy; }
-                    Muted { text:root.project-file; overflow:elide; }
-                }
-                if root.project-review=="" && (root.project-file.ends-with(".yml") || root.project-file.ends-with(".yaml")): VerticalLayout { spacing:5px;
-                    HorizontalLayout { height:30px; spacing:6px;
-                        Muted { text:"Inventory"; width:85px; }
-                        LineEdit { text<=>root.project-inventory; placeholder-text:"Relative inventory path (required)"; enabled:!root.project-busy; }
-                        PickList { model:root.project-inventories; enabled:!root.project-busy; selected(value)=>{root.project-inventory=value;} }
-                    }
-                    HorizontalLayout { height:30px; spacing:6px;
-                        Muted { text:"Limit"; width:85px; }
-                        LineEdit { text<=>root.project-limit; placeholder-text:"all, host or group (required)"; enabled:!root.project-busy; }
-                        Muted { text:"Tags"; }
-                        LineEdit { text<=>root.project-tags; placeholder-text:"Optional"; enabled:!root.project-busy; }
-                    }
-                }
-                if root.project-review=="": HorizontalLayout { height:32px; spacing:6px;
-                    if root.project-file.ends-with(".tf") || root.project-file.ends-with(".tfvars"): HorizontalLayout { spacing:6px;
-                        for command in ["init","validate","plan","apply"]: Btn { text:command; enabled:!root.project-busy && !root.project-no-terraform; clicked=>{root.action("project-run",command);} }
-                    }
-                    if root.project-file.ends-with(".yml") || root.project-file.ends-with(".yaml"): HorizontalLayout { spacing:6px;
-                        for command in ["syntax","check","run"]: Btn { text:command; enabled:!root.project-busy && !root.project-no-ansible; clicked=>{root.action("project-run",command);} }
-                    }
-                    Btn { text:"Discard draft"; enabled:!root.project-busy; clicked=>{root.action("project-discard","");} }
-                    Rectangle { horizontal-stretch:1; }
-                }
-                if root.project-review=="": HorizontalLayout { height:30px; spacing:6px;
-                    Label { horizontal-stretch:1; overflow:elide; color:root.project-running!="" ? #ff9633 : #a5a79e;
-                        text:root.project-stopping ? "Stopping " + root.project-running-name + "…" : root.project-running!="" ? "Running " + root.project-running-name + "…" : root.project-busy ? "Working…" : "No command running"; }
-                    if root.project-show-output: Btn { text:"Copy output"; enabled:root.project-output!=""; clicked=>{root.action("project-copy-output","");} }
-                    Btn { width:106px; text:root.project-show-output ? "Show editor" : "Show output"; clicked=>{root.project-show-output=!root.project-show-output;} }
-                    Btn { width:78px; text:"Cancel"; label:"Cancel the running command"; danger:root.project-running!=""; enabled:root.project-running!="" && !root.project-stopping; clicked=>{root.action("project-stop","");} }
-                }
-                if root.project-review=="": HorizontalLayout { height:30px; spacing:6px;
-                    Muted { horizontal-stretch:1; overflow:elide; color:(root.project-no-terraform && (root.project-file.ends-with(".tf") || root.project-file.ends-with(".tfvars"))) || (root.project-no-ansible && (root.project-file.ends-with(".yml") || root.project-file.ends-with(".yaml"))) || (root.project-no-git && root.project-clones(root.project-source)) ? #ffb074 : #a5a79e;
-                        text:root.project-tool-status=="" ? "Checking installed tools…" : root.project-tool-status; }
-                    Btn { width:106px; text:root.project-checking-tools ? "Checking…" : "Check again"; label:"Check installed tools again"; enabled:!root.project-checking-tools; clicked=>{root.action("project-tools","");} }
-                }
-                if root.project-review=="": TextEdit { height:root.height<700px ? 55px : 90px; text:root.project-detail; read-only:true; }
-            } }
-            }
-            if root.page-shown("docker"): ToolPane {
-                usable-height:root.docker-review!="" ? 520px : 440px;
-                x:root.page-x("docker"); y:root.page-y("docker");
-                width:root.page-width("docker"); height:root.page-height("docker");
-                 VerticalLayout {
-                padding:16px; spacing:8px;
-                HorizontalLayout { height:30px; spacing:8px;
-                    Label { text:"Docker"; font-size:18px; font-weight:700; }
-                    ComboBox { model:root.docker-hosts; current-index<=>root.docker-host-index; enabled:!root.docker-working;
-                        selected(index)=>{root.action("docker-target","");}
-                    }
-                    Btn { width:86px; text:root.docker-working ? "Working…" : "Refresh"; enabled:!root.docker-working; clicked=>{root.action("docker-refresh","");} }
-                }
-                Rectangle { height:30px;
-                    if !root.docker-running: Muted { width:parent.width; height:parent.height; text:"Manage Docker here or on a saved SSH host. Image and volume archives are separate backups."; wrap:word-wrap; }
-                    if root.docker-running: HorizontalLayout { width:parent.width; height:parent.height; spacing:8px;
-                        Label { text:"Docker operation running…"; color:#ff9633; horizontal-stretch:1; }
-                        Btn { text:"Cancel job"; danger:true; clicked=>{root.action("docker-cancel","");} }
-                    }
-                }
-                Rectangle { height:3px; if root.docker-working: BusyBar { width:parent.width; height:parent.height; } }
-                HorizontalLayout { height:30px; spacing:8px;
-                    Btn { text:"Containers"; enabled:!root.docker-working; accent:root.docker-tab=="containers"; clicked=>{root.action("docker-containers","");} }
-                    Btn { text:"Images"; enabled:!root.docker-working; accent:root.docker-tab=="images"; clicked=>{root.action("docker-images","");} }
-                    Btn { text:"Compose"; enabled:!root.docker-working; accent:root.docker-tab=="compose"; clicked=>{root.action("docker-compose","");} }
-                    Btn { text:"Volumes"; enabled:!root.docker-working; accent:root.docker-tab=="volumes"; clicked=>{root.action("docker-volumes","");} }
-                    Btn { text:"Backups"; enabled:!root.docker-working; accent:root.docker-tab=="backups"; clicked=>{root.action("docker-backups","");} }
-                    Rectangle { horizontal-stretch:1; }
-                }
-                if root.docker-tab=="images": HorizontalLayout { height:32px; spacing:8px;
-                    LineEdit { text<=>root.docker-image; placeholder-text:"Image reference (registry/name:tag)"; edited=>{root.action("docker-options","");} }
-                    Btn { text:"Review pull"; enabled:!root.docker-working; clicked=>{root.action("docker-pull","");} }
-                }
-                if root.docker-tab=="images" || root.docker-tab=="compose" || root.docker-tab=="volumes": HorizontalLayout { height:30px; spacing:12px;
-                    CheckBox { text:"On workstation"; enabled:!root.docker-working; checked<=>root.docker-local; toggled=>{root.action("docker-options","");} }
-                    if root.docker-host-index>0: CheckBox { text:"On remote server"; enabled:!root.docker-working; checked<=>root.docker-remote; toggled=>{root.action("docker-options","");} }
-                }
-                if root.docker-tab=="compose": Muted {
-                    text:"Only trust files you know. An update recreates one service, checks Docker health and attempts image rollback on failure. Volume data stays separate.";
-                    wrap:word-wrap; height:root.page-width("docker")<560px ? 48px : 36px;
-                }
-                if root.docker-tab=="volumes": VerticalLayout { spacing:4px;
-                    CheckBox { text:"Allow live volume backup"; enabled:!root.docker-working; checked<=>root.docker-live; toggled=>{root.action("docker-options","");} }
-                    Muted { text:"Live archives may be inconsistent. Stop writers or use a database-aware backup."; wrap:word-wrap; height:36px; }
-                }
-                if root.docker-tab=="backups": LineEdit {
-                    text<=>root.docker-volume-name; placeholder-text:"New volume name for volume restore (must not exist)";
-                    edited=>{root.action("docker-options","");}
-                }
-                if root.docker-review!="": Rectangle {
-                    height:135px; background:#251d14; border-color:#65401d; border-width:1px;
-                    VerticalLayout { padding:10px; spacing:8px;
-                        ScrollView { VerticalLayout { Label { text:root.docker-review; wrap:word-wrap; } } }
-                        HorizontalLayout {
-                            Btn { text:"Cancel review"; enabled:!root.docker-working; clicked=>{root.action("docker-cancel-review","");} }
-                            Btn { text:"Approve operation"; enabled:!root.docker-working; accent:true; clicked=>{root.action("docker-confirm","");} }
-                        }
-                    }
-                }
-                ScrollView { VerticalLayout { spacing:7px;
-                    if root.docker-rows.length==0: Muted { text:root.docker-running ? "The list refreshes when the operation ends." : root.docker-busy ? "Loading "+root.docker-tab+"…" : "No items. Refresh to inspect this Docker engine."; height:35px; }
-                    for d in root.docker-rows: Rectangle {
-                        height:d.kind=="service" ? 132px : d.kind=="local" || d.kind=="remote" || d.kind=="vol_local" || d.kind=="vol_remote" ? 106px : 88px; background:#1b1c18; border-color:#34352e; border-width:1px;
-                        VerticalLayout { padding:8px; spacing:5px;
-                            Label { text:((d.kind=="local" || d.kind=="vol_local") ? "Workstation · " : (d.kind=="remote" || d.kind=="vol_remote") ? "Remote server · " : "")+d.name+"  ·  "+d.status; overflow:elide; }
-                            Muted { text:d.kind=="local" || d.kind=="remote" || d.kind=="vol_local" || d.kind=="vol_remote" ? "Archive: "+d.id : d.image; wrap:word-wrap; height:d.kind=="local" || d.kind=="remote" || d.kind=="vol_local" || d.kind=="vol_remote" ? 32px : 16px; overflow:elide; }
-                            if d.kind=="service": Muted { text:"Compose file: "+d.file; wrap:word-wrap; height:36px; overflow:elide; }
-                            HorizontalLayout { spacing:6px;
-                                if d.kind=="service": CheckBox { text:"I trust this file"; enabled:!root.docker-working; checked:root.docker-trusted-id==d.id; toggled=>{root.docker-trusted-id=self.checked ? d.id : ""; root.action("docker-options","");} }
-                                if d.kind=="service" && root.docker-trusted-id==d.id: Btn { text:"Back up & update"; enabled:!root.docker-working; clicked=>{root.action("docker-deploy",d.id);} }
-                                if d.kind=="service" && d.recovery && root.docker-trusted-id==d.id: Btn { text:"Review rollback"; enabled:!root.docker-working; clicked=>{root.action("docker-rollback",d.id);} }
-                                if d.kind=="volume": Btn { text:"Review volume backup"; enabled:!root.docker-working; clicked=>{root.action("docker-volume-backup",d.id);} }
-                                if d.kind=="vol_local" || d.kind=="vol_remote": Btn { text:"Review volume restore"; enabled:!root.docker-working; clicked=>{root.action("docker-volume-restore",d.kind+":"+d.id);} }
-                                if d.kind=="container": Btn { text:"Start"; enabled:!root.docker-working; clicked=>{root.action("docker-start",d.id);} }
-                                if d.kind=="container": Btn { text:"Stop"; enabled:!root.docker-working; clicked=>{root.action("docker-stop",d.id);} }
-                                if d.kind=="container": Btn { text:"Restart"; enabled:!root.docker-working; clicked=>{root.action("docker-restart",d.id);} }
-                                if d.kind=="container": Btn { text:"Logs"; enabled:!root.docker-working; clicked=>{root.action("docker-logs",d.id);} }
-                                if d.kind=="container": Btn { text:root.page-width("docker")<660px ? "AI" : "Diagnose with AI"; enabled:!root.docker-working; label:"Diagnose with AI"; clicked=>{root.action("docker-diagnose",d.id);} }
-                                if d.kind=="image": Btn { text:"Review backup"; enabled:!root.docker-working; clicked=>{root.action("docker-backup",d.id);} }
-                                if d.can-update: Btn { text:"Back up & pull"; enabled:!root.docker-working; clicked=>{root.action("docker-update",d.id);} }
-                                if d.kind=="local" || d.kind=="remote": Btn { text:"Review image restore"; enabled:!root.docker-working; clicked=>{root.action("docker-restore",d.kind+":"+d.id);} }
-                                Rectangle { horizontal-stretch:1; }
-                            }
-                        }
-                    }
-                } }
-                TextEdit { text:root.docker-detail; read-only:true; height:root.height<700px ? 64px : 88px; }
+                x:root.page-x("projects"); y:root.page-y("projects")+root.pane-top();
+                width:root.page-width("projects"); height:root.page-height("projects")-root.pane-top();
+                accessible-role: region;
+                accessible-label: "Projects";
+                Entry { name:"pane:projects"; }
+                ProjectsPane {
+                width:parent.width; height:parent.height;
+                page-width:root.page-width("projects");
+                window-height:root.height;
             }
             }
-            if root.page-shown("network"): NetworkPage {
-                x:root.page-x("network"); y:root.page-y("network");
-                width:root.page-width("network"); height:root.page-height("network");
+            if root.page-shown("docker"): Rectangle {
+                x:root.page-x("docker"); y:root.page-y("docker")+root.pane-top();
+                width:root.page-width("docker"); height:root.page-height("docker")-root.pane-top();
+                accessible-role: region;
+                accessible-label: "Docker";
+                Entry { name:"pane:docker"; }
+                DockerPane {
+                width:parent.width; height:parent.height;
+                page-width:root.page-width("docker");
+                window-height:root.height;
             }
-            for panel in root.tool-panels: ToolPane {
-                visible:panel.page=="scripts" && root.tab-shown(panel.id);
-                x:root.page-x(panel.id); y:root.page-y(panel.id);
-                width:root.page-width(panel.id); height:root.page-height(panel.id);
-                 VerticalLayout {
-                padding:root.page-height(panel.id)<430px ? 12px : 16px;
-                spacing:root.page-height(panel.id)<430px ? 6px : 8px;
-                if root.split && panel.feedback!="": Muted { text:panel.feedback; wrap:word-wrap; }
-                HorizontalLayout {
-                    spacing:8px; height:42px;
-                    VerticalLayout {
-                        horizontal-stretch:1;
-                        Label { text:"Scripts"; font-size:18px; font-weight:700; }
-                        Muted { text:panel.script-target=="" ? "Select a host and open Scripts." : panel.script-target; overflow:elide; }
-                    }
-                    if panel.script-target!="": Btn { text:"+ New script"; accent:true; clicked=>{root.tool-action(panel.id,"script-new","");} }
-                }
-                HorizontalLayout {
-                    spacing:8px;
-                    Rectangle {
-                        width:root.page-width(panel.id)>680px ? 208px : 128px;
-                        background:#151614; border-color:#292b26; border-width:1px;
-                        ScrollView { VerticalLayout {
-                            padding:8px; spacing:6px;
-                            Muted { text:"SAVED SCRIPTS"; height:24px; }
-                            if panel.script-names.length==0: Muted { text:"No scripts yet"; }
-                            for name[index] in panel.script-names: Btn {
-                                text:name;
-                                text-alignment:left;
-                                accent:panel.script-name==name && panel.script-mode=="review";
-                                clicked=>{root.tool-action(panel.id,"script-select",index);}
-                            }
-                            Rectangle {}
-                        } }
-                    }
-                    Rectangle {
-                        background:#191a18; border-color:#2c2d2b; border-width:1px;
-                        ScrollView { VerticalLayout {
-                            spacing:8px; padding:12px;
-                            if panel.script-mode=="": VerticalLayout {
-                                spacing:10px;
-                                Label { text:"Run a saved command"; font-size:16px; font-weight:700; }
-                                Muted { text:"Select a script to review its command and inputs, or save a new one for this host."; wrap:word-wrap; }
-                                Muted { text:"Encrypted workspace sync includes saved commands. Review scripts before running."; wrap:word-wrap; }
-                            }
-                            if panel.script-mode=="edit": VerticalLayout {
-                                spacing:9px; alignment:start; vertical-stretch:0;
-                                Label { text:"Name"; }
-                                LineEdit { text <=> panel.script-name; height:32px; placeholder-text:"Disk usage"; }
-                                Label { text:"Shell script  ·  /bin/sh"; }
-                                TextEdit { text <=> panel.script-command; height:146px; }
-                                Muted { text:"Use \"$RS_name\" for a required input. Up to four inputs and 8192 bytes per script. Avoid secrets."; wrap:word-wrap; }
-                                Label { text:"Working directory"; }
-                                LineEdit { text <=> panel.script-directory; height:32px; placeholder-text:"Remote home directory"; }
-                                if panel.script-folders.length>0: Muted { text:"Saved folders"; }
-                                if panel.script-folders.length>0: ScrollView {
-                                    height:48px;
-                                    HorizontalLayout {
-                                        spacing:6px;
-                                        for folder in panel.script-folders: Btn { text:folder; clicked=>{root.tool-action(panel.id,"script-folder",folder);} }
-                                        Rectangle {}
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing:8px; height:30px;
-                                    Btn { text:"Save script"; accent:true; clicked=>{root.tool-action(panel.id,"script-save","");} }
-                                    Btn { text:"Cancel"; clicked=>{root.tool-action(panel.id,"script-cancel","");} }
-                                    Rectangle {}
-                                }
-                            }
-                            if panel.script-mode=="review": VerticalLayout {
-                                spacing:10px; alignment:start; vertical-stretch:0;
-                                HorizontalLayout {
-                                    spacing:8px; height:30px;
-                                    Label { text:panel.script-name; font-size:16px; font-weight:700; overflow:elide; horizontal-stretch:1; }
-                                    if !panel.script-delete: Btn { text:"Edit"; clicked=>{root.tool-action(panel.id,"script-edit","");} }
-                                    Btn { text:panel.script-delete ? "Confirm delete" : "Delete"; clicked=>{root.tool-action(panel.id,"script-remove","");} }
-                                    if panel.script-delete: Btn { text:"Cancel"; clicked=>{panel.script-delete=false;} }
-                                }
-                                if panel.script-delete: Label { text:"Delete this saved script? This also affects synced devices."; color:#ffa469; wrap:word-wrap; }
-                                if !panel.script-delete: VerticalLayout {
-                                    spacing:10px; alignment:start; vertical-stretch:0;
-                                    Muted { text:panel.script-directory=="" ? "Remote home directory" : panel.script-directory; wrap:word-wrap; }
-                                    if panel.script-parameter-count>0: HorizontalLayout {
-                                        spacing:8px;
-                                        Label { text:panel.script-parameters[0]; }
-                                        LineEdit { placeholder-text:"Required input"; text <=> panel.script-v0; edited=>{root.tool-action(panel.id,"script-input","");} }
-                                    }
-                                    if panel.script-parameter-count>1: HorizontalLayout {
-                                        spacing:8px;
-                                        Label { text:panel.script-parameters[1]; }
-                                        LineEdit { placeholder-text:"Required input"; text <=> panel.script-v1; edited=>{root.tool-action(panel.id,"script-input","");} }
-                                    }
-                                    if panel.script-parameter-count>2: HorizontalLayout {
-                                        spacing:8px;
-                                        Label { text:panel.script-parameters[2]; }
-                                        LineEdit { placeholder-text:"Required input"; text <=> panel.script-v2; edited=>{root.tool-action(panel.id,"script-input","");} }
-                                    }
-                                    if panel.script-parameter-count>3: HorizontalLayout {
-                                        spacing:8px;
-                                        Label { text:panel.script-parameters[3]; }
-                                        LineEdit { placeholder-text:"Required input"; text <=> panel.script-v3; edited=>{root.tool-action(panel.id,"script-input","");} }
-                                    }
-                                    Label { text:panel.script-preview=="" ? "Saved script  ·  Fill in every input to preview" : "Execution preview  ·  /bin/sh"; wrap:word-wrap; }
-                                    TextEdit { text:panel.script-preview=="" ? panel.script-command : panel.script-preview; read-only:true; height:158px; }
-                                    Label { text:"Runs once with your SSH account’s permissions. Commands may change or delete remote data. Avoid secrets."; wrap:word-wrap; color:#ffad60; }
-                                    HorizontalLayout {
-                                        spacing:8px; height:30px;
-                                        if panel.script-preview!="": Btn { text:"Run script"; accent:true; clicked=>{root.tool-action(panel.id,"script-run","");} }
-                                        Btn { text:"Cancel"; clicked=>{root.tool-action(panel.id,"script-cancel","");} }
-                                        Rectangle {}
-                                    }
-                                }
-                            }
-                            Rectangle {}
-                        } }
-                    }
-                }
+            }
+            if root.page-shown("network"): Rectangle {
+                x:root.page-x("network"); y:root.page-y("network")+root.pane-top();
+                width:root.page-width("network"); height:root.page-height("network")-root.pane-top();
+                accessible-role: region;
+                accessible-label: "Network";
+                Entry { name:"pane:network"; }
+                NetworkPage {
+                width:parent.width; height:parent.height;
+            }
+            }
+            for row in root.script-panels: Rectangle {
+                visible:root.tab-shown(row.id);
+                x:root.page-x(row.id); y:root.page-y(row.id)+root.pane-top();
+                width:root.page-width(row.id); height:root.page-height(row.id)-root.pane-top();
+                accessible-role: region;
+                accessible-label: "Scripts";
+                Entry { name:"pane:"+row.id; }
+                ScriptsPane {
+                width:parent.width; height:parent.height;
+                panel<=>row; split:root.split; shown:root.tab-shown(row.id);
+                page-width:root.page-width(row.id); page-height:root.page-height(row.id)-root.pane-top();
+                choose-host=>{root.search-hosts();}
             }
             }
             if root.page-shown("dashboard"): Rectangle {
-                clip:true;
-                x:root.page-x("dashboard"); y:root.page-y("dashboard");
-                width:root.page-width("dashboard"); height:root.page-height("dashboard");
-                 VerticalLayout {
-                spacing:0px;
-                HorizontalLayout {
-                    height:56px; spacing:0px;
-                    Metric {width:root.page-width("dashboard")/4; title:"Saved hosts"; value:root.host-count; accent:true;}
-                    Metric {width:root.page-width("dashboard")/4; title:"Open terminals"; value:root.sessions.length;}
-                    Metric {width:root.page-width("dashboard")/4; title:"Uptime"; value:root.uptime-text;}
-                    Metric {width:root.page-width("dashboard")/4; title:"Version"; value:root.version-text;}
-                }
-                HorizontalLayout {
-                    padding-left:14px; padding-right:12px; padding-top:8px; padding-bottom:8px; spacing:6px;
-                    height:46px;
-                    Label {
-                        text:root.search=="" ? "Hosts" : "Search results";
-                        font-size:15px; font-weight:700; horizontal-stretch:1; overflow:elide;
-                    }
-                    Btn { text:root.page-width("dashboard")>=490px ? "Quick Connect" : "Quick"; flat:true; clicked=>{root.show-sidebar("quick");} }
-                    Btn { text:root.page-width("dashboard")>=490px ? "Import Termix" : "Import"; clicked=>{root.action("import","");} }
-                    Btn { text:"+ Add Host"; primary:true; clicked=>{root.action("new-host","");} }
-                }
-                if root.hosts.length>0: Rectangle {
-                    height:28px;
-                    background:#191a17;
-                    HorizontalLayout {
-                        spacing:8px; padding-left:14px; padding-right:12px;
-                        Muted { text:"Name"; width:root.page-width("dashboard") * 0.26; }
-                        Muted { text:"SSH destination"; horizontal-stretch:1; overflow:elide; }
-                        if root.page-width("dashboard")>=700px: Muted { text:"Folder"; width:root.page-width("dashboard") * 0.18; }
-                        Muted { text:"Actions"; width:root.page-width("dashboard")>=480px ? 174px : 132px; horizontal-alignment:center; }
-                    }
-                }
-                if root.hosts.length==0: Muted {
-                    text:root.host-count==0 ? "Save a host or import profiles from a Termix export." : "No matches. Clear the search to see all hosts.";
-                    height:54px; horizontal-alignment:center;
-                }
-                ScrollView {
-                    VerticalLayout {
-                        spacing:0px;
-                        for h in root.hosts: Rectangle {
-                            height:36px;
-                            background:root.selected-host==h.id ? #241e17 : transparent;
-                            Rectangle { height:1px; y:parent.height - 1px; background:#252622; }
-                            HorizontalLayout {
-                                padding-left:14px; padding-right:12px; padding-top:3px; padding-bottom:3px;
-                                spacing:8px;
-                                Label {
-                                    text:(h.pinned ? "◆ " : "")+h.name;
-                                    color:h.pinned ? #ffb276 : #e9eae4;
-                                    width:root.page-width("dashboard") * 0.26;
-                                    overflow:elide; font-weight:700;
-                                }
-                                Muted {
-                                    text:h.username+"@"+h.address+(h.port=="22" ? "" : ":"+h.port);
-                                    overflow:elide; horizontal-stretch:1;
-                                }
-                                if root.page-width("dashboard")>=700px: Muted {
-                                    text:h.folder=="" ? "—" : h.folder;
-                                    width:root.page-width("dashboard") * 0.18; overflow:elide;
-                                }
-                                HorizontalLayout {
-                                    spacing:2px; width:root.page-width("dashboard")>=480px ? 174px : 132px;
-                                    Btn {
-                                        text:"Connect"; label:"Connect to "+h.name;
-                                        accent:true; flat:true; horizontal-stretch:1;
-                                        clicked=>{root.action("connect",h.id);}
-                                    }
-                                    Btn {
-                                        icon:@image-url("files.svg"); label:"Files for "+h.name; flat:true;
-                                        width:30px; clicked=>{root.action("files",h.id);}
-                                    }
-                                    if root.page-width("dashboard")>=480px: Btn {
-                                        icon:@image-url("scripts.svg"); label:"Scripts for "+h.name; flat:true;
-                                        width:30px; clicked=>{root.action("scripts",h.id);}
-                                    }
-                                    Btn {
-                                        icon:@image-url("edit.svg"); label:"Edit "+h.name; flat:true;
-                                        width:30px; clicked=>{root.action("edit",h.id);}
-                                    }
-                                }
-                            }
-                        }
-                        Rectangle {}
-                    }
-                }
-                Rectangle {
-                    height:32px;
-                    background:#151613;
-                    HorizontalLayout {
-                        padding-left:14px; padding-right:12px; spacing:12px;
-                        Label { text:"Recent activity"; horizontal-stretch:0; }
-                        Muted { text:root.activity; overflow:elide; horizontal-stretch:1; }
-                    }
-                }
+                x:root.page-x("dashboard"); y:root.page-y("dashboard")+root.pane-top();
+                width:root.page-width("dashboard"); height:root.page-height("dashboard")-root.pane-top();
+                accessible-role: region;
+                accessible-label: "Dashboard";
+                Entry { name:"pane:dashboard"; }
+                DashboardPane {
+                width:parent.width; height:parent.height;
+                page-width:root.page-width("dashboard");
+                show-sidebar(mode)=>{root.show-sidebar(mode);}
             }
             }
             for pane[index] in root.panes: TerminalPane {
                 visible:pane.page=="terminal";
                 x:root.page-x(pane.id); y:root.page-y(pane.id);
                 width:root.page-width(pane.id); height:root.page-height(pane.id);
-                frame:pane.frame; title:pane.title; status:pane.status; notice:pane.notice; notice-action:pane.notice-action; notice-fix:pane.notice-fix; room:pane.room;
+                pane:pane; index:index;
+                lines:root.pane-lines[index]; view:root.pane-views[index];
                 // A terminal waits for the focus until no dialog is open.
-                focus-ticket:!root.dialog-shown() && root.terminal-index==index && pane.page=="terminal" ? root.focus-ticket : 0;
-                key(e)=>{return root.terminal-key(index,e) ? accept : reject;}
-                activated=>{root.terminal-index=index;root.selected-host=pane.host-id;}
-                changed focused => { if self.focused {root.terminal-focus=index;} else if root.terminal-focus==index {root.terminal-focus=-1;} }
-                reconnect=>{root.action("reconnect",pane.id);}
-                resume=>{root.action("resume",pane.id);}
-                edit=>{root.action("edit",pane.host-id);}
-                host-key=>{root.action("terminal-host-key",pane.id);}
-                scroll(d)=>{root.terminal-scroll(index,d);}
+                focus-ticket:!root.dialog-shown() && !root.terminal-waits && root.terminal-index==index && pane.page=="terminal" ? root.focus-ticket : 0;
+                split:root.split; current:root.focused-pane==index;
+                close-pane=>{root.action("tab-close",pane.id);}
+                activated=>{root.terminal-index=index;root.focused-pane=index;root.selected-host=pane.host-id;}
+                focus-changed(focused) => { if focused {root.terminal-focus=index;root.terminal-waits=false;} else if root.terminal-focus==index {root.terminal-focus=-1;} }
             }
-            if root.page-shown("destinations"): ToolPane {
-                x:root.page-x("destinations"); y:root.page-y("destinations");
-                width:root.page-width("destinations"); height:root.page-height("destinations");
-                 VerticalLayout {
-                padding:16px;
-                spacing:8px;
-                Label { text:"Choose a file destination"; font-size:18px; font-weight:700; height:26px; }
-                Muted { text:root.local-path=="" ? "Select a saved host to browse files. Search or change pages in Hosts." : "Staged locally  ·  "+root.local-path; overflow:elide; height:22px; }
-                if root.hosts.length==0: HorizontalLayout {
-                    height:36px;
-                    Btn { text:"+ Add Host"; accent:true; clicked=>{root.action("new-host","");} }
-                    Btn { text:"Import Termix"; clicked=>{root.action("import","");} }
-                    Rectangle {}
-                }
-                ScrollView {
-                    VerticalLayout {
-                        spacing:1px;
-                        for h in root.hosts: Rectangle {
-                            background:#191a17;
-                            height:42px;
-                            HorizontalLayout {
-                                padding:6px;
-                                spacing:8px;
-                                Label {text:h.name; overflow:elide;}
-                                Muted {text:h.username+"@"+h.address+":"+h.port; overflow:elide;}
-                                Btn { text:"Select →"; width:90px; clicked=>{root.action("files",h.id);} }
-                            }
-                        }
-                        Rectangle {}
-                    }
-                }
-                if root.local-path!="": Btn {text:"Clear selection"; clicked=>{root.action("clear-staged","");}}
+            if root.page-shown("destinations"): Rectangle {
+                x:root.page-x("destinations"); y:root.page-y("destinations")+root.pane-top();
+                width:root.page-width("destinations"); height:root.page-height("destinations")-root.pane-top();
+                accessible-role: region;
+                accessible-label: "Files";
+                Entry { name:"pane:destinations"; }
+                DestinationsPane {
+                width:parent.width; height:parent.height;
             }
             }
-            for panel in root.tool-panels: ToolPane {
-                visible:panel.page=="files" && root.tab-shown(panel.id);
-                usable-height:panel.file-protocol=="FTP" || panel.bookmarks-open ? 475px : 350px;
-                x:root.page-x(panel.id); y:root.page-y(panel.id);
-                width:root.page-width(panel.id); height:root.page-height(panel.id);
-                VerticalLayout{
-                padding:root.page-height(panel.id)<430px ? 12px : 16px;
-                if root.split && panel.feedback!="": Muted { text:panel.feedback; wrap:word-wrap; }
-                spacing:root.page-height(panel.id)<430px ? 6px : 8px;
-                HorizontalLayout{
-                    height:30px;
-                    spacing:8px;
-                    Btn{
-                        text:"SFTP";
-                        accent:panel.file-protocol=="SFTP";
-                        clicked=>{
-                            root.tool-action(panel.id,"protocol","SFTP");
-                        }
-                    }
-                    Btn{
-                        text:"FTP";
-                        accent:panel.file-protocol=="FTP";
-                        clicked=>{
-                            root.tool-action(panel.id,"protocol","FTP");
-                        }
-                    }
-                    Label{
-                        text:panel.file-target;
-                        overflow:elide;
-                        horizontal-stretch:1;
-                    }
-                    Btn {
-                        text:"Change host";
-                        clicked=>{if !panel.file-busy && !panel.upload-locked {root.navigate("destinations");root.sidebar="hosts";}}
-                    }
-                    Btn{
-                        text:"Refresh";
-                        clicked=>{
-                            root.tool-action(panel.id,"refresh-files","");
-                        }
-                    }
-                }
-                Rectangle { height:3px; if panel.file-busy: BusyBar { width:parent.width; height:parent.height; } }
-                if panel.file-protocol=="FTP": VerticalLayout{
-                    spacing:6px;
-                    Label{
-                        text:"FTP sends credentials and files without encryption.";
-                        color:#e5a14c;
-                    }
-                    Field{
-                        label:"FTP password · session only";
-                        value<=>panel.ftp-password;
-                        secret:true;
-                    }
-                }
-                HorizontalLayout{
-                    spacing:8px;
-                    Btn{
-                        text:"↑ Parent";
-                        clicked=>{
-                            root.tool-action(panel.id,"parent-folder","");
-                        }
-                    }
-                    LineEdit{
-                        text<=>panel.remote-path;
-                        enabled:!panel.file-busy && !panel.upload-locked;
-                        placeholder-text:"Remote folder";
-                        accepted=>{
-                            root.tool-action(panel.id,"refresh-files","");
-                        }
-                    }
-                    Btn{
-                        text:"Go";
-                        accent:true;
-                        clicked=>{
-                            root.tool-action(panel.id,"refresh-files","");
-                        }
-                    }
-                }
-                if panel.file-protocol=="SFTP": HorizontalLayout {
-                    spacing:8px;
-                    Btn { text:"Save folder"; clicked=>{root.tool-action(panel.id,"save-directory", "");} }
-                    Btn { text:"Saved (" + panel.bookmarks.length + ")"; accent:panel.bookmarks-open; clicked=>{panel.bookmarks-open=!panel.bookmarks-open;} }
-                    Rectangle { }
-                    Btn { text:"Terminal here"; flat:true; clicked=>{root.tool-action(panel.id,"terminal-directory", "");} }
-                    Btn { text:"Scripts"; flat:true; clicked=>{root.tool-action(panel.id,"folder-scripts", "");} }
-                }
-                if panel.file-protocol=="SFTP" && panel.bookmarks-open: Rectangle {
-                    height:panel.bookmarks.length==0 ? 36px : panel.bookmarks.length==1 ? 44px : panel.bookmarks.length==2 ? 78px : 112px;
-                    border-width:1px; border-color:#30332c;
-                    VerticalLayout {
-                        padding:6px;
-                        if panel.bookmarks.length==0: Muted { text:"Save a folder to revisit it here."; }
-                        if panel.bookmarks.length>0: ScrollView {
-                            VerticalLayout {
-                                spacing:4px;
-                                for directory in panel.bookmarks: HorizontalLayout {
-                                    spacing:6px;
-                                    Label { text:directory; overflow:elide; horizontal-stretch:1; }
-                                    Btn { text:"Files"; clicked=>{root.tool-action(panel.id,"bookmark-files",directory);} }
-                                    Btn { text:"Terminal"; label:"Open terminal at " + directory; clicked=>{root.tool-action(panel.id,"bookmark-terminal",directory);} }
-                                    Btn { text:"×"; label:"Remove saved folder " + directory; clicked=>{root.tool-action(panel.id,"remove-directory",directory);} }
-                                }
-                                Rectangle { }
-                            }
-                        }
-                    }
-                }
-                ScrollView{
-                    VerticalLayout{
-                        spacing:0px;
-                        if panel.files.length==0: Muted { text:panel.file-busy ? "Working…" : "No files listed. Refresh to browse this folder."; height:36px; }
-                        for f in panel.files: Rectangle{
-                            height:40px;
-                            border-width:1px;
-                            border-color:#2c3027;
-                            HorizontalLayout{
-                                padding:5px;
-                                spacing:8px;
-                                Btn{
-                                    text:(f.directory ? "▱ " : "· ")+f.name;
-                                    text-alignment:left;
-                                    flat:true;
-                                    horizontal-stretch:1;
-                                    clicked=>{
-                                        root.tool-action(panel.id,"open-file",f.name);
-                                    }
-                                }
-                                Muted{
-                                    text:f.detail;
-                                    overflow:elide;
-                                    width:root.page-width(panel.id)<670px ? 90px : 150px;
-                                }
-                                if !f.directory: Btn{
-                                    text:"Download";
-                                    width:100px;
-                                    clicked=>{
-                                        root.tool-action(panel.id,"download",f.name);
-                                    }
-                                }
-                            }
-                        }
-                        Rectangle{
-                        }
-                    }
-                }
-                HorizontalLayout{
-                    spacing:8px;
-                    LineEdit{
-                        text<=>panel.new-folder;
-                        placeholder-text:"New folder name";
-                    }
-                    Btn{
-                        text:"Create folder";
-                        clicked=>{
-                            root.tool-action(panel.id,"mkdir","");
-                        }
-                    }
-                    Btn{
-                        text:"Choose folder…";
-                        clicked=>{
-                            root.tool-action(panel.id,"pick-folder","");
-                        }
-                    }
-                }
-                Rectangle{
-                    height:88px;
-                    border-width:1px;
-                    border-color:#65502f;
-                    background:#1b1b13;
-                    VerticalLayout{
-                        padding:10px;
-                        spacing:8px;
-                        Label{
-                            text:panel.local-path=="" ? "Drop files here to stage an upload" : panel.local-path;
-                            overflow:elide;
-                        }
-                        HorizontalLayout{
-                            spacing:8px;
-                            Muted{
-                                text:root.page-width(panel.id)<620px ? "Check destination." : "Review the destination before uploading.";
-                                overflow:elide;
-                                horizontal-stretch:1;
-                            }
-                            if panel.local-path!="": Btn { text:"Clear"; clicked=>{root.tool-action(panel.id,"clear-staged","");} }
-                            Btn{
-                                text:"Choose files…";
-                                clicked=>{
-                                    root.tool-action(panel.id,"pick-upload","");
-                                }
-                            }
-                            Btn{
-                                text:panel.file-busy ? "Working…" : "Upload";
-                                accent:true;
-                                clicked=>{
-                                    if !panel.file-busy {
-                                        root.tool-action(panel.id,"upload","");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            for row in root.file-panels: Rectangle {
+                visible:root.tab-shown(row.id);
+                x:root.page-x(row.id); y:root.page-y(row.id)+root.pane-top();
+                width:root.page-width(row.id); height:root.page-height(row.id)-root.pane-top();
+                accessible-role: region;
+                accessible-label: "Files";
+                Entry { name:"pane:"+row.id; }
+                FilesPane {
+                width:parent.width; height:parent.height;
+                panel<=>row; split:root.split; sidebar<=>root.sidebar; shown:root.tab-shown(row.id);
+                page-width:root.page-width(row.id); page-height:root.page-height(row.id)-root.pane-top();
+                navigate(page)=>{root.navigate(page);}
             }
             }
-            if root.page-shown("mcp"): ToolPane {
-                usable-height:460px;
-                x:root.page-x("mcp"); y:root.page-y("mcp");
-                width:root.page-width("mcp"); height:root.page-height("mcp");
-                 VerticalLayout{
-                padding:16px;
-                spacing:8px;
-                alignment:start;
-                Label{ text:"Connect your assistant"; font-size:18px; font-weight:700; height:26px; }
-                Muted{
-                    text:root.mcp-summary-only ? "Local stdio MCP · read only · workspace_summary" : "Local stdio MCP · read only · workspace_summary, list_hosts and search_hosts";
-                    wrap:word-wrap;
-                    height:28px;
-                }
-                HorizontalLayout{
-                    height:30px;
-                    spacing:8px;
-                    Btn{ text:"Codex TOML"; accent:root.mcp-client=="codex"; clicked=>{root.action("mcp-config","codex");} }
-                    Btn{ text:"Claude JSON"; accent:root.mcp-client=="claude"; clicked=>{root.action("mcp-config","claude");} }
-                    Rectangle{}
-                    CheckBox{
-                        text:"Summary only";
-                        checked<=>root.mcp-summary-only;
-                        toggled=>{root.action("mcp-scope","");}
-                    }
-                }
-                Muted{
-                    text:root.mcp-summary-only ? "Summary only exposes workspace counts. Host details are disabled." : "Host tools expose saved host details to your MCP client when requested.";
-                    wrap:word-wrap;
-                    height:28px;
-                }
-                TextEdit{ text:root.mcp-command; read-only:true; height:root.height<700px ? 140px : 180px; }
-                HorizontalLayout { height:30px;
-                    Btn{ text:"Copy MCP configuration"; accent:true; clicked=>{root.action("copy-mcp","");} }
-                    Rectangle { horizontal-stretch:1; }
-                }
-                Muted{
-                    text:root.mcp-client=="codex" ? "Paste into your Codex MCP TOML configuration. Full executable and workspace database paths are included." : "Merge mcpServers into your Claude MCP JSON configuration. Full executable and workspace database paths are included.";
-                    wrap:word-wrap;
-                    height:36px;
-                }
-                Muted{
-                    text:"Your client launches the server separately. This window opens no listener and changes no client settings.";
-                    wrap:word-wrap;
-                    height:28px;
-                }
-                Rectangle { vertical-stretch:1; }
+            if root.page-shown("mcp"): Rectangle {
+                x:root.page-x("mcp"); y:root.page-y("mcp")+root.pane-top();
+                width:root.page-width("mcp"); height:root.page-height("mcp")-root.pane-top();
+                accessible-role: region;
+                accessible-label: "MCP";
+                Entry { name:"pane:mcp"; }
+                McpPane {
+                width:parent.width; height:parent.height;
+                window-height:root.height;
             }
             }
                 if root.split && (!root.stacked || panes.length>2): Rectangle {
@@ -2297,449 +658,98 @@ export component MainWindow inherits Window {
                         }}
                     }
                 }
-                for panel in root.tool-panels: Rectangle{
-                        visible:panel.overwrite-open && root.tab-shown(panel.id);
-                        x:root.page-x(panel.id);
-                        y:root.page-y(panel.id);
-                        width:root.page-width(panel.id); height:root.page-height(panel.id);
-                        clip:true;
-                        background:#040503bb;
-                        TouchArea {}
-                        Rectangle{
-                            width:min(472px,parent.width);
-                            height:min(234px,parent.height);
-                            x:(parent.width - self.width)/2;
-                            y:(parent.height - self.height)/2;
-                            background:#191a17;
-                            border-radius:5px;
-                            border-width:1px;
-                            border-color:#946431;
-                            ScrollView { VerticalLayout{
-                                min-width:410px;
-                                padding:16px;
-                                spacing:12px;
-                                Label{
-                                    text:panel.upload-paused ? "Upload queue paused" : panel.keep-both-allowed ? "File already exists" : "Allow FTP upload?";
-                                    font-size:18px;
-                                }
-                                Muted{
-                                    text:panel.conflict-message;
-                                    wrap:word-wrap;
-                                }
-                                HorizontalLayout{
-                                    spacing:10px;
-                                    Rectangle{
-                                    }
-                                    Btn{
-                                        text:"Cancel";
-                                        clicked=>{root.tool-action(panel.id,"cancel-overwrite","");}
-                                    }
-                                    if !panel.upload-paused && panel.keep-both-allowed: Btn {
-                                        text:"Keep both";
-                                        clicked=>{root.tool-action(panel.id,"keep-both", "");}
-                                    }
-                                    if !panel.upload-paused: Btn {
-                                        text:"Skip file";
-                                        clicked=>{root.tool-action(panel.id,"skip-overwrite","");}
-                                    }
-                                    if !panel.upload-paused: Btn{
-                                        text:panel.keep-both-allowed ? "Replace" : "Allow write";
-                                        accent:true;
-                                        clicked=>{
-                                            root.tool-action(panel.id,"confirm-overwrite",root.edit-id);
-                                        }
-                                    }
-                                }
-                            }}
-                        }
-                    }
 }
-                if root.ai-open: Rectangle {
+            }
+                if root.ai-open: KeyArea {
+                    area:4;
+                    accessible-role: complementary;
+                    accessible-label: "Assistant";
                     x:parent.width - root.ai-width; width:root.ai-width; height:parent.height;
-                    clip:true; background:#151613; border-color:#363732; border-width:1px;
-                    TouchArea {}
-                    ToolPane {
-                        usable-width:346px;
-                        usable-height:root.ai-provider=="api" || root.ai-provider=="deepseek" ? 546px : 410px;
-                        VerticalLayout {
-                            spacing:9px; padding:12px;
-                            HorizontalLayout {
-                                height:30px; spacing:6px;
-                                Rectangle { width:18px; Image { source:@image-url("ai.svg"); y:6px; width:18px; height:18px; } }
-                                Label { text:"Assistant"; font-size:16px; font-weight:700; horizontal-stretch:1; }
-                                Btn { text:root.ai-wide ? "Shrink" : "Expand"; width:66px; clicked=>{root.ai-wide=!root.ai-wide;} }
-                                Btn { text:"×"; width:28px; label:"Close assistant"; flat:true; clicked=>{root.ai-open=false;} }
-                            }
-                            HorizontalLayout {
-                                height:30px; spacing:4px;
-                                for provider in ["codex", "claude", "deepseek", "api"]: Btn {
-                                    text:provider=="codex" ? "Codex" : provider=="claude" ? "Claude" : provider=="deepseek" ? "DeepSeek" : "API";
-                                    label:provider=="claude" ? "Claude Code" : provider=="api" ? "Compatible API" : self.text;
-                                    horizontal-stretch:1; accent:root.ai-provider==provider;
-                                    clicked=>{root.action("ai-provider",provider);}
-                                }
-                            }
-                            Muted {
-                                text:root.ai-provider=="codex" ? "Codex CLI · Use codex login to sign in with ChatGPT." : root.ai-provider=="claude" ? "Claude Code · Sign in using claude auth login." : root.ai-provider=="deepseek" ? "DeepSeek API · Separate API billing applies." : "Compatible API · Confirm the HTTPS endpoint before sending.";
-                                wrap:word-wrap;
-                            }
-                            if root.ai-provider=="api": HorizontalLayout {
-                                spacing:8px;
-                                Field{ label:"HTTPS endpoint"; value<=>root.ai-endpoint; }
-                                Field{ label:"Model"; value<=>root.ai-model; }
-                            }
-                            if root.ai-provider=="deepseek": Field { label:"DeepSeek model"; value<=>root.ai-deepseek-model; }
-                            if root.ai-provider=="api" || root.ai-provider=="deepseek": Field {
-                                label:"API key · session only"; value<=>root.ai-key; secret:true;
-                            }
-                            if root.ai-transcript!="": TextEdit { text:root.ai-transcript; read-only:true; vertical-stretch:1; }
-                            if root.ai-transcript=="": Rectangle {
-                                vertical-stretch:1;
-                                background:#10110f; border-width:1px; border-color:#2b2c28; border-radius:5px;
-                                VerticalLayout {
-                                    alignment:center; spacing:8px; padding:12px;
-                                    Label {text:"How can I help?"; horizontal-alignment:center; font-size:16px;}
-                                    Muted { text:"Ask about SSH, or review a draft from Docker or Projects."; wrap:word-wrap; horizontal-alignment:center;}
-                                }
-                            }
-                            Muted { text:"Only your prompt is sent. Remove secrets and review suggested commands."; wrap:word-wrap; }
-                            TextEdit { text<=>root.ai-prompt; height:88px; }
-                            HorizontalLayout {
-                                height:30px; spacing:4px;
-                                Btn { text:"Clear"; flat:true; clicked=>{root.action("clear-chat","");} }
-                                Btn { text:"Preview counts"; label:"Preview workspace counts"; clicked=>{root.action("ai-preview","");} }
-                                Rectangle {}
-                                if root.ai-busy: Btn { text:"Stop"; clicked=>{root.action("ai-stop","");} }
-                                if !root.ai-busy: Btn { text:"Send →"; label:"Send to "+root.ai-provider-label; primary:true; clicked=>{root.action("ai-send","");} }
-                            }
-                        }
+                    Entry { name:"area:4"; }
+                    AssistantPane {
+                        width:parent.width; height:parent.height;
+                        ai-open<=>root.ai-open; ai-wide<=>root.ai-wide;
                     }
                 }
             }
-            if root.page-shown("terminal"): HorizontalLayout {
-                padding:4px; padding-left:10px; padding-right:10px; spacing:6px; height:38px;
-                if root.current-terminal.status!="Ready to connect": Btn{ text:"Copy screen"; clicked=>{root.action("copy-terminal",root.terminal-index+"");} }
-                if root.current-terminal.status!="Ready to connect": Btn{ text:"Paste"; clicked=>{root.action("paste-terminal",root.terminal-index+"");} }
-                if root.workspace-width>=740px: Muted {
-                    text:root.current-terminal.title; overflow:elide; horizontal-alignment:root.current-terminal.status=="Ready to connect" ? left : center; horizontal-stretch:1;
+            StatusBar {
+                connected:root.connected-count; tunnels:NetworkUi.tunnel-count; transfers:root.transfer-count;
+                job:root.job;
+                sync-attention:root.sync-attention;
+                show-connected=>{root.show-sidebar("connections");ShellUi.enter="area:1";}
+                show-tunnels=>{root.action("network-open","");}
+                show-transfers=>{
+                    FilesUi.transfers-open=true;
+                    if root.transfer-tab=="destinations" {root.navigate("destinations");}
+                    else {root.action("workspace-select",root.transfer-tab);}
                 }
-                if root.workspace-width<740px: Rectangle {}
-                if root.current-terminal.host-id!="": Btn {text:"Edit host"; label:"Edit host and sign-in"; clicked=>{root.action("edit",root.current-terminal.host-id);} }
-                if root.current-terminal.host-id!="": Btn {text:"Files"; clicked=>{root.action("files",root.current-terminal.host-id);} }
-                if root.current-terminal.status!="Ready to connect": Btn {
-                    text:root.current-terminal.live ? "Disconnect" : "Connect";
-                    clicked=>{root.action(self.text=="Connect" ? "reconnect" : "disconnect",root.current-terminal.id);}
-                }
-            }
-            Rectangle{
-                height:24px;
-                background:#141512;
-                border-width:1px;
-                border-color:#2c3026;
-                HorizontalLayout{
-                    padding-left:12px;
-                    padding-right:12px;
-                    Muted{
-                        text:root.status=="" ? "Local workspace  ·  SQLite" : root.status;
-                        overflow:elide;
-                    }
-                    Muted{
-                        text:"SSH · LOCAL";
-                        horizontal-alignment:right;
-                        width:100px;
-                    }
-                }
+                show-job=>{root.action(ProjectsUi.running!="" ? "project-open" : "docker-open","");}
+                show-sync=>{root.action("account-open","");}
             }
         }
+    }
+    // Under the dialogs. Nothing moves or changes size for a message.
+    KeyArea {
+    area:6; width:root.width; height:root.height;
+    toast-host := ToastHost {
+        width:root.width; height:root.height;
+        // Beside the assistant, not over its composer.
+        right-inset:root.ai-open ? root.ai-width : 0px;
+        toasts:root.toasts; polite:root.toast-polite; assertive:root.toast-assertive;
+        held:root.dialog-shown();
+        dismissed(id)=>{root.toast-dismissed(id);}
+        acted(id)=>{root.toast-acted(id);}
+        restore-focus=>{if root.page-shown("terminal") {root.focus-terminal(root.terminal-index);} else {ShellUi.open-pane();}}
+    }
     }
     NetworkQuestion { width:root.width; height:root.height; covered:root.top-dialog!=""; }
-    if root.layout-open: Modal {
-        background:#05060477;
+    if root.layout-open: LayoutsPopover {
+        layout-names:root.layout-names; layout-name<=>root.layout-name; layout-busy:root.layout-busy;
+        layout-notice:root.layout-notice; delete-layout<=>root.delete-layout;
+        tabs:root.workspace-tabs;
+        tab-shown(id)=>{return root.tab-shown(id);}
+        tab-move(from,to)=>{root.tab-move(from,to);}
+        restore-startup:root.restore-startup; startup-busy:root.startup-busy;
+        startup-notice:root.startup-notice;
+        action(name,arg)=>{root.action(name,arg);}
+        backdrop=>{root.layout-open=false;root.delete-layout="";}
+        dismissed=>{root.layout-open=false;root.delete-layout="";}
         trap:root.trap("layout");
-        first=>{close-layouts.focus();}
-        last=>{startup-choice.focus();}
-        backdrop=>{root.layout-open=false;}
-        dismissed=>{root.layout-open=false;}
-        Rectangle {
-            x:parent.width - self.width - 10px; y:40px;
-            width:min(480px,parent.width - 24px);
-            height:min(parent.height - 56px,278px+clamp(root.layout-names.length,1,6)*38px);
-            background:#191a17; border-color:#45453e; border-width:1px; border-radius:7px;
-            TouchArea {}
-            VerticalLayout {
-                padding:16px; spacing:8px;
-                HorizontalLayout {
-                    height:30px; spacing:8px;
-                    Rectangle { width:18px; Image { source:@image-url("layouts.svg"); width:18px; height:18px; y:6px; } }
-                    Label { text:"Workspace layouts"; font-size:16px; font-weight:700; horizontal-stretch:1; }
-                    close-layouts := Btn { text:"×"; label:"Close layouts"; flat:true; width:28px; clicked=>{root.layout-open=false;} }
-                }
-                Muted { height:32px; text:"Save tabs, pane sizes and the assistant. Named layouts sync when you enable GitHub sync."; wrap:word-wrap; }
-                HorizontalLayout {
-                    spacing:8px; height:32px;
-                    LineEdit {
-                        text<=>root.layout-name; placeholder-text:"Name this layout"; enabled:!root.layout-busy;
-                        accepted=>{if root.layout-name!="" && !root.layout-busy {root.action("layout-save",root.layout-name);}}
-                    }
-                    Btn { text:"Save"; width:80px; height:32px; primary:true; enabled:root.layout-name!="" && !root.layout-busy; clicked=>{root.action("layout-save",root.layout-name);} }
-                }
-                Muted {
-                    text:root.layout-busy ? "Working…" : root.layout-notice!="" ? root.layout-notice : "Use an existing name to update its layout.";
-                    color:root.layout-notice!="" ? #edaa70 : #a5a79e; height:18px; overflow:elide;
-                }
-                Rectangle { height:1px; background:#383a35; }
-                ScrollView {
-                    VerticalLayout {
-                        spacing:8px; padding-right:4px; padding-top:2px;
-                        if root.layout-names.length==0: Muted { text:"No saved layouts yet"; height:36px; horizontal-alignment:center; }
-                        for name in root.layout-names: HorizontalLayout {
-                            height:30px; spacing:8px;
-                            Label { text:name; overflow:elide; horizontal-stretch:1; }
-                            Btn { text:"Restore"; width:80px; accent:true; enabled:!root.layout-busy; clicked=>{root.action("layout-load",name);} }
-                            Btn {
-                                text:root.delete-layout==name ? "Confirm" : "Delete"; width:68px; accent:root.delete-layout==name; flat:!self.accent; enabled:!root.layout-busy;
-                                clicked=>{if root.delete-layout==name {root.delete-layout="";root.action("layout-delete",name);} else {root.delete-layout=name;}}
-                            }
-                        }
-                        Rectangle {}
-                    }
-                }
-                Rectangle { height:1px; background:#383a35; }
-                startup-choice := CheckBox {
-                    text:"Restore last workspace on startup";
-                    checked:root.restore-startup;
-                    enabled:!root.startup-busy;
-                    toggled=>{
-                        root.action("startup-preference",self.checked ? "on" : "off");
-                        self.checked=root.restore-startup;
-                    }
-                }
-                Muted {
-                    text:root.startup-busy ? "Saving preference…" : root.startup-notice!="" ? root.startup-notice :
-                        root.restore-startup ? "On this device only. Terminals reopen offline. Quick Connect, commands and drafts stay out of layouts." :
-                        "Start with Dashboard on this device. Restoring a layout keeps open tabs and waits for you to connect.";
-                    wrap:word-wrap; height:32px;
-                }
-            }
-        }
     }
-    if root.editor-open: Modal {
+    ConfirmDialog {
+        width:root.width; height:root.height;
+        open:root.top-dialog=="delete-layout";
+        title:"Delete layout "+root.delete-layout+"?";
+        text:"The saved layout is removed. Open tabs stay. It cannot be undone.";
+        verb:"Delete layout";
+        confirmed=>{root.action("layout-delete",root.delete-layout);root.delete-layout="";}
+        closed(why)=>{root.delete-layout="";}
+    }
+    ConfirmDialog {
+        width:root.width; height:root.height;
+        open:root.top-dialog=="close-tabs";
+        title:root.close-tab-names.length==1 ? "Close "+root.close-tab-names[0]+"?" : "Close "+root.close-tab-names.length+" sessions?";
+        text:"The running terminal session ends. It cannot be undone.";
+        items:root.close-tab-names.length==1 ? [] : root.close-tab-names;
+        verb:root.close-tab-names.length==1 ? "Close session" : "Close sessions";
+        confirmed=>{root.action("tab-close-confirm","");}
+        closed(why)=>{root.action("tab-close-cancel","");}
+        restore-focus=>{if root.page-shown("terminal") {root.focus-terminal(root.terminal-index);} else {ShellUi.open-pane();}}
+    }
+    if root.top-dialog=="palette": CommandPalette { width:root.width; height:root.height; }
+    HelpSheet {
+        width:root.width; height:root.height;
+        rows:ShellUi.help;
+        open:root.top-dialog=="help";
+        closed(why)=>{root.help-open=false;}
+        restore-focus=>{if !root.help-open {ShellUi.open-pane();}}
+    }
+    if root.editor-open: HostEditor {
         trap:root.trap("editor");
-        enter=>{address-field.focus();}
-        first=>{close-editor.focus();}
-        last=>{connect-host.focus();}
-        dismissed=>{root.action("editor-cancel","");}
-        Rectangle{
-            width:min(528px,parent.width - 40px);
-            height:min(parent.height - 20px, 660px);
-            x:(parent.width - self.width)/2;
-            y:(parent.height - self.height)/2;
-            background:#191a17;
-            border-radius:5px;
-            border-width:1px;
-            border-color:#46473f;
-            VerticalLayout {
-            Rectangle {
-            vertical-stretch:1;
-            editor-scroll := ScrollView {
-            width:100%; height:100%;
-            function show-end() { self.content-y=min(0px,self.visible-height - self.content-height); }
-            VerticalLayout{
-                padding:16px;
-                spacing:9px;
-                alignment:start;
-                HorizontalLayout{
-                    Label{
-                        text:root.edit-id=="" ? "Add Host" : "Edit Host";
-                        font-size:17px;
-                        horizontal-stretch:1;
-                    }
-                    close-editor := Btn{
-                        text:"×";
-                        label:"Close editor";
-                        flat:true;
-                        width:30px;
-                        clicked=>{
-                            root.action("editor-cancel", "");
-                        }
-                    }
-                }
-                address-field := Field{
-                    focused=>{editor-scroll.content-y=0px;}
-                    label:"Hostname / IP address";
-                    value<=>root.edit-address;
-                }
-                HorizontalLayout{
-                    spacing:12px;
-                    Field{
-                        label:"Username"; focused=>{editor-scroll.content-y=0px;}
-                        value<=>root.edit-user;
-                    }
-                    Field{
-                        label:"Port"; focused=>{editor-scroll.content-y=0px;}
-                        value<=>root.edit-port;
-                        width:105px;
-                    }
-                }
-                Label { text:"Authentication"; font-weight:700; }
-                HorizontalLayout {
-                    height:30px; spacing:6px;
-                    for name[index] in ["Private key", "Password", "Ask every time or agent"]: Btn {
-                        text:name; horizontal-stretch:1; accent:root.edit-auth==index; enabled:!root.edit-loading;
-                        clicked=>{root.edit-auth=index;}
-                    }
-                }
-                if root.edit-auth==0: Muted {
-                    text: root.edit-key-new ? "Private key ready · save to attach" : root.edit-key-remove ? "Private key will be removed" : root.edit-key-attached ? "Private key attached · stored only on this device" : "PEM or OpenSSH, up to 64 KiB. Without a key here, the keys in ~/.ssh are tried.";
-                    wrap:word-wrap;
-                }
-                if root.edit-auth==0: HorizontalLayout {
-                    spacing:6px;
-                    Btn { text:"Paste key"; clicked => { root.action("key-paste", ""); } }
-                    Btn { text:"Choose key file…"; clicked => { root.action("key-file", ""); } }
-                    if root.edit-key-attached && !root.edit-key-remove: Btn { text:"Remove"; clicked => { root.action("key-remove", ""); } }
-                    if root.edit-key-new || root.edit-key-remove: Btn { text:root.edit-key-attached ? "Keep existing" : "Clear"; clicked => { root.action("key-keep", ""); } }
-                    Rectangle { horizontal-stretch:1; }
-                }
-                if root.edit-auth==0: Field {
-                    label:"Key passphrase · only for an encrypted key"; value<=>root.edit-passphrase; secret:true;
-                    placeholder:root.edit-saved-passphrase ? (root.keyring-available && !root.edit-remember ? "Saved · forgotten when you save" : "Saved · leave empty to keep it") : "Optional · asked when needed";
-                }
-                if root.edit-auth==1: Field {
-                    label:"Password"; value<=>root.edit-password; secret:true;
-                    placeholder:root.edit-saved-password ? (root.keyring-available && !root.edit-remember ? "Saved · forgotten when you save" : "Saved · leave empty to keep it") : "Leave empty to be asked when connecting";
-                }
-                if root.edit-auth==2: Muted {
-                    text:root.edit-key-attached ? "The attached private key is still tried first. Remove it under Private key to be asked instead." : "Tries your SSH agent, then id_ed25519, id_ecdsa and id_rsa in ~/.ssh, then asks for what the server needs. A passphrase for those keys is asked for only if the server offers no password sign-in.";
-                    wrap:word-wrap;
-                }
-                if root.edit-auth==2 && (root.edit-saved-password || root.edit-saved-passphrase): Muted {
-                    text:"Switching to this choice forgets the saved password and passphrase when you save.";
-                    wrap:word-wrap;
-                }
-                if root.edit-auth!=2: HorizontalLayout {
-                    height:30px; spacing:8px;
-                    if root.keyring-available: CheckBox { text:"Remember on this device"; checked<=>root.edit-remember; }
-                    if !root.keyring-available: Muted { text:"No system keyring found. Kept in memory until you quit."; overflow:elide; }
-                    Rectangle { horizontal-stretch:1; }
-                    if root.edit-auth==0 && root.edit-saved-passphrase: Btn { text:"Forget passphrase"; clicked=>{root.action("ssh-forget-passphrase",root.edit-id);} }
-                    if root.edit-auth==1 && root.edit-saved-password: Btn { text:"Forget password"; clicked=>{root.action("ssh-forget-password",root.edit-id);} }
-                }
-                // What a connection needs comes first. It fits the smallest window.
-                Field{
-                    label:"Name · optional"; focused=>{editor-scroll.show-end();}
-                    value<=>root.edit-name;
-                }
-                HorizontalLayout {
-                    spacing:12px;
-                    Field { label:"Folder"; focused=>{editor-scroll.show-end();} value<=>root.edit-folder; }
-                    Field { label:"Tags · comma separated"; focused=>{editor-scroll.show-end();} value<=>root.edit-tags; }
-                }
-                CheckBox{
-                    text:"Pin to top";
-                    checked<=>root.edit-pinned;
-                }
-                HorizontalLayout {
-                    height:30px; spacing:8px;
-                    Muted { text:"SSH engine"; }
-                    ComboBox { width:230px; model:["Built-in (recommended)", "System OpenSSH"]; current-index<=>root.edit-engine; enabled:!root.edit-loading; accessible-label:"SSH engine"; }
-                    Rectangle { horizontal-stretch:1; }
-                }
-                Muted{
-                    text:root.edit-engine==1 ? "System OpenSSH asks its questions inside the terminal and does not use a saved password. Files, tunnels and Docker need a key or agent." : root.edit-id=="" ? "Keys and passwords stay on this device and are excluded from sync." : "Changing the server, user or port removes the existing key, saved password, folders and scripts.";
-                    wrap:word-wrap;
-                }
-            }
-            }
-            // The scrollbar alone is easy to miss.
-            if editor-scroll.content-height + editor-scroll.content-y > editor-scroll.visible-height + 24px: Rectangle {
-                x:1px; width:parent.width - 2px; y:parent.height - self.height; height:28px;
-                background:@linear-gradient(0deg,#191a17 70%,#191a1700 100%);
-                Btn {
-                    x:(parent.width - self.width)/2; y:4px; height:24px; width:self.preferred-width;
-                    flat:true; text:"More settings ↓"; clicked=>{editor-scroll.show-end();}
-                }
-            }
-            }
-            VerticalLayout {
-                padding:16px; padding-top:8px; spacing:8px; vertical-stretch:0;
-                if root.status!="": Label { text:root.status; color:root.status==root.edit-test-passed ? #94d9ab : #e8a858; wrap:word-wrap; }
-                HorizontalLayout{
-                    height:30px; spacing:8px;
-                    if root.edit-id!="": Btn{
-                        text:"Delete";
-                        clicked=>{
-                            root.action("delete",root.edit-id);
-                        }
-                    }
-                    if root.edit-id!="": Btn {
-                        text:root.edit-testing ? "Cancel test" : "Test connection"; enabled:!root.edit-loading;
-                        clicked=>{root.action("ssh-test","");}
-                    }
-                    Rectangle{
-                    }
-                    Btn{
-                        text:"Cancel";
-                        clicked=>{
-                            root.action("editor-cancel", "");
-                        }
-                    }
-                    Btn{
-                        text:"Save";
-                        clicked=>{
-                            root.action("save","");
-                        }
-                    }
-                    connect-host := Btn{
-                        text:"Save & Connect";
-                        primary:true;
-                        clicked=>{
-                            root.action("save-connect","");
-                        }
-                    }
-                }
-            }
-            }
-        }
     }
-    if root.delete-open: Modal {
-        trap:root.trap("delete");
-        enter=>{keep-host.focus();}
-        first=>{keep-host.focus();}
-        last=>{delete-host.focus();}
+    if root.delete-open: DeleteHostDialog {
         dismissed=>{root.delete-open=false;}
-        Rectangle{
-            width:472px;
-            height:156px;
-            x:(parent.width - self.width)/2;
-            y:(parent.height - self.height)/2;
-            background:#191a17;
-            border-radius:5px;
-            border-width:1px;
-            border-color:#946431;
-            VerticalLayout{
-                padding:16px;
-                spacing:12px;
-                Label{
-                    text:"Delete this saved host?";
-                    font-size:18px;
-                }
-                Muted{
-                    text:"This also removes the host’s saved folders and scripts.";
-                    wrap:word-wrap;
-                }
-                HorizontalLayout{
-                    spacing:10px;
-                    Rectangle{}
-                    keep-host := Btn{ text:"Cancel"; clicked=>{root.delete-open=false;} }
-                    delete-host := Btn{
-                        text:"Delete Host";
-                        accent:true;
-                        clicked=>{root.action("confirm-delete",root.edit-id);}
-                    }
-                }
-            }
-        }
+        trap:root.trap("delete");
     }
     if root.ssh-changed-server!="": ChangedKeyDialog {
         server:root.ssh-changed-server; offered:root.ssh-changed-offered; stored:root.ssh-changed-stored; confirm:root.ssh-changed-confirm;
@@ -2771,44 +781,16 @@ export component MainWindow inherits Window {
         trap:root.trap("prompt");
         typed=>{return root.dialog-key();}
     }
-    if root.close-warning!="": Modal {
-        trap:root.trap("close");
-        enter=>{keep-open.focus();}
-        first=>{keep-open.focus();}
-        last=>{close-anyway.focus();}
+    if root.close-warning!="": CloseDialog {
+        close-warning:root.close-warning; close-warning-text:root.close-warning-text;
+        close-warning-button:root.close-warning-button;
+        action(name,arg)=>{root.action(name,arg);}
         dismissed=>{root.close-warning="";}
-        Rectangle{
-            width:min(496px,parent.width - 40px);
-            height:204px;
-            x:(parent.width - self.width)/2;
-            y:(parent.height - self.height)/2;
-            background:#191a17;
-            border-radius:5px;
-            border-width:1px;
-            border-color:#946431;
-            VerticalLayout{
-                padding:16px;
-                spacing:12px;
-                Label{
-                    text:root.close-warning=="apply" ? "Terraform is still applying changes" : "A playbook is still running";
-                    font-size:18px;
-                    overflow:elide;
-                }
-                Muted{
-                    text:root.close-warning-text;
-                    wrap:word-wrap;
-                }
-                HorizontalLayout{
-                    height:30px;
-                    spacing:10px;
-                    Rectangle{}
-                    keep-open := Btn{ text:"Keep open"; accent:true; clicked=>{root.close-warning="";} }
-                    close-anyway := Btn{ text:root.close-warning-button; danger:true; clicked=>{root.action("window-close","");} }
-                }
-            }
-        }
+        trap:root.trap("close");
     }
     if root.top-dialog=="quit": NetworkQuestion { width:root.width; height:root.height; }
     // Above everything: the tip of the control with the keyboard focus.
     TipHost { width:root.width; height:root.height; }
+    }
+    forward-focus: keys;
 }

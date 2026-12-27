@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Api } from './transport';
   import { onMount, untrack } from 'svelte';
   import { Cable, FileUp, Plus, Shield } from '@lucide/svelte';
   import type {
@@ -49,14 +50,17 @@
   let {
     hosts,
     refresh = 0,
-    request,
+    api,
     visible,
   }: {
     hosts: Host[];
     refresh?: number;
-    request: Request;
+    api: Api;
     visible: boolean;
   } = $props();
+  function request<T>(url: string, options?: RequestInit) {
+    return api.request<T>(url, options);
+  }
 
   type Target = { id: string; revision: string };
   type Options = { reconnect: boolean; onLaunch: boolean };
@@ -145,7 +149,7 @@
     now = Date.now();
     acceptRows(at, next.rows);
   }
-  async function api(action: string, extra: object = {}) {
+  async function call(action: string, extra: object = {}) {
     const body = JSON.stringify({ action, ...extra });
     checkSize(body);
     const next = await request<NetworkListing>('/api/network', {
@@ -158,7 +162,7 @@
   }
   /** The reply of an action is newer than everything asked before its end. */
   async function change(action: string, extra: object) {
-    const next = await api(action, extra);
+    const next = await call(action, extra);
     accept(next, stamp());
     pollPrompts();
     return next;
@@ -166,7 +170,7 @@
   async function load(action: 'list' | 'refresh' = 'list') {
     const at = stamp();
     try {
-      accept(await api(action), at);
+      accept(await call(action), at);
       error = '';
       return true;
     } catch (e) {

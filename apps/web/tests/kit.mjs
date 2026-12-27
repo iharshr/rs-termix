@@ -637,6 +637,33 @@ async function testDialogs() {
   await button(page, 'Delete button').click();
   await until(async () => (await focusedName(page)) === 'Active tab');
 
+  // A dialog gives the focus back to a button with a tooltip: the tooltip
+  // opens for the keyboard, and not after a pointer click.
+  const tipped = button(page, 'Tipped opener…');
+  const tooltip = page.getByRole('tooltip');
+  await tipped.focus();
+  await page.keyboard.press('Enter');
+  await form.waitFor();
+  await page.keyboard.press('Escape');
+  await form.waitFor({ state: 'hidden' });
+  await until(() => isFocused(tipped), 'the opener with a tooltip');
+  await page.waitForTimeout(100);
+  assert.deepEqual(
+    errors.filter((error) => error.includes('effect_in_teardown')),
+    [],
+    'A3: a tooltip opens while a closing dialog gives the focus back',
+  );
+  await tooltip.filter({ hasText: 'Opens the form again' }).waitFor();
+  await page.keyboard.press('Escape');
+  await tooltip.waitFor({ state: 'detached' });
+  await tipped.click();
+  await form.waitFor();
+  await button(form, 'Cancel').click();
+  await form.waitFor({ state: 'hidden' });
+  await page.mouse.move(0, 0);
+  await page.waitForTimeout(700);
+  assert.equal(await tooltip.count(), 0);
+
   // A name to type, and a second question.
   await button(page, 'Delete volume…').click();
   const typed = page.getByRole('dialog', { name: 'Delete volume db-data?' });
@@ -652,6 +679,10 @@ async function testDialogs() {
   assert(await typed.isVisible());
   await name.fill('db-data');
   assert.equal(await attribute(final, 'aria-disabled'), null);
+  await name.press('Enter');
+  await page.waitForTimeout(300);
+  assert(await typed.isVisible(), 'A4: Enter in the name field confirms');
+  assert.doesNotMatch(await logOf(page), /deleted/);
   await final.click();
   await typed.waitFor({ state: 'hidden' });
   assert.match(await logOf(page), /deleted true/);
@@ -797,6 +828,22 @@ async function testGuard() {
   await page.mouse.click(5, 890);
   await two.waitFor({ state: 'hidden' });
 
+  // A click beside a question that it must not answer is no answer to it, so
+  // the next one does not take the focus as if it had been answered here.
+  await opener.focus();
+  await page.evaluate(
+    () => (lab.beside(false), lab.ask(1), lab.open('questions')),
+  );
+  await until(() => isFocused(answer), 'the first field again');
+  await page.mouse.click(5, 890);
+  assert(await one.isVisible(), 'the question stays');
+  await page.evaluate(() => lab.ask(2));
+  await two.getByText('You were typing.').waitFor();
+  assert(await isFocused(two));
+  await page.keyboard.press('Escape');
+  await two.waitFor({ state: 'hidden' });
+  await page.evaluate(() => lab.beside(true));
+
   // ConfirmDialog holds back its final button by itself.
   const forget = page.getByRole('dialog', { name: /^Forget the key/ });
   const verb = button(forget, 'Forget key');
@@ -815,7 +862,8 @@ async function testGuard() {
   await page.keyboard.press('Enter');
   await forget.waitFor({ state: 'hidden' });
   assert.match(await logOf(page), /forget web-1/);
-  // A name typed in full needs no pause, and belongs to one question.
+  // A name belongs to one question. Enter in its field confirms nothing; the
+  // button does, by a key while it has the focus.
   await page.evaluate(() => lab.open('forget-typed'));
   const typedName = forget.getByRole('textbox');
   await until(async () => (await focusedName(page)) === 'Cancel');
@@ -829,6 +877,11 @@ async function testGuard() {
   assert.equal(await description(verb), 'Type web-2 first.');
   await typedName.focus();
   await page.keyboard.type('web-2');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(800);
+  assert(await forget.isVisible(), 'A4: Enter in the name field confirms');
+  assert.doesNotMatch(await logOf(page), /forget web-2/);
+  await verb.focus();
   await page.keyboard.press('Enter');
   await forget.waitFor({ state: 'hidden' });
   assert.match(await logOf(page), /forget web-2/);

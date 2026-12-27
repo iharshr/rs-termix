@@ -280,7 +280,7 @@ export async function launchNetwork({ viewport } = {}) {
     const open = async () => {
       await page.goto(server.resolvedUrls.local[0]);
       await page
-        .getByRole('navigation', { name: 'Workspace navigation' })
+        .getByRole('navigation', { name: 'Main' })
         .getByRole('button', { name: 'Network', exact: true })
         .click();
       await view.getByRole('heading', { name: 'Tunnels' }).waitFor();

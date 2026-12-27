@@ -613,7 +613,7 @@ impl SignIn<'_> {
         }
     }
 
-    /// 5.1 of the contract. No secret is ever an argument.
+    /// No secret is ever an argument.
     fn arguments(&self, command: &mut Command, sent: &Sent, files: Option<&PrivateFiles>) {
         let spec = self.spec;
         // A dead path: otherwise a server could open any address in the user's browser.

@@ -1,7 +1,7 @@
 // Local OpenSSH identification only: no authentication or real SSH destination.
 import { createServer } from 'node:net';
 import assert from 'node:assert/strict';
-import { launchApp, until, assertNoOverflow } from './harness.mjs';
+import { launchApp, until, assertNoOverflow, closeButton } from './harness.mjs';
 const sockets = new Set();
 let identifications = 0;
 const listener = createServer((socket) => {
@@ -27,7 +27,7 @@ try {
   // identification. The built-in engine is checked below.
   app = await launchApp({ terminal: true, engine: 'system' });
   const { page, api, screenshot } = app;
-  const rail = page.getByRole('navigation', { name: 'Workspace navigation' }),
+  const rail = page.getByRole('navigation', { name: 'Main' }),
     sidebar = page.locator('.host-sidebar');
   assert.equal(
     (await (await api('/api/runtime')).json()).terminalEnabled,
@@ -45,6 +45,11 @@ try {
     });
     assert.equal(response.status(), 201, await response.text());
   }
+  // What the terminals send to their programs.
+  const sent = [];
+  page.on('websocket', (socket) =>
+    socket.on('framesent', (frame) => sent.push(String(frame.payload))),
+  );
   await page.goto(app.url);
   await sidebar
     .getByRole('button', { name: 'Expand folder Local smoke', exact: true })
@@ -90,6 +95,57 @@ try {
     .getByText('Terminal open', { exact: true })
     .waitFor();
   assert.equal(identifications, 2);
+  // Escape in a terminal is the program's, and the app does nothing with it.
+  const input = page.locator(
+    '.terminal-pane:not(.hidden) .xterm-helper-textarea',
+  );
+  const escapes = () => sent.filter((data) => data === '\x1b').length;
+  const selecting = page.getByRole('button', {
+    name: 'Select multiple tabs',
+    exact: true,
+  });
+  await selecting.click();
+  await input.focus();
+  await page.keyboard.press('Escape');
+  await until(() => escapes() === 1, 'Escape reaches the program');
+  assert.equal(await selecting.getAttribute('aria-pressed'), 'true');
+  await selecting.click();
+  // With a dialog open it closes the dialog, and the program hears nothing,
+  // even if the focus is in the terminal.
+  await closeButton(page, 'smokeone').click();
+  const question = page.getByRole('dialog', { name: 'Close this session?' });
+  await question.waitFor();
+  await input.focus();
+  await page.keyboard.press('Escape');
+  await question.waitFor({ state: 'hidden' });
+  await input.focus();
+  await page.keyboard.press('x');
+  await until(() => sent.includes('x'), 'typing reaches the program');
+  assert.equal(escapes(), 1);
+  // A narrowed window floats the sidebar, and Escape closes it. Widened again,
+  // the docked sidebar leaves Escape to the program.
+  const resize = async (width) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.evaluate(
+      () =>
+        new Promise((done) =>
+          requestAnimationFrame(() => requestAnimationFrame(done)),
+        ),
+    );
+  };
+  const panel = page.locator('#connection-sidebar');
+  await resize(600);
+  await input.focus();
+  await page.keyboard.press('Escape');
+  await panel.waitFor({ state: 'hidden' });
+  assert.equal(escapes(), 1);
+  await rail.getByRole('button', { name: 'Hosts', exact: true }).click();
+  await panel.waitFor();
+  await resize(1280);
+  await input.focus();
+  await page.keyboard.press('Escape');
+  await until(() => escapes() === 2, 'Escape reaches the program again');
+  assert.equal(await panel.isVisible(), true);
   // Dock the assistant alongside an existing PTY. Both sessions stay mounted.
   await page
     .getByRole('button', { name: 'Open AI assistant', exact: true })
@@ -260,23 +316,37 @@ try {
     exact: true,
   });
   const closeLive = async (name) => {
-    await page
-      .getByRole('button', { name: `Close ${name} tab`, exact: true })
-      .click();
+    await closeButton(page, name).click();
     await closing
       .getByRole('button', { name: 'Close session', exact: true })
       .click();
   };
-  await page
-    .getByRole('button', { name: 'Close smokeone tab', exact: true })
-    .click();
+  await closeButton(page, 'smokeone').click();
   await closing.waitFor();
   await page.keyboard.press('Escape');
   await closing.waitFor({ state: 'hidden' });
   assert.equal(sockets.size, 2, 'Cancelling keeps the session');
-  await closeLive('smokeone');
+  // Two live sessions are asked about one after the other, and each question
+  // starts on "Keep open": a second Enter closes nothing.
+  await page
+    .getByRole('tab', { name: 'Dashboard', exact: true })
+    .click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Close others' }).click();
+  const closeSession = closing.getByRole('button', {
+    name: 'Close session',
+    exact: true,
+  });
+  await closeSession.press('Enter');
   await until(() => sockets.size === 1, 'closed tab socket cleanup');
+  // Nor does the second click of a double click: the question that took the
+  // place of the first one holds its button back.
+  await closeSession.click({ force: true });
+  await closing.locator('button:focus', { hasText: 'Keep open' }).waitFor();
+  await page.keyboard.press('Enter');
+  await closing.waitFor({ state: 'hidden' });
+  assert.equal(sockets.size, 1);
   assert.equal(await page.locator('.terminal-pane').count(), 1);
+  await page.getByRole('tab', { name: 'smoketwo', exact: true }).click();
   await page
     .locator('.terminal-pane:not(.hidden)')
     .getByRole('button', { name: 'Disconnect', exact: true })
@@ -311,9 +381,7 @@ try {
     2,
     'Stale reconnect must not open another socket',
   );
-  await page
-    .getByRole('button', { name: 'Close smoketwo tab', exact: true })
-    .click();
+  await closeButton(page, 'smoketwo').click();
   assert.equal(await page.locator('.terminal-pane').count(), 0);
   await rail
     .getByRole('button', { name: 'Quick Connect', exact: true })
@@ -362,7 +430,7 @@ try {
     .getByRole('button', { name: 'Restore SSH pair', exact: true })
     .click();
   const parked = page.getByRole('tabpanel', { name: 'smokeone', exact: true });
-  await parked.getByText('Disconnected · Restored layout').waitFor();
+  await parked.getByText('Not connected').waitFor();
   assert.equal(
     await page.getByRole('tab', { name: 'smoketwo', exact: true }).count(),
     0,
@@ -373,10 +441,12 @@ try {
     .getByRole('checkbox', { name: 'Restore last workspace on startup' })
     .check();
   await page.reload();
-  await parked.getByText('Disconnected · Restored layout').waitFor();
+  await parked.getByText('Not connected').waitFor();
   assert.equal(sockets.size, 0);
   assert.equal(identifications, 3);
-  await parked.getByRole('button', { name: 'Connect', exact: true }).click();
+  await parked
+    .getByRole('button', { name: 'Connect to smokeone', exact: true })
+    .click();
   await until(
     () => sockets.size === 1 && identifications === 4,
     'explicit restored connection',
@@ -427,19 +497,19 @@ try {
   await new Promise((done) => closed.close(done));
   await app.page.goto(app.url);
   await app.page
-    .getByRole('navigation', { name: 'Workspace navigation' })
+    .getByRole('navigation', { name: 'Main' })
     .getByRole('button', { name: 'Add host', exact: true })
     .click();
   const form = app.page.getByRole('form', { name: 'Host details' });
-  await form.locator('#host-address').fill('127.0.0.1');
-  await form.locator('#host-port').fill(String(unused));
-  await form.locator('#host-username').fill('nobody');
+  await form.locator('[id$="-host-address"]').fill('127.0.0.1');
+  await form.locator('[id$="-host-port"]').fill(String(unused));
+  await form.locator('[id$="-host-username"]').fill('nobody');
   await form
     .getByRole('button', { name: 'Test connection', exact: true })
     .click();
   await form.getByRole('alert').filter({ hasText: 'refused' }).waitFor();
   assert.equal((await (await app.api('/api/hosts')).json()).length, 1);
-  await form.locator('#host-username').press('Enter');
+  await form.locator('[id$="-host-username"]').press('Enter');
   const built = app.page.locator('.terminal-pane:not(.hidden)');
   await built.getByRole('alert').filter({ hasText: 'refused' }).waitFor();
   await built.getByRole('status', { name: 'Disconnected' }).waitFor();

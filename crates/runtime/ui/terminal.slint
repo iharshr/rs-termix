@@ -1,0 +1,611 @@
+// One terminal pane: its header with the session's actions, the screen, what
+// lies over it, and the terminal menu.
+import {
+    Banner, Button, ButtonSize, ButtonVariant, Checkbox, Dialog, EmptyState, IconButton, KitIcons, Label as KitLabel,
+    Menu, MenuAction, Muted as KitMuted, RadioGroup, Strong as KitStrong, TextField, Theme, Tip, Tone,
+    PlainLabel as Label, PlainMuted as Muted
+} from "widgets.slint";
+import { PaneInfo, SessionRow, TermView } from "types.slint";
+import { Entry, KeyArea, ShellUi } from "areas.slint";
+
+// The terminals: what each pane shows and the open sessions. `R/desktop/sessions.rs`
+// fills it and answers its callbacks.
+export global TerminalUi {
+    callback action(panel: string, name: string, arg: string);
+    callback key(int, KeyEvent) -> bool;
+    // The wheel over pane `int`: the movement, the place from the rows, and
+    // what is held.
+    callback wheel(int, float, float, float, float, KeyboardModifiers);
+    // Text that arrived without a key, from an input method.
+    callback typed(int, string);
+    callback focused(string, bool);
+    // A pane appeared, moved or changed its size or scale.
+    callback layout();
+    // The pointer over the screen of pane `int`: down 0, up 1, cancel 2 or
+    // move 3; button left 0, middle 1, right 2 or none 3; where, from the rows;
+    // what is held. True if the program on the server took it.
+    callback pointer(int, int, int, float, float, KeyboardModifiers) -> bool;
+    // The pointer left the screen of pane `int`.
+    callback left(int);
+    // Held above or below the screen while selecting.
+    callback drag-tick();
+    // -1 without a paste that takes long. `revision` asks again.
+    pure callback paste-percent(string, int) -> int;
+    // Paste or not, and do not ask again in this run.
+    callback paste-answer(bool, bool);
+    in property <bool> copy-on-select;
+    // The entries of the menu of pane `int`, opened by the pointer or not.
+    callback menu(int, bool) -> [MenuAction];
+    // What the server calls the terminal, and whether output waits below.
+    pure callback title(string, int) -> string;
+    pure callback below(string, int) -> bool;
+    // The tab whose header flashes for the bell.
+    in property <string> flash-id;
+    // The search bar: its tab, what it looks for, and a new value takes the focus.
+    in property <string> find-id;
+    in-out property <string> find-text;
+    in property <int> find-ticket;
+    // Look for the text, or step: true is up to the older match.
+    callback find(int, bool);
+    callback find-close(int);
+    // The link under the pointer.
+    in property <string> hover-id;
+    in property <string> hover-address;
+    // The link that waits for an answer: 0 cancel, 1 open, 2 copy.
+    in property <string> link-id;
+    in property <string> link-address;
+    in property <string> link-host;
+    in property <string> link-shown;
+    in property <bool> link-user;
+    callback link-answer(int, bool);
+    // Opens an address that was checked directly before.
+    callback open-link(string);
+    open-link(address) => { Platform.open-url(address); }
+    // The "Scrollback" dialog.
+    in property <string> scrollback-id;
+    in-out property <int> scrollback-choice;
+    callback scrollback-answer(int);
+    in-out property <int> revision;
+    // The tab that asks whether to paste several lines, or "".
+    in property <string> ask-id;
+    in property <int> ask-lines;
+    in property <[string]> ask-preview;
+    out property <bool> blink: !Theme.reduced-motion;
+    in-out property <[PaneInfo]> panes;
+    in-out property <[SessionRow]> sessions;
+    in-out property <int> index;
+    // How to leave a terminal by keyboard, in the platform's words.
+    in property <string> leave-hint;
+}
+
+export component TerminalPane inherits Rectangle {
+    in property <PaneInfo> pane;
+    // Its place among the panes.
+    in property <int> index;
+    // The screen as one image for each row, and where it stands.
+    in property <[image]> lines;
+    in property <TermView> view;
+    private property <string> title:root.pane.title;
+    private property <string> status:root.pane.status;
+    private property <bool> offline:root.status=="Ready to connect";
+    in property <int> focus-ticket;
+    // In a split the header has a close button, and the pane in use an accent line.
+    in property <bool> split;
+    in property <bool> current;
+    callback close-pane();
+    // Said at once, so that the next key already knows where it goes.
+    callback focus-changed(bool);
+    private property <string> notice:root.pane.notice;
+    private property <string> notice-action:root.pane.notice-action;
+    private property <string> notice-fix:root.pane.notice-fix;
+    callback activated();
+    // Empty rows below the cursor.
+    property <length> room: max(0, root.view.rows - root.view.cursor-y - 1) * root.view.cell-h * 1phx;
+    // Changes with the scale of the window.
+    private property <length> pixel: 1phx;
+    private property <bool> asking: TerminalUi.ask-id==root.pane.id;
+    private property <int> percent: TerminalUi.paste-percent(root.pane.id,TerminalUi.revision);
+    // The actions stand in the header as buttons if there is room, and always
+    // in the terminal menu.
+    private property <bool> wide: root.width>=720px;
+    private property <bool> saved: root.pane.host-id!="";
+    private property <bool> from-button;
+    // Filled when the menu opens.
+    private property <[MenuAction]> menu-items;
+    private property <string> server: TerminalUi.title(root.pane.id,TerminalUi.revision);
+    private property <bool> finding: TerminalUi.find-id==root.pane.id && !root.offline;
+    private property <bool> linking: TerminalUi.link-id==root.pane.id;
+    private property <bool> sizing: TerminalUi.scrollback-id==root.pane.id;
+    private property <bool> flash: TerminalUi.flash-id==root.pane.id;
+    // What a button or the menu does. The focus goes back to the terminal
+    // unless another page opens.
+    function run(name: string) {
+        root.activated();
+        if name=="edit" {
+            TerminalUi.action("","edit",root.pane.host-id);
+        } else if name=="files" {
+            TerminalUi.action("","files",root.pane.host-id);
+            ShellUi.open-pane();
+        } else {
+            // The bar and the dialogs take the focus themselves.
+            if name!="terminal-find" && name!="terminal-scrollback" && name!="terminal-link-open" { root.grab(); }
+            if name=="connection" {
+                TerminalUi.action("",root.pane.live ? "disconnect" : "reconnect",root.pane.id);
+            } else {
+                TerminalUi.action("",name,root.index);
+            }
+        }
+    }
+    function choose(entry: int) {
+        // By name: which entries there are depends on the platform.
+        if root.menu-items[entry].label=="Copy" { root.run("copy-terminal"); }
+        else if root.menu-items[entry].label=="Paste" { root.run("paste-terminal"); }
+        else if root.menu-items[entry].label=="Select all" { root.run("terminal-select-all"); }
+        else if root.menu-items[entry].label=="Find…" { root.run("terminal-find"); }
+        else if root.menu-items[entry].label=="Open link" { root.run("terminal-link-open"); }
+        else if root.menu-items[entry].label=="Copy link" { root.run("terminal-link-copy"); }
+        else if root.menu-items[entry].label=="Clear scrollback" { root.run("terminal-clear"); }
+        else if root.menu-items[entry].label=="Reset terminal" { root.run("terminal-reset"); }
+        else if root.menu-items[entry].label=="Copy on select" { root.run("terminal-copy-on-select"); }
+        else if root.menu-items[entry].label=="Option as Meta" { root.run("terminal-option-meta"); }
+        else if root.menu-items[entry].label=="Edit host and sign-in" { root.run("edit"); }
+        else if root.menu-items[entry].label=="Files" { root.run("files"); }
+        else if root.menu-items[entry].label=="Disconnect" || root.menu-items[entry].label=="Connect" { root.run("connection"); }
+        else { root.run("terminal-scrollback"); }
+    }
+    // Under the header button. From the button the focus returns there, from
+    // the Menu key to the terminal.
+    function open-menu(button: bool) {
+        root.from-button=button;
+        root.menu-items=TerminalUi.menu(root.index,false);
+        menu.open-at(menu-button.absolute-position.x - root.absolute-position.x,
+            menu-button.absolute-position.y - root.absolute-position.y + menu-button.height);
+    }
+    // Said at once: the field only reports a change after the event.
+    function grab() { focus.focus(); root.focus-changed(true); TerminalUi.focused(root.pane.id,true); }
+    changed focus-ticket => { if self.focus-ticket>0 && !root.asking && !root.linking && !root.sizing {root.grab();} }
+    // A pane that was made again cannot say that the one before it had the focus.
+    init => {
+        TerminalUi.layout();
+        if self.focus-ticket>0 && !root.asking && !root.linking && !root.sizing {root.grab();}
+        else { root.focus-changed(false); TerminalUi.focused(root.pane.id,false); }
+    }
+    changed pixel => { TerminalUi.layout(); }
+    changed width => { TerminalUi.layout(); }
+    changed height => { TerminalUi.layout(); }
+    changed visible => { TerminalUi.layout(); }
+    clip:true;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    out property <length> content-width:display.width;
+    out property <length> content-height:display.height;
+    background:Theme.bg;
+    VerticalLayout {
+        spacing:0px;
+        Rectangle {
+            height:Theme.bar-pane;
+            background:root.flash ? Theme.selected-hover : focus.has-focus ? Theme.selected : Theme.panel;
+            Rectangle { y:0px; height:2px; background:root.split && root.current ? Theme.accent : transparent; }
+            Tip { width:100%; height:100%; text:TerminalUi.leave-hint; }
+            Entry { name:"header:"+root.pane.id; }
+            HorizontalLayout {
+                padding-left:12px;
+                padding-right:root.split ? Theme.s-2 : 12px;
+                spacing:8px;
+                VerticalLayout {
+                    alignment:center;
+                    Image {
+                        width:Theme.icon-sm; height:Theme.icon-sm; source:@image-url("quick.svg");
+                        colorize:focus.has-focus ? Theme.accent-text : Theme.text-2;
+                        accessible-role:none;
+                    }
+                }
+                Label{
+                    text:root.title;
+                    color:focus.has-focus ? Theme.accent-text : Theme.text;
+                    overflow:elide;
+                    // The host always comes first: the server chooses the title.
+                    horizontal-stretch:root.server=="" ? 1 : 0;
+                }
+                if root.server!="": Muted{
+                    text:"· "+root.server;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                    overflow:elide;
+                    horizontal-stretch:1;
+                }
+                Muted{
+                    text:root.offline ? "Not connected" : root.status;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                    accessible-live-region: polite;
+                    overflow:elide;
+                    horizontal-alignment:right;
+                }
+                VerticalLayout {
+                    alignment:center;
+                    HorizontalLayout {
+                        spacing:Theme.s-1;
+                        if root.wide && !root.offline: Button {
+                            size:ButtonSize.sm; variant:ButtonVariant.ghost; text:"Copy screen";
+                            clicked=>{root.run("copy-terminal");}
+                        }
+                        if root.wide && !root.offline: Button {
+                            size:ButtonSize.sm; variant:ButtonVariant.ghost; text:"Paste";
+                            clicked=>{root.run("paste-terminal");}
+                        }
+                        if root.wide && root.saved: Button {
+                            size:ButtonSize.sm; variant:ButtonVariant.ghost; text:"Edit host"; label:"Edit host and sign-in";
+                            clicked=>{root.run("edit");}
+                        }
+                        if root.wide && root.saved: Button {
+                            size:ButtonSize.sm; variant:ButtonVariant.ghost; text:"Files";
+                            clicked=>{root.run("files");}
+                        }
+                        if root.wide && !root.offline: Button {
+                            size:ButtonSize.sm; variant:ButtonVariant.ghost; text:root.pane.live ? "Disconnect" : "Connect";
+                            clicked=>{root.run("connection");}
+                        }
+                        menu-button := IconButton {
+                            size:ButtonSize.sm; variant:ButtonVariant.ghost; icon:@image-url("more.svg");
+                            label:"Terminal menu"; expandable:true; expanded:menu.is-open;
+                            clicked=>{root.activated(); root.open-menu(true);}
+                        }
+                        if root.split: IconButton {
+                            size:ButtonSize.sm; variant:ButtonVariant.ghost; icon:KitIcons.close; label:"Close "+root.title+" pane";
+                            clicked=>{root.close-pane();}
+                        }
+                    }
+                }
+            }
+        }
+        display := Rectangle {
+            background:Theme.bg;
+            clip:true;
+            // One physical pixel of a row image for each pixel of the screen.
+            // What is left of the grid stays background. A pane can begin between
+            // two pixels, so the rows are moved onto whole ones.
+            property <length> below: min(banner.height,root.room);
+            property <length> grid-x: round(display.absolute-position.x / 1phx) * 1phx - display.absolute-position.x;
+            property <length> grid-y: round((display.absolute-position.y + self.below) / 1phx) * 1phx - display.absolute-position.y;
+            if !root.offline: Rectangle {
+                x:display.grid-x;
+                y:display.grid-y;
+                width:parent.width; height:root.view.rows * root.view.cell-h * 1phx;
+                for line[row] in root.lines: Image {
+                    x:0px; y:row * root.view.cell-h * 1phx;
+                    width:self.source.width * 1phx; height:root.view.cell-h * 1phx;
+                    source:line;
+                    image-fit:fill;
+                    accessible-role:none;
+                }
+            }
+            // The text of the cursor's row, for a screen reader. Not the value
+            // of the field below, which the window system fills with its text.
+            Text {
+                width:0px; height:0px;
+                color:transparent;
+                text:root.view.line;
+                accessible-role:text;
+                accessible-label:self.text;
+            }
+            // Has the focus of the terminal. A text field, so that an input
+            // method can compose; every key is taken before it edits anything.
+            focus := TextInput {
+                x:root.view.cursor-x * root.view.cell-w * 1phx;
+                y:banner.height + root.view.cursor-y * root.view.cell-h * 1phx;
+                width:max(1px, root.view.cell-w * 1phx);
+                height:max(1px, root.view.cell-h * 1phx);
+                color:transparent;
+                selection-foreground-color:transparent;
+                selection-background-color:transparent;
+                text-cursor-width:0px;
+                single-line:true;
+                accessible-role: text-input;
+                accessible-label: root.title + ", " + (root.offline ? "Not connected" : root.status);
+                accessible-description: TerminalUi.leave-hint;
+
+                // The default would type into the shell.
+                accessible-action-set-value(value) => { }
+                key-pressed(event)=>{
+                    // Without a session Tab goes on, to Connect.
+                    if root.offline && (event.text==Key.Tab || event.text==Key.Backtab) { return reject; }
+                    if event.text==Key.Menu { root.open-menu(false); return accept; }
+                    return TerminalUi.key(root.index,event) ? accept : reject;
+                }
+                edited=>{
+                    if self.text!="" { TerminalUi.typed(root.index,self.text); self.text=""; }
+                }
+                changed has-focus => {
+                    root.focus-changed(self.has-focus);
+                    TerminalUi.focused(root.pane.id,self.has-focus);
+                }
+            }
+            // What an input method is composing, where it will arrive.
+            if focus.preedit-text!="": Rectangle {
+                x:min(focus.x,parent.width - self.width);
+                y:focus.y;
+                width:composing.preferred-width;
+                height:max(composing.preferred-height,root.view.cell-h * 1phx);
+                background:Theme.panel;
+                composing := KitLabel { text:focus.preedit-text; }
+                Rectangle { y:parent.height - 1px; height:1px; background:Theme.text; }
+            }
+            // Lies over the screen, so that the remote program sees no resize. A short
+            // screen moves down below it. A full one keeps its last lines visible.
+            // It comes before the terminal, which keeps Tab for the shell.
+            Entry { name:"banner:"+root.pane.id; }
+            banner := Banner {
+                visible:root.notice!="";
+                x:0px; y:0px; width:100%;
+                height:self.visible ? min(parent.height,self.min-height) : 0px;
+                clip:true;
+                overlay:true;
+                tone:root.status=="Connection failed" ? Tone.bad : Tone.warn;
+                text:root.notice;
+                if root.notice-fix=="host-key": Button {
+                    text:"Host key…"; size:ButtonSize.sm;
+                    clicked=>{TerminalUi.action("","terminal-host-key",root.pane.id);}
+                }
+                if root.notice-fix=="edit": Button {
+                    text:"Edit host"; size:ButtonSize.sm;
+                    clicked=>{TerminalUi.action("","edit",root.pane.host-id);}
+                }
+                if root.notice-action=="retry": Button {
+                    text:"Retry"; size:ButtonSize.sm; variant:ButtonVariant.primary;
+                    clicked=>{root.activated();root.grab();TerminalUi.action("","reconnect",root.pane.id);}
+                }
+                if root.notice-action=="resume": Button {
+                    text:"Reconnect"; size:ButtonSize.sm; variant:ButtonVariant.primary;
+                    clicked=>{root.activated();root.grab();TerminalUi.action("","resume",root.pane.id);}
+                }
+            }
+            touch := TouchArea {
+                y:banner.height; height:parent.height - self.y;
+                mouse-cursor:TerminalUi.hover-id==root.pane.id && TerminalUi.hover-address!="" ? MouseCursor.pointer : MouseCursor.text;
+                // From the rows, which can start between two pixels.
+                property <length> at-x: self.x + self.mouse-x - display.grid-x;
+                property <length> at-y: self.y + self.mouse-y - display.grid-y;
+                // Held beyond the screen while selecting.
+                property <bool> outside: self.pressed && (self.at-y < 0px || self.at-y >= root.view.rows * root.view.cell-h * 1phx);
+                function tell(kind: int, button: int, modifiers: KeyboardModifiers) -> bool {
+                    return TerminalUi.pointer(root.index,kind,button,self.at-x / 1px,self.at-y / 1px,
+                        modifiers);
+                }
+                pointer-event(event)=>{
+                    if event.kind==PointerEventKind.move {
+                        self.tell(3,3,event.modifiers);
+                        return;
+                    }
+                    if event.kind==PointerEventKind.down { root.activated(); root.grab(); }
+                    if event.kind==PointerEventKind.down && event.button==PointerEventButton.right {
+                        // A program that takes the mouse gets it, unless Shift is held.
+                        if !self.tell(0,2,event.modifiers) {
+                            root.from-button=false;
+                            root.menu-items=TerminalUi.menu(root.index,true);
+                            menu.open-at(self.absolute-position.x + self.mouse-x - root.absolute-position.x,
+                                self.absolute-position.y + self.mouse-y - root.absolute-position.y);
+                        }
+                        return;
+                    }
+                    self.tell(event.kind==PointerEventKind.down ? 0 : event.kind==PointerEventKind.up ? 1 : 2,
+                        event.button==PointerEventButton.left ? 0 : event.button==PointerEventButton.middle ? 1
+                            : event.button==PointerEventButton.right ? 2 : 3,
+                        event.modifiers);
+                }
+                changed has-hover => {
+                    if !self.has-hover { TerminalUi.left(root.index); }
+                }
+                scroll-event(event)=>{
+                    TerminalUi.wheel(root.index,event.delta-x / 1px,event.delta-y / 1px,self.at-x / 1px,self.at-y / 1px,
+                        event.modifiers);
+                    return accept;
+                }
+            }
+            // The whole address of the link under the pointer.
+            if TerminalUi.hover-id==root.pane.id && TerminalUi.hover-address!="": Rectangle {
+                x:Theme.s-3;
+                y:parent.height - self.height - Theme.s-3;
+                width:min(address.preferred-width + 2 * Theme.s-3,parent.width - 2 * Theme.s-3);
+                height:address.preferred-height + 2 * Theme.s-2;
+                background:Theme.panel;
+                border-radius:Theme.r-2;
+                border-width:Theme.border-width;
+                border-color:Theme.line-strong;
+                address := KitLabel {
+                    x:Theme.s-3; width:parent.width - 2 * Theme.s-3; height:parent.height;
+                    text:TerminalUi.hover-address; overflow:elide; vertical-alignment:center;
+                }
+            }
+            if TerminalUi.below(root.pane.id,TerminalUi.revision) && !root.offline: Button {
+                x:parent.width - self.width - Theme.s-4;
+                y:parent.height - self.height - Theme.s-4;
+                width:self.preferred-width;
+                height:self.preferred-height;
+                text:"↓ New output"; size:ButtonSize.sm;
+                clicked=>{root.run("terminal-bottom");}
+            }
+            // Over the top right corner, so that nothing is resized. It is no
+            // dialog: Escape closes it only from inside.
+            if root.finding: FocusScope {
+                x:max(0px,parent.width - self.width - Theme.s-4);
+                y:banner.height + Theme.s-4;
+                width:min(420px,parent.width - 2 * Theme.s-4);
+                height:Theme.h-sm + 2 * Theme.s-3;
+                property <int> ticket: TerminalUi.find-ticket;
+                changed ticket => { needle.focus(); }
+                function leave() { root.grab(); TerminalUi.find-close(root.index); }
+                capture-key-pressed(event)=>{
+                    // On a button of the bar, Return presses that button.
+                    if event.text==Key.Return && needle.has-focus {
+                        TerminalUi.find(root.index,!event.modifiers.shift);
+                        return accept;
+                    }
+                    if event.text==Key.Escape { self.leave(); return accept; }
+                    return reject;
+                }
+                Rectangle {
+                    background:Theme.panel;
+                    border-radius:Theme.r-2;
+                    border-width:Theme.border-width;
+                    border-color:Theme.line-strong;
+                    TouchArea {}
+                    HorizontalLayout {
+                        padding:Theme.s-3;
+                        spacing:Theme.s-3;
+                        needle := TextField {
+                            horizontal-stretch:1;
+                            size:ButtonSize.sm;
+                            label:"Find in terminal";
+                            hide-label:true;
+                            placeholder:"Find";
+                            value<=>TerminalUi.find-text;
+                            init => { self.focus(); }
+                            edited(text) => { TerminalUi.find(root.index,true); }
+                        }
+                        VerticalLayout {
+                            alignment:center;
+                            KitMuted {
+                                text:TerminalUi.find-text=="" ? "" : root.view.matches==0 ? "No matches"
+                                    : root.view.match+" of "+root.view.matches;
+                                accessible-role:text;
+                                accessible-label:self.text;
+                                accessible-live-region:polite;
+                            }
+                        }
+                        Button {
+                            text:"↑"; label:"Previous match"; size:ButtonSize.sm; variant:ButtonVariant.ghost;
+                            clicked=>{TerminalUi.find(root.index,true);}
+                        }
+                        Button {
+                            text:"↓"; label:"Next match"; size:ButtonSize.sm; variant:ButtonVariant.ghost;
+                            clicked=>{TerminalUi.find(root.index,false);}
+                        }
+                        IconButton {
+                            size:ButtonSize.sm; variant:ButtonVariant.ghost; icon:KitIcons.close; label:"Close find";
+                            clicked=>{root.grab(); TerminalUi.find-close(root.index);}
+                        }
+                    }
+                }
+            }
+            Timer {
+                interval:50ms;
+                running:touch.outside;
+                triggered=>{TerminalUi.drag-tick();}
+            }
+            if root.offline: EmptyState {
+                width:parent.width; height:parent.height;
+                title:root.title;
+                text:"Not connected";
+                Button {
+                    text:"Connect"; label:"Connect to "+root.title; variant:ButtonVariant.primary;
+                    clicked=>{root.run("connection");}
+                }
+            }
+            // Over the bottom of the screen, without the focus. Escape cancels
+            // only from inside it.
+            Entry { name:"paste:"+root.pane.id; }
+            if root.percent>=0: FocusScope {
+                width:min(280px,parent.width - 2 * Theme.s-5);
+                height:Theme.h-sm + 2 * Theme.s-4;
+                x:(parent.width - self.width) / 2;
+                y:parent.height - self.height - Theme.s-5;
+                focus-on-click:false;
+                focus-on-tab-navigation:false;
+                key-pressed(event)=>{
+                    if event.text==Key.Escape { root.grab(); TerminalUi.action("","terminal-paste-cancel",root.pane.id); return accept; }
+                    return reject;
+                }
+                Rectangle {
+                    background:Theme.panel;
+                    border-radius:Theme.r-3;
+                    border-width:Theme.border-width;
+                    border-color:Theme.line-strong;
+                    HorizontalLayout {
+                        padding:Theme.s-4;
+                        spacing:Theme.s-4;
+                        KitLabel {
+                            text:"Pasting… "+root.percent+"%";
+                            horizontal-stretch:1;
+                        }
+                        Button {
+                            text:"Cancel"; label:"Cancel paste"; size:ButtonSize.sm;
+                            clicked=>{root.grab(); TerminalUi.action("","terminal-paste-cancel",root.pane.id);}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    menu := Menu {
+        x:0px; y:0px;
+        label:"Terminal menu";
+        items:root.menu-items;
+        selected(entry)=>{root.choose(entry);}
+        restore-focus=>{ if root.from-button {menu-button.focus();} else {root.grab();} }
+    }
+    Dialog {
+        width:100%; height:100%;
+        open:root.asking;
+        title:"Paste "+TerminalUi.ask-lines+" lines?";
+        text:"Each line runs as a command.";
+        action:"Paste";
+        start-on-cancel:true;
+        closed(why)=>{ always.checked=false; TerminalUi.paste-answer(false,false); }
+        confirmed=>{ TerminalUi.paste-answer(true,always.checked); always.checked=false; }
+        restore-focus=>{root.grab();}
+        for line in TerminalUi.ask-preview: KitMuted {
+            text:line;
+            overflow:elide;
+        }
+        always := Checkbox {
+            label:"Don't ask again";
+        }
+    }
+    // The server controls the text of a link: the whole address is shown.
+    Dialog {
+        width:100%; height:100%;
+        open:root.linking;
+        title:"Open this link?";
+        action:"Open";
+        start-on-cancel:true;
+        closed(why)=>{ trust.checked=false; TerminalUi.link-answer(0,false); }
+        confirmed=>{ TerminalUi.link-answer(1,trust.checked); trust.checked=false; }
+        restore-focus=>{root.grab();}
+        KitStrong { text:"Host: "+TerminalUi.link-host; wrap:char-wrap; }
+        KitLabel { text:TerminalUi.link-address; wrap:char-wrap; }
+        if TerminalUi.link-shown!="": Banner {
+            tone:Tone.warn;
+            text:"The text on the screen shows another address: "+TerminalUi.link-shown;
+        }
+        if TerminalUi.link-user: Banner {
+            tone:Tone.warn;
+            text:"The address contains a user name, which can look like a host.";
+        }
+        HorizontalLayout {
+            alignment:start;
+            Button {
+                text:"Copy link"; size:ButtonSize.sm;
+                clicked=>{ trust.checked=false; TerminalUi.link-answer(2,false); }
+            }
+        }
+        trust := Checkbox {
+            label:"Don't ask again for "+TerminalUi.link-host+" during this run";
+        }
+    }
+    Dialog {
+        width:100%; height:100%;
+        open:root.sizing;
+        title:"Scrollback";
+        text:"Lines of history for each terminal. A full history takes up to about 64 MB per terminal.";
+        action:"Save";
+        closed(why)=>{ TerminalUi.scrollback-answer(-1); }
+        confirmed=>{ TerminalUi.scrollback-answer(TerminalUi.scrollback-choice); }
+        restore-focus=>{root.grab();}
+        RadioGroup {
+            label:"Lines";
+            options:[{label:"None"},{label:"1,000"},{label:"10,000"},{label:"50,000"},{label:"100,000"}];
+            current<=>TerminalUi.scrollback-choice;
+        }
+    }
+}

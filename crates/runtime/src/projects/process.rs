@@ -113,6 +113,14 @@ impl Control {
         }
     }
 
+    /// Run `f` on the log, also after a panic elsewhere held its lock.
+    pub fn with_log<T>(&self, f: impl FnOnce(&mut Log) -> T) -> T {
+        f(&mut self
+            .log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     pub fn output(&self) -> String {
         self.log.lock().map(|log| log.render()).unwrap_or_default()
     }

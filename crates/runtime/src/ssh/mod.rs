@@ -26,9 +26,11 @@ pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use channel::SftpStream;
 pub(crate) use channel::{
-    Exec, ExecOptions, Exit, ForwardStream, RemoteForward, SftpStream, Shell, ShellControl,
-    ShellRequest, StderrMode,
+    Exec, ExecOptions, Exit, ForwardStream, RemoteForward, Shell, ShellControl, ShellRequest,
+    StderrMode,
 };
 pub(crate) use error::{HostKeyInfo, Need, SshError};
 pub(crate) use keys::{KeyState, classify, decode};
@@ -141,6 +143,8 @@ pub(crate) enum Purpose {
     Docker,
     Test,
     Vpn,
+    /// Show load. Sampling itself never asks.
+    Stats,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +400,14 @@ impl Engine {
     }
     pub(crate) fn prompts(&self) -> &Broker {
         &self.inner.prompts
+    }
+
+    /// What a saved host would sign in with now. It changes with its key, its
+    /// preferences and every entered, remembered or forgotten secret, so a
+    /// session that is kept is compared with it before it is used again. Fails
+    /// once the host is removed or retargeted. Never asks.
+    pub(crate) async fn stamp(&self, target: &Target) -> Result<String, SshError> {
+        Ok(self.inner.credentials(target).await?.stamp())
     }
 
     /// There is no automatic fallback: it would hide failures and could step

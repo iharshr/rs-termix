@@ -1,0 +1,18 @@
+size 40x10
+history 0
+title None
+modes {ALT_SCROLL}
+cursor (6, 4) Some(Cursor { column: 6, shape: Block, wide: false }) blinks=false
+replies ""
+ 0 |before inside afterone two never ended  |
+ 1 |                                        |
+ 2 |                                        |
+ 3 |                                        |
+ 4 |    界                                  |
+ 5 |                                        |
+ 6 |                                        |
+ 7 |                                        |
+ 8 |                                        |
+ 9 |                                        |
+row 0 columns 7..13: fg=1
+row 4 columns 4..6: wide

@@ -20,7 +20,14 @@ try {
     errors = [],
     external = [];
   let enabled = true,
-    fail = false,
+    // The action whose next request fails. Named, so that a status poll cannot
+    // take the failure meant for a click.
+    failNext = '',
+    // Set to a promise to keep the next status poll in flight.
+    holdStatus,
+    // The same for the next "Sync now".
+    holdSync,
+    held = 0,
     stale = false,
     diagnosticsFail = false,
     diagnosticsAuth,
@@ -82,6 +89,7 @@ try {
         syncEnabled: enabled,
         terminalEnabled: false,
         aiConfigured: false,
+        command: enabled ? null : 'rs-termix serve',
       };
     if (url.pathname === '/api/hosts') {
       hostLoads++;
@@ -100,8 +108,19 @@ try {
       const op = route.request().postDataJSON();
       calls.push(op);
       assert.equal(route.request().headers()['x-rs-termix-request'], '1');
-      if (fail) {
-        fail = false;
+      if (holdStatus && op.action === 'status') {
+        const wait = holdStatus;
+        holdStatus = undefined;
+        held++;
+        await wait;
+      }
+      if (holdSync && op.action === 'sync') {
+        const wait = holdSync;
+        holdSync = undefined;
+        await wait;
+      }
+      if (failNext === op.action) {
+        failNext = '';
         return route.fulfill({
           status: 400,
           json: { error: 'Synthetic conflict; refresh and preview again.' },
@@ -191,6 +210,12 @@ try {
     .getByRole('button', { name: 'GitHub account & sync', exact: true })
     .click();
   await page.getByText('rs-termix-config', { exact: true }).waitFor();
+  assert.equal(
+    await page
+      .locator('.account-panel')
+      .evaluate((node) => getComputedStyle(node).paddingLeft),
+    '16px',
+  );
   assert.equal(await page.getByLabel('GitHub App client ID').count(), 0);
   assert.equal(await page.getByText(/GitHub CLI/).count(), 0);
   const deviceTab = page.waitForEvent('popup', { timeout: 6000 });
@@ -247,9 +272,30 @@ try {
   assert(!calls.some((c) => c.action === 'setup' || c.useCli));
   state.needsSetup = true;
   await page.getByRole('button', { name: 'Refresh status' }).click();
-  await page
-    .getByRole('button', { name: 'Retry private repository setup' })
-    .click();
+  const retrySetup = page.getByRole('button', {
+    name: 'Retry private repository setup',
+  });
+  await retrySetup.waitFor();
+  // One primary action, so the preview steps back until setup is done.
+  assert.equal(await retrySetup.getAttribute('data-variant'), 'primary');
+  assert.equal(
+    await page
+      .getByRole('button', { name: 'Preview encrypted sync' })
+      .getAttribute('data-variant'),
+    'secondary',
+  );
+  // A failed automatic check is ended by a status poll, not only by another
+  // check.
+  const checks = () => calls.filter((c) => c.action === 'check-install').length;
+  failNext = 'check-install';
+  const checkFailed = page
+    .getByRole('alert')
+    .filter({ hasText: 'Synthetic conflict' });
+  await checkFailed.waitFor();
+  const checked = checks();
+  await checkFailed.waitFor({ state: 'detached' });
+  assert.equal(checks(), checked);
+  await retrySetup.click();
   await page
     .getByText('Created private repository fixture/rs-termix-config.')
     .waitFor();
@@ -517,21 +563,24 @@ try {
     await assertNoOverflow(page);
   }
   // Keeping mine asks first when it removes something elsewhere.
+  const dialog = page.getByRole('dialog');
+  const answer = (name) => dialog.getByRole('button', { name, exact: true });
   await button('Build box', 'Keep mine').click();
-  await entry('Build box')
+  await dialog
     .getByText('Remove 2 saved scripts from your other devices?')
     .waitFor();
+  await focused(answer('Cancel'));
   await page.keyboard.press('Escape');
   await focused(button('Build box', 'Keep mine'));
   assert.equal(decisions().length, 0);
   await button('Build box', 'Keep mine').click();
-  await button('Build box', 'Remove and keep mine').click();
+  await answer('Remove and keep mine').click();
   await entry('Build box').waitFor({ state: 'detached' });
   await focused(heldSection);
   assert.deepEqual(decisions(), [{ action: 'keep-mine', hold: 'hold-keep' }]);
   const accept = button('<b>Database</b>', 'Accept theirs');
   await accept.click();
-  await database
+  await dialog
     .getByText(
       'Remove this host, its private key, 2 saved scripts and 1 saved folder from this device?',
     )
@@ -540,7 +589,7 @@ try {
   await focused(accept);
   assert.equal(decisions().length, 1);
   await accept.press('Enter');
-  await button('<b>Database</b>', 'Remove and accept').click();
+  await answer('Remove and accept').click();
   await database.waitFor({ state: 'detached' });
   await focused(heldSection);
   assert.deepEqual(decisions().at(-1), {
@@ -548,11 +597,9 @@ try {
     hold: 'hold-accept',
   });
   await button('Old server', 'Keep mine').click();
-  await entry('Old server')
-    .getByText('Remove this host from your other devices?')
-    .waitFor();
+  await dialog.getByText('Remove this host from your other devices?').waitFor();
   assert.equal(decisions().length, 2, 'No deletion before the confirmation');
-  await button('Old server', 'Remove and keep mine').click();
+  await answer('Remove and keep mine').click();
   await entry('Old server').waitFor({ state: 'detached' });
   assert.equal(decisions().at(-1).hold, 'hold-gone');
   stale = true;
@@ -572,7 +619,7 @@ try {
   await button('Worker', 'Keep mine').click();
   await heldSection.waitFor({ state: 'detached' });
   await focused(page.getByRole('heading', { name: 'Signed in as fixture' }));
-  assert.equal(calls.at(-1).hold, 'hold-stale-new');
+  assert.equal(decisions().at(-1).hold, 'hold-stale-new');
   assert.equal(await page.getByText(/so nothing was applied/).count(), 0);
   assert.equal(await page.getByRole('button', { name: /waiting$/ }).count(), 0);
 
@@ -589,6 +636,22 @@ try {
   await refresh.click();
   await gone.waitFor({ state: 'detached' });
   assert.equal(await page.getByText(/That change is different now/).count(), 0);
+
+  // A question whose change vanished does not come back with it.
+  const returning = [hold('hold-returns', 'Cache', {})];
+  state.held = returning;
+  await refresh.click();
+  await button('Cache', 'Accept theirs').click();
+  await dialog.waitFor();
+  state.held = [];
+  await dialog.waitFor({ state: 'hidden' });
+  state.held = returning;
+  await refresh.click();
+  await entry('Cache').waitFor();
+  assert.equal(await dialog.count(), 0);
+  state.held = [];
+  await refresh.click();
+  await heldSection.waitFor({ state: 'detached' });
 
   await page.evaluate(() =>
     sessionStorage.setItem('termix-token', 'fixture-token'),
@@ -615,15 +678,68 @@ try {
     .waitFor();
   await page.evaluate(() => sessionStorage.removeItem('termix-token'));
 
-  fail = true;
+  // A click during a status poll waits for it and is not dropped.
+  let releaseStatus;
+  holdStatus = new Promise((done) => (releaseStatus = done));
+  await until(() => held === 1, 'a status poll held open');
+  const syncs = () => calls.filter((c) => c.action === 'sync').length;
+  const synced = syncs();
   await page.getByRole('button', { name: 'Sync now', exact: true }).click();
-  await page
+  await page.getByText('Working…').waitFor();
+  assert.equal(syncs(), synced);
+  releaseStatus();
+  await until(() => syncs() === synced + 1, 'the waiting sync request');
+  await page.getByText('Working…').waitFor({ state: 'detached' });
+
+  failNext = 'sync';
+  await page.getByRole('button', { name: 'Sync now', exact: true }).click();
+  const conflict = page
     .getByRole('alert')
-    .filter({ hasText: 'Synthetic conflict' })
-    .waitFor();
+    .filter({ hasText: 'Synthetic conflict' });
+  await conflict.waitFor();
+  // The next status poll does not take the explanation away.
+  const polled = calls.length;
+  await until(() => calls.slice(polled).some((c) => c.action === 'status'));
+  await page.getByText('Working…').waitFor({ state: 'detached' });
+  assert.equal(await conflict.count(), 1);
   await page
     .getByRole('button', { name: 'Refresh status', exact: true })
     .click();
+  await conflict.waitFor({ state: 'detached' });
+  // A setting saved behind a failing request does not take its explanation.
+  let releaseSync;
+  holdSync = new Promise((done) => (releaseSync = done));
+  failNext = 'sync';
+  await page.getByRole('button', { name: 'Sync now', exact: true }).click();
+  await until(() => !holdSync, 'a sync held open');
+  const saves = () => calls.filter((c) => c.action === 'settings').length;
+  const saved = saves();
+  await page
+    .getByRole('button', { name: 'Collapse sidebar', exact: true })
+    .click();
+  releaseSync();
+  await until(() => saves() === saved + 1, 'the queued settings save');
+  await page.getByText('Working…').waitFor({ state: 'detached' });
+  await conflict.waitFor();
+  // The same message again is a new failure, also after an action of the user
+  // has put the first one behind it.
+  const refreshStatus = page.getByRole('button', {
+    name: 'Refresh status',
+    exact: true,
+  });
+  await refreshStatus.click();
+  await conflict.waitFor({ state: 'detached' });
+  failNext = 'status';
+  await conflict.waitFor();
+  // A status poll that works ends what a failed one reported.
+  await conflict.waitFor({ state: 'detached' });
+  failNext = 'status';
+  await conflict.waitFor();
+  await page.getByRole('button', { name: 'Sync now', exact: true }).click();
+  await conflict.waitFor({ state: 'detached' });
+  await page.getByText('Working…').waitFor({ state: 'detached' });
+  failNext = 'status';
+  await conflict.waitFor();
   await page.getByRole('button', { name: 'Pause sync', exact: true }).click();
   await page
     .getByRole('button', { name: 'Preview encrypted sync', exact: true })
@@ -655,6 +771,14 @@ try {
   await page
     .getByRole('heading', { name: 'Sync is off', exact: true })
     .waitFor();
+  const off = page.locator('.account-panel .access-card');
+  await off.getByText('rs-termix serve --enable-sync').waitFor();
+  await off.getByRole('button', { name: 'Copy', exact: true }).click();
+  await off.getByRole('button', { name: 'Copied', exact: true }).waitFor();
+  assert.equal(
+    await page.evaluate(() => navigator.clipboard.readText()),
+    'rs-termix serve --enable-sync',
+  );
   assert.equal(calls.length, 0, 'Disabled sync must never request account API');
   assert.deepEqual(external, []);
   assert.deepEqual(

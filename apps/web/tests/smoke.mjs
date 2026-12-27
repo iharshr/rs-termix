@@ -1,10 +1,22 @@
-// Synthetic-only CRUD and navigation; every browser request stays on loopback.
+// The shell, its tabs and the command palette. Synthetic-only; every browser
+// request stays on loopback. hosts, import, dashboard and ai have the pages.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { launchApp, until, assertNoOverflow } from './harness.mjs';
+import {
+  actions,
+  assertNoOverflow,
+  assertRefused,
+  denseHosts,
+  hostAction,
+  launchApp,
+  seedHosts,
+  terminalTickets,
+  testHost,
+  until,
+} from './harness.mjs';
 const app = await launchApp();
 const { page, api, screenshot } = app;
-const rail = page.getByRole('navigation', { name: 'Workspace navigation' });
+const rail = page.getByRole('navigation', { name: 'Main' });
 const sidebar = page.locator('.host-sidebar');
 async function testSidebar() {
   const panel = page.locator('#connection-sidebar');
@@ -56,13 +68,193 @@ async function testSidebar() {
   assert.equal(await x(), original);
   await page.mouse.click(850, 80);
 }
-async function actions(name) {
-  const button = sidebar.getByRole('button', {
-    name: `Actions for ${name}`,
-    exact: true,
+// One accent marker, a side panel that closes again, and the tab strip.
+async function testShell() {
+  const button = (name) => rail.getByRole('button', { name, exact: true });
+  const tab = (name) => page.getByRole('tab', { name, exact: true });
+  const marked = () => rail.locator('button.active').count();
+  await button('Hosts').click();
+  await page.locator('#connection-sidebar').waitFor({ state: 'hidden' });
+  assert.equal(await button('Hosts').getAttribute('aria-pressed'), 'false');
+  await button('Hosts').click();
+  await page.locator('#connection-sidebar').waitFor();
+  assert.equal(await button('Hosts').getAttribute('aria-pressed'), 'true');
+  assert.equal(await marked(), 0, 'A dashboard marks no page');
+  await button('Add host').click();
+  await button('Import').click();
+  await button('Network').click();
+  assert.equal(await marked(), 1);
+
+  // Too many tabs for a narrow window: they scroll, the active one in view.
+  await page.setViewportSize({ width: 740, height: 800 });
+  const left = page.getByRole('button', { name: 'Scroll tabs left' });
+  await left.waitFor();
+  const inView = () =>
+    page.locator('.workspace-tab.selected').evaluate((node) => {
+      const strip = node.closest('.tab-scroll').getBoundingClientRect();
+      const box = node.getBoundingClientRect();
+      return box.left >= strip.left - 1 && box.right <= strip.right + 1;
+    });
+  await until(inView, 'the active tab is in view');
+  await tab('Network').focus();
+  await page.keyboard.press('Home');
+  await until(inView, 'the first tab is in view');
+  await left.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: 'Scroll tabs right' }).click();
+  await left.waitFor();
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await left.waitFor({ state: 'detached' });
+
+  // Delete closes the focused tab and the focus goes to its neighbour.
+  await tab('Network').click();
+  await page.keyboard.press('Delete');
+  await tab('Network').waitFor({ state: 'detached' });
+  await page.locator('[role="tab"]:focus').waitFor();
+  await tab('Import').click({ button: 'middle' });
+  await tab('Import').waitFor({ state: 'detached' });
+  // The context menu, and a split with its pane header.
+  await tab('Dashboard').click();
+  await tab('Add host').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Split right' }).click();
+  await page
+    .getByRole('button', { name: 'Close Add host pane', exact: true })
+    .click();
+  await tab('Add host').waitFor({ state: 'detached' });
+
+  // On a phone the rail is a drawer.
+  const phone = await app.context.browser().newContext({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
   });
-  if ((await button.getAttribute('aria-expanded')) !== 'true')
-    await button.click();
+  const small = await phone.newPage();
+  await small.goto(app.url);
+  const nav = small.getByRole('navigation', { name: 'Main' });
+  const menu = small.getByRole('button', { name: 'Open navigation' });
+  await menu.waitFor();
+  assert.equal(await nav.isVisible(), false);
+  await menu.click();
+  await nav.getByRole('button', { name: 'Network', exact: true }).click();
+  await nav.waitFor({ state: 'hidden' });
+  await small
+    .getByRole('tab', { name: 'Network', exact: true, selected: true })
+    .waitFor();
+  await phone.close();
+}
+// The page loses its runtime, gets it back, and is refused after a restart.
+async function testRuntimeLink() {
+  const screen = page.getByTestId('runtime-link');
+  const heading = (name) => screen.getByRole('heading', { name, exact: true });
+  await page.route('**/api/**', (route) => route.abort());
+  await heading('rs-termix has stopped.').waitFor({ timeout: 15000 });
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+k');
+  await until(() => screen.isVisible(), 'Escape keeps the screen');
+  assert.equal(await page.locator('#palette-query').count(), 0);
+  await page.unroute('**/api/**');
+  await screen.getByRole('button', { name: 'Check now', exact: true }).click();
+  await screen.waitFor({ state: 'detached' });
+  await page
+    .getByTestId('toast-region')
+    .getByText('Connected again.', { exact: true })
+    .waitFor();
+  // A restarted runtime refuses this page's token.
+  await page.route('**/api/**', (route) =>
+    route.fulfill({ status: 401, json: { error: 'Unauthorized' } }),
+  );
+  await heading('This session has ended.').waitFor({ timeout: 15000 });
+  assert.equal(await screen.getByRole('button').count(), 0, 'No reload');
+  await page.unroute('**/api/**');
+  // A tab that never had the link.
+  const stranger = await app.context.newPage();
+  await stranger.goto(app.base);
+  await stranger
+    .getByRole('heading', {
+      name: 'Open the private link that rs-termix printed when it started.',
+    })
+    .waitFor();
+  await stranger.close();
+  await page.reload();
+}
+// A failed pin is undone and said in a toast, which moves nothing.
+async function testToast() {
+  const main = page.locator('.workspace-content');
+  const before = await main.boundingBox();
+  await page.route('**/api/hosts/*', (route) =>
+    route.fulfill({ status: 500, json: { error: 'Synthetic failure' } }),
+  );
+  await hostAction(page, 'Home Server', 'Unpin');
+  const toast = page.getByTestId('toast-region').locator('.ui-toast');
+  await toast.getByText('Could not unpin Home Server.').waitFor();
+  await toast.getByRole('button', { name: 'Try again', exact: true }).waitFor();
+  await actions(page, 'Home Server');
+  await page.getByRole('menuitem', { name: 'Unpin', exact: true }).waitFor();
+  await page.keyboard.press('Escape');
+  assert.deepEqual(await main.boundingBox(), before);
+  await toast.getByRole('button', { name: 'Dismiss', exact: true }).click();
+  await toast.waitFor({ state: 'detached' });
+  await page.unroute('**/api/hosts/*');
+}
+// The palette, F6 between the areas, arrows inside one and the sheet.
+async function testKeyboard() {
+  const query = page.getByRole('combobox', {
+    name: 'Search hosts and actions',
+  });
+  const option = (name) => page.getByRole('option', { name });
+  const inside = (selector) =>
+    page.evaluate(
+      (selector) => !!document.activeElement.closest(selector),
+      selector,
+    );
+  await page.getByRole('button', { name: 'Open command palette' }).click();
+  await until(() => inside('.command-palette'), 'the field has the focus');
+  await query.fill('someone@new.example:2200');
+  await option('Connect to someone@new.example:2200').waitFor();
+  await query.press('Enter');
+  const review = page.getByRole('dialog', { name: 'Confirm connection' });
+  await review.waitFor();
+  await page.keyboard.press('Control+k');
+  assert.equal(await query.count(), 0, 'No palette over a question');
+  await review.getByRole('button', { name: 'Cancel', exact: true }).click();
+
+  await page.keyboard.press('Control+k');
+  await query.fill('Production');
+  await page.getByRole('status').filter({ hasText: '2 results' }).waitFor();
+  const first = await query.getAttribute('aria-activedescendant');
+  await query.press('ArrowDown');
+  assert.notEqual(await query.getAttribute('aria-activedescendant'), first);
+  await query.press('Tab');
+  await page.getByRole('menuitem', { name: 'Files', exact: true }).waitFor();
+  await page.keyboard.press('Escape');
+  await until(() => inside('.command-palette'), 'back in the palette');
+  await query.fill('keyboard short');
+  assert((await option('Keyboard shortcuts').innerText()).includes('?'));
+  await page.keyboard.press('Escape');
+  await query.waitFor({ state: 'detached' });
+
+  await page.getByRole('tab', { name: 'Dashboard', exact: true }).focus();
+  await page.keyboard.press('F6');
+  assert(await inside('.tab-tools'));
+  await page.keyboard.press('Shift+F6');
+  assert(await inside('.tab-scroll'));
+  await page.keyboard.press('Shift+F6');
+  assert(await inside('#connection-sidebar'));
+  await page.keyboard.press('Shift+F6');
+  assert(await inside('.rail'));
+  const label = () =>
+    page.evaluate(() => document.activeElement.getAttribute('aria-label'));
+  const from = await label();
+  await page.keyboard.press('ArrowDown');
+  assert.notEqual(await label(), from);
+  await page.keyboard.press('Tab');
+  assert(await inside('#connection-sidebar'), 'The rail is one stop');
+  await page.getByRole('tab', { name: 'Dashboard', exact: true }).focus();
+  await page.keyboard.press('?');
+  const help = page.getByRole('dialog', { name: 'rs-termix' });
+  await help.getByText('Ctrl+Shift+L').waitFor();
+  await page.keyboard.press('Escape');
+  await help.waitFor({ state: 'hidden' });
 }
 try {
   assert.equal(
@@ -85,335 +277,49 @@ try {
   assert.equal(typeof runtime.uptimeSeconds, 'number');
   await screenshot('desktop-empty');
   await testSidebar();
-  await rail.getByRole('button', { name: 'Add host', exact: true }).click();
-  const form = page.getByRole('form', { name: 'Host details' });
-  // Optional fields are collapsed for a new host.
-  assert(!(await form.locator('#host-name').isVisible()));
-  await form.getByText('Advanced · name, folder, tags, pin').click();
-  await form.locator('#host-name').fill('Smoke host');
-  await form.locator('#host-address').fill('smoke.example');
-  await form.locator('#host-username').fill('tester');
-  await form.locator('#host-folder').fill('Testing');
-  await form.locator('#host-tags').fill('smoke, test');
-  await screenshot('manage-host');
-  await form.getByRole('button', { name: 'Save', exact: true }).click();
-  await sidebar
-    .getByRole('button', { name: 'Expand folder Testing', exact: true })
-    .click();
-  await actions('Smoke host');
-  await sidebar
-    .getByRole('button', { name: 'Edit Smoke host', exact: true })
-    .click();
-  await form.locator('#host-name').fill('Edited host');
-  await form.getByRole('button', { name: 'Save', exact: true }).click();
-  await actions('Edited host');
-  await sidebar
-    .getByRole('button', { name: 'Pin Edited host', exact: true })
-    .click();
-  await until(
-    async () => (await (await api('/api/hosts')).json())[0]?.pinned === true,
-    'pin persisted',
-  );
-  await sidebar
-    .getByRole('button', { name: 'Unpin Edited host', exact: true })
-    .click();
-  await until(
-    async () => (await (await api('/api/hosts')).json())[0]?.pinned === false,
-    'unpin persisted',
-  );
+  await testShell();
   await app.context.grantPermissions(['clipboard-read', 'clipboard-write'], {
     origin: app.base,
   });
-  await sidebar
-    .getByRole('button', {
-      name: 'Copy SSH command for Edited host',
-      exact: true,
-    })
-    .click();
-  assert(
-    (await page.evaluate(() => navigator.clipboard.readText())).includes(
-      "'smoke.example'",
-    ),
-  );
-  await page.locator('#host-search').fill('missing');
-  await sidebar
-    .getByRole('heading', { name: 'No matching hosts', exact: true })
-    .waitFor();
-  await sidebar
-    .getByRole('button', { name: 'Clear search', exact: true })
-    .click();
-  await rail.getByRole('button', { name: 'Import', exact: true }).click();
-  const importer = page.getByRole('tabpanel', { name: 'Import', exact: true });
-  const file = importer.getByLabel('Choose Termix JSON export');
-  await file.setInputFiles({
-    name: 'bad.json',
-    mimeType: 'application/json',
-    buffer: Buffer.from('invalid'),
-  });
-  await importer.getByRole('alert').waitFor();
-  const fixture = {
-    name: 'hosts.json',
-    mimeType: 'application/json',
-    buffer: Buffer.from(
-      JSON.stringify([
-        {
-          name: 'Imported host',
-          ip: 'import.example',
-          port: 22,
-          username: 'deploy',
-          password: 'SYNTHETIC_SECRET',
-        },
-      ]),
-    ),
-  };
-  await file.setInputFiles(fixture);
-  await importer
-    .getByRole('heading', { name: '1 profile ready', exact: true })
-    .waitFor();
-  assert(
-    !(await page.locator('body').innerText()).includes('SYNTHETIC_SECRET'),
-  );
-  assert.equal(
-    (await (await api('/api/hosts')).json()).length,
-    1,
-    'Preview must not persist',
-  );
-  await importer
-    .getByRole('button', { name: 'Cancel preview', exact: true })
-    .click();
-  assert.equal((await (await api('/api/hosts')).json()).length, 1);
-  await file.setInputFiles(fixture);
-  await importer
-    .getByRole('button', { name: 'Import 1 profile', exact: true })
-    .click();
-  await until(
-    async () => (await (await api('/api/hosts')).json()).length === 2,
-    'import applied',
-  );
-  await rail
-    .getByRole('button', { name: 'Ask assistant', exact: true })
-    .click();
-  const assistant = page.getByRole('complementary', {
-    name: 'Assistant',
-    exact: true,
-  });
-  await assistant
-    .getByRole('heading', { name: 'Assistant is not configured' })
-    .waitFor();
-  await assistant
-    .getByLabel('Your question for the assistant')
-    .fill('Explain SSH aliases');
-  await assistant
-    .getByRole('button', { name: 'Send prompt', exact: true })
-    .click();
-  await assistant.getByRole('alert').waitFor();
-  await page
-    .getByRole('button', { name: 'Close assistant', exact: true })
-    .click();
   await rail.getByRole('button', { name: 'Docker', exact: true }).click();
   await page.getByRole('heading', { name: 'Docker access is off' }).waitFor();
-  await page
-    .getByRole('button', { name: 'Close Docker tab', exact: true })
-    .click();
-  // A saved host connects with one click, from the sidebar and the palette.
-  // Only a Quick Connect destination is reviewed first.
-  let tickets = 0;
-  page.on('request', (request) => {
-    if (request.url().endsWith('/api/terminal-ticket')) tickets++;
-  });
-  const consent = page.getByRole('dialog', {
-    name: 'Confirm connection',
-    exact: true,
-  });
-  const pane = page.locator('.terminal-pane:not(.hidden)');
-  async function assertRefused(count) {
-    await pane.getByRole('alert').waitFor();
-    assert((await pane.innerText()).includes('--enable-terminal'));
-    assert.equal(tickets, count);
-    assert.equal(await consent.count(), 0);
-    // A session that never opened closes without a question.
-    await page
-      .getByRole('button', { name: 'Close Edited host tab', exact: true })
-      .click();
-    assert.equal(await page.locator('.terminal-pane').count(), 0);
-  }
-  await sidebar
-    .getByRole('button', { name: 'Connect to Edited host', exact: true })
-    .click();
-  await assertRefused(1);
-  await page.keyboard.press('Control+k');
-  await page.locator('#palette-query').fill('Edited host');
-  await page.locator('#palette-query').press('Enter');
-  await assertRefused(2);
-  await rail
-    .getByRole('button', { name: 'Quick Connect', exact: true })
-    .click();
-  await sidebar.locator('#quick-address').fill('quick.example');
-  await sidebar.locator('#quick-username').fill('guest');
-  await sidebar
-    .getByRole('button', { name: 'Connect to Terminal', exact: true })
-    .click();
-  await consent.waitFor();
-  await page.keyboard.press('Escape');
-  await consent.waitFor({ state: 'hidden' });
-  assert.equal(tickets, 2, 'Quick Connect still waits for consent');
-  assert.equal(await page.locator('.terminal-pane').count(), 0);
-  await rail.getByRole('button', { name: 'Hosts', exact: true }).click();
-  await page.getByRole('tab', { name: 'Dashboard', exact: true }).click();
-  // Populate a denser synthetic workspace for the optional visual comparison.
-  for (const [name, address, folder, pinned] of [
-    ['Production API', 'api.example', 'Production', true],
-    ['Production Database', 'db.example', 'Production', false],
-    ['Staging Worker', 'worker.example', 'Staging', false],
-    ['Home Server', 'home.example', '', true],
-  ]) {
-    const response = await api('/api/hosts', 'POST', {
-      name,
-      address,
-      port: 22,
-      username: 'deploy',
-      folder,
-      tags: ['synthetic'],
-      pinned,
-    });
-    assert.equal(response.status(), 201);
-  }
+  const card = page.getByRole('tabpanel', { name: 'Docker', exact: true });
+  const command = await card.locator('pre').innerText();
+  assert.equal(command, `${runtime.command} --enable-docker`);
+  await card.getByRole('button', { name: 'Copy', exact: true }).click();
+  await card.getByRole('button', { name: 'Copied', exact: true }).waitFor();
+  assert.equal(
+    await page.evaluate(() => navigator.clipboard.readText()),
+    command,
+  );
+  await testRuntimeLink();
+  assert.equal(
+    await page.evaluate(() => {
+      const event = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    }),
+    false,
+    'Nothing to lose, no warning',
+  );
+  // A saved host connects with one click from the palette.
+  await seedHosts(api, [testHost, ...denseHosts]);
   await page.reload();
+  const tickets = terminalTickets(page);
   await sidebar
     .getByRole('button', { name: 'Expand folder Production', exact: true })
     .click();
   await sidebar
     .getByRole('button', { name: 'Expand folder Staging', exact: true })
     .click();
+  await page.keyboard.press('Control+k');
+  await page.locator('#palette-query').fill('Edited host');
+  await page.locator('#palette-query').press('Enter');
+  await assertRefused(page, 'Edited host', tickets, 1);
   await screenshot('desktop-populated-1280');
   await assertNoOverflow(page);
-  await rail
-    .getByRole('button', { name: 'Quick Connect', exact: true })
-    .click();
-  await sidebar.locator('#quick-address').fill('quick.example');
-  await sidebar.locator('#quick-username').fill('guest');
-  await screenshot('quick-connect');
-  const savedBefore = (await (await api('/api/hosts')).json()).length;
-  await sidebar.locator('#quick-port').fill('2200');
-  await sidebar
-    .getByRole('button', { name: 'Save as Host', exact: true })
-    .click();
-  assert.equal(
-    await form.locator('#host-address').inputValue(),
-    'quick.example',
-  );
-  assert.equal(await form.locator('#host-username').inputValue(), 'guest');
-  assert.equal(await form.locator('#host-port').inputValue(), '2200');
-  assert.equal(
-    (await (await api('/api/hosts')).json()).length,
-    savedBefore,
-    'Save as Host must only prefill the form',
-  );
-  await form.getByRole('button', { name: 'Cancel', exact: true }).click();
-
-  await page.setViewportSize({ width: 390, height: 844 });
-  await assertNoOverflow(page);
-  await screenshot('mobile-quick-connect');
-  await page
-    .getByRole('button', { name: 'Collapse sidebar', exact: true })
-    .click();
-  await page.getByRole('button', { name: 'Open sidebar', exact: true }).click();
-  await sidebar.locator('#quick-address').waitFor();
-  await page
-    .getByRole('button', { name: 'Collapse sidebar', exact: true })
-    .click();
-  await screenshot('mobile-dashboard');
-  await assertNoOverflow(page);
-  const dashboard = page.getByRole('tabpanel', { name: 'Dashboard' });
-  assert(
-    await dashboard
-      .locator('.host-row')
-      .first()
-      .evaluate((row) => {
-        const name = row.querySelector('.host-name').getBoundingClientRect();
-        const destination = row
-          .querySelector('.host-address')
-          .getBoundingClientRect();
-        return (
-          Math.abs(name.left - destination.left) < 1 &&
-          name.bottom <= destination.top + 1
-        );
-      }),
-    'The mobile destination belongs directly below the host name',
-  );
-  const previousTickets = tickets;
-  for (const [action, tab] of [
-    ['Browse files on Production Database', 'Files · Production Database'],
-    ['View scripts on Production Database', 'Scripts · Production Database'],
-  ]) {
-    await dashboard.getByRole('button', { name: action, exact: true }).click();
-    await page.getByRole('tabpanel', { name: tab, exact: true }).waitFor();
-    const selected = page.getByRole('tab', { name: tab, exact: true });
-    assert.equal(await selected.getAttribute('aria-selected'), 'true');
-    assert(
-      await selected.evaluate((node) => {
-        const strip = node.closest('.tab-scroll').getBoundingClientRect();
-        const rect = node.closest('.workspace-tab').getBoundingClientRect();
-        return rect.x >= strip.x - 1 && rect.right <= strip.right + 1;
-      }),
-      'A new tab and its close control must be visible on a phone',
-    );
-    await page.getByRole('button', { name: 'All tabs', exact: true }).click();
-    const picker = page.getByRole('group', { name: 'Open tabs' });
-    await picker
-      .getByRole('button', { name: 'Dashboard', exact: true })
-      .click();
-    await picker.waitFor({ state: 'hidden' });
-  }
-  assert.equal(
-    tickets,
-    previousTickets,
-    'Browsing host tools must not open a terminal',
-  );
-  for (const width of [390, 768, 1280]) {
-    await page.setViewportSize({ width, height: 800 });
-    assert(
-      await dashboard.evaluate((node) =>
-        [
-          node,
-          ...node.querySelectorAll('.host-row, .host-toolbar, .metric'),
-        ].every((element) => element.scrollWidth <= element.clientWidth + 1),
-      ),
-      `Dashboard controls fit at ${width}px`,
-    );
-  }
-  await page.setViewportSize({ width: 1280, height: 900 });
-  await rail.getByRole('button', { name: 'Hosts', exact: true }).click();
-  await sidebar
-    .getByRole('button', { name: 'Expand folder Testing', exact: true })
-    .click();
-  await actions('Edited host');
-  await sidebar
-    .getByRole('button', { name: 'Delete Edited host', exact: true })
-    .click();
-  const deletion = page.getByRole('dialog', {
-    name: 'Delete host?',
-    exact: true,
-  });
-  await deletion.getByRole('button', { name: 'Cancel', exact: true }).click();
-  assert(
-    (await (await api('/api/hosts')).json()).some(
-      (h) => h.name === 'Edited host',
-    ),
-  );
-  await sidebar
-    .getByRole('button', { name: 'Delete Edited host', exact: true })
-    .click();
-  await deletion
-    .getByRole('button', { name: 'Delete host', exact: true })
-    .click();
-  await until(
-    async () =>
-      !(await (await api('/api/hosts')).json()).some(
-        (h) => h.name === 'Edited host',
-      ),
-    'profile deleted',
-  );
+  await testToast();
+  await testKeyboard();
   await rail
     .getByRole('button', { name: 'GitHub account & sync', exact: true })
     .click();
@@ -426,7 +332,7 @@ try {
   assert(!text.includes(app.token), 'Diagnostics omit the runtime token');
   app.assertClean();
   console.log(
-    'Browser smoke passed: CRUD, pin, copy, tree/search, import preview/apply, authenticated runtime, diagnostics download, disabled AI/terminal consent, responsive shell, no external requests.',
+    'Browser smoke passed: authenticated runtime, rail and side panel, access card, lost and ended runtime, palette connect, toasts, diagnostics download, palette and keyboard areas, no external requests.',
   );
 } finally {
   await app.close();

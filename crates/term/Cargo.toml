@@ -1,0 +1,17 @@
+[package]
+name = "rs-termix-term"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Terminal emulation, policy and drawing for the desktop terminal, independent of Slint and SSH"
+
+[dependencies]
+# Exact: its types stay inside this crate, but its behaviour is what the golden
+# files and the guard were checked against.
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+# Same versions and features as Slint links, so there is no second font stack.
+fontique = { version = "0.12", default-features = false, features = ["system", "fontconfig-dlopen"] }
+memchr = "2"
+swash = { version = "0.2.11", default-features = false, features = ["scale", "render", "std"] }
+unicode-width = "0.2"

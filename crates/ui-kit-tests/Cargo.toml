@@ -9,7 +9,7 @@ description = "Compiles the desktop component kit with its gallery and tests it 
 # The same Slint version and features as crates/runtime, or the kit could
 # compile here and not there. `tests::same_slint_as_the_runtime` compares them.
 [dependencies]
-slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "unstable-winit-030"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "unstable-winit-030", "accessibility"] }
 
 [build-dependencies]
 slint-build = "=1.19.1"

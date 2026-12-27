@@ -1,0 +1,1691 @@
+// Files: one folder of a saved host as a list, its toolbar and its questions.
+import {
+    Banner, BusyBar, Button, Checkbox, ConfirmDialog, Dialog, DialogSize, EmptyState, Label, List, ListKind, ListRow, Menu,
+    MenuButton, Muted, Prose, ScrollView, Select, Skeleton, Spinner, Strong, TextArea, TextField, Theme
+} from "widgets.slint";
+import { HostsUi, TreeRow } from "sidebar.slint";
+
+// One row of the folder. `name` is for the screen only; the program keeps the
+// name the server has.
+export struct FileItem {
+    name: string,
+    // "folder", "file", "link" or "other".
+    kind: string,
+    // A folder, or a link to one.
+    folder: bool,
+    size: string,
+    modified: string,
+    mode: string,
+    usable: bool,
+    selected: bool,
+    // A request about this row runs.
+    busy: bool,
+    // Cut, and waiting to be pasted.
+    cut: bool,
+    // What a screen reader hears.
+    label: string,
+}
+export struct Crumb { label: string, path: string }
+export struct SavedFolder { path: string, shown: string }
+export struct HostChoice { id: string, name: string, detail: string }
+// One row of the transfer drawer, with its words made by the program.
+export struct TransferItem {
+    id: string,
+    title: string,
+    line: string,
+    failed: bool,
+    current: string,
+    // A failure of this device's own request about the row.
+    note: string,
+    kept: [string],
+    skipped: [string],
+    // Not finished. `fraction` is -1 while the total is unknown.
+    running: bool,
+    fraction: float,
+    can-resolve: bool,
+    can-retry: bool,
+    has-skipped: bool,
+    skipped-open: bool,
+    can-cleanup: bool,
+}
+// One name that is taken. `choice`: 0 skip, 1 keep both, 2 replace.
+export struct ConflictItem { path: string, replaceable: bool, choice: int }
+
+// What one Files tab shows.
+export struct FilePanel {
+    feedback: string,
+    id: string,
+    file-target: string,
+    // "SFTP", "FTPS" or "FTP".
+    protocol: string,
+    // The folder that is listed, or that was asked for last.
+    remote-path: string,
+    crumbs: [Crumb],
+    items: [FileItem],
+    // "idle", "loading", "listed", "error" or "offline".
+    state: string,
+    error: string,
+    // What would fix it: "home", "connection", "sign-in" or "".
+    fix: string,
+    loading: bool,
+    // How long the request runs: 0, 1 after five seconds, 2 after thirty.
+    slow: int,
+    summary: string,
+    filter: string,
+    sort: int,
+    descending: bool,
+    active: int,
+    // A new value brings the active row into view.
+    reveal: int,
+    selected-count: int,
+    selection: string,
+    // Something was cut that could be pasted here.
+    can-paste: bool,
+    // A transfer of this tab is being prepared.
+    preparing: bool,
+    // Files are dragged over the pane.
+    drop-over: bool,
+    // The questions "conflict" and "move".
+    conflict-id: string,
+    conflict-items: [ConflictItem],
+    conflict-listed: bool,
+    conflict-separate: bool,
+    conflict-replace: bool,
+    conflict-cancel: string,
+    picker-path: string,
+    picker-crumbs: [Crumb],
+    picker-folders: [string],
+    picker-busy: bool,
+    picker-blocked: string,
+    // -1: nothing is renamed.
+    rename-row: int,
+    rename-text: string,
+    // The bytes of the name before its extension.
+    rename-stem: int,
+    rename-error: string,
+    rename-taken: bool,
+    rename-busy: bool,
+    // "", "new-folder", "new-file", "replace", "connection", "password",
+    // "plain", "untrusted", "changed", "forget", "conflict" or "move".
+    dialog: string,
+    dialog-text: string,
+    dialog-title: string,
+    dialog-error: string,
+    dialog-busy: bool,
+    new-name: string,
+    form-protocol: int,
+    form-port: string,
+    form-username: string,
+    port-typed: bool,
+    user-typed: bool,
+    sha256: string,
+    stored-sha256: string,
+    bookmarks: [SavedFolder],
+    bookmarks-open: bool,
+    local-path: string,
+    // A file that could not be opened, and can be downloaded.
+    notice: string,
+    notice-row: int,
+    // "review": what the engine counted.
+    review-ready: bool,
+    review-changed: bool,
+    review-round: int,
+    review-progress: string,
+    review-verb: string,
+    review-sample: [string],
+    // "permissions". A bit: 0 not set, 1 set, 2 differs.
+    perm-bits: [int],
+    perm-octal: string,
+    perm-inside: bool,
+    perm-files: string,
+    perm-folders: string,
+    perm-has-folders: bool,
+    perm-links: bool,
+    perm-reason: string,
+    // The editor over the list.
+    editor-open: bool,
+    editor-name: string,
+    editor-path: string,
+    editor-encoding: string,
+    editor-text: string,
+    editor-saved: string,
+    // 0: LF, 1: CRLF, 2: mixed.
+    editor-newline: int,
+    editor-saved-newline: int,
+    editor-mixed: bool,
+    editor-readonly: bool,
+    editor-busy: bool,
+    editor-error: string,
+    // "close": the tab closes once the draft is discarded.
+    editor-discard: string,
+}
+
+// Files. `panels` holds one row for each tab, `current` is the row of the tab
+// whose code runs. `R/desktop/tools.rs` answers `action`; its panel is the tab,
+// or "" for what belongs to no tab.
+export global FilesUi {
+    callback action(panel: string, name: string, arg: string);
+    in-out property <[FilePanel]> panels;
+    in-out property <FilePanel> current;
+    // All saved hosts, for the page that chooses one.
+    in-out property <[HostChoice]> destinations;
+    // The transfers of this app, shared by every Files tab.
+    in-out property <[TransferItem]> transfers;
+    in-out property <bool> transfers-open;
+    in-out property <int> active-transfers;
+}
+
+// A name that is edited where it stands.
+component RenameField inherits Rectangle {
+    in property <string> value;
+    in property <int> stem;
+    in property <bool> busy;
+    callback commit(text: string);
+    callback cancel();
+    property <bool> pending: true;
+    height: Theme.h-sm;
+    horizontal-stretch: 1;
+    min-width: 80px;
+    background: Theme.raised;
+    border-radius: Theme.r-1;
+    border-width: Theme.border-width;
+    border-color: Theme.control;
+    input := TextInput {
+        x: Theme.s-3;
+        width: parent.width - 2 * self.x;
+        height: parent.height;
+        text: root.value;
+        single-line: true;
+        read-only: root.busy;
+        vertical-alignment: center;
+        font-family: Theme.font-mono;
+        font-size: Theme.fs-input;
+        color: Theme.text;
+        accessible-role: text-input;
+        accessible-label: "New name";
+        accessible-value <=> self.text;
+        accepted => { root.commit(self.text); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    Timer {
+        interval: 0ms;
+        running: root.pending;
+        triggered => {
+            root.pending = false;
+            input.focus();
+            input.set-selection-offsets(0, root.stem);
+        }
+    }
+}
+
+component FileLine inherits ListRow {
+    in property <FileItem> item;
+    in property <bool> show-modified;
+    in property <bool> show-mode;
+    in property <bool> renaming;
+    in property <string> rename-text;
+    in property <int> rename-stem;
+    in property <bool> rename-busy;
+    callback commit(text: string);
+    callback cancel();
+    label: root.item.label;
+    selected: root.item.selected;
+    busy: root.item.busy;
+    Label {
+        width: Theme.icon-sm;
+        text: root.item.folder ? "▸" : root.item.kind == "link" ? "↗" : root.item.kind == "file" ? "·" : "?";
+        color: root.item.folder ? Theme.accent-text : Theme.text-2;
+        accessible-role: none;
+    }
+    if !root.renaming: Label {
+        horizontal-stretch: 1;
+        min-width: 0px;
+        text: root.item.name;
+        overflow: elide;
+        color: root.item.usable && !root.item.cut ? Theme.text : Theme.text-3;
+        accessible-role: none;
+    }
+    if root.renaming: VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        RenameField {
+            value: root.rename-text;
+            stem: root.rename-stem;
+            busy: root.rename-busy;
+            commit(text) => { root.commit(text); }
+            cancel => { root.cancel(); }
+        }
+    }
+    if !root.item.usable: Muted {
+        text: "name cannot be used";
+        accessible-role: none;
+    }
+    Muted {
+        width: 84px;
+        text: root.item.size;
+        horizontal-alignment: right;
+        accessible-role: none;
+    }
+    if root.show-modified: Muted {
+        width: 132px;
+        text: root.item.modified;
+        overflow: elide;
+        accessible-role: none;
+    }
+    if root.show-mode: Muted {
+        width: 76px;
+        text: root.item.mode;
+        accessible-role: none;
+    }
+}
+
+// The head of one column, which also sorts by it.
+component Column inherits Button {
+    in property <string> title;
+    in property <int> key;
+    in property <int> sort;
+    in property <bool> descending;
+    text: root.title + (root.sort != root.key ? "" : root.descending ? " ▼" : " ▲");
+    label: "Sort by " + (root.key == 0 ? "name" : root.key == 1 ? "size" : root.key == 2 ? "modified" : "permissions");
+    size: sm;
+    variant: ghost;
+}
+
+// One transfer of the drawer.
+component TransferRow inherits VerticalLayout {
+    in property <TransferItem> item;
+    in property <string> panel;
+    function act(name: string) { FilesUi.action(root.panel, name, root.item.id); }
+    spacing: Theme.s-2;
+    Label { text: root.item.title; wrap: word-wrap; }
+    if root.item.running && root.item.fraction >= 0: Rectangle {
+        height: 4px;
+        background: Theme.line;
+        accessible-role: progress-indicator;
+        accessible-label: "Progress of " + root.item.title;
+        accessible-value: round(root.item.fraction * 100) + "%";
+        Rectangle {
+            x: 0px;
+            width: parent.width * min(1.0, root.item.fraction);
+            background: Theme.accent;
+        }
+    }
+    if root.item.running && root.item.fraction < 0: BusyBar { height: 4px; }
+    if root.item.failed: Label {
+        text: root.item.line;
+        color: Theme.bad;
+        wrap: word-wrap;
+        accessible-role: text;
+        accessible-live-region: AccessibleLiveness.polite;
+    }
+    if !root.item.failed: Muted { text: root.item.line; wrap: word-wrap; accessible-role: text; }
+    if root.item.current != "": Muted { text: root.item.current; overflow: elide; }
+    if root.item.note != "": Label {
+        text: root.item.note;
+        color: Theme.bad;
+        wrap: word-wrap;
+        accessible-role: text;
+        accessible-live-region: AccessibleLiveness.polite;
+    }
+    for copy in root.item.kept: Label { text: copy; wrap: char-wrap; accessible-role: text; }
+    HorizontalLayout {
+        spacing: Theme.s-3;
+        alignment: start;
+        if root.item.can-resolve: Button { text: "Resolve…"; size: sm; clicked => { root.act("transfer-resolve"); } }
+        if root.item.running: Button { text: "Cancel"; label: "Cancel " + root.item.title; size: sm; clicked => { root.act("transfer-cancel"); } }
+        if root.item.can-retry: Button { text: "Retry"; label: "Retry " + root.item.title; size: sm; clicked => { root.act("transfer-retry"); } }
+        if !root.item.running: Button { text: "Clear"; label: "Clear " + root.item.title; size: sm; variant: ghost; clicked => { root.act("transfer-clear"); } }
+    }
+    if root.item.has-skipped || root.item.can-cleanup: HorizontalLayout {
+        spacing: Theme.s-3;
+        alignment: start;
+        if root.item.has-skipped: Button {
+            text: "Show skipped";
+            size: sm;
+            variant: ghost;
+            toggle: true;
+            pressed: root.item.skipped-open;
+            clicked => { root.act("transfer-skipped"); }
+        }
+        if root.item.can-cleanup: Button { text: "Remove partial file"; size: sm; clicked => { root.act("transfer-cleanup"); } }
+    }
+    if root.item.skipped-open: VerticalLayout {
+        for line in root.item.skipped: Muted { text: line; wrap: char-wrap; accessible-role: text; }
+    }
+}
+
+// The queue at the right edge of a pane. It is the same in every Files tab.
+component TransferDrawer inherits Rectangle {
+    in property <string> panel;
+    background: Theme.panel;
+    border-width: Theme.border-width;
+    border-color: Theme.line-strong;
+    accessible-role: groupbox;
+    accessible-label: "Transfers";
+    TouchArea { scroll-event => { return accept; } }
+    VerticalLayout {
+        padding: Theme.s-4;
+        spacing: Theme.s-4;
+        HorizontalLayout {
+            spacing: Theme.s-3;
+            Strong { text: "Transfers"; horizontal-stretch: 1; }
+            Button {
+                text: "Close";
+                label: "Close transfers";
+                size: sm;
+                variant: ghost;
+                clicked => { FilesUi.transfers-open = false; }
+            }
+        }
+        if FilesUi.transfers.length == 0: Muted { text: "No transfers."; }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: parent.visible-width;
+                spacing: Theme.s-5;
+                alignment: start;
+                accessible-role: list;
+                accessible-label: "Transfer queue";
+                for item in FilesUi.transfers: TransferRow { item: item; panel: root.panel; }
+            }
+        }
+    }
+}
+
+// Names that are taken, for an upload or a move.
+component ConflictDialog inherits Dialog {
+    in property <string> panel;
+    in property <[ConflictItem]> items;
+    in property <bool> listed;
+    in-out property <bool> separate;
+    in property <bool> replace;
+    // A question that follows another is not answered by a double click.
+    property <bool> armed-buttons;
+    property <bool> shown-question: root.open;
+    changed shown-question => { root.armed-buttons = false; }
+    property <string> question: root.title;
+    changed question => { root.armed-buttons = false; }
+    property <int> tick;
+    function answer(choice: string) { FilesUi.action(root.panel, "conflict", choice); }
+    size: DialogSize.md;
+    guard: true;
+    dirty: true;
+    start-on-cancel: true;
+    focus-first => { root.tick += 1; }
+    closed => { root.answer("cancel"); }
+    Timer {
+        interval: 500ms;
+        running: root.open && !root.armed-buttons;
+        triggered => { root.armed-buttons = true; }
+    }
+    if root.listed && root.items.length > 1: Checkbox {
+        label: "Decide for each one";
+        checked <=> root.separate;
+    }
+    if root.separate: Rectangle {
+        height: min(200px, list.preferred-height);
+        ScrollView {
+            list := VerticalLayout {
+                width: parent.visible-width;
+                spacing: Theme.s-3;
+                alignment: start;
+                for item[index] in root.items: HorizontalLayout {
+                    spacing: Theme.s-4;
+                    Label { text: item.path; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
+                    Select {
+                        label: "Choice for " + item.path;
+                        hide-label: true;
+                        size: sm;
+                        width: 130px;
+                        options: item.replaceable ? ["Skip", "Keep both", "Replace"] : ["Skip", "Keep both"];
+                        current: item.choice;
+                        selected(choice) => { root.answer("set:" + index + ":" + choice); }
+                    }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: Theme.s-4;
+        alignment: end;
+        if root.separate: Button {
+            text: "Apply choices";
+            variant: primary;
+            enabled: root.armed-buttons;
+            clicked => { root.answer("apply"); }
+        }
+        if !root.separate: Button {
+            property <int> go: root.tick;
+            changed go => { self.focus(); }
+            text: "Skip";
+            enabled: root.armed-buttons;
+            clicked => { root.answer("skip"); }
+        }
+        if !root.separate: Button {
+            text: "Keep both";
+            enabled: root.armed-buttons;
+            clicked => { root.answer("keep-both"); }
+        }
+        if !root.separate && root.replace: Button {
+            text: "Replace";
+            variant: danger;
+            enabled: root.armed-buttons;
+            clicked => { root.answer("replace"); }
+        }
+    }
+}
+
+// The review of a delete or a recursive change. It follows the checking dialog at
+// the same place, so the verb works only after a pause.
+component ReviewDialog inherits ConfirmDialog {
+    property <bool> waited;
+    property <bool> shown-question: root.open;
+    changed shown-question => { root.waited = false; }
+    guard: true;
+    action-enabled: root.waited;
+    Timer {
+        interval: 500ms;
+        running: root.open && !root.waited;
+        triggered => { root.waited = true; }
+    }
+}
+
+// One box of the permissions grid.
+component Bit inherits Checkbox {
+    in property <int> state;
+    property <int> seen: root.state;
+    changed seen => { root.checked = root.state == 1; }
+    checked: root.state == 1;
+    indeterminate: root.state == 2;
+}
+
+// The files of one tab.
+export component FilesPane inherits Rectangle {
+    in-out property <FilePanel> panel;
+    in property <bool> split;
+    // The tab is on the screen. A question in a hidden one waits, and takes
+    // the focus when it is shown again.
+    in property <bool> shown;
+    // Which list the side panel of the window shows.
+    in-out property <string> sidebar;
+    // The size the window gives this pane.
+    in property <length> page-width;
+    in property <length> page-height;
+    callback navigate(string);
+
+    // A wide pane gives the drawer a place of its own; a narrow one lies under it.
+    property <length> drawer-width: min(300px, root.width);
+    property <length> content-width: root.width - (FilesUi.transfers-open && root.width >= 760px ? root.drawer-width : 0px);
+    property <bool> narrow: root.content-width < 520px;
+    property <bool> show-modified: root.content-width >= 560px;
+    property <bool> show-mode: root.content-width >= 680px;
+    property <bool> ssh: root.panel.protocol == "" || root.panel.protocol == "SFTP";
+    property <bool> listed: root.panel.state == "listed" || root.panel.state == "offline" || root.panel.state == "error";
+    property <bool> editing-path;
+    property <string> typed-path;
+    // The row the menu is for.
+    property <int> menu-row: -1;
+    property <FileItem> menu-item;
+    // Kept here only while its dialog is open.
+    property <string> password;
+
+    function act(name: string, arg: string) { FilesUi.action(root.panel.id, name, arg); }
+    function connect() {
+        root.act("endpoint-save", root.password);
+        root.password = "";
+    }
+    function open-menu(row: int, x: length, y: length) {
+        if !root.panel.items[row].selected { root.act("select", row); }
+        root.menu-row = row;
+        root.menu-item = root.panel.items[row];
+        menu.open-at(x, y);
+    }
+    property <[string]> menu-actions: root.ssh
+        ? ["open", "edit", "download", "rename", "move", "cut", "paste", "permissions", "copy-path", "terminal-directory", "scripts-here", "delete"]
+        : ["open", "edit", "download", "rename", "move", "cut", "paste", "permissions", "copy-path", "delete"];
+    property <bool> editing: root.panel.editor-open;
+    property <bool> dirty: root.panel.editor-text != root.panel.editor-saved
+        || root.panel.editor-newline != root.panel.editor-saved-newline;
+    property <bool> wrap: true;
+    // A new value gives the text of the editor the focus again.
+    property <int> refocus;
+    changed editing => {
+        if !self.editing && root.shown { list.focus(); }
+    }
+    function chosen(index: int) { root.act(root.menu-actions[index], root.menu-row); }
+
+    property <string> path: root.panel.remote-path;
+    changed path => {
+        root.editing-path = false;
+        list.content-y = 0px;
+    }
+    property <int> reveal: root.panel.reveal;
+    changed reveal => { list.reveal(root.panel.active); }
+    property <int> renaming: root.panel.rename-row;
+    changed renaming => { if self.renaming < 0 && root.shown { list.focus(); } }
+    property <string> dialog: root.panel.dialog;
+    changed dialog => { root.password = ""; }
+
+    clip: true;
+
+    VerticalLayout {
+        visible: !root.editing;
+        x: 0px;
+        width: root.content-width;
+        padding: root.narrow ? Theme.s-4 : Theme.s-5;
+        spacing: Theme.s-3;
+
+        HorizontalLayout {
+            spacing: Theme.s-3;
+            Strong {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.panel.protocol == "" ? root.panel.file-target : root.panel.protocol + " · " + root.panel.file-target;
+                overflow: elide;
+            }
+            if root.panel.loading || root.panel.preparing: VerticalLayout { alignment: center; Spinner { } }
+            Button {
+                text: FilesUi.active-transfers > 0 ? "Transfers " + FilesUi.active-transfers : "Transfers";
+                size: sm;
+                toggle: true;
+                pressed: FilesUi.transfers-open;
+                clicked => { FilesUi.transfers-open = !FilesUi.transfers-open; }
+            }
+            Button {
+                text: "Connection…";
+                size: sm;
+                clicked => { root.act("connection", ""); }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.s-3;
+            Button {
+                text: "Up";
+                size: sm;
+                enabled: root.listed && root.panel.remote-path != "/";
+                clicked => { root.act("up", ""); }
+            }
+            Button {
+                text: "Refresh";
+                size: sm;
+                clicked => { root.act("refresh", ""); }
+            }
+            if !root.editing-path: Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                clip: true;
+                height: Theme.h-sm;
+                crumbs := HorizontalLayout {
+                    x: 0px;
+                    width: self.preferred-width;
+                    spacing: Theme.s-1;
+                    for crumb[index] in root.panel.crumbs: Button {
+                        text: crumb.label;
+                        label: "Folder " + crumb.label;
+                        size: sm;
+                        variant: ghost;
+                        clicked => {
+                            if index == root.panel.crumbs.length - 1 {
+                                root.typed-path = root.panel.remote-path;
+                                root.editing-path = true;
+                            } else {
+                                root.act("go", crumb.path);
+                            }
+                        }
+                    }
+                }
+            }
+            if root.editing-path: TextField {
+                label: "Remote folder";
+                hide-label: true;
+                size: sm;
+                value <=> root.typed-path;
+                init => {
+                    self.focus();
+                    self.select-all();
+                }
+                accepted(text) => {
+                    root.editing-path = false;
+                    root.act("go", text);
+                    list.focus();
+                }
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        root.editing-path = false;
+                        list.focus();
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            Button {
+                text: "Edit path";
+                size: sm;
+                variant: ghost;
+                toggle: true;
+                pressed: root.editing-path;
+                clicked => {
+                    root.typed-path = root.panel.remote-path;
+                    root.editing-path = !root.editing-path;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.s-3;
+            filter := TextField {
+                label: "Filter this folder";
+                hide-label: true;
+                placeholder: "Filter this folder";
+                size: sm;
+                clearable: true;
+                value <=> root.panel.filter;
+                edited => { root.act("filter", ""); }
+                key-pressed(event) => {
+                    if event.text == Key.Escape && root.panel.filter != "" {
+                        root.panel.filter = "";
+                        root.act("filter", "");
+                        return accept;
+                    }
+                    if event.text == Key.DownArrow || event.text == Key.Escape {
+                        list.focus();
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            MenuButton {
+                text: "New";
+                size: sm;
+                enabled: root.panel.state == "listed";
+                items: [{ label: "Folder…" }, { label: "File…" }];
+                selected(index) => { root.act(index == 0 ? "new-folder" : "new-file", ""); }
+            }
+            MenuButton {
+                text: "Upload";
+                size: sm;
+                enabled: root.panel.state == "listed";
+                items: [{ label: "Files…" }, { label: "Folder…" }];
+                selected(index) => { root.act(index == 0 ? "upload-files" : "upload-folder", ""); }
+            }
+            if root.ssh: Button {
+                text: root.narrow ? "Saved" : "Saved folders";
+                label: "Saved folders";
+                size: sm;
+                toggle: true;
+                pressed: root.panel.bookmarks-open;
+                clicked => { root.panel.bookmarks-open = !root.panel.bookmarks-open; }
+            }
+            MenuButton {
+                label: "Folder actions";
+                icon: @image-url("more.svg");
+                icon-only: true;
+                size: sm;
+                variant: ghost;
+                items: root.ssh
+                    ? [
+                        { label: "Open terminal here" },
+                        { label: "Open scripts here" },
+                        { label: "Copy path" },
+                        { label: "Paste here", disabled: !root.panel.can-paste, reason: root.panel.can-paste ? "" : "Cut something first." },
+                        { label: "Change host" },
+                    ]
+                    : [
+                        { label: "Copy path" },
+                        { label: "Paste here", disabled: !root.panel.can-paste, reason: root.panel.can-paste ? "" : "Cut something first." },
+                        { label: "Change host" },
+                    ];
+                selected(index) => {
+                    if root.ssh && index == 0 { root.act("terminal-directory", ""); }
+                    else if root.ssh && index == 1 { root.act("scripts-here", ""); }
+                    else if index == (root.ssh ? 2 : 0) { root.act("copy-path", ""); }
+                    else if index == (root.ssh ? 3 : 1) { root.act("paste", ""); }
+                    else {
+                        root.navigate("destinations");
+                        root.sidebar = "hosts";
+                    }
+                }
+            }
+        }
+
+        if root.ssh && root.panel.bookmarks-open: Rectangle {
+            height: min(152px, saved.preferred-height);
+            border-width: Theme.border-width;
+            border-color: Theme.line;
+            ScrollView {
+                saved := VerticalLayout {
+                    padding: Theme.s-3;
+                    spacing: Theme.s-2;
+                    alignment: start;
+                    HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            text: "Add this folder";
+                            size: sm;
+                            enabled: root.panel.state == "listed";
+                            clicked => { root.act("save-directory", ""); }
+                        }
+                    }
+                    if root.panel.bookmarks.length == 0: Muted { text: "Save a folder to revisit it here."; }
+                    for directory in root.panel.bookmarks: HorizontalLayout {
+                        spacing: Theme.s-3;
+                        Label { text: directory.shown; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
+                        Button { text: "Open"; size: sm; clicked => { root.act("bookmark-files", directory.path); } }
+                        Button {
+                            text: "Terminal";
+                            label: "Open terminal at " + directory.shown;
+                            size: sm;
+                            clicked => { root.act("bookmark-terminal", directory.path); }
+                        }
+                        Button {
+                            text: "×";
+                            label: "Remove saved folder " + directory.shown;
+                            size: sm;
+                            clicked => { root.act("remove-directory", directory.path); }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.panel.slow > 0 && root.panel.loading: Banner {
+            tone: info;
+            text: root.panel.slow == 1 ? "Still working…" : "This is taking longer than usual.";
+            action: root.panel.slow == 1 ? "Cancel" : "Retry";
+            acted => { root.act(root.panel.slow == 1 ? "cancel" : "refresh", ""); }
+        }
+        if root.panel.state == "offline": Banner {
+            tone: bad;
+            title: "Connection lost";
+            text: root.panel.error;
+            action: "Reconnect";
+            acted => { root.act("refresh", ""); }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.s-3;
+            padding-right: Theme.s-5;
+            Column { title: "Name"; key: 0; sort: root.panel.sort; descending: root.panel.descending; clicked => { root.act("sort", "0"); } }
+            Rectangle { horizontal-stretch: 1; }
+            Column { title: "Size"; key: 1; sort: root.panel.sort; descending: root.panel.descending; width: 84px; clicked => { root.act("sort", "1"); } }
+            if root.show-modified: Column { title: "Modified UTC"; key: 2; sort: root.panel.sort; descending: root.panel.descending; width: 132px; clicked => { root.act("sort", "2"); } }
+            if root.show-mode: Column { title: "Perms"; key: 3; sort: root.panel.sort; descending: root.panel.descending; width: 76px; clicked => { root.act("sort", "3"); } }
+        }
+
+        // The keys of the list count only while the focus is inside it.
+        keys := FocusScope {
+            focus-on-tab-navigation: false;
+            focus-on-click: false;
+            vertical-stretch: 1;
+            min-height: 0px;
+            capture-key-pressed(event) => {
+                if root.panel.rename-row < 0 && event.modifiers.alt && event.text == Key.UpArrow {
+                    root.act("up", "");
+                    return accept;
+                }
+                return reject;
+            }
+            key-pressed(event) => {
+                if root.panel.rename-row >= 0 { return reject; }
+                // Cmd arrives as `control` on macOS.
+                if event.modifiers.control {
+                    if event.text == "x" { root.act("cut", ""); return accept; }
+                    if event.text == "v" { root.act("paste", ""); return accept; }
+                    if event.text == "f" { filter.focus(); return accept; }
+                    return reject;
+                }
+                if event.text == Key.Delete {
+                    root.act("delete", "");
+                    return accept;
+                }
+                if event.text == Key.Backspace {
+                    root.act("up", "");
+                    return accept;
+                }
+                if event.text == Key.F5 {
+                    root.act("refresh", "");
+                    return accept;
+                }
+                if event.text == Key.F2 {
+                    root.act("rename", list.active);
+                    return accept;
+                }
+                if event.text == "/" && !event.modifiers.alt {
+                    filter.focus();
+                    return accept;
+                }
+                return reject;
+            }
+            area := Rectangle {
+                background: Theme.bar;
+                border-width: Theme.border-width;
+                border-color: Theme.line;
+                clip: true;
+                list := List {
+                    label: "Files in this folder";
+                    kind: ListKind.grid;
+                    multiple: true;
+                    count: root.panel.items.length;
+                    active <=> root.panel.active;
+                    opacity: root.panel.state == "offline" ? 0.5 : 1;
+                    chosen(index) => { root.act("select", index); }
+                    toggled(index) => { root.act("select", "toggle:" + index); }
+                    extended(from, to) => { root.act("select", "range:" + from + ":" + to); }
+                    select-all => { root.act("select-all", ""); }
+                    activated(index) => { root.act("open", index); }
+                    context(index) => { keyboard-menu.running = true; }
+                    for item[index] in root.panel.items: FileLine {
+                        index: index;
+                        state: list.state;
+                        item: item;
+                        show-modified: root.show-modified;
+                        show-mode: root.show-mode;
+                        renaming: root.panel.rename-row == index;
+                        rename-text: root.panel.rename-text;
+                        rename-stem: root.panel.rename-stem;
+                        rename-busy: root.panel.rename-busy;
+                        clicked(shift, control) => { list.press(index, shift, control); }
+                        activated => { root.act("open", index); }
+                        context(x, y) => {
+                            root.open-menu(index, self.absolute-position.x - root.absolute-position.x + x,
+                                self.absolute-position.y - root.absolute-position.y + y);
+                        }
+                        leave => { list.focus(); }
+                        commit(text) => { root.act("rename-commit", text); }
+                        cancel => { root.act("rename-cancel", ""); }
+                    }
+                }
+                // After the list scrolled the row into view.
+                keyboard-menu := Timer {
+                    interval: 0ms;
+                    running: false;
+                    triggered => {
+                        self.running = false;
+                        if list.active >= 0 && list.active < root.panel.items.length {
+                            root.open-menu(list.active, area.absolute-position.x - root.absolute-position.x + Theme.s-7,
+                                area.absolute-position.y - root.absolute-position.y
+                                    + (list.active + 1) * Theme.row-normal + list.content-y);
+                        }
+                    }
+                }
+                if root.panel.state == "loading": VerticalLayout {
+                    padding: Theme.s-4;
+                    spacing: Theme.s-4;
+                    alignment: start;
+                    accessible-role: progress-indicator;
+                    accessible-label: "Loading the folder";
+                    Skeleton { height: Theme.h-sm; }
+                    Skeleton { height: Theme.h-sm; }
+                    Skeleton { height: Theme.h-sm; }
+                }
+                if root.panel.state == "idle": EmptyState {
+                    compact: true;
+                    title: "Not connected";
+                    Button { text: "Connect"; variant: primary; clicked => { root.act("refresh", ""); } }
+                }
+                if root.panel.state == "error": VerticalLayout {
+                    padding: Theme.s-5;
+                    spacing: Theme.s-4;
+                    alignment: start;
+                    Banner { tone: bad; title: "Could not open this folder"; text: root.panel.error; }
+                    HorizontalLayout {
+                        spacing: Theme.s-4;
+                        alignment: start;
+                        if root.panel.fix == "home": Button { text: "Open home folder"; clicked => { root.act("home", ""); } }
+                        if root.panel.fix == "connection": Button { text: "Change the connection"; clicked => { root.act("connection", ""); } }
+                        if root.panel.fix == "sign-in": Button { text: "Sign in"; clicked => { root.act("refresh", ""); } }
+                        Button { text: "Retry"; clicked => { root.act("refresh", ""); } }
+                    }
+                }
+                if root.panel.state == "listed" && root.panel.items.length == 0 && root.panel.filter == "": EmptyState {
+                    compact: true;
+                    title: "This folder is empty. Drop files here or choose Upload.";
+                }
+                if root.panel.state == "listed" && root.panel.items.length == 0 && root.panel.filter != "": EmptyState {
+                    compact: true;
+                    title: "No items match " + root.panel.filter;
+                    Button {
+                        text: "Clear filter";
+                        clicked => {
+                            root.panel.filter = "";
+                            root.act("filter", "");
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.panel.rename-error != "": Banner {
+            tone: bad;
+            text: root.panel.rename-error;
+            action: root.panel.rename-taken ? "Replace…" : "";
+            acted => { root.act("replace", ""); }
+        }
+        if root.panel.notice != "": Banner {
+            tone: bad;
+            text: root.panel.notice;
+            action: "Download";
+            acted => { root.act("download-notice", ""); }
+        }
+        if root.panel.selected-count > 0: VerticalLayout {
+            spacing: Theme.s-2;
+            Muted {
+                text: root.panel.selection;
+                overflow: elide;
+                accessible-role: text;
+                accessible-live-region: AccessibleLiveness.polite;
+            }
+            HorizontalLayout {
+                spacing: root.narrow ? Theme.s-2 : Theme.s-3;
+                alignment: start;
+                Button {
+                    text: "Download";
+                    size: sm;
+                    enabled: root.panel.state == "listed";
+                    clicked => { root.act("download", ""); }
+                }
+                Button {
+                    text: "Move…";
+                    size: sm;
+                    enabled: root.panel.state == "listed";
+                    clicked => { root.act("move", ""); }
+                }
+                if !root.narrow: Button { text: "Cut"; size: sm; enabled: root.panel.state == "listed"; clicked => { root.act("cut", ""); } }
+                Button {
+                    text: root.narrow ? "Mode…" : "Permissions…";
+                    label: "Permissions…";
+                    size: sm;
+                    enabled: root.panel.state == "listed";
+                    clicked => { root.act("permissions", ""); }
+                }
+                Button {
+                    text: "Delete…";
+                    size: sm;
+                    enabled: root.panel.state == "listed";
+                    clicked => { root.act("delete", ""); }
+                }
+                Button {
+                    text: root.narrow ? "Clear" : "Clear selection";
+                    label: "Clear selection";
+                    size: sm;
+                    variant: ghost;
+                    clicked => { root.act("select", "none"); }
+                }
+            }
+        }
+        if root.panel.local-path != "": HorizontalLayout {
+            spacing: Theme.s-4;
+            Label { text: root.panel.local-path; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
+            Button { text: "Clear"; label: "Clear staged files"; size: sm; clicked => { root.act("clear-staged", ""); } }
+            Button {
+                text: "Upload here";
+                size: sm;
+                variant: primary;
+                busy: root.panel.preparing;
+                enabled: self.busy || root.panel.state == "listed";
+                clicked => { root.act("upload", ""); }
+            }
+        }
+        Muted {
+            text: root.panel.summary;
+            overflow: elide;
+            accessible-role: text;
+            accessible-live-region: AccessibleLiveness.polite;
+        }
+    }
+
+    // The editor lies over the list. Its draft lives in the panel.
+    if root.editing: FocusScope {
+        x: 0px;
+        width: root.content-width;
+        height: root.height;
+        capture-key-pressed(event) => {
+            if event.modifiers.control && (event.text == "s" || event.text == "S") {
+                if !event.repeat { root.act("editor-save", ""); }
+                return accept;
+            }
+            return reject;
+        }
+        // Once the text is there.
+        Timer {
+            property <bool> pending: true;
+            interval: 0ms;
+            running: self.pending && root.shown;
+            triggered => {
+                self.pending = false;
+                root.refocus += 1;
+            }
+        }
+        VerticalLayout {
+            padding: root.narrow ? Theme.s-4 : Theme.s-5;
+            spacing: Theme.s-3;
+            alignment: start;
+            accessible-role: groupbox;
+            accessible-label: "Editor";
+            Strong { text: root.panel.editor-path; overflow: elide; }
+            HorizontalLayout {
+                spacing: Theme.s-3;
+                alignment: start;
+                VerticalLayout {
+                    alignment: center;
+                    Muted {
+                        text: root.panel.editor-encoding
+                            + (root.panel.editor-mixed ? "" : root.panel.editor-newline == 0 ? " · LF" : " · CRLF")
+                            + (root.dirty ? " · Not saved" : "");
+                        accessible-role: text;
+                    }
+                }
+                if root.panel.editor-mixed: Select {
+                    label: "Line ends";
+                    hide-label: true;
+                    size: sm;
+                    width: 150px;
+                    options: ["LF", "CRLF", "Mixed line ends"];
+                    current: root.panel.editor-newline;
+                    selected(index) => { root.panel.editor-newline = index; }
+                }
+            }
+            HorizontalLayout {
+                spacing: Theme.s-3;
+                alignment: start;
+                Button {
+                    text: "Save";
+                    size: sm;
+                    variant: primary;
+                    busy: root.panel.editor-busy;
+                    enabled: self.busy || (root.dirty && !root.panel.editor-readonly && root.panel.editor-newline != 2);
+                    clicked => { root.act("editor-save", ""); }
+                }
+                Button {
+                    text: "Wrap";
+                    size: sm;
+                    toggle: true;
+                    pressed: root.wrap;
+                    clicked => { root.wrap = !root.wrap; }
+                }
+                Button {
+                    text: "Close";
+                    label: "Close editor";
+                    size: sm;
+                    enabled: !root.panel.editor-busy;
+                    clicked => { root.act("editor-close", ""); }
+                }
+            }
+            if root.panel.editor-readonly: Banner {
+                tone: warn;
+                text: "You cannot change this file on the server.";
+                action: "Save a copy…";
+                acted => { root.act("editor-copy-ask", ""); }
+            }
+            if root.panel.editor-error != "": Banner {
+                tone: bad;
+                text: root.panel.editor-error;
+                action: "Save a copy…";
+                acted => { root.act("editor-copy-ask", ""); }
+            }
+            area-text := TextArea {
+                label: "File contents";
+                hide-label: true;
+                read-only: root.panel.editor-readonly;
+                wrap-lines: root.wrap;
+                rows: max(4, floor((root.height - 190px
+                    - (root.panel.editor-readonly ? 56px : 0px)
+                    - (root.panel.editor-error != "" ? 72px : 0px)) / Theme.lh-body));
+                value <=> root.panel.editor-text;
+                property <int> go: root.refocus;
+                changed go => { self.focus(); }
+            }
+        }
+    }
+
+    if root.panel.drop-over: Rectangle {
+        x: 0px;
+        width: root.content-width;
+        border-width: 2px;
+        border-color: Theme.accent;
+        background: Theme.scrim;
+        Label {
+            width: parent.width - 2 * Theme.s-5;
+            text: root.panel.state == "listed" ? "Drop to upload to " + root.panel.remote-path : "Drop to stage these files";
+            wrap: word-wrap;
+            horizontal-alignment: center;
+            accessible-role: text;
+            accessible-live-region: AccessibleLiveness.polite;
+        }
+    }
+    if FilesUi.transfers-open: TransferDrawer {
+        x: root.width - root.drawer-width;
+        width: root.drawer-width;
+        height: root.height;
+        panel: root.panel.id;
+    }
+
+    Timer {
+        interval: root.panel.slow == 0 ? 5s : 25s;
+        running: root.panel.loading && root.panel.slow < 2;
+        triggered => { root.panel.slow += 1; }
+    }
+
+    menu := Menu {
+        x: 0px;
+        y: 0px;
+        label: "Actions for " + root.menu-item.name;
+        items: root.ssh
+            ? [
+                { label: root.menu-item.folder ? "Open" : "Open file", disabled: !root.menu-item.usable },
+                { label: "Edit", disabled: !root.menu-item.usable || root.menu-item.folder },
+                { label: "Download", disabled: !root.menu-item.usable },
+                { label: "Rename", keys: "F2", disabled: !root.menu-item.usable },
+                { label: "Move…", disabled: !root.menu-item.usable, separator: true },
+                { label: "Cut", disabled: !root.menu-item.usable },
+                { label: "Paste here", disabled: !root.panel.can-paste, reason: root.panel.can-paste ? "" : "Cut something first." },
+                { label: "Permissions…", disabled: !root.menu-item.usable, separator: true },
+                { label: "Copy path", disabled: !root.menu-item.usable },
+                { label: "Open terminal here", disabled: !root.menu-item.usable },
+                { label: "Open scripts here", disabled: !root.menu-item.usable },
+                { label: "Delete…", keys: "Del", disabled: !root.menu-item.usable, separator: true },
+            ]
+            : [
+                { label: root.menu-item.folder ? "Open" : "Open file", disabled: !root.menu-item.usable },
+                { label: "Edit", disabled: !root.menu-item.usable || root.menu-item.folder },
+                { label: "Download", disabled: !root.menu-item.usable },
+                { label: "Rename", keys: "F2", disabled: !root.menu-item.usable },
+                { label: "Move…", disabled: !root.menu-item.usable, separator: true },
+                { label: "Cut", disabled: !root.menu-item.usable },
+                { label: "Paste here", disabled: !root.panel.can-paste, reason: root.panel.can-paste ? "" : "Cut something first." },
+                { label: "Permissions…", disabled: !root.menu-item.usable, separator: true },
+                { label: "Copy path", disabled: !root.menu-item.usable },
+                { label: "Delete…", keys: "Del", disabled: !root.menu-item.usable, separator: true },
+            ];
+        selected(index) => { root.chosen(index); }
+        restore-focus => { list.focus(); }
+    }
+
+    // The questions. They lie over this pane only.
+    ConflictDialog {
+        width: root.width;
+        height: root.height;
+        panel: root.panel.id;
+        open: root.shown && root.panel.dialog == "conflict";
+        title: root.panel.dialog-title;
+        text: root.panel.dialog-text;
+        error: root.panel.dialog-error;
+        busy: root.panel.dialog-busy;
+        cancel-text: root.panel.conflict-cancel;
+        items: root.panel.conflict-items;
+        listed: root.panel.conflict-listed;
+        separate <=> root.panel.conflict-separate;
+        replace: root.panel.conflict-replace;
+        restore-focus => { if root.shown { list.focus(); } }
+    }
+    Dialog {
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "move";
+        size: DialogSize.md;
+        title: root.panel.dialog-title;
+        action: "Move here";
+        action-enabled: root.panel.picker-blocked == "" && !root.panel.picker-busy;
+        action-reason: root.panel.picker-blocked;
+        start-on-cancel: true;
+        closed => { root.act("dismiss", ""); }
+        confirmed => { root.act("move-here", ""); }
+        restore-focus => { if root.shown { list.focus(); } }
+        HorizontalLayout {
+            spacing: Theme.s-1;
+            alignment: start;
+            for crumb in root.panel.picker-crumbs: Button {
+                text: crumb.label;
+                label: "Folder " + crumb.label;
+                size: sm;
+                variant: ghost;
+                clicked => { root.act("pick-go", crumb.path); }
+            }
+        }
+        if root.panel.dialog-error != "": Banner { tone: bad; text: root.panel.dialog-error; }
+        Rectangle {
+            height: 200px;
+            border-width: Theme.border-width;
+            border-color: Theme.line;
+            clip: true;
+            picker := List {
+                label: "Folders";
+                count: root.panel.picker-folders.length;
+                activated(index) => { root.act("pick-into", index); }
+                for name[index] in root.panel.picker-folders: ListRow {
+                    index: index;
+                    state: picker.state;
+                    label: name;
+                    clicked(shift, control) => { root.act("pick-into", index); }
+                    activated => { root.act("pick-into", index); }
+                    leave => { picker.focus(); }
+                    Label { text: name; overflow: elide; min-width: 0px; horizontal-stretch: 1; accessible-role: none; }
+                }
+            }
+            if root.panel.picker-busy: Skeleton { height: parent.height; rows: 4; }
+            if !root.panel.picker-busy && root.panel.picker-folders.length == 0: Muted {
+                text: "No folders in here.";
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+    folder-dialog := Dialog {
+        property <int> tick;
+        property <bool> wanted: root.shown && (root.panel.dialog == "new-folder" || root.panel.dialog == "new-file");
+        width: root.width;
+        height: root.height;
+        open: self.wanted;
+        title: root.panel.dialog == "new-file" ? "New file" : "New folder";
+        action: root.panel.dialog == "new-file" ? "Create file" : "Create folder";
+        action-enabled: root.panel.new-name != "";
+        busy: root.panel.dialog-busy;
+        error: root.panel.dialog-error;
+        dirty: root.panel.new-name != "";
+        focus-first => { self.tick += 1; }
+        confirmed => { root.act("create", ""); }
+        closed => { root.act("dismiss", ""); }
+        restore-focus => { if root.shown { list.focus(); } }
+        TextField {
+            property <int> go: folder-dialog.tick;
+            changed go => { self.focus(); }
+            label: "New name";
+            enabled: !root.panel.dialog-busy;
+            value <=> root.panel.new-name;
+            accepted => { if root.panel.new-name != "" { root.act("create", ""); } }
+        }
+    }
+    Dialog {
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "review" && !root.panel.review-ready;
+        title: root.panel.dialog-title;
+        text: root.panel.review-progress;
+        error: root.panel.dialog-error;
+        start-on-cancel: true;
+        closed => { root.act("dismiss", ""); }
+        restore-focus => { if root.shown { list.focus(); } }
+    }
+    // A list that changed is a new question, with a new pause.
+    for round in 2: ReviewDialog {
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "review" && root.panel.review-ready
+            && mod(root.panel.review-round, 2) == round;
+        title: root.panel.dialog-title;
+        text: root.panel.dialog-text;
+        items: root.panel.review-sample;
+        size: DialogSize.md;
+        verb: root.panel.review-verb;
+        error: root.panel.dialog-error;
+        confirmed => { root.act("review-confirm", ""); }
+        closed => { root.act("dismiss", ""); }
+        restore-focus => { if root.shown { list.focus(); } }
+    }
+    permissions-dialog := Dialog {
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "permissions";
+        size: DialogSize.md;
+        title: root.panel.dialog-title;
+        action: root.panel.perm-inside ? "Review changes…" : "Change permissions";
+        action-enabled: root.panel.perm-reason == "";
+        action-reason: root.panel.perm-reason;
+        busy: root.panel.dialog-busy;
+        error: root.panel.dialog-error;
+        confirmed => { root.act("perm-apply", ""); }
+        closed => { root.act("dismiss", ""); }
+        restore-focus => { if root.shown { list.focus(); } }
+        if root.panel.perm-links: Muted { text: "Links are not changed."; }
+        if !root.panel.perm-inside: HorizontalLayout {
+            spacing: Theme.s-4;
+            for who[row] in ["Owner", "Group", "Others"]: VerticalLayout {
+                spacing: Theme.s-2;
+                alignment: start;
+                Muted { text: who; }
+                for may[column] in ["Read", "Write", "Execute"]: Bit {
+                    label: may;
+                    accessible-label: who + " " + may;
+                    state: root.panel.perm-bits[3 + row * 3 + column];
+                    toggled => { root.act("perm-bit", 3 + row * 3 + column); }
+                }
+            }
+        }
+        if !root.panel.perm-inside: HorizontalLayout {
+            spacing: Theme.s-4;
+            for name[at] in ["Set user ID", "Set group ID", "Sticky"]: Bit {
+                label: name;
+                state: root.panel.perm-bits[at];
+                toggled => { root.act("perm-bit", at); }
+            }
+        }
+        if !root.panel.perm-inside: TextField {
+            label: "Octal";
+            placeholder: "Mixed";
+            value <=> root.panel.perm-octal;
+            edited => { root.act("perm-typed", ""); }
+            accepted => { root.act("perm-apply", ""); }
+        }
+        if root.panel.perm-has-folders: Checkbox {
+            label: "Apply to everything inside";
+            checked: root.panel.perm-inside;
+            toggled(checked) => {
+                root.panel.perm-inside = checked;
+                root.act("perm-typed", "");
+            }
+        }
+        if root.panel.perm-inside: TextField {
+            label: "Files";
+            value <=> root.panel.perm-files;
+            edited => { root.act("perm-typed", ""); }
+            accepted => { root.act("perm-apply", ""); }
+        }
+        if root.panel.perm-inside: TextField {
+            label: "Folders";
+            value <=> root.panel.perm-folders;
+            edited => { root.act("perm-typed", ""); }
+            accepted => { root.act("perm-apply", ""); }
+        }
+    }
+    edit-conflict := Dialog {
+        // The answer follows a click on Save: it works after a pause.
+        property <bool> waited;
+        property <bool> shown-question: self.open;
+        changed shown-question => { self.waited = false; }
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "edit-conflict";
+        title: "This file changed on the server after you opened it.";
+        text: "Saving would overwrite those changes.";
+        danger: true;
+        action: "Overwrite";
+        action-enabled: self.waited;
+        start-on-cancel: true;
+        guard: true;
+        confirmed => { root.act("editor-overwrite", ""); }
+        closed => { root.act("dismiss", ""); }
+        restore-focus => { if root.shown && root.editing { root.refocus += 1; } }
+                Timer {
+            interval: 500ms;
+            running: edit-conflict.open && !edit-conflict.waited;
+            triggered => { edit-conflict.waited = true; }
+        }
+        HorizontalLayout {
+            spacing: Theme.s-4;
+            alignment: end;
+            Button { text: "Reload"; enabled: edit-conflict.waited; clicked => { root.act("editor-reload", ""); } }
+            Button { text: "Save as copy"; enabled: edit-conflict.waited; clicked => { root.act("editor-copy-ask", ""); } }
+        }
+    }
+    copy-dialog := Dialog {
+        property <int> tick;
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "edit-copy";
+        title: "Save a copy";
+        action: "Save copy";
+        action-enabled: root.panel.new-name != "";
+        busy: root.panel.dialog-busy;
+        error: root.panel.dialog-error;
+        dirty: true;
+        focus-first => { self.tick += 1; }
+        confirmed => { root.act("editor-copy", ""); }
+        closed => { root.act("dismiss", ""); }
+        restore-focus => { if root.shown && root.editing { root.refocus += 1; } }
+        TextField {
+            property <int> go: copy-dialog.tick;
+            changed go => { self.focus(); }
+            label: "Name";
+            enabled: !root.panel.dialog-busy;
+            value <=> root.panel.new-name;
+            accepted => { root.act("editor-copy", ""); }
+        }
+    }
+    ConfirmDialog {
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "edit-discard";
+        title: "Discard changes to " + root.panel.editor-name + "?";
+        text: "What you typed has not been saved.";
+        verb: "Discard changes";
+        cancel-text: "Keep editing";
+        guard: true;
+        confirmed => { FilesUi.action(root.panel.id, "editor-discard", ""); }
+        closed => {
+            root.panel.editor-discard = "";
+            root.act("dismiss", "");
+        }
+        restore-focus => { if root.shown && root.editing { root.refocus += 1; } }
+    }
+    ConfirmDialog {
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "replace";
+        title: root.panel.dialog-title;
+        text: root.panel.dialog-text;
+        verb: "Replace file";
+        busy: root.panel.dialog-busy;
+        error: root.panel.dialog-error;
+        confirmed => { root.act("replace-confirm", ""); }
+        closed => { root.act("dismiss", ""); }
+        restore-focus => { if root.shown { list.focus(); } }
+    }
+    connection-dialog := Dialog {
+        property <int> tick;
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "connection";
+        title: "Connection";
+        action: "Connect";
+        busy: root.panel.dialog-busy;
+        error: root.panel.dialog-error;
+        focus-first => { self.tick += 1; }
+        confirmed => { root.connect(); }
+        closed => {
+            root.password = "";
+            root.act("dismiss", "");
+        }
+        restore-focus => { if root.shown { list.focus(); } }
+        Select {
+            property <int> go: connection-dialog.tick;
+            changed go => { self.focus(); }
+            label: "Protocol";
+            options: ["SFTP (SSH)", "FTPS (encrypted FTP)", "FTP without encryption"];
+            enabled: !root.panel.dialog-busy;
+            current <=> root.panel.form-protocol;
+        }
+        if root.panel.form-protocol == 0: Prose {
+            text: "SFTP signs in like the terminal, with this host's saved sign-in and SSH port.";
+        }
+        if root.panel.form-protocol == 2: Banner {
+            tone: warn;
+            text: "FTP sends passwords and files readable over the network.";
+        }
+        if root.panel.form-protocol != 0: TextField {
+            label: "Port";
+            placeholder: "21";
+            optional: true;
+            enabled: !root.panel.dialog-busy;
+            value <=> root.panel.form-port;
+            edited => { root.panel.port-typed = true; }
+        }
+        if root.panel.form-protocol != 0: TextField {
+            label: "Username";
+            optional: true;
+            hint: "Empty: the username of the host.";
+            enabled: !root.panel.dialog-busy;
+            value <=> root.panel.form-username;
+            edited => { root.panel.user-typed = true; }
+        }
+        if root.panel.form-protocol != 0: TextField {
+            label: "FTP password";
+            optional: true;
+            hint: "Kept by rs-termix in memory until it stops. Never saved.";
+            secret: true;
+            enabled: !root.panel.dialog-busy;
+            value <=> root.password;
+            accepted => { root.connect(); }
+        }
+    }
+    password-dialog := Dialog {
+        property <int> tick;
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "password";
+        title: "FTP password";
+        action: "Connect";
+        action-enabled: root.password != "";
+        guard: true;
+        busy: root.panel.dialog-busy;
+        error: root.panel.dialog-error;
+        focus-first => { self.tick += 1; }
+        confirmed => { root.connect(); }
+        closed => {
+            root.password = "";
+            root.act("dismiss", "");
+        }
+        restore-focus => { if root.shown { list.focus(); } }
+        TextField {
+            property <int> go: password-dialog.tick;
+            changed go => { self.focus(); }
+            label: "FTP password";
+            hint: "Kept by rs-termix in memory until it stops. Never saved.";
+            secret: true;
+            enabled: !root.panel.dialog-busy;
+            value <=> root.password;
+            accepted => { if root.password != "" { root.connect(); } }
+        }
+    }
+    ConfirmDialog {
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "plain";
+        title: "Connect without encryption?";
+        text: root.panel.dialog-text;
+        verb: "Use FTP without encryption";
+        guard: true;
+        busy: root.panel.dialog-busy;
+        error: root.panel.dialog-error;
+        confirmed => { root.act("plain-confirm", ""); }
+        closed => { root.act("dismiss", ""); }
+        restore-focus => { if root.shown { list.focus(); } }
+    }
+    Dialog {
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "untrusted";
+        title: "Unknown certificate";
+        text: root.panel.dialog-text;
+        action: "Trust this certificate";
+        start-on-cancel: true;
+        guard: true;
+        busy: root.panel.dialog-busy;
+        error: root.panel.dialog-error;
+        confirmed => { root.act("certificate-trust", ""); }
+        closed => { root.act("dismiss", ""); }
+        restore-focus => { if root.shown { list.focus(); } }
+        Label { text: root.panel.sha256; wrap: char-wrap; accessible-role: text; }
+    }
+    Dialog {
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "changed";
+        title: "The certificate of this server changed";
+        text: root.panel.dialog-text;
+        danger: true;
+        action: "Forget old certificate…";
+        start-on-cancel: true;
+        guard: true;
+        confirmed => { root.act("certificate-forget-ask", ""); }
+        closed => { root.act("dismiss", ""); }
+        restore-focus => { if root.shown { list.focus(); } }
+        Label { text: "Trusted: " + root.panel.stored-sha256; wrap: char-wrap; accessible-role: text; }
+        Label { text: "Offered: " + root.panel.sha256; wrap: char-wrap; accessible-role: text; }
+    }
+    ConfirmDialog {
+        width: root.width;
+        height: root.height;
+        open: root.shown && root.panel.dialog == "forget";
+        title: "Forget the old certificate?";
+        text: root.panel.dialog-text;
+        verb: "Forget certificate";
+        guard: true;
+        busy: root.panel.dialog-busy;
+        error: root.panel.dialog-error;
+        confirmed => { root.act("certificate-forget", ""); }
+        closed => { root.act("dismiss", ""); }
+        restore-focus => { if root.shown { list.focus(); } }
+    }
+}
+
+// The hosts to choose from before files are open: all of them, in a list that
+// makes only the rows in view.
+export component DestinationsPane inherits Rectangle {
+    // The hosts panel reads the hosts again after every change.
+    property <[TreeRow]> saved: HostsUi.tree;
+    changed saved => { FilesUi.action("", "destinations", ""); }
+    init => { FilesUi.action("", "destinations", ""); }
+    property <length> drawer-width: min(300px, root.width);
+    clip: true;
+    if FilesUi.transfers-open: TransferDrawer {
+        x: root.width - root.drawer-width;
+        width: root.drawer-width;
+        height: root.height;
+        panel: "files:";
+        z: 1;
+    }
+    VerticalLayout {
+        x: 0px;
+        width: root.width - (FilesUi.transfers-open && root.width >= 760px ? root.drawer-width : 0px);
+        padding: Theme.inset-narrow;
+        spacing: Theme.s-4;
+        Strong { text: "Choose a file destination"; }
+        Muted { text: "Select a saved host to browse files."; overflow: elide; }
+        for row in FilesUi.panels: VerticalLayout {
+            if row.id == "files:" && row.local-path != "": HorizontalLayout {
+                spacing: Theme.s-4;
+                Muted { text: "Staged locally  ·  " + row.local-path; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
+                Button { text: "Clear selection"; size: sm; clicked => { FilesUi.action("files:", "clear-staged", ""); } }
+            }
+        }
+        if FilesUi.destinations.length == 0: HorizontalLayout {
+            spacing: Theme.s-4;
+            alignment: start;
+            Button { text: "+ Add Host"; variant: primary; clicked => { FilesUi.action("", "new-host", ""); } }
+            Button { text: "Import Termix"; clicked => { FilesUi.action("", "import", ""); } }
+        }
+        choices := List {
+            label: "Hosts for files";
+            kind: ListKind.grid;
+            count: FilesUi.destinations.length;
+            activated(index) => { FilesUi.action("", "files", FilesUi.destinations[index].id); }
+            for h[index] in FilesUi.destinations: ListRow {
+                index: index;
+                state: choices.state;
+                label: h.name + ", " + h.detail;
+                clicked(shift, control) => { choices.press(index, shift, control); }
+                activated => { FilesUi.action("", "files", h.id); }
+                focus-controls => { select.focus(); }
+                leave => { choices.focus(); }
+                Label { text: h.name; overflow: elide; min-width: 0px; horizontal-stretch: 1; accessible-role: none; }
+                Muted { text: h.detail; overflow: elide; min-width: 0px; horizontal-stretch: 1; accessible-role: none; }
+                VerticalLayout {
+                    alignment: center;
+                    select := Button {
+                        text: "Select →";
+                        size: sm;
+                        tab-stop: false;
+                        clicked => { FilesUi.action("", "files", h.id); }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -44,6 +44,7 @@
     area = $state(''),
     choice = $state('');
   let answer = $state({ label: 'Also delete its volumes', checked: false });
+  let besideCloses = $state(true);
   let vpn = $state<'off' | 'busy' | 'on'>('off');
   let pending = $state(false);
   // Raised by effects, as a lost connection is.
@@ -137,6 +138,7 @@
       loseKeyed: (text: string) => (lostKeyed = text),
       hear: (text: string) => (heard = text),
       ask: (n: number) => ((question = n), (reply = '')),
+      beside: (closes: boolean) => (besideCloses = closes),
       host: (name: string) => (host = name),
       links: (busy: boolean) => (linksBusy = busy),
       stop: (on: boolean) => (plainStop = on),
@@ -153,6 +155,12 @@
       <Button onclick={() => (dialog = 'vanish')}>Delete me…</Button>
     {/if}
     <Button onclick={() => (dialog = 'typed')}>Delete volume…</Button>
+    <Button
+      onclick={() => (dialog = 'form')}
+      {@attach tip('Opens the form again')}
+    >
+      Tipped opener…
+    </Button>
     <Button onclick={() => (dialog = 'outer')}>Open two…</Button>
     <input aria-label="Page field" bind:value={typed} />
     <button
@@ -289,6 +297,7 @@
     open={dialog === 'questions'}
     title="Question {question}"
     guard
+    backdrop={besideCloses}
     subject={String(question)}
     onclose={() => (dialog = '')}
   >

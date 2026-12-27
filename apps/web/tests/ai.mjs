@@ -7,6 +7,38 @@ try {
     configs = [];
   let counts = 0,
     release;
+  // Without a provider the drawer says so and a prompt is refused.
+  await page.goto(app.url);
+  await page
+    .locator('.rail')
+    .getByRole('button', { name: 'Ask assistant', exact: true })
+    .click();
+  const unconfigured = page.getByRole('complementary', {
+    name: 'Assistant',
+    exact: true,
+  });
+  await unconfigured
+    .getByRole('heading', { name: 'Assistant is not configured' })
+    .waitFor();
+  await unconfigured
+    .getByLabel('Your question for the assistant')
+    .fill('Explain SSH aliases');
+  await unconfigured
+    .getByRole('button', { name: 'Send prompt', exact: true })
+    .click();
+  await unconfigured.getByRole('alert').waitFor();
+  // This runtime was started without the local CLI runners, and says so.
+  await unconfigured
+    .getByRole('button', { name: 'Provider setup', exact: true })
+    .click();
+  const runnersCard = unconfigured.locator('.access-card');
+  await runnersCard
+    .getByRole('heading', { name: 'Local CLI runners are off', exact: true })
+    .waitFor();
+  await runnersCard.getByText(/--enable-ai-runners/).waitFor();
+  await page
+    .getByRole('button', { name: 'Close assistant', exact: true })
+    .click();
   await context.route('**/api/runtime', async (route) => {
     const response = await route.fetch();
     await route.fulfill({
@@ -62,18 +94,24 @@ try {
       await new Promise((done) => {
         release = done;
       });
+    if (body.message === 'later')
+      await new Promise((done) => {
+        release = done;
+      });
     await route
       .fulfill({
         json: {
           reply:
             body.message === 'slow'
               ? 'Stale reply'
-              : `Reply from ${body.provider}`,
+              : body.message === 'later'
+                ? 'Tall reply\n'.repeat(80)
+                : `Reply from ${body.provider}`,
         },
       })
       .catch(() => {});
   });
-  await page.goto(app.url);
+  await page.reload();
   await page
     .locator('.rail')
     .getByRole('button', { name: 'Ask assistant', exact: true })
@@ -137,12 +175,49 @@ try {
     'the newest reply is visible inside the transcript',
   );
   assert.deepEqual(sent[2], { message: 'Codex question', provider: 'codex' });
+  // Shift+Enter adds a line, Enter sends.
+  await prompt.fill('First line');
+  await prompt.press('Shift+Enter');
+  await prompt.pressSequentially('second line');
+  assert.equal(sent.length, 3);
+  await prompt.press('Enter');
+  await until(() => sent.length === 4, 'Enter sends the prompt');
+  assert.equal(sent[3].message, 'First line\nsecond line');
+  await panel.getByText('First line').waitFor();
+  // A reply that arrives behind Provider setup is shown once it closes.
+  const setup = panel.getByRole('button', {
+    name: 'Provider setup',
+    exact: true,
+  });
+  await prompt.fill('later');
+  await send.click();
+  await until(() => !!release, 'held assistant request');
+  await setup.click();
+  release();
+  release = undefined;
+  await panel
+    .getByText('Waiting for the provider…')
+    .waitFor({ state: 'detached' });
+  await setup.click();
+  await until(
+    () =>
+      panel.locator('.history').evaluate((el) => {
+        const last = el.lastElementChild.getBoundingClientRect();
+        return Math.abs(last.top - el.getBoundingClientRect().top) <= 2;
+      }),
+    'the reply that arrived meanwhile starts the visible transcript',
+  );
   await prompt.fill('slow');
   await send.click();
   await until(() => !!release, 'pending assistant request');
   await panel.getByRole('button', { name: 'Stop', exact: true }).click();
   await panel.getByRole('button', { name: 'Clear', exact: true }).click();
   release?.();
+  await panel
+    .getByRole('button', { name: 'Provider setup', exact: true })
+    .click();
+  await panel.getByText(/Never enter them/).waitFor();
+  assert.equal(await panel.getByText('Local CLI runners are off').count(), 0);
   await panel
     .getByRole('button', {
       name: 'MCP · connect your local assistant',

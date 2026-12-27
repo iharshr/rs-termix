@@ -1,5 +1,6 @@
 //! Questions and warnings of the SSH engine. They look the same whether a
 //! terminal, Files, a tunnel or Docker caused them.
+use super::notice::Notice as _;
 use super::{Client, MainWindow, RadioOption, SshField, rows, sessions::Review};
 use crate::ssh::{
     Answer, AnswerError, Engine, HostKeyInfo, OpensshRecord, Prompt, PromptKind, Purpose, Secret,
@@ -269,6 +270,7 @@ fn purpose(purpose: Purpose) -> &'static str {
         Purpose::Docker => "Docker",
         Purpose::Test => "Connection test",
         Purpose::Vpn => "VPN",
+        Purpose::Stats => "Server load",
     }
 }
 
@@ -410,6 +412,9 @@ impl Client {
         !ui.get_ssh_prompt_id().is_empty()
             || !ui.get_ssh_changed_server().is_empty()
             || !ui.get_connect_review_to().is_empty()
+            || super::term::asking(ui)
+            // The questions that lie inside a page.
+            || ui.get_pane_asks()
     }
 
     /// A closed dialog leaves nothing focused. Let the user type on.
@@ -487,7 +492,7 @@ impl Client {
                 match self.ssh.prompts().answer(arg, answer) {
                     Ok(()) => {}
                     Err(AnswerError::Unknown) => {
-                        ui.set_status("The question was already answered or has expired.".into());
+                        ui.say("The question was already answered or has expired.".into());
                     }
                     Err(AnswerError::WrongKind | AnswerError::Invalid) => {
                         ui.set_ssh_prompt_notice("Use at most 1024 bytes for each answer.".into());
@@ -580,19 +585,19 @@ impl Client {
                         this.close_changed_key(ui);
                     }
                 }
-                ui.set_status(
-                    match result {
-                        Ok(true) => {
-                            "Old host key forgotten. Connect again and check the new fingerprint."
-                        }
-                        Ok(false) => {
-                            "The stored host key has changed since. Connect again to review it."
-                        }
-                        Err(_) => "Could not forget the host key.",
-                    }
-                    .into(),
-                );
+                match result {
+                    Ok(true) => ui.say(
+                        "Old host key forgotten. Connect again and check the new fingerprint."
+                            .into(),
+                    ),
+                    Ok(false) => ui.failed(
+                        "The stored host key has changed since. Connect again to review it.".into(),
+                    ),
+                    Err(_) => ui.failed("Could not forget the host key.".into()),
+                }
             },
+            // No busy state.
+            |_, _| {},
         );
     }
 
@@ -612,7 +617,9 @@ impl Client {
                     return;
                 }
                 if !done {
-                    ui.set_status("Could not forget it. Unlock your keyring and retry.".into());
+                    ui.failed_in_editor(
+                        "Could not forget it. Unlock your keyring and retry.".into(),
+                    );
                     return;
                 }
                 let name = match kind {
@@ -628,8 +635,10 @@ impl Client {
                 if !ui.get_edit_saved_password() && !ui.get_edit_saved_passphrase() {
                     ui.set_edit_remember(false);
                 }
-                ui.set_status(format!("Saved {name} forgotten.").into());
+                ui.say_in_editor(format!("Saved {name} forgotten.").into());
             },
+            // No busy state.
+            |_, _| {},
         );
     }
 
@@ -642,7 +651,7 @@ impl Client {
     fn test_connection(&self, ui: &MainWindow) {
         if ui.get_edit_testing() {
             self.cancel_test(ui);
-            ui.set_status("Connection test cancelled.".into());
+            ui.say_in_editor("Connection test cancelled.".into());
             return;
         }
         let id = ui.get_edit_id();
@@ -650,13 +659,13 @@ impl Client {
             return;
         };
         if self.edited(ui, &host) {
-            ui.set_status("Save your changes first. The test uses the saved host.".into());
+            ui.failed_in_editor("Save your changes first. The test uses the saved host.".into());
             return;
         }
         let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
         *self.ssh_state.test.borrow_mut() = Some(cancel);
         ui.set_edit_testing(true);
-        ui.set_status("Testing the connection…".into());
+        ui.say_in_editor("Testing the connection…".into());
         let engine = self.ssh.clone();
         self.task(
             async move {
@@ -686,9 +695,26 @@ impl Client {
                 };
                 let passed = matches!(&result, Ok(Some(_)));
                 ui.set_edit_test_passed(if passed { text.as_str() } else { "" }.into());
-                ui.set_status(text.into());
+                if result.is_err() {
+                    ui.failed_in_editor(text.into());
+                } else {
+                    ui.say_in_editor(text.into());
+                }
                 if let Err(error) = &result {
                     this.ssh_failed(ui, error);
+                }
+            },
+            |this, ui| {
+                // The sender of this test lost its receiver with the task. A newer
+                // test still has one, and stays.
+                let own = this
+                    .ssh_state
+                    .test
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|test| test.is_closed());
+                if own {
+                    this.cancel_test(ui);
                 }
             },
         );
@@ -716,9 +742,11 @@ impl Client {
             |this, ui, result| {
                 if let Ok(hosts) = result {
                     *this.hosts.borrow_mut() = hosts;
-                    this.show_hosts(ui, &ui.get_search(), ui.get_host_page());
+                    this.show_hosts(ui, &ui.get_search());
                 }
             },
+            // No busy state.
+            |_, _| {},
         );
     }
 }

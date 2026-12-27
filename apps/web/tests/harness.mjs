@@ -168,3 +168,114 @@ export async function assertNoOverflow(page) {
     'Page must fit the viewport',
   );
 }
+
+// Opens the actions of a host in the side panel. A changed menu is changed here.
+export async function actions(page, name) {
+  const button = page.locator('.host-sidebar').getByRole('button', {
+    name: `Actions for ${name}`,
+    exact: true,
+  });
+  if ((await button.getAttribute('aria-expanded')) !== 'true')
+    await button.click();
+}
+
+// Picks an entry of that menu. The menu is not inside the side panel.
+export async function hostAction(page, name, label) {
+  await actions(page, name);
+  await page.getByRole('menuitem', { name: label, exact: true }).click();
+}
+
+// Synthetic profiles, saved through the API; the page needs a reload after.
+export async function seedHosts(api, hosts) {
+  for (const host of hosts) {
+    const response = await api('/api/hosts', 'POST', {
+      port: 22,
+      username: 'deploy',
+      folder: '',
+      tags: ['synthetic'],
+      pinned: false,
+      ...host,
+    });
+    assert.equal(response.status(), 201);
+  }
+}
+export const testHost = {
+  name: 'Edited host',
+  address: 'smoke.example',
+  username: 'tester',
+  folder: 'Testing',
+  tags: ['smoke', 'test'],
+};
+// A denser workspace, also for the optional visual comparison.
+export const denseHosts = [
+  {
+    name: 'Production API',
+    address: 'api.example',
+    folder: 'Production',
+    pinned: true,
+  },
+  {
+    name: 'Production Database',
+    address: 'db.example',
+    folder: 'Production',
+  },
+  { name: 'Staging Worker', address: 'worker.example', folder: 'Staging' },
+  { name: 'Home Server', address: 'home.example', pinned: true },
+];
+
+// Counts the terminal tickets the page asks for.
+export function terminalTickets(page) {
+  let tickets = 0;
+  page.on('request', (request) => {
+    if (request.url().endsWith('/api/terminal-ticket')) tickets++;
+  });
+  return () => tickets;
+}
+
+// With terminal access off, a connect shows why and asks nothing.
+export async function assertRefused(page, name, tickets, count) {
+  const pane = page.locator('.terminal-pane:not(.hidden)');
+  await pane.getByRole('alert').waitFor();
+  assert((await pane.innerText()).includes('--enable-terminal'));
+  assert.equal(tickets(), count);
+  assert.equal(
+    await page
+      .getByRole('dialog', { name: 'Confirm connection', exact: true })
+      .count(),
+    0,
+  );
+  // A session that never opened closes without a question.
+  await closeTab(page, name);
+  assert.equal(await page.locator('.terminal-pane').count(), 0);
+}
+
+// The close button of a tab is for the pointer only: no role, only its title.
+export const closeButton = (page, name) =>
+  page.locator(`.workspace-tab .close-tab[title="Close ${name}"]`);
+export async function closeTab(page, name) {
+  await closeButton(page, name).click();
+}
+
+// Stops the mocked runtime and brings it back with another `/api/runtime`: the
+// way a page hears that access changed. Opening the palette is what notices;
+// `underDialog` opens it although a dialog is in the way.
+export async function restartRuntime(page, runtime, underDialog) {
+  const gone = (route) => route.abort();
+  await page.route('**/api/runtime', gone);
+  await page.route('**/api/network', gone);
+  if (underDialog)
+    await page
+      .locator('[aria-label="Open command palette"]')
+      .dispatchEvent('click');
+  else await page.getByRole('button', { name: 'Open command palette' }).click();
+  const stopped = page.getByRole('dialog', { name: 'rs-termix has stopped.' });
+  await stopped.waitFor({ timeout: 15000 });
+  await page.unroute('**/api/runtime', gone);
+  await page.unroute('**/api/network', gone);
+  await page.route('**/api/runtime', (route) =>
+    route.fulfill({ json: runtime }),
+  );
+  await stopped.getByRole('button', { name: 'Check now' }).click();
+  await stopped.waitFor({ state: 'detached' });
+  await page.keyboard.press('Escape');
+}

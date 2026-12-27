@@ -1,35 +1,75 @@
 //! The SSH surface against the engine's loopback server. Called by the one
 //! window test, because Slint accepts one platform for each process.
 use super::{
-    tests::{Event, paint, paint_at, until},
+    tests::{Event, paint, paint_at, shots, until},
     *,
 };
 use crate::ssh::{
     Answer, Field, OpensshRecord, PromptKind, Purpose, SecretKind, SshError, Target,
-    testing::{Account, Lab, Reply, Server, USER},
+    testing::{Account, Lab, Reply, Server},
 };
 use slint::{
     Model, SharedString,
     platform::{Key, WindowEvent, software_renderer::MinimalSoftwareWindow},
 };
-use std::{sync::mpsc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 
 pub(super) struct Stage<'a> {
     pub(super) window: &'a MinimalSoftwareWindow,
     pub(super) events: &'a mpsc::Receiver<Event>,
     pub(super) ui: &'a MainWindow,
     pub(super) client: &'a Client,
+    /// The last text of each terminal, by tab id. A reply may come from
+    /// another thread.
+    pub(super) texts: Arc<Mutex<HashMap<String, String>>>,
 }
 impl Stage<'_> {
     pub(super) fn act(&self, action: &str, arg: &str) {
         self.client.action(self.ui, action, arg);
     }
-    pub(super) async fn until(&self, done: impl Fn() -> bool) {
-        until(self.events, done).await;
+    #[track_caller]
+    pub(super) fn until(&self, done: impl Fn() -> bool) -> impl Future<Output = ()> {
+        until(self.events, done)
+    }
+    /// Ask for the text of the terminal pane, and return what the last reply
+    /// had. A reply that does not come at once is seen by the next look, so
+    /// this belongs in `until`, which runs the event loop between two looks.
+    pub(super) fn screen(&self) -> String {
+        let id = self.pane().id;
+        self.ask_text(&id);
+        let last = self.texts.lock().unwrap().get(id.as_str()).cloned();
+        last.unwrap_or_default()
+    }
+    /// The one place that asks for a terminal's text. The worker of the
+    /// terminal answers into the cache.
+    fn ask_text(&self, id: &str) {
+        let (texts, key) = (self.texts.clone(), id.to_owned());
+        self.client.ask_terminal_text(
+            id,
+            Box::new(move |text| {
+                texts.lock().unwrap().insert(key, text);
+            }),
+        );
+    }
+    /// Run what the terminals have sent, then paint.
+    pub(super) fn settle(&self) {
+        self.client.sync_terminals(self.ui);
+        self.client.settle_terminals();
+        while let Ok(event) = self.events.try_recv() {
+            event();
+        }
     }
     pub(super) fn paint(&self, name: &str) {
+        self.settle();
         paint(self.window, name);
-        self.client.draw_terminals(self.ui);
     }
     pub(super) fn press(&self, text: impl Into<SharedString>) {
         let text = text.into();
@@ -96,26 +136,6 @@ impl Stage<'_> {
         }
         slint::platform::update_timers_and_animations();
     }
-    pub(super) fn screen_size(&self) -> (u16, u16) {
-        let id = self.pane().id;
-        let tabs = self.client.sessions.borrow();
-        let tab = tabs.iter().find(|t| t.id == id.as_str());
-        tab.unwrap().screen.size()
-    }
-    pub(super) fn pane(&self) -> PaneInfo {
-        self.ui
-            .get_panes()
-            .iter()
-            .find(|p| p.page == "terminal")
-            .unwrap_or_default()
-    }
-    pub(super) async fn status(&self, status: &str) {
-        self.until(|| self.pane().status == status).await;
-    }
-    pub(super) fn screen(&self) -> String {
-        let id = self.pane().id;
-        self.client.screen_text(&id)
-    }
 }
 
 pub(super) async fn surface(
@@ -130,468 +150,43 @@ pub(super) async fn surface(
         events,
         ui,
         client,
+        texts: Default::default(),
     };
     let server = Server::start(Account::password("synthetic-1")).await;
-    let id = editor_and_terminal(&stage, &server, lab).await;
-    changed_key(&stage, &server, lab).await;
-    connection_test(&stage, &server, &id).await;
-    stored_choices(&stage, &server, lab, &id).await;
-    typed_passwords(&stage, &server).await;
-    tools(&stage, &server, &id).await;
+    let id = terminal_tests::editor_and_terminal(&stage, &server, lab).await;
+    terminal_tests::changed_key(&stage, &server, lab).await;
+    hosts_tests::connection_test(&stage, &server, &id).await;
+    hosts_tests::stored_choices(&stage, &server, lab, &id).await;
+    hosts_tests::typed_passwords(&stage, &server).await;
+    tools(&stage, &server, lab, &id).await;
     tunnels(&stage, &server, lab, &id).await;
     other_questions(&stage, lab).await;
     focus_stays_inside(&stage, lab, &id).await;
-    changed_host(&stage, &server, lab, &id).await;
+    hosts_tests::changed_host(&stage, &server, lab, &id).await;
     network::tests::vpn(&stage, &server, lab).await;
+    // New headless cases of each pane go into these, in its own file.
+    files_tests::more(&stage, lab).await;
+    docker_tests::more(&stage, lab).await;
+    dashboard_tests::more(&stage, lab).await;
+    terminal_tests::more(&stage, lab).await;
+    hosts_tests::more(&stage, lab).await;
+    account_tests::more(&stage, lab).await;
 }
 
-async fn editor_and_terminal(stage: &Stage<'_>, server: &Server, lab: &Lab) -> String {
-    let ui = stage.ui;
-    stage.act("new-host", "");
-    // The first thing to enter has the focus.
-    stage.paint("editor-new");
-    stage.write("h");
-    assert_eq!(ui.get_edit_address(), "h");
-    assert_eq!(ui.get_edit_auth(), 2);
-    assert!(!ui.get_edit_remember() && !ui.get_edit_loading());
-    for (choice, name) in ["editor-key", "editor-password", "editor-ask"]
-        .iter()
-        .enumerate()
-    {
-        ui.set_edit_auth(choice as i32);
-        stage.paint(name);
-    }
-    ui.set_edit_name("Loopback".into());
-    ui.set_edit_address("127.0.0.1".into());
-    ui.set_edit_port(server.port().to_string().into());
-    ui.set_edit_user(USER.into());
-    ui.set_edit_auth(1);
-    ui.set_edit_password("synthetic-1".into());
-    ui.set_edit_remember(true);
-    stage.act("save-connect", "");
-
-    // The only question is the new host key. Typing elsewhere cannot answer it.
-    stage.until(|| ui.get_ssh_prompt_kind() == "host-key").await;
-    assert!(!ui.get_editor_open());
-    assert_eq!(ui.get_edit_password(), "");
-    let prompt = ui.get_ssh_prompt_id();
-    stage.act("ssh-trust", &prompt);
-    assert_eq!(ui.get_ssh_prompt_id(), prompt);
-    stage.act("ssh-trust", "another-question");
-    assert_eq!(stage.pane().status, "Connecting…");
-    assert!(stage.pane().live);
-    stage.rush().await;
-    assert_eq!(ui.get_ssh_prompt_id(), prompt);
-    assert!(ui.get_ssh_prompt_notice().contains("ignored"));
-    let keys = lab.store.host_keys("127.0.0.1", server.port()).await;
-    assert!(keys.unwrap().is_empty());
-    let prompt = stage.asked("host-key", "prompt-host-key").await;
-    assert!(
-        ui.get_ssh_prompt_fingerprint()
-            .contains(&server.fingerprint())
-    );
-    assert!(
-        ui.get_ssh_prompt_target()
-            .contains(&format!("Terminal  ·  {USER}@127.0.0.1:{}", server.port()))
-    );
-    assert!(ui.get_ssh_prompt_title().contains("Trust"));
-    // Cancel has the focus. Trusting takes a click or a deliberate Tab.
-    stage.press(Key::Tab);
-    stage.press(Key::Return);
-    stage.answered(&prompt).await;
-    stage.status("SSH").await;
-    assert_eq!(ui.get_ssh_prompt_id(), "");
-    stage.paint("terminal-open");
-    crisp(stage);
-    let host = lab.store.list_hosts().await.unwrap().remove(0);
-    let ssh = lab.engine.status(&host.id).await.unwrap();
-    assert!(ssh.saved_password);
-
-    // Input reaches the shell, and a lost connection comes back by itself.
-    stage.write("marker");
-    stage.until(|| stage.screen().contains("marker")).await;
-    server.drop_connections();
-    stage.status("Reconnecting…").await;
-    let pane = stage.pane();
-    assert!(pane.live && pane.notice.contains("attempt 1"));
-    assert_eq!(pane.notice_action, "resume");
-    // The banner lies over the screen. The remote program sees no resize.
-    let size = |width, height| {
-        paint_at(stage.window, "terminal-size", width, height);
-        stage.client.draw_terminals(ui);
-        stage.screen_size()
-    };
-    for (width, height) in [(760, 520), (1280, 800)] {
-        let shown = size(width, height);
-        let cells = (
-            (ui.invoke_page_width(pane.id.clone()) / 9.0) as u16,
-            ((ui.invoke_page_height(pane.id.clone()) - 28.0) / 18.0) as u16,
-        );
-        assert_eq!(shown, cells);
-    }
-    stage.paint("terminal-reconnecting");
-    stage.status("SSH").await;
-    stage
-        .until(|| stage.screen().contains("This is a new shell"))
-        .await;
-    assert_eq!(stage.pane().notice, "");
-    assert_eq!(ui.get_ssh_prompt_id(), "");
-    host.id
-}
-
-/// Every pixel of the frame is one pixel of the window.
-fn crisp(stage: &Stage<'_>) {
-    for width in [760, 800, 1277] {
-        // The first pass resizes the terminal, the second one shows it.
-        paint_at(stage.window, "terminal-crisp", width, 520);
-        stage.client.draw_terminals(stage.ui);
-        let shown = paint_at(stage.window, "terminal-crisp", width, 520);
-        let pane = stage.pane();
-        let frame = pane.frame.to_rgb8().unwrap();
-        let left = width - stage.ui.invoke_page_width(pane.id) as u32;
-        for y in 0..frame.height().min(90) {
-            let from = ((y + 38 + 28) * width + left) as usize;
-            let row = &shown[from..from + frame.width() as usize];
-            let source = (y * frame.width()) as usize;
-            let source = &frame.as_slice()[source..source + frame.width() as usize];
-            assert!(row == source, "row {y} at {width}px");
-        }
-    }
-}
-
-async fn changed_key(stage: &Stage<'_>, server: &Server, lab: &Lab) {
-    let ui = stage.ui;
-    let old = server.fingerprint();
-    server.rotate_host_key();
-    server.drop_connections();
-    stage
-        .until(|| !ui.get_ssh_changed_server().is_empty())
-        .await;
-    // Never a question, and no way to go on without forgetting the old key.
-    assert_eq!(ui.get_ssh_prompt_id(), "");
-    assert!(ui.get_ssh_changed_stored().contains(&old));
-    assert!(ui.get_ssh_changed_offered().contains(&server.fingerprint()));
-    let pane = stage.pane();
-    assert_eq!(pane.status, "Connection lost · press Enter");
-    assert_eq!(pane.notice_fix, "host-key");
-    // Typing on does not dismiss the warning. The focus is on Close.
-    stage.rush().await;
-    stage.paint("changed-key");
-    assert!(!ui.get_ssh_changed_server().is_empty());
-    stage.pause().await;
-    stage.press(Key::Return);
-    assert_eq!(ui.get_ssh_changed_server(), "");
-    stage.paint("terminal-lost");
-    stage.act("terminal-host-key", &pane.id);
-    stage.paint("changed-key-again");
-    stage.pause().await;
-    stage.press(Key::Escape);
-    assert_eq!(ui.get_ssh_changed_server(), "");
-
-    let stored = || async {
-        lab.store
-            .host_keys("127.0.0.1", server.port())
-            .await
-            .unwrap()
-            .len()
-    };
-    stage.act("terminal-host-key", &pane.id);
-    // The second step cannot be skipped, and it does not have the focus.
-    stage.act("ssh-forget-key-confirm", "");
-    assert!(!ui.get_ssh_changed_server().is_empty());
-    stage.act("ssh-forget-key", "");
-    assert!(ui.get_ssh_changed_confirm());
-    // Neither button of the second step takes the end of a double click.
-    stage.act("ssh-forget-key-confirm", "");
-    stage.act("ssh-keep-key", "");
-    assert!(ui.get_ssh_changed_confirm());
-    stage.paint("changed-key-confirm");
-    stage.pause().await;
-    stage.press(Key::Return);
-    assert_eq!(ui.get_ssh_changed_server(), "");
-    assert_eq!(stored().await, 1);
-
-    // A double click on "Forget old key…" with the mouse, wherever the button is.
-    stage.act("terminal-host-key", &pane.id);
-    stage.pause().await;
-    let shown = paint_at(stage.window, "changed-key-mouse", 760, 520);
-    let danger = slint::Rgb8Pixel::new(0x34, 0x1a, 0x15);
-    let button = shown.iter().rposition(|p| *p == danger).unwrap();
-    let (x, y) = ((button % 760) as f32 - 10.0, (button / 760) as f32 - 5.0);
-    stage.click(x, y);
-    assert!(ui.get_ssh_changed_confirm());
-    paint_at(stage.window, "changed-key-mouse-2", 760, 520);
-    stage.click(x, y);
-    assert!(ui.get_ssh_changed_confirm());
-    // Later the same place keeps the old key.
-    stage.pause().await;
-    stage.click(x, y);
-    assert_eq!(ui.get_ssh_changed_server(), "");
-    assert_eq!(stored().await, 1);
-
-    stage.act("terminal-host-key", &pane.id);
-    stage.forget_key().await;
-    stage
-        .until(|| ui.get_status().contains("Old host key forgotten"))
-        .await;
-    assert_eq!(stored().await, 0);
-    // Nothing offers to review the forgotten key again.
-    let reviewed = stage.pane();
-    assert_eq!(reviewed.notice_action, "resume");
-    assert_eq!(reviewed.notice_fix, "");
-    assert!(reviewed.notice.contains("removed or changed"));
-    stage.act("terminal-host-key", &pane.id);
-    assert_eq!(ui.get_ssh_changed_server(), "");
-    stage.paint("terminal-key-forgotten");
-
-    // The same screen goes on after an ordinary first use.
-    stage.act("resume", &pane.id);
-    let prompt = stage.asked("host-key", "prompt-host-key-new").await;
-    assert!(
-        ui.get_ssh_prompt_fingerprint()
-            .contains(&server.fingerprint())
-    );
-    stage.act("ssh-trust", &prompt);
-    stage.status("SSH").await;
-
-    // A warning that is out of date must not remove the key trusted since.
-    let error = SshError::HostKeyChanged {
-        offered: crate::ssh::HostKeyInfo {
-            address: "127.0.0.1".into(),
-            port: server.port(),
-            algorithm: "ssh-ed25519".into(),
-            fingerprint: "SHA256:other".into(),
-        },
-        stored: vec![crate::ssh::HostKeyInfo {
-            address: "127.0.0.1".into(),
-            port: server.port(),
-            algorithm: "ssh-ed25519".into(),
-            fingerprint: old,
-        }],
-    };
-    stage.client.ssh_failed(ui, &error);
-    stage.forget_key().await;
-    stage
-        .until(|| ui.get_status().contains("has changed since"))
-        .await;
-    assert_eq!(stored().await, 1);
-}
-
-async fn connection_test(stage: &Stage<'_>, server: &Server, id: &str) {
-    let ui = stage.ui;
-    stage.act("edit", id);
-    assert!(ui.get_edit_loading());
-    stage.until(|| !ui.get_edit_loading()).await;
-    assert_eq!(ui.get_edit_auth(), 1);
-    assert!(ui.get_edit_saved_password() && ui.get_edit_remember());
-    stage.act("ssh-test", "");
-    assert!(ui.get_edit_testing());
-    stage.until(|| !ui.get_edit_testing()).await;
-    // The terminal is still connected, so this did not sign in again.
-    assert!(
-        ui.get_status().contains("already open, signed in with a"),
-        "{}",
-        ui.get_status()
-    );
-    assert_eq!(ui.get_edit_test_passed(), ui.get_status());
-    stage.paint("editor-tested");
-    ui.set_edit_user("someone-else".into());
-    stage.act("ssh-test", "");
-    assert!(!ui.get_edit_testing());
-    assert!(ui.get_status().contains("Save your changes first"));
-    ui.set_edit_user(USER.into());
-
-    // Forget password, by keyboard: two steps back over the start of the dialog, then
-    // the eleventh control from the end. The button
-    // disappears with the focus, and Tab still finds the way back into the dialog.
-    stage.press_times(Key::Backtab, 12);
-    stage.press(Key::Return);
-    stage.until(|| !ui.get_edit_saved_password()).await;
-    stage.paint("editor-forgotten");
-    stage.press(Key::Tab);
-    stage.press(Key::Escape);
-    assert!(!ui.get_editor_open());
-    // The terminal has the focus again.
-    stage.write("typed-on");
-    stage.until(|| stage.screen().contains("typed-on")).await;
-    stage.act("edit", id);
-    stage.until(|| !ui.get_edit_loading()).await;
-    // Closing the editor withdraws the question of a running test.
-    stage.act("ssh-test", "");
-    stage.asked("password", "prompt-test").await;
-    assert!(ui.get_ssh_prompt_can_remember());
-    stage.act("editor-cancel", "");
-    stage.until(|| ui.get_ssh_prompt_id().is_empty()).await;
-
-    // A rejected answer is reported as such.
-    stage.act("edit", id);
-    stage.until(|| !ui.get_edit_loading()).await;
-    let rejected = server.count("password no");
-    stage.act("ssh-test", "");
-    for _ in 0..3 {
-        let prompt = stage.asked("password", "prompt-rejected").await;
-        stage.write("wrong");
-        stage.press(Key::Return);
-        stage.answered(&prompt).await;
-    }
-    stage.until(|| !ui.get_edit_testing()).await;
-    assert_eq!(ui.get_status(), SshError::AuthFailed.message());
-    assert_eq!(ui.get_edit_test_passed(), "");
-    assert_eq!(server.count("password no"), rejected + 3);
-    // Remember the password again for the next steps.
-    ui.set_edit_password("synthetic-1".into());
-    ui.set_edit_remember(true);
-    stage.act("save", "");
-    stage.until(|| !ui.get_editor_open()).await;
-    assert_eq!(ui.get_status(), "Host saved");
-}
-
-async fn stored_choices(stage: &Stage<'_>, server: &Server, lab: &Lab, id: &str) {
-    let ui = stage.ui;
-    let saved = || async { lab.engine.status(id).await.unwrap().saved_password };
-    let edit = || async {
-        stage.act("edit", id);
-        stage.until(|| !ui.get_edit_loading()).await;
-    };
-    let save = || async {
-        stage.act("save", "");
-        stage.until(|| !ui.get_editor_open()).await;
-        assert_eq!(ui.get_status(), "Host saved");
-    };
-    let remember = || async {
-        edit().await;
-        ui.set_edit_auth(1);
-        ui.set_edit_password("synthetic-1".into());
-        ui.set_edit_remember(true);
-        save().await;
-        assert!(saved().await);
-    };
-    assert!(saved().await);
-
-    // Without "Remember" the saved password goes, and nothing else is needed.
-    edit().await;
-    assert!(ui.get_edit_remember());
-    ui.set_edit_remember(false);
-    stage.paint("editor-unremember");
-    save().await;
-    assert!(!saved().await);
-
-    // A new one typed at the same time is only kept in memory.
-    remember().await;
-    edit().await;
-    ui.set_edit_remember(false);
-    ui.set_edit_password("synthetic-1".into());
-    save().await;
-    assert!(!saved().await);
-    edit().await;
-    stage.act("ssh-test", "");
-    stage.until(|| !ui.get_edit_testing()).await;
-    assert!(ui.get_status().contains("Signed in with a password"));
-    stage.act("editor-cancel", "");
-
-    // "Ask every time" forgets it, in memory too, and really asks.
-    remember().await;
-    edit().await;
-    ui.set_edit_auth(2);
-    stage.paint("editor-ask-saved");
-    let accepted = server.count("password ok");
-    stage.act("save-connect", "");
-    stage.asked("password", "prompt-ask-every-time").await;
-    assert_eq!(server.count("password ok"), accepted);
-    assert!(!saved().await);
-    let tab = stage.pane().id;
-    stage.act("close-session", &tab);
-    stage.until(|| ui.get_ssh_prompt_id().is_empty()).await;
-    edit().await;
-    assert_eq!(ui.get_edit_auth(), 2);
-    assert!(!ui.get_edit_saved_password() && !ui.get_edit_remember());
-    stage.act("editor-cancel", "");
-    remember().await;
-}
-
-async fn typed_passwords(stage: &Stage<'_>, server: &Server) {
-    let ui = stage.ui;
-    ui.set_quick_address("127.0.0.1".into());
-    ui.set_quick_user(USER.into());
-    ui.set_quick_port(server.port().to_string().into());
-    stage.act("quick-connect", "");
-    // Keys that were meant for a terminal are neither kept nor sent.
-    stage.until(|| ui.get_ssh_prompt_kind() == "password").await;
-    let refused = server.count("password no");
-    let id = ui.get_ssh_prompt_id();
-    stage.rush().await;
-    assert_eq!(ui.get_ssh_prompt_id(), id);
-    assert_eq!(ui.get_ssh_prompt_fields().row_data(0).unwrap().value, "");
-    assert_eq!(server.count("password no"), refused);
-    let first = stage.asked("password", "prompt-password").await;
-    assert!(!ui.get_ssh_prompt_can_remember() && !ui.get_ssh_prompt_retry());
-    // Nothing typed here can reach a terminal, and an empty answer is not sent.
-    stage.press(Key::Return);
-    assert_eq!(ui.get_ssh_prompt_id(), first.as_str());
-    stage.write("wrong");
-    assert_eq!(
-        ui.get_ssh_prompt_fields().row_data(0).unwrap().value,
-        "wrong"
-    );
-    stage.press(Key::Return);
-    stage.answered(&first).await;
-    let second = stage.asked("password", "prompt-password-retry").await;
-    assert!(ui.get_ssh_prompt_retry());
-    assert_eq!(ui.get_ssh_prompt_fields().row_data(0).unwrap().value, "");
-    stage.write("synthetic-1");
-    stage.press(Key::Return);
-    stage.answered(&second).await;
-    stage.status("SSH").await;
-    let quick = stage.pane().id;
-    stage.act("close-session", &quick);
-
-    // Escape cancels the connection, and Retry asks again.
-    ui.set_quick_user("nobody".into());
-    stage.act("quick-connect", "");
-    let prompt = stage.asked("password", "prompt-cancel").await;
-    stage.press(Key::Escape);
-    stage.answered(&prompt).await;
-    stage.status("Connection failed").await;
-    let pane = stage.pane();
-    assert_eq!(pane.notice, SshError::Cancelled.message());
-    assert_eq!((pane.notice_action, pane.live), ("retry".into(), false));
-    stage.paint("terminal-failed");
-    stage.act("reconnect", &pane.id);
-    stage.asked("password", "prompt-again").await;
-    // Closing the tab withdraws its question.
-    stage.act("close-session", &stage.pane().id);
-    stage.until(|| ui.get_ssh_prompt_id().is_empty()).await;
-}
-
-async fn tools(stage: &Stage<'_>, server: &Server, id: &str) {
+async fn tools(stage: &Stage<'_>, server: &Server, lab: &Lab, id: &str) {
     let (ui, client) = (stage.ui, stage.client);
-    std::fs::write(server.root().join("notes.txt"), b"synthetic").unwrap();
-    let panel = format!("files:{id}");
-    let row = || {
-        ui.get_tool_panels()
-            .iter()
-            .find(|r| r.id == panel.as_str())
-            .unwrap_or_default()
-    };
-    stage.act("files", id);
-    stage.until(|| !row().file_target.is_empty()).await;
-    client.tool_action(ui, &panel, "refresh-files", "");
-    stage.until(|| row().files.row_count() > 0).await;
-    assert_eq!(row().files.row_data(0).unwrap().name, "notes.txt");
-    let mut missing = row();
-    missing.remote_path = "missing".into();
-    let index = ui
-        .get_tool_panels()
-        .iter()
-        .position(|r| r.id == panel.as_str())
-        .unwrap();
-    ui.get_tool_panels().set_row_data(index, missing);
-    client.tool_action(ui, &panel, "refresh-files", "");
-    stage
-        .until(|| row().feedback.contains("No such file or directory"))
-        .await;
+    files_tests::listing(stage, server, id).await;
 
-    server.on_exec(|_| Reply::text(""));
+    server.on_exec(|line| {
+        // Docker asks the server which engine it has before any operation.
+        if line.contains(":rs-termix-engine") {
+            Reply::text(
+                ":rs-termix-engine\ndocker\ndocker\ndefault\nplain\nunix:///var/run/docker.sock\n[\"29.1.0\",\"Engine\"]\n",
+            )
+        } else {
+            Reply::text("")
+        }
+    });
     stage.act("network-open", "");
     let page = ui.global::<NetworkUi>();
     stage
@@ -617,12 +212,7 @@ async fn tools(stage: &Stage<'_>, server: &Server, id: &str) {
         .until(|| !ui.get_ssh_changed_server().is_empty())
         .await;
     stage.act("ssh-changed-close", "");
-    client.tool_action(ui, &panel, "refresh-files", "");
-    stage
-        .until(|| !ui.get_ssh_changed_server().is_empty())
-        .await;
-    assert!(row().feedback.contains("host key has CHANGED"));
-    stage.act("ssh-changed-close", "");
+    files_tests::changed_key(stage, id).await;
 
     stage.act("network-tunnel-switch", &tunnel().id);
     for _ in 0..200 {
@@ -644,23 +234,7 @@ async fn tools(stage: &Stage<'_>, server: &Server, id: &str) {
     assert!(!ui.get_ssh_changed_server().is_empty());
     stage.act("ssh-changed-close", "");
 
-    stage.act("docker-open", "");
-    stage.until(|| !ui.get_docker_busy()).await;
-    ui.set_docker_host_index(1);
-    let connections = server.accepted();
-    stage.act("docker-target", "");
-    stage
-        .until(|| !ui.get_ssh_changed_server().is_empty())
-        .await;
-    assert!(ui.get_docker_detail().contains("host key has CHANGED"));
-    // The fingerprints come from the failed request, not from another connection.
-    assert!(ui.get_ssh_changed_offered().contains(&server.fingerprint()));
-    assert!(!ui.get_docker_busy());
-    assert_eq!(server.accepted(), connections + 1);
-    stage.forget_key().await;
-    stage
-        .until(|| ui.get_status().contains("Old host key forgotten"))
-        .await;
+    docker_tests::changed_key(stage, server).await;
     // The tunnel and the terminal that were refused before follow.
     stage.until(|| !client.network_busy()).await;
     assert_eq!(tunnel().state, "Failed");
@@ -669,45 +243,8 @@ async fn tools(stage: &Stage<'_>, server: &Server, id: &str) {
     assert!(notices.iter().all(|pane| pane.notice_fix != "host-key"));
 
     // Files, tunnels and Docker ask through the same dialog.
-    stage.act("docker-refresh", "");
-    let prompt = stage.asked("host-key", "prompt-docker").await;
-    assert!(ui.get_ssh_prompt_target().starts_with("Docker"));
-    assert!(ui.get_docker_busy());
-    stage.act("ssh-cancel", &prompt);
-    stage.until(|| !ui.get_docker_busy()).await;
-    assert_eq!(ui.get_docker_detail(), SshError::Cancelled.message());
-    client.tool_action(ui, &panel, "refresh-files", "");
-    let prompt = stage.asked("host-key", "prompt-files").await;
-    assert!(ui.get_ssh_prompt_target().starts_with("Files"));
-    assert!(row().file_busy);
-    stage.act("ssh-cancel", &prompt);
-    stage
-        .until(|| row().feedback == SshError::Cancelled.message())
-        .await;
-    assert!(!row().file_busy);
-
-    // Cancelling the sign-in of an upload keeps the selection and is no failure.
-    stage.act("files", id);
-    stage.until(|| !row().file_busy).await;
-    let local = tempfile::tempdir().unwrap();
-    let file = local.path().canonicalize().unwrap().join("upload.txt");
-    std::fs::write(&file, b"synthetic").unwrap();
-    client.dropped(ui, file, None);
-    stage.until(|| !row().local_path.is_empty()).await;
-    client.tool_action(ui, &panel, "upload", "");
-    let prompt = stage.asked("host-key", "prompt-upload").await;
-    assert!(row().file_busy && row().upload_locked);
-    stage.act("ssh-cancel", &prompt);
-    stage.until(|| !row().file_busy).await;
-    assert_eq!(
-        row().feedback,
-        "Connection cancelled. Nothing was uploaded. The rest stays selected."
-    );
-    assert!(row().local_path.contains("upload.txt"));
-    assert!(!row().upload_locked && !row().overwrite_open && !row().upload_paused);
-    stage.paint("files-upload-cancelled");
-    client.tool_action(ui, &panel, "clear-staged", "");
-    assert_eq!(row().local_path, "");
+    docker_tests::sign_in(stage).await;
+    files_tests::sign_in(stage, server, lab, id).await;
     stage.act("network-open", "");
     stage.until(|| !client.network_busy()).await;
 
@@ -728,7 +265,14 @@ async fn tools(stage: &Stage<'_>, server: &Server, id: &str) {
 }
 
 pub(super) fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // A tunnel shows its port, so with images it is the same in every run.
+    static NEXT: AtomicU16 = AtomicU16::new(47932);
+    let wanted = match shots() {
+        Some(_) => NEXT.fetch_add(1, Ordering::SeqCst),
+        None => 0,
+    };
+    let listener = std::net::TcpListener::bind(("127.0.0.1", wanted))
+        .unwrap_or_else(|e| panic!("port {wanted} for the test images is not free: {e}"));
     listener.local_addr().unwrap().port()
 }
 
@@ -939,39 +483,7 @@ async fn tunnels(stage: &Stage<'_>, server: &Server, lab: &Lab, id: &str) {
     tunnel_state(stage, "Stopped").await;
     assert!(!stage.client.network_waits());
 
-    // An approved Docker operation whose sign-in is cancelled never began.
-    stage.act("docker-open", "");
-    stage.until(|| !ui.get_docker_busy()).await;
-    ui.set_docker_image("synthetic:latest".into());
-    stage.act("docker-pull", "");
-    stage.until(|| !ui.get_docker_busy()).await;
-    assert!(ui.get_docker_review().contains("Pull synthetic:latest"));
-    let commands = server.log().iter().filter(|e| e.contains("pull")).count();
-    forget().await;
-    server.drop_connections();
-    stage.act("docker-confirm", "");
-    let prompt = stage.asked("password", "prompt-docker-password").await;
-    assert!(ui.get_docker_busy());
-    stage.press(Key::Escape);
-    stage.answered(&prompt).await;
-    stage.until(|| !ui.get_docker_busy()).await;
-    assert_eq!(
-        ui.get_docker_detail(),
-        "Connection cancelled. The operation was not started."
-    );
-    assert!(!ui.get_docker_running());
-    stage.paint("docker-cancelled");
-    assert_eq!(
-        server.log().iter().filter(|e| e.contains("pull")).count(),
-        commands
-    );
-    // The next steps expect the password in memory.
-    stage.act("docker-refresh", "");
-    let prompt = stage.asked("password", "prompt-docker-again").await;
-    stage.write("synthetic-1");
-    stage.press(Key::Return);
-    stage.answered(&prompt).await;
-    stage.until(|| !ui.get_docker_busy()).await;
+    docker_tests::cancelled_sign_in(stage, server, lab, id).await;
 }
 
 /// Escape only reaches a dialog that has the focus, so it shows where the focus
@@ -1260,85 +772,4 @@ async fn other_questions(stage: &Stage<'_>, lab: &Lab) {
     assert_eq!(values, ["me", "123"]);
     stage.until(|| ui.get_ssh_prompt_id().is_empty()).await;
     assert_eq!(ui.get_ssh_prompt_fields().row_count(), 0);
-}
-
-async fn changed_host(stage: &Stage<'_>, server: &Server, lab: &Lab, id: &str) {
-    let ui = stage.ui;
-    let old = format!("{USER}@127.0.0.1:{}", server.port());
-    let new = format!("{USER}@localhost:{}", server.port());
-    // Another window moves the host to a new address.
-    let mut draft = server.draft();
-    draft.address = "localhost".into();
-    lab.store.update_host(id, draft).await.unwrap();
-    let accepted = server.accepted();
-    stage.act("connect", id);
-    stage.status("Connection failed").await;
-    let pane = stage.pane();
-    assert_eq!(pane.notice, SshError::HostChanged.message());
-    assert_eq!(
-        (pane.notice_action, pane.notice_fix),
-        ("retry".into(), "edit".into())
-    );
-    stage
-        .until(|| stage.client.host(id).unwrap().address == "localhost")
-        .await;
-
-    // The list is current now, as after a sync. Every way to connect asks first.
-    let tabs = ui.get_sessions().row_count();
-    for (action, arg) in [("connect", id), ("reconnect", pane.id.as_str())] {
-        stage.act(action, arg);
-        assert_eq!(ui.get_connect_review_from(), old.as_str());
-        assert_eq!(ui.get_connect_review_to(), new.as_str());
-        stage.rush().await;
-        stage.paint("destination-changed");
-        assert_eq!(ui.get_connect_review_to(), new.as_str());
-        stage.pause().await;
-        // The focus is on Cancel.
-        stage.press(Key::Return);
-        assert_eq!(ui.get_connect_review_to(), "");
-        // Nothing is left to confirm.
-        stage.act("connect-confirm", "");
-    }
-    assert_eq!(ui.get_sessions().row_count(), tabs);
-    assert_eq!(server.accepted(), accepted);
-
-    // Accepting it connects the same tab, and is remembered.
-    stage.act("reconnect", &pane.id);
-    stage.act("connect-confirm", "");
-    let prompt = stage.asked("host-key", "prompt-moved").await;
-    assert!(ui.get_ssh_prompt_target().contains(&new));
-    assert_eq!(ui.get_sessions().row_count(), tabs);
-    stage.act("ssh-cancel", &prompt);
-    stage.status("Connection failed").await;
-    stage.act("connect", id);
-    assert_eq!(ui.get_connect_review_to(), "");
-    let prompt = stage.asked("host-key", "prompt-moved-again").await;
-    stage.act("ssh-cancel", &prompt);
-    stage.status("Connection failed").await;
-
-    // Editing shows the new destination. Saving another one needs no review, and
-    // Retry in the open tab uses it.
-    stage.act("edit", id);
-    assert_eq!(ui.get_edit_address(), "localhost");
-    stage.until(|| !ui.get_edit_loading()).await;
-    // The password belonged to the old destination.
-    assert!(!ui.get_edit_saved_password());
-    ui.set_edit_address("127.0.0.1".into());
-    stage.act("save", "");
-    stage.until(|| !ui.get_editor_open()).await;
-    stage.act("reconnect", &stage.pane().id);
-    assert_eq!(ui.get_connect_review_to(), "");
-    // The password for this destination is still in memory.
-    stage.status("SSH").await;
-    assert_eq!(ui.get_status(), format!("Connected to {old}").as_str());
-    stage.act("disconnect", &stage.pane().id);
-
-    stage.act("edit", id);
-    stage.until(|| !ui.get_edit_loading()).await;
-    stage.act("delete", "");
-    stage.act("confirm-delete", id);
-    stage.until(|| ui.get_status() == "Host deleted").await;
-    assert!(!ui.get_editor_open());
-    stage.act("reconnect", &stage.pane().id);
-    assert_eq!(ui.get_status(), "This host is no longer saved.");
 }

@@ -1,0 +1,326 @@
+// The assistant drawer and the page that hands out the MCP configuration.
+import {
+    Banner, Button, Checkbox, EmptyState, IconButton, KitIcons, Muted, OutputLog, Prose, ScrollView, Spinner,
+    TextArea, TextField, Theme, Title, ToolPane
+} from "widgets.slint";
+
+// The assistant drawer and the MCP page. `R/desktop/mcp.rs` fills it and answers
+// `action`.
+export global AssistantUi {
+    callback action(panel: string, name: string, arg: string);
+    out property <string> provider-label: root.provider=="codex" ? "Codex" : root.provider=="claude" ? "Claude Code" : root.provider=="deepseek" ? "DeepSeek" : "Compatible API";
+    in-out property <string> prompt;
+    in-out property <string> transcript;
+    in-out property <string> endpoint;
+    in-out property <string> model;
+    in-out property <string> key;
+    in-out property <bool> busy;
+    in-out property <string> provider: "codex";
+    in-out property <string> deepseek-model: "deepseek-flash";
+    in-out property <string> mcp-client: "codex";
+    in-out property <bool> mcp-summary-only: true;
+    in-out property <string> mcp-command;
+    // Why the last request of the drawer failed, and why there is no configuration.
+    in-out property <string> error;
+    in-out property <string> mcp-error;
+}
+
+// Keeps a button at its own width.
+component Start inherits HorizontalLayout {
+    alignment: start;
+    spacing: Theme.s-4;
+    @children
+}
+
+// The configuration a local assistant needs, for the page and the drawer.
+component McpForm inherits VerticalLayout {
+    in property <int> rows: 8;
+    spacing: Theme.s-4;
+    alignment: start;
+    Prose {
+        text: "Local read-only tools let Claude Code or Codex inspect workspace information. Summary-only mode limits output to counts. Review the configuration before adding it to your client.";
+    }
+    Muted {
+        text: AssistantUi.mcp-summary-only ? "Local stdio MCP · read only · workspace_summary" : "Local stdio MCP · read only · workspace_summary, list_hosts and search_hosts";
+        wrap: word-wrap;
+    }
+    Muted { text: "Client"; accessible-role: text; }
+    Start {
+        Button {
+            text: "Claude Code · JSON";
+            toggle: true;
+            pressed: AssistantUi.mcp-client == "claude";
+            clicked => { AssistantUi.action("", "mcp-config", "claude"); }
+        }
+    }
+    Start {
+        Button {
+            text: "Codex · TOML";
+            toggle: true;
+            pressed: AssistantUi.mcp-client == "codex";
+            clicked => { AssistantUi.action("", "mcp-config", "codex"); }
+        }
+    }
+    Checkbox {
+        label: "Summary only";
+        checked <=> AssistantUi.mcp-summary-only;
+        toggled => { AssistantUi.action("", "mcp-scope", ""); }
+    }
+    Prose {
+        text: AssistantUi.mcp-summary-only ? "Summary only exposes workspace counts. Host details are disabled." : "Host tools expose saved host details to your MCP client when requested.";
+        color: Theme.text-2;
+    }
+    if AssistantUi.mcp-error != "": Banner {
+        tone: bad;
+        text: AssistantUi.mcp-error;
+    }
+    if AssistantUi.mcp-command != "": TextArea {
+        label: AssistantUi.mcp-client == "claude" ? "Claude JSON configuration" : "Codex TOML configuration";
+        read-only: true;
+        rows: root.rows;
+        value: AssistantUi.mcp-command;
+    }
+    if AssistantUi.mcp-command != "": Start {
+        Button {
+            text: "Copy configuration";
+            variant: primary;
+            clicked => { AssistantUi.action("", "copy-mcp", ""); }
+        }
+    }
+    Prose {
+        text: (AssistantUi.mcp-client == "codex" ? "Paste into your Codex MCP TOML configuration." : "Merge mcpServers into your Claude MCP JSON configuration.")
+            + " Full executable and workspace database paths are included. Your client launches the server separately. This window opens no listener and changes no client settings.";
+        color: Theme.text-2;
+    }
+}
+
+export component AssistantPane inherits Rectangle {
+    in-out property <bool> ai-open;
+    in-out property <bool> ai-wide;
+    // "", "setup" or "mcp": what stands in place of the conversation.
+    property <string> panel;
+    property <bool> short: root.height < 560px;
+    // A short drawer gives these lines to the conversation while it waits or failed.
+    property <bool> crowded: root.short && (AssistantUi.busy || AssistantUi.error != "");
+
+    function send() {
+        if AssistantUi.prompt != "" && !AssistantUi.busy {
+            root.panel = "";
+            AssistantUi.action("", "ai-send", "");
+        }
+    }
+
+    clip: true;
+    background: Theme.panel;
+    border-color: Theme.line-strong;
+    border-width: Theme.border-width;
+    TouchArea { }
+    ToolPane {
+        usable-width: 346px;
+        // Fits the drawer of the smallest window, so "Send prompt" stays in view.
+        usable-height: 420px;
+        VerticalLayout {
+            spacing: root.short ? Theme.s-3 : Theme.s-4;
+            padding: root.short ? Theme.s-4 : Theme.s-5;
+            HorizontalLayout {
+                spacing: Theme.s-3;
+                Rectangle { width: 18px; Image { source: @image-url("ai.svg"); y: (parent.height - self.height) / 2; width: 18px; height: 18px; } }
+                Title { text: "Assistant"; horizontal-stretch: 1; }
+                Button {
+                    text: root.ai-wide ? "Shrink" : "Expand";
+                    size: sm;
+                    variant: ghost;
+                    clicked => { root.ai-wide = !root.ai-wide; }
+                }
+                IconButton {
+                    label: "Close assistant";
+                    icon: KitIcons.close;
+                    size: sm;
+                    variant: ghost;
+                    clicked => { root.ai-open = false; }
+                }
+            }
+            HorizontalLayout {
+                spacing: Theme.s-2;
+                for provider in ["codex", "claude", "deepseek", "api"]: Button {
+                    text: provider == "codex" ? "Codex" : provider == "claude" ? "Claude" : provider == "deepseek" ? "DeepSeek" : "API";
+                    label: provider == "claude" ? "Claude Code" : provider == "api" ? "Compatible API" : self.text;
+                    size: sm;
+                    horizontal-stretch: 1;
+                    toggle: true;
+                    pressed: AssistantUi.provider == provider;
+                    enabled: !AssistantUi.busy;
+                    clicked => { AssistantUi.action("", "ai-provider", provider); }
+                }
+            }
+            if !root.crowded: Muted {
+                text: "Send to " + AssistantUi.provider-label + " · " + (
+                    AssistantUi.provider == "codex" ? "Sign in with codex login. Managed CLI settings can also apply."
+                    : AssistantUi.provider == "claude" ? "Sign in with claude auth login. Managed CLI settings can also apply."
+                    : AssistantUi.provider == "deepseek" ? "https://api.deepseek.com, billed separately."
+                    : AssistantUi.endpoint == "" ? "No endpoint set." : AssistantUi.endpoint);
+                wrap: word-wrap;
+                accessible-role: text;
+            }
+            VerticalLayout {
+                alignment: start;
+                Start {
+                    Button {
+                        text: "Provider setup";
+                        size: sm;
+                        variant: ghost;
+                        expandable: true;
+                        expanded: root.panel == "setup";
+                        clicked => { root.panel = root.panel == "setup" ? "" : "setup"; }
+                    }
+                }
+                Start {
+                    Button {
+                        text: "MCP · connect your local assistant";
+                        size: sm;
+                        variant: ghost;
+                        expandable: true;
+                        expanded: root.panel == "mcp";
+                        clicked => {
+                            root.panel = root.panel == "mcp" ? "" : "mcp";
+                            if root.panel == "mcp" { AssistantUi.action("", "mcp-config", AssistantUi.mcp-client); }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 96px;
+                if root.panel == "setup": Rectangle {
+                    accessible-role: groupbox;
+                    accessible-label: "Provider setup";
+                    ScrollView {
+                        VerticalLayout {
+                            width: parent.visible-width;
+                            spacing: Theme.s-4;
+                            alignment: start;
+                            Prose { text: "Sign in on this device using claude auth login or codex login. Usage follows your CLI account and plan."; }
+                            if AssistantUi.provider == "api": TextField {
+                                label: "HTTPS endpoint";
+                                value <=> AssistantUi.endpoint;
+                            }
+                            if AssistantUi.provider == "api": TextField {
+                                label: "Model";
+                                value <=> AssistantUi.model;
+                            }
+                            if AssistantUi.provider == "deepseek": TextField {
+                                label: "DeepSeek model";
+                                value <=> AssistantUi.deepseek-model;
+                            }
+                            if AssistantUi.provider == "api" || AssistantUi.provider == "deepseek": TextField {
+                                label: "API key · session only";
+                                value <=> AssistantUi.key;
+                                secret: true;
+                                revealable: false;
+                            }
+                            Prose {
+                                text: "DeepSeek uses its own key. For a compatible API, rs-termix can also read RS_TERMIX_AI_API_KEY for the endpoint it was started with.";
+                                color: Theme.text-2;
+                            }
+                        }
+                    }
+                }
+                if root.panel == "mcp": Rectangle {
+                    accessible-role: groupbox;
+                    accessible-label: "MCP integration";
+                    ScrollView {
+                        VerticalLayout {
+                            width: parent.visible-width;
+                            alignment: start;
+                            McpForm { }
+                        }
+                    }
+                }
+                if root.panel == "" && AssistantUi.transcript != "": OutputLog {
+                    text: AssistantUi.transcript;
+                    accessible-label: "Session messages";
+                    wrap: word-wrap;
+                    font-size: Theme.fs-body;
+                }
+                if root.panel == "" && AssistantUi.transcript == "": EmptyState {
+                    title: "How can I help?";
+                    text: "Ask about SSH, or review a draft from Docker or Projects.";
+                }
+            }
+            if AssistantUi.busy: HorizontalLayout {
+                spacing: Theme.s-4;
+                alignment: start;
+                VerticalLayout { alignment: center; Spinner { } }
+                Muted {
+                    text: "Waiting for the provider…";
+                    accessible-role: text;
+                    accessible-live-region: AccessibleLiveness.polite;
+                }
+            }
+            if AssistantUi.error != "": Banner {
+                tone: bad;
+                text: AssistantUi.error;
+                dismissable: true;
+                dismissed => { AssistantUi.error = ""; }
+            }
+            if !root.crowded: Muted { text: "Only your prompt is sent. Keep secrets out and review suggested commands."; wrap: word-wrap; }
+            TextArea {
+                label: "Your question for the assistant";
+                hide-label: true;
+                placeholder: "Enter sends, Shift+Enter adds a line.";
+                rows: root.short ? 2 : 3;
+                value <=> AssistantUi.prompt;
+                key-pressed(event) => {
+                    if event.text == Key.Return && !event.modifiers.shift {
+                        // Holding the key sends once.
+                        if !event.repeat { root.send(); }
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            HorizontalLayout {
+                spacing: Theme.s-4;
+                alignment: start;
+                Button {
+                    text: "Send prompt";
+                    variant: primary;
+                    enabled: AssistantUi.prompt != "" && !AssistantUi.busy;
+                    clicked => { root.send(); }
+                }
+                if AssistantUi.busy: Button {
+                    text: "Stop";
+                    clicked => { AssistantUi.action("", "ai-stop", ""); }
+                }
+                Button {
+                    text: "Clear";
+                    variant: ghost;
+                    clicked => { AssistantUi.action("", "clear-chat", ""); }
+                }
+            }
+            // It is disabled while a request runs.
+            if !(root.short && AssistantUi.busy): Start {
+                Button {
+                    text: "Preview workspace counts in prompt";
+                    size: sm;
+                    enabled: !AssistantUi.busy;
+                    clicked => { AssistantUi.action("", "ai-preview", ""); }
+                }
+            }
+        }
+    }
+}
+
+export component McpPane inherits ToolPane {
+    // The window decides how tall the configuration box is.
+    in property <length> window-height;
+    usable-width: 320px;
+    usable-height: 560px;
+    VerticalLayout {
+        padding: Theme.inset;
+        spacing: Theme.s-5;
+        alignment: start;
+        Title { text: "MCP integration"; }
+        McpForm { rows: root.window-height < 700px ? 6 : 9; }
+    }
+}

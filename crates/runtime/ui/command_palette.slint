@@ -1,0 +1,173 @@
+// The command palette and the shortcut sheet. `R/desktop/command_palette.rs` fills
+// the palette and answers `action`; the sheet's rows come from `keys.rs`.
+import { Dialog, DialogSize, Label, Menu, Muted, ScrollView, TextField, Theme } from "widgets.slint";
+import { HelpRow } from "areas.slint";
+
+// A row is a section's name, if `header` is set, or a result.
+export struct PaletteRow { header: string, title: string, detail: string, keys: string, menu: bool }
+
+export global PaletteUi {
+    // "query", "move" (1 or -1), "choose" ("other" for Ctrl+Enter), "menu" (an index),
+    // "close".
+    callback action(panel: string, name: string, arg: string);
+    in-out property <bool> open;
+    in-out property <string> query;
+    in property <[PaletteRow]> rows;
+    // The row in use, or -1.
+    in property <int> current: -1;
+    in property <string> found;
+    // What the menu of the row in use offers.
+    in property <[string]> menu;
+}
+
+export component CommandPalette inherits Rectangle {
+    private property <length> row-height: 30px;
+    background: Theme.scrim;
+    TouchArea {
+        clicked => { PaletteUi.action("", "close", ""); }
+        scroll-event => { return accept; }
+    }
+    panel := Rectangle {
+        width: min(560px, parent.width - 40px);
+        height: min(parent.height - 80px, 36px + 3 * Theme.s-5 + Theme.lh-body + max(1, PaletteUi.rows.length) * root.row-height);
+        x: (parent.width - self.width) / 2;
+        y: 48px;
+        background: Theme.panel;
+        border-radius: Theme.r-3;
+        border-width: Theme.border-width;
+        border-color: Theme.line-strong;
+        accessible-role: groupbox;
+        accessible-label: "Command palette";
+        TouchArea { }
+        VerticalLayout {
+            padding: Theme.s-4;
+            spacing: Theme.s-4;
+            field := TextField {
+                label: "Search hosts and actions";
+                hide-label: true;
+                placeholder: "Hosts, tabs, actions or user@host";
+                value <=> PaletteUi.query;
+                edited(text) => { PaletteUi.action("", "query", text); }
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        if !event.repeat { PaletteUi.action("", "close", ""); }
+                        return accept;
+                    }
+                    if event.text == Key.DownArrow || event.text == Key.UpArrow {
+                        PaletteUi.action("", "move", event.text == Key.DownArrow ? "1" : "-1");
+                        return accept;
+                    }
+                    if event.text == Key.Return {
+                        if !event.repeat {
+                            PaletteUi.action("", "choose", event.modifiers.control || event.modifiers.meta ? "other" : "");
+                        }
+                        return accept;
+                    }
+                    // The field is the only stop: Tab opens what the row offers.
+                    if event.text == Key.Tab || event.text == Key.Backtab {
+                        if event.text == Key.Tab && PaletteUi.menu.length > 0 {
+                            menu.open-at(panel.width / 3, max(0, PaletteUi.current) * root.row-height + view.viewport-top + results.content-y + root.row-height);
+                        }
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            view := Rectangle {
+                property <length> viewport-top: self.y;
+                vertical-stretch: 1;
+                accessible-role: list;
+                accessible-label: "Results";
+                results := ScrollView {
+                    property <int> current: PaletteUi.current;
+                    changed current => {
+                        let top = self.current * root.row-height;
+                        if top + self.content-y < 0px {
+                            self.content-y = -top;
+                        } else if top + root.row-height + self.content-y > self.visible-height {
+                            self.content-y = self.visible-height - top - root.row-height;
+                        }
+                    }
+                    content-height: PaletteUi.rows.length * root.row-height;
+                    for row[index] in PaletteUi.rows: Rectangle {
+                        y: index * root.row-height;
+                        width: parent.width;
+                        height: root.row-height;
+                        border-radius: Theme.r-2;
+                        background: index == PaletteUi.current ? Theme.selected : touch.has-hover && row.header == "" ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: row.header != "" ? row.header : row.title + (row.detail == "" ? "" : ", " + row.detail);
+                        accessible-description: row.keys;
+                        accessible-item-selectable: row.header == "";
+                        accessible-item-selected: index == PaletteUi.current;
+                        accessible-action-default => { PaletteUi.action("", "pick", index); }
+                        touch := TouchArea {
+                            enabled: row.header == "";
+                            mouse-cursor: pointer;
+                            clicked => { PaletteUi.action("", "pick", index); }
+                        }
+                        HorizontalLayout {
+                            padding-left: Theme.s-4;
+                            padding-right: Theme.s-5;
+                            spacing: Theme.s-4;
+                            if row.header != "": Muted { text: row.header; accessible-role: none; }
+                            if row.header == "": Label {
+                                text: row.title;
+                                overflow: elide;
+                                color: index == PaletteUi.current ? Theme.accent-text : Theme.text;
+                                accessible-role: none;
+                            }
+                            if row.header == "": Muted {
+                                text: row.detail;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                            if row.keys != "": Muted { text: row.keys; accessible-role: none; }
+                        }
+                    }
+                }
+                if PaletteUi.rows.length == 0: Muted {
+                    height: root.row-height;
+                    text: "No matching hosts or actions.";
+                    horizontal-alignment: center;
+                    accessible-role: none;
+                }
+            }
+            Muted {
+                text: PaletteUi.found;
+                accessible-role: text;
+                accessible-label: PaletteUi.found;
+                accessible-live-region: polite;
+            }
+        }
+    }
+    menu := Menu {
+        x: panel.x;
+        y: panel.y;
+        label: "Actions";
+        items: [
+            { label: PaletteUi.menu.length > 0 ? PaletteUi.menu[0] : "" },
+            { label: PaletteUi.menu.length > 1 ? PaletteUi.menu[1] : "" },
+            { label: PaletteUi.menu.length > 2 ? PaletteUi.menu[2] : "" },
+            { label: PaletteUi.menu.length > 3 ? PaletteUi.menu[3] : "" },
+        ];
+        selected(index) => { PaletteUi.action("", "menu", index); }
+        restore-focus => { if PaletteUi.open { field.focus(); } }
+    }
+    init => { field.focus(); }
+}
+
+export component HelpSheet inherits Dialog {
+    in property <[HelpRow]> rows;
+    size: DialogSize.md;
+    title: "Keyboard shortcuts";
+    text: "In a terminal every other key goes to the program.";
+    cancel-text: "Close";
+    start-on-cancel: true;
+    for row in root.rows: HorizontalLayout {
+        spacing: Theme.s-5;
+        Label { text: row.text; horizontal-stretch: 1; wrap: word-wrap; }
+        Muted { text: row.keys; horizontal-alignment: right; wrap: word-wrap; width: 170px; }
+    }
+}

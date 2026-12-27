@@ -244,6 +244,8 @@ impl Client {
                     this.network_action(ui, "network-refresh", "");
                 }
             },
+            // No busy state.
+            |_, _| {},
         );
     }
 
@@ -391,9 +393,11 @@ impl Client {
         if let Some(model) = update(page.get_vpns(), vpns) {
             page.set_vpns(model);
         }
+        page.set_tunnel_count(tunnels.iter().filter(|t| t.on).count() as i32);
         if let Some(model) = update(page.get_tunnels(), tunnels) {
             page.set_tunnels(model);
         }
+        page.set_active(self.connections_active());
         self.count_minutes(now);
     }
 
@@ -513,6 +517,8 @@ impl Client {
                     this.notice(ui, &error.to_string(), true);
                 }
             },
+            // No busy state.
+            |_, _| {},
         );
     }
     fn start_vpn(&self, ui: &MainWindow, want: Want) {
@@ -737,6 +743,7 @@ impl Client {
             }
         };
         let (manager, store) = (self.network.clone(), self.store.clone());
+        let lost = job.clone();
         self.task(
             async move {
                 let result = manager.apply(&store, action).await;
@@ -771,6 +778,24 @@ impl Client {
                         }
                     }
                 }
+                this.network_next();
+            },
+            // The queue goes on, and a form that waited for its save can be used.
+            move |this, ui| {
+                let (name, key) = lost;
+                let refused = {
+                    let mut state = this.network_state.borrow_mut();
+                    state.running = None;
+                    let last = state.queue.is_empty();
+                    last.then(|| state.refused.take()).flatten()
+                };
+                if name == form::SAVE {
+                    this.form_lost(ui, &key);
+                }
+                if let Some(text) = refused {
+                    this.notice(ui, &text, true);
+                }
+                this.show_network(ui);
                 this.network_next();
             },
         );

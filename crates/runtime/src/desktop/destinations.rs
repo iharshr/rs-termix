@@ -103,6 +103,11 @@ fn store(file: &Path, id: &str, value: Option<String>) -> Result<()> {
     let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let mut seen = read(file).unwrap_or_default();
     change(&mut seen, id, value);
+    replace(file, &serde_json::to_vec(&seen)?)
+}
+
+/// Replaces a file of this device, readable by the user alone, in one step.
+pub(super) fn replace(file: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp = file.as_os_str().to_owned();
     temp.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let temp = PathBuf::from(temp);
@@ -115,7 +120,7 @@ fn store(file: &Path, id: &str, value: Option<String>) -> Result<()> {
     }
     let mut output = options.open(&temp)?;
     let result = output
-        .write_all(&serde_json::to_vec(&seen)?)
+        .write_all(bytes)
         .and_then(|()| output.sync_all())
         .and_then(|()| {
             drop(output);

@@ -1,0 +1,35 @@
+size 40x10
+history 0
+title None
+modes {ALT_SCROLL}
+cursor (21, 5) Some(Cursor { column: 21, shape: Block, wide: false }) blinks=false
+replies ""
+ 0 |bold dim italic reverse                 |
+ 1 |hidden strike all                       |
+ 2 |single double bold off                  |
+ 3 |curlydotteddashedsingle                 |
+ 4 |indexedtruecolonplain                   |
+ 5 |blink overwritten end                   |
+ 6 |                                        |
+ 7 |                                        |
+ 8 |                                        |
+ 9 |                                        |
+row 0 columns 0..4: {BOLD}
+row 0 columns 5..8: {DIM}
+row 0 columns 9..15: {ITALIC}
+row 0 columns 16..23: {REVERSE}
+row 1 columns 0..6: {HIDDEN}
+row 1 columns 7..13: {STRIKE}
+row 1 columns 14..17: {BOLD, DIM, ITALIC, REVERSE, STRIKE}
+row 2 columns 0..6: underline=Single
+row 2 columns 7..13: underline=Double
+row 3 columns 0..5: underline=Curly
+row 3 columns 5..11: underline=Dotted
+row 3 columns 11..17: underline=Dashed
+row 3 columns 17..23: underline=Single
+row 4 columns 0..7: underline=Single underline_color=9
+row 4 columns 7..11: underline=Single underline_color=010203
+row 4 columns 11..16: underline=Single underline_color=040506
+row 4 columns 16..21: underline=Single
+row 5 columns 6..10: underline=Single
+row 5 columns 10..17: underline=Curly

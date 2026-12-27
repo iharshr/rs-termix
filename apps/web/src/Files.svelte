@@ -1,141 +1,113 @@
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import {
     ArrowUp,
     Bookmark,
     BookmarkCheck,
-    ChevronRight,
-    Code,
-    CloudUpload,
-    CopyPlus,
-    Download,
-    File as FileIcon,
-    Folder,
+    Cable,
+    Ellipsis,
+    FilePlus,
     FolderOpen,
     FolderPlus,
+    ListOrdered,
     RefreshCw,
     Search,
-    Terminal,
-    Unplug,
+    Upload,
     X,
   } from '@lucide/svelte';
-  import type { Host } from './types';
-  import { sshCause, type SshCause } from './ssh';
+  import type { Api } from './transport';
+  import type { Host, FilesCallbacks } from './types';
   import SshActions from './SshActions.svelte';
+  import { isRetryable } from './ssh';
+  import Banner from './lib/Banner.svelte';
+  import Button from './lib/Button.svelte';
+  import ConfirmDialog from './lib/ConfirmDialog.svelte';
+  import Dialog from './lib/Dialog.svelte';
+  import EmptyState from './lib/EmptyState.svelte';
+  import Field from './lib/Field.svelte';
+  import Menu from './lib/Menu.svelte';
+  import Skeleton from './lib/Skeleton.svelte';
+  import { slow } from './lib/slow.svelte';
+  import TextInput from './lib/TextInput.svelte';
+  import { openMenu, type MenuItem, type Point } from './lib/menu.svelte';
+  import { toast } from './lib/toast.svelte';
+  import { bytes, relativeTime } from './lib/format';
+  import {
+    badName,
+    call,
+    failure,
+    join,
+    lastName,
+    parent,
+    shown,
+    shownPath,
+    target,
+    type Endpoint,
+    type Entry,
+    type Failure,
+    type Moved,
+    type Row,
+    type Conflict,
+    type Opened,
+  } from './files/api';
+  import Editor from './files/Editor.svelte';
+  import Permissions from './files/Permissions.svelte';
+  import Review from './files/Review.svelte';
+  import type { ReviewRequest } from './files/review';
+  import Connection, {
+    listed,
+    remember,
+    type Answer,
+    type Question,
+  } from './files/Connection.svelte';
+  import FileList from './files/FileList.svelte';
+  import { Folder } from './files/folder.svelte';
+  import Conflicts from './files/Conflicts.svelte';
+  import MovePicker from './files/MovePicker.svelte';
+  import TransferDrawer from './files/TransferDrawer.svelte';
+  import { fromDrop, fromInput, type Selection } from './files/pick';
+  import { transfers, type Choice } from './files/transfers.svelte';
+  import { clipboard, hostKey, lastFolders } from './files/memory.svelte';
+  import PathBar from './files/PathBar.svelte';
+
   let {
     host,
     hosts,
     refresh = 0,
+    reconnects = 0,
     enabled,
-    request,
+    api,
     onterminal,
     onscripts,
+    onstate,
     startingFolder,
+    restored = false,
   }: {
     host: Host;
     hosts: Host[];
     refresh?: number;
+    /** The runtime was gone and is back: what is listed is read again. */
+    reconnects?: number;
     enabled: boolean;
-    onterminal: (host: Host, directory: string) => void;
-    onscripts: (host: Host, directory: string) => void;
+    onterminal: FilesCallbacks['onterminal'];
+    onscripts: FilesCallbacks['onscripts'];
+    onstate?: FilesCallbacks['onstate'];
     startingFolder?: string;
-    request: <T>(url: string, options?: RequestInit) => Promise<T>;
+    /** The tab came from a saved layout. */
+    restored?: boolean;
+    api: Api;
   } = $props();
-  type Entry = { name: string; directory: boolean; size: number };
-  type Item = { path: string; file?: File };
-  // What can be done about the message in `error`.
-  let cause = $state<
-    (SshCause & { message: string; again?: () => void }) | null
-  >(null);
-  let protocol = $state<'sftp' | 'ftp'>('sftp'),
-    password = $state(''),
-    reviewed = $state(false),
-    path = $state('.'),
-    location = $state(untrack(() => startingFolder ?? '.')),
-    folder = $state(''),
-    busy = $state(false),
-    error = $state(''),
-    progress = $state(''),
-    entries = $state<Entry[]>([]),
-    queue = $state<Item[]>([]),
-    collision = $state(false),
-    bookmarks = $state<string[]>([]),
-    bookmarkBusy = $state(false),
-    browsed = $state(false),
-    savedCopies = $state<string[]>([]),
-    uploadTarget = $state<string | null>(null),
-    filter = $state(''),
-    page = $state(0);
-  // Staged files can follow navigation until the user approves a destination.
-  // A conflict or error must never redirect part of an active batch.
-  const locked = $derived(busy || uploadTarget !== null);
-  const pageSize = 50;
-  const filtered = $derived(
-    filter
-      ? entries.filter((e) =>
-          e.name.toLowerCase().includes(filter.toLowerCase()),
-        )
-      : entries,
-  );
-  const visible = $derived(
-    filtered.slice(page * pageSize, (page + 1) * pageSize),
-  );
-  const breadcrumbs = $derived.by(() => {
-    const parts = path.startsWith('/') ? [{ label: '/', target: '/' }] : [];
-    for (const match of path.matchAll(/[^/]+/g)) {
-      parts.push({
-        label: match[0] === '.' && match.index === 0 ? 'Home' : match[0],
-        target: path.slice(0, match.index + match[0].length),
-      });
-    }
-    return parts;
-  });
-  function clearQueue() {
-    uploadTarget = null;
-    queue = [];
-    collision = false;
-    progress = '';
-  }
-  function skip() {
-    if (busy || !collision) return;
-    queue = queue.slice(1);
-    collision = false;
-    if (queue.length) void upload();
-    else {
-      clearQueue();
-      progress = 'File skipped';
-      void browse(path);
-    }
-  }
-  $effect(() => {
-    refresh;
-    if (valid && enabled) untrack(() => void bookmark('list'));
-  });
-  async function bookmark(action: 'list' | 'save' | 'remove', target?: string) {
-    if (!valid || !enabled || bookmarkBusy) return;
-    const g = generation;
-    bookmarkBusy = true;
-    try {
-      const result = await request<{ paths: string[] }>('/api/bookmarks', {
-        method: 'POST',
-        body: JSON.stringify({
-          host_id: host.id,
-          address: host.address,
-          port: host.port,
-          username: host.username,
-          action,
-          ...(target === undefined ? {} : { path: target }),
-        }),
-      });
-      if (live(g)) bookmarks = result.paths;
-    } catch (e) {
-      if (live(g)) fail(e);
-    } finally {
-      bookmarkBusy = false;
-    }
-  }
-  let generation = 0,
-    dead = false;
+
+  const ASKS = [
+    'password-required',
+    'plain-ftp-unconfirmed',
+    'certificate-untrusted',
+    'certificate-changed',
+  ];
+
+  let dead = false;
+  /** This tab, among those that share the transfers. */
+  const owner = crypto.randomUUID();
   const valid = $derived(
     hosts.some(
       (h) =>
@@ -145,1098 +117,1527 @@
         h.username === host.username,
     ),
   );
-  $effect(() => {
-    if (!valid) reset();
+  const usable = $derived(valid && enabled);
+  const key = $derived(hostKey(host));
+  const folder = new Folder(
+    untrack(() => api),
+    () => host,
+    (error) => ask(error),
+  );
+  const path = $derived(folder.path);
+  const ssh = $derived(folder.protocol === 'sftp');
+  const rows = $derived(folder.rows);
+  // What is selected and in sight: a filter never hides a target.
+  const chosen = $derived(
+    folder.visible.filter((row) => row.usable && folder.selected.has(row.key)),
+  );
+  const lost = $derived(
+    !!folder.listing &&
+      !!folder.error &&
+      (folder.error.code === 'closed' || !folder.error.status),
+  );
+
+  const counted = (n: number, one: string, many: string) =>
+    `${n.toLocaleString()} ${n === 1 ? one : many}`;
+  const status = $derived.by(() => {
+    const listing = folder.listing;
+    if (!listing) return '';
+    const parts = [
+      folder.more
+        ? `Loading more: ${rows.length.toLocaleString()} of ${listing.total.toLocaleString()}`
+        : counted(rows.length, 'item', 'items'),
+    ];
+    if (listing.truncated) parts.push('Showing the first 100,000 entries');
+    if (listing.hidden)
+      parts.push(`${counted(listing.hidden, 'name', 'names')} cannot be used`);
+    if (mine) parts.push(`${mine.paths.length} cut`);
+    if (sending) parts.unshift(`Moving ${counted(sending, 'item', 'items')}…`);
+    return parts.join(' · ');
   });
+
+  let list = $state<FileList>();
+  let filterInput = $state<HTMLInputElement>();
+  let width = $state(0);
+  /** The row that is being opened. */
+  let opening = $state<string>();
+  /** Only the call that still owns `opening` clears it. */
+  let openings = 0;
+  function forgetOpening() {
+    openings++;
+    opening = undefined;
+  }
+
+  // --- Reading ---------------------------------------------------------------
+
+  async function go(to?: string) {
+    if (!usable) return false;
+    renaming = undefined;
+    notice = undefined;
+    const arrived = await folder.go(to);
+    if (!arrived || dead) return false;
+    lastFolders.set(key, folder.path!);
+    watch();
+    return true;
+  }
+  /** Reads a folder from the list itself, so the focus stays in it. */
+  async function enter(to: string, row?: string) {
+    const mine = ++openings;
+    opening = row;
+    const from = path;
+    const arrived = await go(to);
+    if (mine === openings) opening = undefined;
+    if (!arrived) return;
+    // Back up: on the folder that was left.
+    const left = from && parent(from) === folder.path ? lastName(from) : null;
+    list?.focus(left ?? folder.visible[0]?.key);
+  }
+  function again() {
+    void go(folder.error?.target ?? path);
+  }
+  /** Reads again after a change, without dropping a folder that is on its way. */
+  function reread() {
+    return go(folder.loading === null ? path : folder.loading || undefined);
+  }
+
+  // Also a refresh, which does not pass through go(), shows how the host is
+  // reached now.
+  $effect(() => {
+    const protocol = folder.listing?.protocol;
+    if (protocol) untrack(() => listed(host.id, protocol));
+  });
+
+  // --- A read that takes long ------------------------------------------------
+
+  const waiting = slow(() => folder.loading !== null);
+  let long = $state(false);
+  $effect(() => {
+    long = false;
+    if (waiting.current !== 'message' || folder.loading === null) return;
+    // 30 s after the read began.
+    const timer = setTimeout(() => (long = true), 25_000);
+    return () => clearTimeout(timer);
+  });
+  // A request that was given up may never end: it holds nothing back.
+  function retry() {
+    forgetOpening();
+    void reread();
+  }
+  function stopReading() {
+    forgetOpening();
+    folder.stop();
+    // Nothing to show: as a tab that has not connected yet.
+    if (!folder.listing) {
+      started = false;
+      held = true;
+    }
+  }
+  function up() {
+    if (path && path !== '/') void enter(parent(path));
+  }
+  // A tab that was restored but is not seen connects when it is shown.
+  // Restoring a layout never opens a connection.
+  let held = $state(untrack(() => restored));
+  let started = false;
+  $effect(() => {
+    if (held || started || !width || !usable) return;
+    started = true;
+    untrack(() => void go(startingFolder ?? lastFolders.get(key)));
+  });
+  $effect(() => {
+    if (reconnects) untrack(() => started && void go(path));
+  });
+  $effect(() => {
+    if (!valid) untrack(reset);
+  });
+  function reset() {
+    folder.stop();
+    folder.listing = undefined;
+    folder.rows = [];
+    folder.home = undefined;
+    folder.error = null;
+    question = renaming = creating = replacing = undefined;
+    moving = picking = drag = undefined;
+    // An open draft stays: only the user throws it away.
+    reviewing = changing = undefined;
+    release?.();
+    release = undefined;
+  }
   onDestroy(() => {
     dead = true;
     reset();
   });
-  function reset() {
-    generation++;
-    password = '';
-    reviewed = false;
-    path = '.';
-    location = '.';
-    folder = '';
-    error = '';
-    filter = '';
-    page = 0;
-    browsed = false;
-    savedCopies = [];
-    clearQueue();
-    entries = [];
-    busy = false;
+
+  // --- The stream, which also keeps the connection -------------------------
+
+  let release: (() => void) | undefined;
+  function watch() {
+    if (release && transfers.watching(host)) return;
+    release?.();
+    release = transfers.watch(api, host);
   }
-  function live(g: number) {
-    return !dead && valid && g === generation;
+  $effect(() => {
+    const uploading = transfers.uploading(owner);
+    const unsaved = dirty;
+    untrack(() => onstate?.({ uploading, dirty: unsaved }));
+  });
+  // What arrived in the folder on screen is shown, without losing an error.
+  onDestroy(
+    transfers.onfinish((row) => {
+      if (row.hostId !== host.id || row.kind === 'download') return;
+      // A removal names its resolved folder, which may be spelled otherwise.
+      if (row.kind === 'upload' && row.folder !== path) return;
+      if (!folder.error && folder.loading === null) void folder.refresh();
+    }),
+  );
+
+  // --- How the host is reached ----------------------------------------------
+
+  let question = $state.raw<Question>();
+  let asking = $state(false),
+    askError = $state('');
+  function ask(error: Failure) {
+    const certificate = error.body.certificate;
+    askError = '';
+    if (error.body.endpoint) remember(host.id, error.body.endpoint);
+    if (error.code === 'password-required') question = { kind: 'password' };
+    else if (error.code === 'plain-ftp-unconfirmed')
+      question = { kind: 'plain' };
+    else if (error.code === 'certificate-untrusted' && certificate)
+      question = {
+        kind: 'untrusted',
+        sha256: certificate.sha256,
+        reason: certificate.reason,
+      };
+    else if (error.code === 'certificate-changed' && certificate)
+      question = {
+        kind: 'changed',
+        sha256: certificate.sha256,
+        stored: certificate.stored ?? '',
+      };
   }
-  function safe(s: string) {
-    return !!s && s !== '.' && s !== '..' && !/[\/\\\x00-\x1f]/.test(s);
+  async function settle(op: Record<string, unknown>) {
+    if (asking || !usable) return;
+    asking = true;
+    askError = '';
+    try {
+      const reply = await call<Endpoint>(api, host, op);
+      if (dead) return;
+      let to = folder.error?.target ?? path;
+      if (op.action === 'endpoint') {
+        remember(host.id, reply);
+        // Another protocol has other folders.
+        if (folder.protocol && folder.protocol !== reply.protocol) {
+          reset();
+          to = undefined;
+        }
+      }
+      question = undefined;
+      started = true;
+      held = false;
+      void go(to);
+    } catch (e) {
+      if (!dead) askError = failure(e).message;
+    } finally {
+      asking = false;
+    }
   }
-  function join(a: string, b: string) {
-    return a.replace(/\/$/, '') + '/' + b;
+  const answered = (answer: Answer) =>
+    void settle({ action: 'endpoint', ...answer });
+
+  // --- Changes ---------------------------------------------------------------
+
+  /** A failed change of the folder on screen. */
+  let notice = $state.raw<{
+    text: string;
+    actions?: { label: string; run: () => void }[];
+  }>();
+  function refused(what: string, e: unknown) {
+    const error = failure(e);
+    if (ASKS.includes(error.code ?? '')) ask(error);
+    else notice = { text: `${what} ${error.message}` };
   }
-  // `again` must only read: a change may already have reached the server.
-  function fail(e: unknown, again?: () => void) {
-    error = e instanceof Error ? e.message : 'File operation failed';
-    cause = { ...sshCause(e), message: error, again };
-  }
-  function status(e: unknown) {
-    return (e as { status?: number }).status;
-  }
-  async function call<T>(
-    action: string,
-    target: string,
-    extra: Record<string, unknown> = {},
+
+  // --- Deletions and permissions ----------------------------------------------
+
+  let reviewing = $state.raw<ReviewRequest>();
+  /** The rows whose permissions are being chosen, and their folder. */
+  let changing = $state.raw<{ folder: string; items: Row[] }>();
+  const onlyLinks = (items: Row[]) => items.every((row) => row.kind === 'link');
+  function review(
+    kind: ReviewRequest['kind'],
+    from: string,
+    items: Row[],
+    modes?: ReviewRequest['modes'],
   ) {
-    if (!valid || !enabled || !reviewed || dead)
-      throw new Error('Review the current saved target first.');
-    return request<T>('/api/files', {
-      method: 'POST',
-      body: JSON.stringify({
-        host_id: host.id,
-        address: host.address,
-        port: host.port,
-        username: host.username,
-        protocol,
-        ...(protocol === 'ftp' ? { password } : {}),
-        action,
-        path: target,
-        ...extra,
-      }),
-    });
+    if (!usable || !items.length) return;
+    notice = undefined;
+    watch();
+    const paths = items.map((row) => join(from, row.name));
+    reviewing = { kind, items, paths, modes };
   }
-  async function browse(target: string) {
-    if (locked) return;
-    const g = generation;
-    busy = true;
-    error = '';
+  function remove(items = targets()) {
+    if (path) review('delete', path, items);
+  }
+  function permit(items = targets()) {
+    if (!path || !items.length) return;
+    if (onlyLinks(items)) {
+      notice = { text: 'Links are not changed.' };
+      return;
+    }
+    changing = { folder: path, items };
+  }
+  async function chmod(groups: Map<number, Row[]>) {
+    const at = changing?.folder;
+    changing = undefined;
+    if (!at) return;
+    const failed: { path: string; error: string }[] = [];
+    let error: unknown;
     try {
-      const r = await call<{ entries: Entry[] }>('list', target);
-      if (live(g)) {
-        entries = r.entries
-          .filter((e) => safe(e.name))
-          .sort(
-            (a, b) =>
-              Number(b.directory) - Number(a.directory) ||
-              a.name.localeCompare(b.name),
-          );
-        if (target !== path) {
-          savedCopies = [];
-          progress = '';
-          filter = '';
-          folder = '';
-        }
-        page = 0;
-        browsed = true;
-        path = target;
-        location = target;
-        collision = false;
+      for (const [mode, items] of groups) {
+        const reply = await call<{ failed: typeof failed }>(api, host, {
+          action: 'chmod',
+          paths: items.map((row) => join(at, row.name)),
+          mode,
+        });
+        failed.push(...reply.failed);
       }
     } catch (e) {
-      if (live(g)) {
-        if (browsed) location = path;
-        fail(e, () => void browse(target));
-      }
-    } finally {
-      if (live(g)) busy = false;
+      error = e;
     }
+    if (dead) return;
+    if (folder.loading !== null) await reread();
+    else if (path === at) await folder.refresh();
+    if (error) refused('Could not change the permissions.', error);
+    else if (failed.length)
+      notice = {
+        text: `Could not change ${shown(lastName(failed[0].path))}${failed.length > 1 ? ` and ${failed.length - 1} more` : ''}. ${shownPath(failed[0].error)}`,
+      };
   }
-  function stage(files: File[]) {
-    if (locked || !files.length) return;
-    error = '';
+  function recursive(modes: { files: number; folders: number }) {
+    const asked = changing;
+    changing = undefined;
+    if (!asked) return;
+    const items = asked.items.filter((row) => row.kind !== 'link');
+    review('permissions', asked.folder, items, modes);
+  }
+
+  // --- The editor -------------------------------------------------------------
+
+  let editing = $state.raw<{ file: Opened; key: string }>(),
+    dirty = $state(false);
+  async function edit(row: Row) {
+    if (!path || !usable || opening) return;
+    notice = undefined;
+    const mine = ++openings;
+    opening = row.key;
+    const at = path;
     try {
-      if (files.length > 10000)
-        throw new Error('Select at most 10,000 entries');
-      queue = files.map((file) => {
-        const relative = file.webkitRelativePath || file.name;
-        if (relative.split('/').some((s) => !safe(s)))
-          throw new Error('Invalid relative path');
-        if (file.size > 8388608)
-          throw new Error(`${file.name}: exceeds 8 MiB limit`);
-        return { path: relative, file };
+      const file = await call<Opened>(api, host, {
+        action: 'readText',
+        path: join(at, row.name),
       });
-      collision = false;
-      savedCopies = [];
-      progress = '';
+      // A later open, Retry or Cancel gave this one up: it shows nothing.
+      if (!dead && mine === openings && path === at)
+        editing = { file, key: row.key };
     } catch (e) {
-      queue = [];
-      fail(e);
-    }
-  }
-  async function drop(e: DragEvent) {
-    e.preventDefault();
-    if (locked) return;
-    const g = generation;
-    const roots = Array.from(e.dataTransfer?.items || [])
-      .map((i) => i.webkitGetAsEntry?.())
-      .filter(Boolean);
-    if (!roots.length) {
-      stage(Array.from(e.dataTransfer?.files || []));
-      return;
-    }
-    busy = true;
-    error = '';
-    const next: Item[] = [];
-    async function walk(entry: any, prefix = ''): Promise<void> {
-      if (!safe(entry.name)) throw new Error('Invalid dropped path');
-      const relative = prefix + entry.name;
-      if (entry.isFile) {
-        const file: File = await new Promise((resolve, reject) =>
-          entry.file(resolve, reject),
-        );
-        if (file.size > 8388608)
-          throw new Error(`${file.name}: exceeds 8 MiB limit`);
-        next.push({ path: relative, file });
-      } else {
-        next.push({ path: relative });
-        const reader = entry.createReader();
-        for (;;) {
-          const batch: any[] = await new Promise((resolve, reject) =>
-            reader.readEntries(resolve, reject),
-          );
-          if (!batch.length) break;
-          for (const child of batch) await walk(child, relative + '/');
-        }
-      }
-      if (next.length > 10000) throw new Error('Select at most 10,000 entries');
-    }
-    try {
-      for (const root of roots) await walk(root);
-      if (live(g)) {
-        queue = next;
-        collision = false;
-        savedCopies = [];
-        progress = '';
-      }
-    } catch (e) {
-      if (live(g)) fail(e);
+      if (dead || mine !== openings) return;
+      refused(`Could not open ${shown(row.name)}.`, e);
+      if (notice && ['too-large', 'not-text'].includes(failure(e).code ?? ''))
+        notice = {
+          ...(notice as { text: string }),
+          actions: [{ label: 'Download', run: () => void download([row]) }],
+        };
     } finally {
-      if (live(g)) busy = false;
+      if (mine === openings) opening = undefined;
     }
   }
-  async function mkdir() {
-    if (locked || !browsed) return;
-    if (!safe(folder)) {
-      error = 'Enter a single folder name';
-      return;
-    }
-    const g = generation;
-    busy = true;
-    error = '';
+  function closeEditor() {
+    const key = editing?.key;
+    editing = undefined;
+    list?.focus(key);
+  }
+
+  // --- Transfers -------------------------------------------------------------
+
+  let filePicker = $state<HTMLInputElement>(),
+    folderPicker = $state<HTMLInputElement>();
+
+  /** Starts at once; only names that are taken ask. */
+  async function upload(
+    chosenFiles: Promise<Selection> | Selection,
+    into = path,
+  ) {
+    if (!into || !usable) return;
+    notice = undefined;
     try {
-      await call('mkdir', join(path, folder));
-      if (live(g)) folder = '';
+      const { picked, skipped } = await chosenFiles;
+      if (skipped)
+        toast({
+          text: `${counted(skipped, 'item', 'items')} cannot be uploaded and ${skipped === 1 ? 'was' : 'were'} left out.`,
+          tone: 'bad',
+          key: 'files-left-out',
+        });
+      if (!picked.length) return;
+      watch();
+      await transfers.upload(api, host, into, picked, owner);
     } catch (e) {
-      if (live(g)) fail(e);
-    } finally {
-      if (live(g)) busy = false;
+      if (!dead) refused('Could not upload.', e);
     }
-    if (live(g) && !error) await browse(path);
   }
-  async function upload(choice: 'create' | 'replace' | 'copy' = 'create') {
-    if (busy || !queue.length || !browsed) return;
-    if (choice !== 'create' && !collision) return;
-    if (choice === 'copy' && protocol !== 'sftp') return;
-    uploadTarget ??= path;
-    const destination = uploadTarget;
-    const g = generation;
-    busy = true;
-    error = '';
-    collision = false;
-    const dirs = new Set<string>();
+  function picked(input: HTMLInputElement) {
+    let selection: Selection | Promise<Selection>;
     try {
-      while (queue.length && live(g)) {
-        const item = queue[0];
-        progress = `Uploading ${item.path} · ${queue.length} remaining`;
-        let parent = destination;
-        const parts = item.path.split('/');
-        parts.pop();
-        for (const part of parts) {
-          parent = join(parent, part);
-          if (!dirs.has(parent)) {
-            try {
-              await call('mkdir', parent);
-            } catch (e) {
-              if (status(e) !== 409) throw e;
-            }
-            dirs.add(parent);
-          }
-          if (!live(g)) return;
-        }
-        try {
-          if (item.file) {
-            const bytes = new Uint8Array(await item.file.arrayBuffer());
-            if (!live(g)) return;
-            let raw = '';
-            for (let i = 0; i < bytes.length; i += 32768)
-              raw += String.fromCharCode(...bytes.subarray(i, i + 32768));
-            const result = await call<{ saved_path?: string }>(
-              choice === 'copy' ? 'upload_copy' : 'upload',
-              join(destination, item.path),
-              {
-                data: btoa(raw),
-                replace: choice === 'replace',
-              },
-            );
-            if (live(g) && result.saved_path)
-              savedCopies = [...savedCopies, result.saved_path];
-          } else {
-            try {
-              await call('mkdir', join(destination, item.path));
-            } catch (e) {
-              if (status(e) !== 409) throw e;
-            }
-          }
-        } catch (e) {
-          if (live(g) && status(e) === 409) {
-            collision = true;
-            progress = '';
-            return;
-          }
-          throw e;
-        }
-        if (!live(g)) return;
-        queue = queue.slice(1);
-        choice = 'create';
-      }
-      if (live(g)) {
-        uploadTarget = null;
-        progress = 'Refreshing folder…';
-      }
+      selection = fromInput(input.files ?? []);
     } catch (e) {
-      if (live(g)) {
-        progress =
-          'Upload paused. Check the destination for partial files before retrying.';
-        fail(e);
-      }
-    } finally {
-      if (live(g)) busy = false;
+      selection = Promise.reject(e);
     }
-    if (live(g) && !queue.length) {
-      await browse(destination);
-      if (live(g)) progress = 'Upload complete';
-    }
+    input.value = '';
+    void upload(selection);
   }
-  async function download(entry: Entry) {
-    const g = generation;
-    busy = true;
-    error = '';
+  async function download(items: Row[]) {
+    if (!path || !usable || !items.length) return;
+    notice = undefined;
     try {
-      const r = await call<{ data: string }>(
-        'download',
-        join(path, entry.name),
+      watch();
+      await transfers.download(
+        api,
+        host,
+        items.map((row) => join(path, row.name)),
+        owner,
       );
-      if (!live(g)) return;
-      const bytes = Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0));
-      const url = URL.createObjectURL(new Blob([bytes]));
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = entry.name;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (e) {
-      if (live(g)) fail(e, () => void download(entry));
+      if (!dead) refused('Could not download.', e);
+    }
+  }
+
+  // The upload of this tab that waits for an answer, only where it is seen.
+  const asked = $derived(
+    width
+      ? transfers.rows.find(
+          (row) =>
+            row.state === 'conflict' && transfers.askers.get(row.id) === owner,
+        )
+      : undefined,
+  );
+  const askedTitle = $derived.by(() => {
+    if (!asked) return '';
+    const n = asked.conflictsTotal;
+    const files = asked.conflicts.every((c) => c.kind === 'file');
+    const all = files ? asked.files[1] : 0;
+    const of = all >= n ? ` of ${all.toLocaleString()}` : '';
+    const noun = files ? (all >= n && all > 1 ? 'files' : 'file') : 'item';
+    return `${n.toLocaleString()}${of} ${of || n === 1 ? noun : `${noun}s`} already ${n === 1 ? 'exists' : 'exist'} in ${shownPath(asked.folder)}`;
+  });
+  function decided(all?: Choice, files?: Record<string, Choice>) {
+    if (asked) void transfers.decide(api, asked.id, { all, files });
+  }
+
+  // --- Dragging ----------------------------------------------------------------
+
+  const DRAG = 'application/x-termix-files';
+  /** The folder a drag would land in, and the row that stands for it. */
+  let drag = $state.raw<{
+    into: string;
+    key?: string;
+    external: boolean;
+  }>();
+  function lift(row: Row, data: DataTransfer) {
+    if (!path || !folder.protocol) return;
+    if (!folder.selected.has(row.key)) folder.selected = new Set();
+    const items = targets(row);
+    clipboard.drag = {
+      host: key,
+      protocol: folder.protocol,
+      folder: path,
+      paths: items.map((item) => join(path, item.name)),
+    };
+    data.effectAllowed = 'move';
+    data.setData(DRAG, String(items.length));
+  }
+  /** Where the pointer is, if something may be dropped there. */
+  function landing(event: DragEvent) {
+    const types = event.dataTransfer?.types;
+    const external = !!types?.includes('Files');
+    const own = !!types?.includes(DRAG) && clipboard.drag;
+    if (!path || !usable || editing || (!external && !own)) return;
+    if (own && (own.host !== key || own.protocol !== folder.protocol)) return;
+    const at = (event.target as Element)
+      .closest('.ui-row')
+      ?.querySelector<HTMLElement>('[data-row]')?.dataset.row;
+    const row = rows.find((r) => r.key === at);
+    if (row?.usable && isFolder(row)) {
+      const into = join(path, row.name);
+      if (!own || !own.paths.includes(into))
+        return { into, key: row.key, external };
+    }
+    // The pane itself. A move within one folder is none.
+    if (external || (own && own.folder !== path))
+      return { into: path, external };
+  }
+  function dragover(event: DragEvent) {
+    const found = landing(event);
+    drag = found;
+    if (!found) {
+      // Refused here: left alone, the browser would open a dropped file in
+      // place of the page.
+      if (event.dataTransfer?.types.includes('Files')) {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'none';
+      }
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer!.dropEffect = found.external ? 'copy' : 'move';
+  }
+  function dragleave(event: DragEvent) {
+    const to = event.relatedTarget as Node | null;
+    if (!(event.currentTarget as Node).contains(to)) drag = undefined;
+  }
+  function drop(event: DragEvent) {
+    const found = landing(event);
+    drag = undefined;
+    // A file beside every target must not replace the page.
+    if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+    if (!found) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (found.external) void upload(fromDrop(event.dataTransfer!), found.into);
+    else if (clipboard.drag) void move(clipboard.drag.paths, found.into);
+    clipboard.drag = undefined;
+  }
+
+  let renaming = $state<{ key: string; draft: string; busy: boolean }>();
+  let replacing = $state.raw<{
+    from: string;
+    to: string;
+    name: string;
+    size: number;
+    modified?: number | null;
+  }>();
+  function rename(row: Row | undefined) {
+    if (!row?.usable) return;
+    notice = undefined;
+    renaming = { key: row.key, draft: shown(row.name), busy: false };
+  }
+  async function submitRename(replace?: typeof replacing) {
+    const row = rows.find((r) => r.key === renaming?.key);
+    if (!renaming || renaming.busy || !row || !path) return;
+    const name = renaming.draft;
+    // Unchanged, also where the screen leaves characters out.
+    if (name === row.name || name === shown(row.name)) {
+      renaming = undefined;
+      return list?.focus(row.key);
+    }
+    const bad = badName(name);
+    if (bad) {
+      notice = { text: bad };
+      return;
+    }
+    const from = join(path, row.name),
+      to = join(path, name);
+    renaming.busy = true;
+    notice = undefined;
+    try {
+      const entry = await call<Entry>(api, host, {
+        action: 'rename',
+        from,
+        to,
+        ...(replace
+          ? { replace: { size: replace.size, modified: replace.modified } }
+          : {}),
+      });
+      if (dead) return;
+      replacing = undefined;
+      renaming = undefined;
+      // Another folder may be on screen by now.
+      if (parent(from) !== path) return;
+      folder.put({ ...entry, key: entry.name }, row.key);
+      list?.focus(entry.name);
+    } catch (e) {
+      if (dead || !renaming) return;
+      renaming.busy = false;
+      replacing = undefined;
+      const error = failure(e);
+      if (error.code !== 'exists') return refused('Could not rename.', e);
+      const { kind, size = 0, modified } = error.body;
+      const found = { from, to, name, size, modified };
+      // Only a file takes the place of a file.
+      const can = kind === 'file' && row.kind === 'file';
+      notice = {
+        text: `${kind === 'folder' ? 'A folder' : kind === 'file' ? 'A file' : 'An item'} named ${shown(name)} already exists.`,
+        actions: can
+          ? [{ label: 'Replace…', run: () => (replacing = found) }]
+          : [],
+      };
+    }
+  }
+  $effect(() => {
+    if (!renaming) untrack(() => (notice = undefined));
+  });
+
+  let creating = $state<{
+    kind: 'folder' | 'file';
+    name: string;
+    error: string;
+    busy: boolean;
+  }>();
+  function create(kind: 'folder' | 'file') {
+    creating = { kind, name: '', error: '', busy: false };
+  }
+  async function submitCreate() {
+    const made = creating,
+      at = path;
+    if (!made || made.busy || !at) return;
+    made.error = badName(made.name) ?? '';
+    if (made.error) return;
+    made.busy = true;
+    try {
+      const entry = await call<Entry>(api, host, {
+        action: made.kind === 'folder' ? 'mkdir' : 'create',
+        path: join(at, made.name),
+      });
+      if (dead) return;
+      creating = undefined;
+      if (path === at) {
+        folder.filter = '';
+        folder.put({ ...entry, key: entry.name });
+        await tick();
+        list?.focus(entry.name);
+      }
+    } catch (e) {
+      if (dead) return;
+      const error = failure(e);
+      if (ASKS.includes(error.code ?? '')) {
+        creating = undefined;
+        ask(error);
+      } else if (creating) {
+        creating.busy = false;
+        creating.error = error.message;
+      }
+    }
+  }
+
+  // --- Cut and paste -----------------------------------------------------------
+
+  const mine = $derived(
+    clipboard.cut?.host === key && clipboard.cut.protocol === folder.protocol
+      ? clipboard.cut
+      : undefined,
+  );
+  const cutKeys = $derived(
+    new Set(mine && mine.folder === path ? mine.paths.map(lastName) : []),
+  );
+  function cut(items: Row[]) {
+    if (!path || !folder.protocol || !items.length) return;
+    clipboard.cut = {
+      host: key,
+      protocol: folder.protocol,
+      folder: path,
+      paths: items.map((row) => join(path, row.name)),
+    };
+  }
+  /** A move that waits for answers about names that are taken. */
+  let moving = $state.raw<{
+    paths: string[];
+    into: string;
+    conflicts: Conflict[];
+    decisions: Record<string, unknown>;
+    round: number;
+  }>();
+  /** How many items are being moved right now. */
+  let sending = $state(0);
+  async function move(
+    paths: string[],
+    into: string,
+    decisions: Record<string, unknown> = {},
+    round = 0,
+  ) {
+    // A second paste would ask for what the first one has moved already.
+    if (sending) return;
+    notice = undefined;
+    sending = paths.length;
+    try {
+      const reply = await call<Moved>(api, host, {
+        action: 'move',
+        paths,
+        folder: into,
+        ...(round ? { decisions } : {}),
+      }).finally(() => (sending = 0));
+      if (dead) return;
+      if (reply.conflicts.length) {
+        const { conflicts } = reply;
+        moving = { paths, into, conflicts, decisions, round: round + 1 };
+        return;
+      }
+      if (clipboard.cut?.paths === paths) clipboard.cut = undefined;
+      const { moved, failed } = reply;
+      if (moved.length)
+        toast({
+          text: `Moved ${moved.length} ${moved.length === 1 ? 'item' : 'items'} to ${shown(lastName(into))}.`,
+          action: { label: 'Undo', run: () => void undo(moved) },
+          key: 'files-moved',
+        });
+      await reread();
+      if (failed.length)
+        notice = {
+          text: `Could not move ${shown(lastName(failed[0].path))}${failed.length > 1 ? ` and ${failed.length - 1} more` : ''}. ${shownPath(failed[0].error)}`,
+        };
+    } catch (e) {
+      if (!dead) refused('Could not move.', e);
+    }
+  }
+  const movingTitle = $derived.by(() => {
+    if (!moving) return '';
+    const n = moving.conflicts.length;
+    return `${n} of ${moving.paths.length} ${moving.paths.length === 1 ? 'item' : 'items'} already ${n === 1 ? 'exists' : 'exist'} in ${shownPath(moving.into)}`;
+  });
+  function answerMove(all?: Choice, each?: Record<string, Choice>) {
+    const asked = moving;
+    if (!asked) return;
+    moving = undefined;
+    const decisions = { ...asked.decisions };
+    for (const c of asked.conflicts) {
+      const choice = each?.[lastName(c.path)] ?? all ?? 'skip';
+      // To replace, the values of what was shown go back.
+      decisions[c.path] =
+        choice !== 'replace'
+          ? choice
+          : c.replaceable
+            ? { size: c.size, modified: c.modified }
+            : 'skip';
+    }
+    void move(asked.paths, asked.into, decisions, asked.round);
+  }
+  let picking = $state.raw<{ from: string; paths: string[] }>();
+  function moveTo(items: Row[]) {
+    if (!path || !items.length) return;
+    picking = { from: path, paths: items.map((row) => join(path, row.name)) };
+  }
+  async function undo(moved: Moved['moved']) {
+    let failed: unknown;
+    // Without `replace`: an old name that was taken meanwhile stays taken.
+    for (const item of moved) {
+      try {
+        await call(api, host, {
+          action: 'rename',
+          from: item.to,
+          to: item.from,
+        });
+      } catch (e) {
+        failed = e;
+      }
+    }
+    if (dead) return;
+    await reread();
+    if (failed) refused('Could not undo the move.', failed);
+  }
+  function paste(into = path) {
+    if (mine && into) void move(mine.paths, into);
+  }
+
+  async function copy(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast({ text: 'Path copied.', key: 'files-copy' });
+    } catch {
+      toast({
+        text: 'Could not copy the path.',
+        tone: 'bad',
+        key: 'files-copy',
+      });
+    }
+  }
+
+  // --- Menus and keys ----------------------------------------------------------
+
+  const isFolder = (row: Row) =>
+    row.kind === 'folder' || (row.kind === 'link' && row.linkFolder);
+  /** What an action is about: the selection, else the row in use. */
+  function targets(row?: Row) {
+    // A row that the filter hides is not the row in use.
+    const active = row ?? folder.visible.find((r) => r.key === folder.active);
+    const items = chosen.length ? chosen : active ? [active] : [];
+    return items.filter((item) => item.usable);
+  }
+  function activate(row: Row) {
+    if (!row.usable || !path) return;
+    if (isFolder(row)) void enter(join(path, row.name), row.key);
+    else void edit(row);
+  }
+  const tools = (at: string): MenuItem[] =>
+    ssh
+      ? [
+          { label: 'Open terminal here', run: () => onterminal(host, at) },
+          { label: 'Open scripts here', run: () => onscripts(host, at) },
+        ]
+      : [];
+  function folderItems(): MenuItem[] {
+    const at = path;
+    if (!at) return [];
+    return [
+      { label: 'New folder…', run: () => create('folder') },
+      { label: 'New file…', run: () => create('file') },
+      {
+        label: 'Paste here',
+        disabled: !mine,
+        reason: mine ? undefined : 'Cut something first.',
+        run: () => paste(),
+      },
+      { label: 'Copy path', run: () => void copy(at) },
+      ...tools(at),
+    ];
+  }
+  function rowMenu(row: Row, at: Point) {
+    const here = path;
+    if (!here) return;
+    if (!folder.selected.has(row.key)) folder.selected = new Set();
+    const items = targets(row);
+    if (!items.length) return;
+    const one = items.length === 1 ? items[0] : undefined;
+    const full = one && join(here, one.name);
+    const dir = one && isFolder(one);
+    const menu: MenuItem[] = [];
+    if (one && dir)
+      menu.push({ label: 'Open', keys: 'Enter', run: () => activate(one) });
+    if (one && !dir)
+      menu.push({ label: 'Edit', keys: 'Enter', run: () => void edit(one) });
+    menu.push({ label: 'Download', run: () => void download(items) });
+    if (one) menu.push({ label: 'Rename', keys: 'F2', run: () => rename(one) });
+    menu.push(
+      { label: 'Move…', run: () => moveTo(items) },
+      { label: 'Cut', keys: 'Ctrl+X', run: () => cut(items) },
+      {
+        label: 'Paste here',
+        keys: 'Ctrl+V',
+        disabled: !mine,
+        reason: mine ? undefined : 'Cut something first.',
+        run: () => paste(dir ? full : here),
+      },
+      {
+        label: 'Permissions…',
+        reason: onlyLinks(items) ? 'Links are not changed.' : undefined,
+        run: () => permit(items),
+      },
+    );
+    if (full)
+      menu.push(
+        { label: 'Copy path', run: () => void copy(full) },
+        ...tools(dir ? full : here),
+      );
+    menu.push('separator', {
+      label: 'Delete…',
+      keys: 'Delete',
+      danger: true,
+      run: () => remove(items),
+    });
+    openMenu(at, menu, `Actions for ${one ? shown(one.name) : 'selection'}`);
+  }
+  const folderMenu = (at: Point) =>
+    openMenu(at, folderItems(), 'Folder actions');
+
+  function keys(event: KeyboardEvent) {
+    const mod = event.ctrlKey || event.metaKey;
+    const pressed =
+      event.key.length === 1 ? event.key.toLowerCase() : event.key;
+    // Some layouts type "/" with Shift.
+    if (event.shiftKey && pressed !== '/') return;
+    if (event.altKey) {
+      if (mod || pressed !== 'ArrowUp') return;
+      up();
+    } else if (mod) {
+      if (pressed === 'x') cut(targets());
+      else if (pressed === 'v') paste();
+      else if (pressed === 'f') filterInput?.focus();
+      else return;
+    } else if (pressed === 'Backspace') up();
+    else if (pressed === 'F5') void go(path);
+    else if (pressed === 'F2')
+      rename(folder.visible.find((r) => r.key === folder.active));
+    else if (pressed === 'Delete') remove();
+    else if (pressed === '/') filterInput?.focus();
+    else if (pressed === 'Escape' && folder.selected.size)
+      folder.selected = new Set();
+    else return;
+    event.preventDefault();
+  }
+
+  // --- Saved folders -----------------------------------------------------------
+
+  let bookmarks = $state<string[]>([]),
+    bookmarkBusy = $state(false),
+    bookmarkError = $state(''),
+    showSaved = $state(false);
+  $effect(() => {
+    refresh;
+    if (usable) untrack(() => void bookmark('list'));
+  });
+  async function bookmark(action: 'list' | 'save' | 'remove', at?: string) {
+    if (!usable || bookmarkBusy) return;
+    bookmarkBusy = true;
+    bookmarkError = '';
+    try {
+      const result = await api.request<{ paths: string[] }>('/api/bookmarks', {
+        method: 'POST',
+        body: JSON.stringify({
+          host_id: host.id,
+          address: host.address,
+          port: host.port,
+          username: host.username,
+          action,
+          ...(at === undefined ? {} : { path: at }),
+        }),
+      });
+      if (!dead) bookmarks = result.paths;
+    } catch (e) {
+      if (!dead) bookmarkError = failure(e).message;
     } finally {
-      if (live(g)) busy = false;
+      bookmarkBusy = false;
     }
   }
 </script>
 
-<section class="file-manager" aria-label={`Files for ${host.name}`}>
-  <header class="heading">
-    <FolderOpen />
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<section
+  class={['file-manager', { dropping: drag }]}
+  aria-label={`Files for ${host.name}`}
+  bind:clientWidth={width}
+  ondragenter={dragover}
+  ondragover={dragover}
+  ondragleave={dragleave}
+  ondragend={() => (drag = clipboard.drag = undefined)}
+  ondrop={drop}
+>
+  <header>
+    <FolderOpen aria-hidden="true" />
     <div class="identity">
       <h1>Files · {host.name}</h1>
       <p>{host.username}@{host.address}:{host.port}</p>
     </div>
-    {#if reviewed && valid}
-      <strong class="protocol">{protocol.toUpperCase()}</strong>
-      <button disabled={locked} onclick={reset}><Unplug />Disconnect</button>
+    {#if folder.protocol}
+      <strong class="protocol">{folder.protocol.toUpperCase()}</strong>
     {/if}
+    <Button
+      size="sm"
+      icon={Cable}
+      disabled={!usable}
+      onclick={() => {
+        askError = '';
+        question = { kind: 'settings' };
+      }}
+    >
+      Connection…
+    </Button>
   </header>
-  {#if valid && enabled && protocol === 'sftp'}
-    <details class="bookmarks" open>
-      <summary>Saved folders <span>{bookmarks.length}</span></summary>
-      {#if !bookmarks.length}
-        <p class="muted">
-          Save a folder while browsing to open it here next time.
-        </p>
-      {/if}
-      {#each bookmarks as saved (saved)}
-        <div class="bookmark-row">
-          <code title={saved}><Bookmark />{saved}</code>
-          <button
-            disabled={locked}
-            title={`Browse ${saved}`}
-            onclick={() => {
-              location = saved;
-              if (reviewed) void browse(saved);
-            }}
-          >
-            <Folder />Files
-          </button>
-          <button
-            disabled={busy}
-            title={`Start SSH in ${saved}`}
-            onclick={() => onterminal(host, saved)}
-          >
-            <Terminal />Terminal
-          </button>
-          <button
-            class="icon"
-            title="Remove bookmark"
-            aria-label={`Remove saved folder ${saved}`}
-            disabled={bookmarkBusy}
-            onclick={() => bookmark('remove', saved)}
-          >
-            <X />
-          </button>
-        </div>
-      {/each}
-    </details>
-  {/if}
-  {#if !valid}
-    <p role="alert">
-      This profile changed or was removed. Reopen Files from the current saved
-      profile.
-    </p>
-  {:else if !enabled}
-    <p role="alert">Restart with --enable-terminal to use files.</p>
-  {:else if !reviewed}
-    <form
-      class="connection"
-      onsubmit={(e) => {
-        e.preventDefault();
-        reviewed = true;
-        void browse(protocol === 'sftp' ? location : '.');
-      }}
-    >
-      <h2>Review file connection</h2>
-      {#if protocol === 'sftp'}
-        <p class="muted">
-          SFTP signs in like the terminal, with this host’s saved sign-in, and
-          shows an unknown server key for you to decide. A host set to system
-          OpenSSH needs a trusted key and a sign-in without a prompt.
-        </p>
-      {:else}
-        <p role="alert">
-          FTP sends passwords and files in plaintext. The password stays in
-          memory for this connection.
-        </p>
-      {/if}
-      <div class="form-row">
-        <label>
-          Protocol
-          <select
-            bind:value={protocol}
-            onchange={() => {
-              password = '';
-              location = '.';
-              error = '';
-            }}
-          >
-            <option value="sftp">SFTP (SSH)</option>
-            <option value="ftp">FTP (plaintext)</option>
-          </select>
-        </label>
-        {#if protocol === 'sftp'}
-          <label class="grow">
-            Starting folder <input required bind:value={location} />
-          </label>
-        {:else}
-          <label class="grow">
-            FTP password <input
-              type="password"
-              autocomplete="off"
-              bind:value={password}
-            />
-          </label>
-        {/if}
-        <button class="primary"><FolderOpen />Connect and browse</button>
-      </div>
-    </form>
-  {:else}
-    <form
-      class="form-row location"
-      onsubmit={(e) => {
-        e.preventDefault();
-        void browse(location);
-      }}
-    >
-      <button
-        type="button"
-        title="Parent folder"
-        disabled={locked || !browsed}
-        onclick={() => browse(join(path, '..'))}
-      >
-        <ArrowUp />Up
-      </button>
-      <input
-        class="grow"
-        required
-        aria-label="Remote folder"
-        placeholder="Remote folder"
-        bind:value={location}
-        disabled={locked}
-      />
-      <button class="primary" disabled={locked}>Go</button>
-      <button
-        type="button"
-        title="Refresh"
-        aria-label="Refresh"
-        class="icon"
-        disabled={locked}
-        onclick={() => browse(browsed ? path : location)}
-      >
-        <RefreshCw />
-      </button>
-    </form>
-    <div class="file-toolbar">
-      {#if browsed}
-        <nav
-          class="breadcrumbs"
-          aria-label="Remote folder breadcrumbs"
-          title={`Current folder: ${path}`}
-        >
-          {#each breadcrumbs as part, i}
-            {#if i}<ChevronRight />{/if}
-            <button
-              disabled={locked}
-              aria-current={i === breadcrumbs.length - 1
-                ? 'location'
-                : undefined}
-              title={part.target}
-              onclick={() => browse(part.target)}
-            >
-              {part.label}
-            </button>
-          {/each}
-        </nav>
-      {:else}
-        <span class="muted grow">
-          {busy ? 'Opening folder…' : 'Browse a folder to get started.'}
-        </span>
-      {/if}
-      {#if protocol === 'sftp'}
-        <button
-          disabled={busy ||
-            !browsed ||
-            bookmarkBusy ||
-            bookmarks.includes(path)}
-          onclick={() => bookmark('save', path)}
-        >
-          {#if bookmarks.includes(path)}<BookmarkCheck />Folder saved{:else}<Bookmark
-            />Save folder{/if}
-        </button>
-        <button
-          disabled={busy || !browsed}
-          onclick={() => onterminal(host, path)}
-        >
-          <Terminal />Open terminal here
-        </button>
-        <button
-          disabled={locked || !browsed}
-          title="Open saved scripts for this host. New scripts start in this folder."
-          onclick={() => onscripts(host, path)}
-        >
-          <Code />Open scripts
-        </button>
-      {/if}
-    </div>
-    {#if error}<p role="alert">{error}</p>{/if}
-    {#if error && cause?.message === error}
-      <!-- Signing in by listing is safe; a paused upload keeps its own button. -->
-      <SshActions
-        code={cause.code}
-        hostKey={cause.hostKey}
-        disabled={busy}
-        onsignin={uploadTarget === null
-          ? (cause.again ?? (() => void browse(browsed ? path : location)))
-          : undefined}
-        onretry={cause.again}
-      />
-    {/if}
-    <div
-      class="file-drop"
-      role="region"
-      aria-label="Upload files and folders"
-      ondragover={(e) => e.preventDefault()}
-      ondrop={drop}
-    >
-      <CloudUpload />
-      <div class="grow">
-        <h2>Drop files or folders</h2>
-        <p class="muted">Review before uploading · 8 MiB per file</p>
-      </div>
-      <label class="picker">
-        Choose files<input
-          type="file"
-          multiple
-          disabled={locked}
-          onchange={(e) => {
-            stage(Array.from(e.currentTarget.files || []));
-            e.currentTarget.value = '';
-          }}
+  <div class={['browse', { away: editing }]}>
+    {#if !valid}
+      <p role="alert">
+        This profile changed or was removed. Reopen Files from the current saved
+        profile.
+      </p>
+    {:else if !enabled}
+      <p role="alert">Restart with --enable-terminal to use files.</p>
+    {:else}
+      <div class="bar">
+        <Button
+          size="sm"
+          iconOnly
+          icon={ArrowUp}
+          label="Up"
+          disabled={!path || path === '/'}
+          onclick={up}
         />
-      </label>
-      <label class="picker">
-        Choose folder<input
-          type="file"
-          multiple
-          webkitdirectory
-          disabled={locked}
-          onchange={(e) => {
-            stage(Array.from(e.currentTarget.files || []));
-            e.currentTarget.value = '';
-          }}
+        <Button
+          size="sm"
+          iconOnly
+          icon={RefreshCw}
+          label="Refresh"
+          busy={folder.loading !== null && !!folder.listing}
+          onclick={again}
         />
-      </label>
-    </div>
-    {#if queue.length}
-      <div class="review">
-        <h2>Review upload to {uploadTarget ?? path}</h2>
-        <p class="muted">
-          {protocol.toUpperCase()} · {host.username}@{host.address}:{host.port}
-        </p>
-        <ul>
-          {#each queue.slice(0, 100) as item}<li>
-              {item.path}
-              {item.file ? `(${item.file.size} bytes)` : '(folder)'}
-            </li>{/each}
-        </ul>
-        {#if queue.length > 100}<p>Showing the first 100 entries.</p>{/if}
-        {#if collision}
-          <p role="alert">
-            {protocol === 'ftp'
-              ? `FTP requires permission to create or replace ${queue[0].path}.`
-              : `${queue[0].path} already exists.`}
-          </p>
-        {/if}
-        <div class="actions">
-          {#if collision}
-            {#if protocol === 'sftp' && queue[0].file}
-              <button
-                class="primary"
-                disabled={busy}
-                onclick={() => upload('copy')}
-              >
-                <CopyPlus />Keep both
-              </button>
-            {/if}
-            <button disabled={busy} onclick={skip}>Skip file</button>
-            <button
-              class="replace"
-              disabled={busy}
-              onclick={() => upload('replace')}
-            >
-              {protocol === 'ftp' ? 'Create or replace file' : 'Replace file'}
-            </button>
-          {:else}
-            <button
-              class="primary"
-              disabled={busy || !browsed}
-              onclick={() => upload()}
-            >
-              Upload {queue.length}
-              {queue.length === 1 ? 'entry' : 'entries'}
-            </button>
-          {/if}
-          <button disabled={busy} onclick={clearQueue}>Cancel queue</button>
-        </div>
-      </div>
-    {/if}
-    {#if busy || progress}<p role="status">{progress || 'Working…'}</p>{/if}
-    {#each savedCopies as saved}<p role="status">Saved copy: {saved}</p>{/each}
-    {#if browsed}
-      <div class="listing-tools">
-        <label class="search grow">
-          <Search /><input
+        <PathBar {path} ongo={(to) => void go(to)} />
+        <div class="filter">
+          <TextInput
+            bind:value={folder.filter}
+            bind:ref={filterInput}
             type="search"
-            placeholder="Filter this folder"
+            size="sm"
+            prefix={Search}
+            clearable
             aria-label="Filter this folder"
-            bind:value={filter}
-            oninput={() => (page = 0)}
+            placeholder="Filter"
+            onkeydown={(event) => {
+              if (event.key === 'Escape' && !folder.filter) list?.focus();
+              else if (event.key === 'Enter' || event.key === 'ArrowDown') {
+                event.preventDefault();
+                list?.focus();
+              }
+            }}
           />
-        </label>
-        <form
-          class="form-row"
-          onsubmit={(e) => {
-            e.preventDefault();
-            void mkdir();
-          }}
+        </div>
+        <Menu
+          label="New"
+          items={() => [
+            {
+              label: 'Folder…',
+              icon: FolderPlus,
+              run: () => create('folder'),
+            },
+            { label: 'File…', icon: FilePlus, run: () => create('file') },
+          ]}
         >
-          <input
-            class="grow"
-            aria-label="New folder"
-            placeholder="New folder"
-            bind:value={folder}
-            disabled={locked}
-          />
-          <button disabled={locked || !folder}>
-            <FolderPlus />Create folder
-          </button>
-        </form>
-      </div>
-      {#if filtered.length > pageSize}
-        <nav aria-label="Folder pages" class="pages">
-          <button disabled={!page} onclick={() => page--}>Previous</button>
-          <span>
-            {page * pageSize + 1}–{page * pageSize + visible.length} of {filtered.length}
-          </span>
-          <button
-            disabled={(page + 1) * pageSize >= filtered.length}
-            onclick={() => page++}
+          {#snippet trigger(props)}
+            <Button {...props} size="sm" icon={FolderPlus} disabled={!path}>
+              New
+            </Button>
+          {/snippet}
+        </Menu>
+        <Menu
+          label="Upload"
+          items={() => [
+            { label: 'Files…', run: () => filePicker?.click() },
+            { label: 'Folder…', run: () => folderPicker?.click() },
+          ]}
+        >
+          {#snippet trigger(props)}
+            <Button {...props} size="sm" icon={Upload} disabled={!path}>
+              Upload
+            </Button>
+          {/snippet}
+        </Menu>
+        <input
+          bind:this={filePicker}
+          type="file"
+          multiple
+          hidden
+          data-testid="upload-files"
+          onchange={(event) => picked(event.currentTarget)}
+        />
+        <input
+          bind:this={folderPicker}
+          type="file"
+          multiple
+          hidden
+          webkitdirectory
+          data-testid="upload-folder"
+          onchange={(event) => picked(event.currentTarget)}
+        />
+        {#if ssh}
+          <Button
+            size="sm"
+            icon={Bookmark}
+            expanded={showSaved}
+            onclick={() => (showSaved = !showSaved)}
           >
-            Next
-          </button>
-        </nav>
-      {/if}
-      <table>
-        <thead><tr><th>Name</th><th>Size</th><th>Action</th></tr></thead>
-        <tbody>
-          {#each visible as entry}
-            <tr>
-              <td>
-                {#if entry.directory}
-                  <button
-                    class="folder"
-                    disabled={locked}
-                    onclick={() => browse(join(path, entry.name))}
-                  >
-                    <Folder />{entry.name}
-                  </button>
-                {:else}<span class="filename">
-                    <FileIcon />{entry.name}
-                  </span>{/if}
-              </td>
-              <td>{entry.directory ? 'Folder' : `${entry.size} B`}</td>
-              <td>
-                {#if !entry.directory}
-                  <button
-                    class="download"
-                    title={`Download ${entry.name}`}
-                    aria-label={`Download ${entry.name}`}
-                    disabled={busy}
-                    onclick={() => download(entry)}
-                  >
-                    <Download /><span>Download</span>
-                  </button>
-                {/if}
-              </td>
-            </tr>
+            Saved folders
+          </Button>
+        {/if}
+        <Button
+          size="sm"
+          icon={ListOrdered}
+          expanded={transfers.open}
+          onclick={() => (transfers.open = !transfers.open)}
+        >
+          Transfers {transfers.rows.length}
+        </Button>
+        <Menu label="Folder actions" items={folderItems} placement="bottom-end">
+          {#snippet trigger(props)}
+            <Button
+              {...props}
+              size="sm"
+              iconOnly
+              icon={Ellipsis}
+              label="Folder actions"
+              disabled={!path}
+            />
+          {/snippet}
+        </Menu>
+      </div>
+
+      {#if ssh && showSaved}
+        <div class="bookmarks panel">
+          {#if bookmarkError}<p role="alert">{bookmarkError}</p>{/if}
+          {#if !bookmarks.length}
+            <p>Save a folder while browsing to open it here next time.</p>
+          {/if}
+          {#each bookmarks as saved (saved)}
+            <div class="bookmark-row">
+              <code title={shownPath(saved)}>{shownPath(saved)}</code>
+              <Button size="sm" onclick={() => void go(saved)}>Open</Button>
+              <Button size="sm" onclick={() => onterminal(host, saved)}>
+                Terminal
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                iconOnly
+                icon={X}
+                label="Remove saved folder {shownPath(saved)}"
+                disabled={bookmarkBusy}
+                onclick={() => void bookmark('remove', saved)}
+              />
+            </div>
           {/each}
-        </tbody>
-      </table>
-      {#if !visible.length && !busy}
-        <p class="empty">
-          {filter ? 'No matching items.' : 'This directory is empty.'}
-        </p>
+          <Button
+            size="sm"
+            icon={path && bookmarks.includes(path) ? BookmarkCheck : Bookmark}
+            disabled={!path || bookmarkBusy || bookmarks.includes(path)}
+            onclick={() => void bookmark('save', path)}
+          >
+            {path && bookmarks.includes(path)
+              ? 'Folder saved'
+              : 'Add this folder'}
+          </Button>
+        </div>
+      {/if}
+      {#if folder.protocol === 'ftp'}
+        <Banner tone="warn">
+          Not encrypted: passwords and files can be read on the network.
+        </Banner>
+      {/if}
+      {#if notice}
+        <Banner tone="bad" ondismiss={() => (notice = undefined)}>
+          {notice.text}
+          {#snippet actions()}
+            {#each notice?.actions ?? [] as action}
+              <Button size="sm" onclick={action.run}>{action.label}</Button>
+            {/each}
+          {/snippet}
+        </Banner>
+      {/if}
+      {#if folder.error}
+        <Banner
+          tone={lost ? 'warn' : 'bad'}
+          title={lost ? 'Connection lost' : 'Could not open this folder'}
+        >
+          {folder.error.message}
+          {#snippet actions()}
+            {#if lost}
+              <Button size="sm" onclick={again}>Reconnect</Button>
+            {:else}
+              <SshActions
+                code={folder.error?.code}
+                hostKey={folder.error?.hostKey}
+                onsignin={again}
+                onretry={again}
+              />
+              {#if folder.error?.code === 'password-required' || folder.error?.code === 'login-rejected'}
+                <Button
+                  size="sm"
+                  onclick={() => (question = { kind: 'password' })}
+                >
+                  Enter password
+                </Button>
+              {:else if folder.error?.code === 'plain-ftp-unconfirmed'}
+                <Button
+                  size="sm"
+                  onclick={() => folder.error && ask(folder.error)}
+                >
+                  Use FTP without encryption…
+                </Button>
+              {:else if folder.error?.code?.startsWith('certificate-')}
+                <Button
+                  size="sm"
+                  onclick={() => folder.error && ask(folder.error)}
+                >
+                  Review certificate
+                </Button>
+              {:else if folder.error?.code === 'encryption-unavailable'}
+                <Button
+                  size="sm"
+                  onclick={() => (question = { kind: 'settings' })}
+                >
+                  Connection…
+                </Button>
+              {:else if folder.error?.code === 'not-found' && folder.error?.target}
+                <Button size="sm" onclick={() => void go()}>
+                  Go to home folder
+                </Button>
+                <Button size="sm" onclick={again}>Retry</Button>
+              {:else if !isRetryable(folder.error?.code) && !/^(auth-|host-key-)/.test(folder.error?.code ?? '')}
+                <Button size="sm" onclick={again}>Retry</Button>
+              {/if}
+            {/if}
+          {/snippet}
+        </Banner>
+      {/if}
+
+      {#if folder.loading !== null && waiting.current === 'message'}
+        <Banner tone="info">
+          {long
+            ? 'This is taking longer than usual.'
+            : `Still working… ${folder.listing ? 'waiting for' : 'connecting to'} ${host.address}`}
+          {#snippet actions()}
+            {#if long}
+              <Button size="sm" onclick={retry}>Retry</Button>
+            {/if}
+            <Button size="sm" onclick={stopReading}>Cancel</Button>
+          {/snippet}
+        </Banner>
+      {/if}
+
+      {#if folder.listing}
+        <div
+          class={['contents', { offline: lost }]}
+          aria-busy={folder.loading !== null || undefined}
+        >
+          {#if folder.loading !== null}
+            <div
+              class="progress"
+              role="progressbar"
+              aria-label="Opening folder"
+            ></div>
+          {/if}
+          <FileList
+            bind:this={list}
+            bind:renaming
+            {folder}
+            {opening}
+            over={drag?.key}
+            ondrag={lift}
+            cut={cutKeys}
+            onopen={activate}
+            onmenu={rowMenu}
+            onfoldermenu={folderMenu}
+            onrename={() => void submitRename()}
+            onkey={keys}
+          >
+            {#snippet empty()}
+              {#if folder.filter && rows.length}
+                <EmptyState title="No items match {shown(folder.filter)}">
+                  {#snippet actions()}
+                    <Button
+                      onclick={() => {
+                        folder.filter = '';
+                        list?.focus();
+                      }}
+                    >
+                      Clear filter
+                    </Button>
+                  {/snippet}
+                </EmptyState>
+              {:else if !folder.error && folder.loading === null && !folder.more}
+                <EmptyState
+                  title="This folder is empty. Drop files here or choose Upload."
+                />
+              {/if}
+            {/snippet}
+          </FileList>
+        </div>
+        {#if chosen.length}
+          <div class="selection" role="group" aria-label="Selection">
+            <span>
+              {chosen.length} selected · {bytes(
+                chosen.reduce(
+                  (sum, row) => sum + (row.kind === 'file' ? row.size : 0),
+                  0,
+                ),
+              )}
+            </span>
+            <Button size="sm" onclick={() => void download(targets())}>
+              Download
+            </Button>
+            <Button size="sm" onclick={() => moveTo(targets())}>Move…</Button>
+            <Button
+              size="sm"
+              reason={onlyLinks(targets())
+                ? 'Links are not changed.'
+                : undefined}
+              onclick={() => permit()}
+            >
+              Permissions…
+            </Button>
+            <Button size="sm" onclick={() => remove()}>Delete…</Button>
+            <Button size="sm" onclick={() => cut(targets())}>Cut</Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onclick={() => (folder.selected = new Set())}
+            >
+              Clear selection
+            </Button>
+          </div>
+        {/if}
+        <p class="status" role="status">{status}</p>
+      {:else if held}
+        <EmptyState title="Not connected">
+          {#snippet actions()}
+            <Button variant="primary" onclick={() => (held = false)}>
+              Connect
+            </Button>
+          {/snippet}
+        </EmptyState>
+      {:else if folder.loading !== null}
+        <Skeleton rows={6} label="Loading files" />
       {/if}
     {/if}
+  </div>
+  {#if editing}
+    <Editor
+      {api}
+      {host}
+      opened={editing.file}
+      {usable}
+      off={valid && !enabled ? 'Terminal access is off.' : undefined}
+      onclose={closeEditor}
+      onsaved={(saved) => {
+        if (parent(saved) === path) void folder.refresh();
+      }}
+      ondirty={(value) => (dirty = value)}
+      onfailed={(error) => {
+        if (ASKS.includes(error.code ?? '')) ask(error);
+      }}
+      onterminal={ssh ? (at) => onterminal(host, at) : undefined}
+    />
   {/if}
-  {#if error && !reviewed}<p role="alert">{error}</p>{/if}
+  <!-- Also in a tab whose profile changed: the queue is the page's. -->
+  {#if transfers.open && enabled}
+    <TransferDrawer {api} {owner} />
+  {/if}
+  {#if drag}
+    <p class="drop" aria-live="polite">
+      {drag.external ? 'Drop to upload to' : 'Drop to move to'}
+      <strong>{shown(lastName(drag.into))}</strong>
+    </p>
+  {/if}
 </section>
+
+<Connection
+  {question}
+  {host}
+  protocol={folder.protocol}
+  busy={asking}
+  error={askError}
+  onanswer={answered}
+  ontrust={(sha256) => void settle({ action: 'trustCertificate', sha256 })}
+  onforget={(sha256) => void settle({ action: 'forgetCertificate', sha256 })}
+  onask={(next) => {
+    askError = '';
+    question = next;
+  }}
+  oncancel={() => (question = undefined)}
+/>
+
+{#if changing}
+  <Permissions
+    items={changing.items}
+    onchmod={(groups) => void chmod(groups)}
+    onrecursive={recursive}
+    onclose={() => (changing = undefined)}
+  />
+{/if}
+
+{#if reviewing}
+  <Review
+    request={reviewing}
+    {api}
+    {host}
+    onrefused={(error) => {
+      reviewing = undefined;
+      refused('Could not check what to do.', error);
+    }}
+    onclose={() => (reviewing = undefined)}
+  />
+{/if}
+
+<Dialog
+  open={!!creating}
+  title={creating?.kind === 'file' ? 'New file' : 'New folder'}
+  busy={creating?.busy}
+  onclose={() => (creating = undefined)}
+>
+  {#if creating}
+    <Field label="Name" error={creating.error}>
+      {#snippet children(control)}
+        <TextInput
+          {...control}
+          bind:value={
+            () => creating?.name ?? '',
+            (name) => creating && (creating.name = name)
+          }
+          onenter={() => void submitCreate()}
+        />
+      {/snippet}
+    </Field>
+  {/if}
+  {#snippet footer()}
+    <Button disabled={creating?.busy} onclick={() => (creating = undefined)}>
+      Cancel
+    </Button>
+    <Button
+      variant="primary"
+      busy={creating?.busy}
+      onclick={() => void submitCreate()}
+    >
+      {creating?.kind === 'file' ? 'Create file' : 'Create folder'}
+    </Button>
+  {/snippet}
+</Dialog>
+
+<Conflicts
+  open={!!asked}
+  title={askedTitle}
+  items={asked?.conflicts ?? []}
+  total={asked?.conflictsTotal ?? 0}
+  cancel="Cancel upload"
+  subject={asked?.id ?? ''}
+  onanswer={decided}
+  oncancel={() => asked && void transfers.cancel(api, asked.id)}
+/>
+
+<Conflicts
+  open={!!moving}
+  title={movingTitle}
+  items={moving?.conflicts.map((c) => ({
+    path: lastName(c.path),
+    replaceable: c.replaceable,
+  })) ?? []}
+  total={moving?.conflicts.length ?? 0}
+  cancel="Cancel"
+  subject="move {moving?.round}"
+  onanswer={answerMove}
+  oncancel={() => (moving = undefined)}
+/>
+
+<MovePicker
+  open={!!picking}
+  {api}
+  {host}
+  from={picking?.from ?? ''}
+  paths={picking?.paths ?? []}
+  onmove={(into) => {
+    const paths = picking?.paths;
+    picking = undefined;
+    if (paths) void move(paths, into);
+  }}
+  onclose={() => (picking = undefined)}
+/>
+
+<ConfirmDialog
+  open={!!replacing}
+  title="Replace {shown(replacing?.name ?? '')}?"
+  body="The existing file ({bytes(replacing?.size ?? 0)}{replacing?.modified
+    ? `, changed ${relativeTime(replacing.modified * 1000)}`
+    : ''}) is permanently overwritten."
+  verb="Replace file"
+  busy={renaming?.busy}
+  onconfirm={() => void submitRename(replacing)}
+  oncancel={() => (replacing = undefined)}
+/>
 
 <style>
   .file-manager {
-    --faint: #a6a8a1;
-    padding: 16px;
-    font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-4);
     box-sizing: border-box;
     height: 100%;
     min-width: 0;
+    min-height: 0;
+    padding: var(--inset);
     overflow: auto;
-    overflow-wrap: anywhere;
-    container-type: inline-size;
   }
-  .file-manager :global(svg) {
-    width: 14px;
-    height: 14px;
-  }
-  .heading,
-  .file-toolbar,
-  .bookmark-row,
-  .form-row,
-  .file-drop,
-  .listing-tools,
-  .pages,
-  .actions {
+  header,
+  .bar,
+  .selection {
     display: flex;
-    gap: 8px;
-    align-items: center;
     flex-wrap: wrap;
-  }
-  .heading {
-    padding-bottom: 12px;
-    gap: 12px;
-    border-bottom: 1px solid var(--line);
-  }
-  .heading :global(svg:first-child),
-  .file-drop > :global(svg) {
-    color: var(--accent);
-  }
-  .heading > :global(svg),
-  .file-drop > :global(svg) {
-    width: 22px;
-    height: 22px;
+    align-items: center;
+    gap: var(--s-4);
+    flex: none;
+    min-width: 0;
   }
   .identity {
-    flex: 1 1 180px;
+    flex: 1;
     min-width: 0;
+    overflow-wrap: anywhere;
   }
-  .identity p,
-  .file-drop p,
-  .connection p,
-  .bookmarks p {
-    color: var(--faint);
-    margin-top: 3px;
-  }
-  .identity h1 {
-    font-size: 16px;
+  h1,
+  p {
     margin: 0;
   }
-  .protocol {
-    font-size: 11px;
-    letter-spacing: 0.06em;
-    color: var(--accent);
+  h1 {
+    font: var(--fw-title) var(--fs-title) / var(--lh-title) var(--font-mono);
   }
-  .form-row {
-    align-items: flex-end;
+  .identity p,
+  .status {
+    color: var(--c-text-2);
+    font-size: var(--fs-caption);
   }
-  .grow {
-    flex: 1 1 160px;
-    min-width: 0;
+  .filter {
+    flex: 0 1 14rem;
+    min-width: 8rem;
   }
-  .connection,
-  .review,
-  .bookmarks {
-    margin: 12px 0;
-    padding: 12px;
-    background: var(--panel);
-    border: 1px solid var(--line);
-  }
-  .connection {
-    padding: 12px;
-  }
-  .connection .form-row {
-    margin-top: 12px;
-  }
-  .connection label {
-    display: grid;
-    gap: 7px;
-    color: var(--faint);
-  }
-  input,
-  select {
-    height: 32px;
-    max-width: 100%;
-    color: var(--text);
-  }
-  button,
-  .picker {
-    min-height: 32px;
-    padding: 6px 10px;
-    display: inline-flex;
-    gap: 7px;
-    align-items: center;
-    justify-content: center;
-  }
-  button:not(.primary),
-  .picker {
-    background: var(--field);
-    border: 1px solid #353631;
-    color: #d7d8d3;
-  }
-  button:not(.primary):enabled:hover,
-  .picker:hover {
-    background: #2b2c29;
-    border-color: #51534b;
-  }
-  .picker {
-    position: relative;
-  }
-  .picker:focus-within {
-    outline: 1px solid var(--accent);
-  }
-  .picker:has(input:disabled) {
-    opacity: 0.4;
-  }
-  .picker input {
-    position: absolute;
-    inset: 0;
-    opacity: 0;
-    width: 100%;
-    height: 100%;
-    cursor: pointer;
-  }
-  .icon {
-    width: 32px;
-    padding: 0;
-  }
-  .bookmarks {
-    max-height: 202px;
+  .panel {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--s-3);
+    flex: none;
+    max-height: 35%;
     overflow: auto;
-    padding: 10px 14px;
-    background: var(--sidebar);
-  }
-  summary {
-    font-weight: 600;
-    cursor: pointer;
-    line-height: 20px;
-  }
-  summary span {
-    margin-left: 6px;
-    color: var(--accent);
+    padding: var(--s-4);
+    border: var(--border-width) solid var(--c-line);
+    border-radius: var(--r-2);
   }
   .bookmark-row {
-    gap: 6px;
-    border-top: 1px solid var(--line);
-    padding-top: 6px;
-    margin-top: 6px;
-  }
-  .bookmark-row code,
-  .filename {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--s-3);
+    align-self: stretch;
     min-width: 0;
-    flex: 1 1 150px;
-    white-space: pre-wrap;
-    font: inherit;
   }
-  .bookmark-row code :global(svg),
-  .folder :global(svg) {
-    color: var(--accent);
-  }
-  .bookmark-row button,
-  .download {
-    min-height: 27px;
-    font-size: 11px;
-    padding: 4px 8px;
-  }
-  .location {
-    flex-wrap: nowrap;
-    align-items: center;
-    margin: 12px 0;
-  }
-  .file-toolbar {
-    margin: 10px 0;
-  }
-  .breadcrumbs {
-    display: flex;
-    align-items: center;
-    flex: 1 1 160px;
-    gap: 2px;
+  .bookmark-row code {
+    flex: 1;
     min-width: 0;
-    overflow: auto;
-  }
-  .breadcrumbs button,
-  .folder,
-  .download {
-    background: none !important;
-    border-color: transparent !important;
-  }
-  .breadcrumbs button {
-    padding: 0 5px;
-    flex-shrink: 0;
-    font-size: 11px;
-    color: var(--muted);
-    white-space: pre;
-  }
-  .breadcrumbs :global(svg) {
-    color: #6e7068;
-  }
-  .breadcrumbs button[aria-current],
-  .breadcrumbs button:hover,
-  .folder:hover,
-  .download:hover {
-    color: var(--accent);
-  }
-  .file-drop {
-    gap: 10px;
-    border: 1px dashed #494b42;
-    background: #131411;
-    margin: 12px 0;
-    padding: 12px;
-  }
-  .file-drop h2 {
-    font-size: 11px;
-  }
-  .file-drop p {
-    font-size: 11px;
-  }
-  .review {
-    border-left: 2px solid var(--accent);
-  }
-  .review ul {
-    list-style: none;
-    padding: 0;
-    margin: 10px 0;
-    max-height: 128px;
-    overflow: auto;
-    color: #e5e6e1;
+    overflow-wrap: anywhere;
     white-space: pre-wrap;
   }
-  .review li {
-    padding: 3px 0;
-  }
-  .review .replace {
-    color: #ffa9a0;
-  }
-  [role='alert'] {
-    color: #ffb185;
-    margin: 10px 0;
-  }
-  [role='status'] {
-    color: #c3d9ae;
-    margin: 5px 0;
-  }
-  .listing-tools {
-    justify-content: space-between;
-    margin: 14px 0 10px;
-  }
-  .search {
+  .contents {
     position: relative;
-    flex: 1 1 120px;
-    max-width: 350px;
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 12rem;
+    border: var(--border-width) solid var(--c-line);
+    border-radius: var(--r-2);
+    overflow: hidden;
   }
-  .search :global(svg) {
+  .offline {
+    opacity: 0.55;
+  }
+  .progress {
     position: absolute;
-    left: 10px;
-    top: 9px;
-    color: var(--muted);
+    inset: 0 0 auto;
+    z-index: var(--z-sticky);
+    height: 2px;
+    background: var(--c-accent);
   }
-  .search input {
-    padding-left: 31px;
-    width: 100%;
+  .status {
+    flex: none;
   }
-  .pages {
-    justify-content: flex-end;
-    margin: 10px 0;
+  .file-manager {
+    position: relative;
   }
-  .pages span {
-    font-size: 11px;
-    color: var(--muted);
+  .browse {
+    display: contents;
   }
-  table {
-    width: 100%;
-    text-align: left;
-    border-collapse: collapse;
-    table-layout: fixed;
+  .browse.away {
+    display: none;
   }
-  td,
-  th {
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--line);
-    height: 34px;
+  .dropping {
+    outline: var(--ring-width) dashed var(--c-accent);
+    outline-offset: var(--ring-inset);
   }
-  th {
-    background: var(--sidebar);
-    color: var(--muted);
-    font-size: 11px;
-  }
-  th:nth-child(2) {
-    width: 116px;
-  }
-  th:last-child {
-    width: 126px;
-  }
-  td:last-child,
-  th:last-child {
-    text-align: right;
-  }
-  td:nth-child(2),
-  .filename :global(svg) {
-    color: var(--faint);
-  }
-  tbody tr:hover {
-    background: #ffffff06;
-  }
-  .folder {
-    padding: 0;
-    min-height: 26px;
-    max-width: 100%;
-    white-space: pre-wrap;
-    text-align: left;
-  }
-  .empty {
+  .drop {
+    position: absolute;
+    inset: auto var(--inset) var(--inset);
+    z-index: var(--z-popover);
+    padding: var(--s-4);
+    border: var(--border-width) solid var(--c-accent);
+    border-radius: var(--r-2);
+    background: var(--c-raised);
     text-align: center;
-    color: var(--muted);
-    padding: 25px 10px;
-  }
-  @media (max-width: 700px) {
-    .file-manager {
-      padding: 12px;
-    }
-  }
-  @container (max-width:590px) {
-    .heading {
-      gap: 8px;
-    }
-    .identity {
-      flex-basis: calc(100% - 32px);
-    }
-    .heading button {
-      margin-left: auto;
-    }
-    .bookmarks,
-    .file-drop,
-    .connection,
-    .review {
-      padding: 10px;
-    }
-    .bookmark-row code,
-    .breadcrumbs,
-    .search,
-    .listing-tools form {
-      flex-basis: 100%;
-      max-width: 100%;
-    }
-    .connection label {
-      width: 100%;
-    }
-    .file-drop .grow {
-      flex-basis: calc(100% - 34px);
-    }
-    .form-row,
-    .file-toolbar,
-    .actions {
-      gap: 5px;
-    }
-    .file-toolbar > button,
-    .picker {
-      flex-grow: 1;
-      font-size: 11px;
-    }
-    .listing-tools .grow {
-      flex-basis: 70px;
-    }
-    .listing-tools .search {
-      flex-basis: 100%;
-    }
-    th:nth-child(2) {
-      width: 62px;
-    }
-    th:last-child {
-      width: 52px;
-    }
-    td,
-    th {
-      padding: 5px;
-    }
-    .download span {
-      display: none;
-    }
-    button,
-    .picker {
-      padding: 6px 7px;
-      min-height: 34px;
-      gap: 5px;
-    }
-    .location button:first-child :global(svg) {
-      display: none;
-    }
+    pointer-events: none;
   }
 </style>

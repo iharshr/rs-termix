@@ -1,0 +1,44 @@
+// The areas of the window and the way between them by keyboard. `R/desktop/keys.rs`
+// holds the chords; here the key and the place that has the focus reach it.
+
+// One row of the shortcut sheet.
+export struct HelpRow { text: string, keys: string }
+
+export global ShellUi {
+    // `area` is -1 before anything else sees the key, -2 after, else the area that
+    // holds the focus. True if the key is used.
+    callback shortcut(event: KeyEvent, area: int) -> bool;
+    // Tab from the entry that has the focus.
+    callback step();
+    // A page was opened: focus its first useful control.
+    callback open-pane();
+    // What is to get the focus: "area:0", "pane:ID", "banner:ID", "header:ID",
+    // "rail:3", "tool:1", "status:2" or "tab:ID".
+    in-out property <string> enter;
+    in property <[HelpRow]> help;
+}
+
+// Stands before what it leads into, in the order of the items. It takes no place.
+export component Entry inherits FocusScope {
+    in property <string> name;
+    property <bool> wanted: root.name != "" && ShellUi.enter == root.name;
+    function go() {
+        ShellUi.enter = "";
+        self.focus();
+        ShellUi.step();
+    }
+    changed wanted => { if self.wanted { self.go(); } }
+    init => { if self.wanted { self.go(); } }
+    width: 0px;
+    height: 0px;
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+}
+
+// Asked while the focus is inside, before the control sees the key.
+export component KeyArea inherits FocusScope {
+    in property <int> area;
+    focus-on-click: false;
+    focus-on-tab-navigation: false;
+    capture-key-pressed(event) => { return ShellUi.shortcut(event, root.area) ? accept : reject; }
+}

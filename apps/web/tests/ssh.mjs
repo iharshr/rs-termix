@@ -1,9 +1,10 @@
 // Sign-in questions, Save & Connect, changed host keys and reconnecting.
 // Every route is mocked: no SSH connection is made and no real key is used.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
 import { createServer } from 'vite';
-import { until } from './harness.mjs';
+import { until, closeTab } from './harness.mjs';
 
 const server = await createServer({ server: { host: '127.0.0.1', port: 0 } });
 await server.listen();
@@ -12,13 +13,22 @@ try {
   browser = await chromium.launch({
     executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome',
     headless: true,
-    args: ['--no-sandbox'],
+    // Software WebGL, so that the shipped renderer is measured too.
+    args: ['--no-sandbox', '--enable-unsafe-swiftshader'],
   });
   const page = await browser.newPage({
     viewport: { width: 1280, height: 850 },
   });
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
+  // Without WebGL the DOM renderer takes over, and the tests can read it.
+  await page.addInitScript(() => {
+    const get = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+      if (type === 'webgl2' && !localStorage.getItem('test-webgl')) return null;
+      return get.call(this, type, ...rest);
+    };
+  });
   const shot = async (name) => {
     const folder = process.env.RS_TERMIX_SCREENSHOTS;
     if (folder) await page.screenshot({ path: `${folder}/ssh-${name}.png` });
@@ -40,6 +50,7 @@ try {
     dockerCalls = 0,
     saveFailure = null,
     knownHostsFile = false,
+    ticketStatus = 0,
     testReply = { json: { elapsedMs: 12, method: 'password', reused: false } };
   const answers = [],
     writes = [],
@@ -129,6 +140,11 @@ try {
     }
     if (path === '/api/terminal-ticket') {
       tickets.push(body);
+      if (ticketStatus)
+        return route.fulfill({
+          status: ticketStatus,
+          json: { error: `Refused ${ticketStatus}.` },
+        });
       return reply({ hostId: 'demo', ticket: 'synthetic' });
     }
     if (path === '/api/bookmarks') return reply({ paths: [] });
@@ -145,7 +161,7 @@ try {
         setup: { openvpn: null, openconnect: null },
       });
     }
-    if (path === '/api/files') return filesReply(route);
+    if (path === '/api/files/v2') return filesReply(route);
     if (path === '/api/docker') {
       dockerCalls++;
       return dockerFailure
@@ -176,7 +192,7 @@ try {
 
   // Add Host: few required fields, inline errors, Enter saves and connects.
   await page
-    .getByRole('navigation', { name: 'Workspace navigation' })
+    .getByRole('navigation', { name: 'Main' })
     .getByRole('button', { name: 'Add host', exact: true })
     .click();
   const form = page.getByRole('form', { name: 'Host details' });
@@ -190,20 +206,29 @@ try {
       const message = node.getAttribute('aria-describedby');
       return document.getElementById(message)?.textContent.trim();
     });
-  assert.equal(await describedBy('#host-address'), 'Enter the server address.');
-  assert(!(await form.locator('#host-folder').isVisible()));
+  assert.equal(
+    await describedBy('[id$="-host-address"]'),
+    'Enter the server address.',
+  );
+  assert(!(await form.locator('[id$="-host-folder"]').isVisible()));
   // The next invalid field takes over, and Enter submits from any field.
-  await form.locator('#host-address').fill('demo.invalid');
-  await form.locator('#host-address').press('Enter');
+  await form.locator('[id$="-host-address"]').fill('demo.invalid');
+  await form.locator('[id$="-host-address"]').press('Enter');
   await until(async () => (await focused()) === 'Username', 'username focus');
-  assert.equal(await describedBy('#host-username'), 'Enter the username.');
-  await form.locator('#host-username').fill('demo');
-  await form.locator('#host-port').fill('70000');
-  await form.locator('#host-username').press('Enter');
+  assert.equal(
+    await describedBy('[id$="-host-username"]'),
+    'Enter the username.',
+  );
+  await form.locator('[id$="-host-username"]').fill('demo');
+  await form.locator('[id$="-host-port"]').fill('70000');
+  await form.locator('[id$="-host-username"]').press('Enter');
   await until(async () => (await focused()) === 'Port', 'port focus');
-  assert.equal(await describedBy('#host-port'), 'Use a port from 1 to 65535.');
+  assert.equal(
+    await describedBy('[id$="-host-port"]'),
+    'Use a port from 1 to 65535.',
+  );
   assert.equal(writes.length, 0);
-  await form.locator('#host-port').fill('22');
+  await form.locator('[id$="-host-port"]').fill('22');
   // Save & Connect is on screen without scrolling, at both widths.
   const fits = async (width) => {
     await page.setViewportSize({ width, height: 800 });
@@ -234,30 +259,34 @@ try {
     );
   };
   await fits(1280);
-  for (const id of ['#host-address', '#host-username', '#host-port'])
+  for (const id of [
+    '[id$="-host-address"]',
+    '[id$="-host-username"]',
+    '[id$="-host-port"]',
+  ])
     await assert.doesNotReject(async () => {
       const box = await form.locator(id).boundingBox();
       assert(box.y + box.height < 700, id);
     });
   await fits(390);
-  const optional = form.getByText('Advanced · name, folder, tags, pin');
+  const optional = form.getByText('Organize · name, folder, tags, pin');
   await optional.click();
   await fits(390);
   await fits(1280);
   await optional.click();
   await page.setViewportSize({ width: 1280, height: 850 });
-  assert.equal(await form.locator('#host-port').inputValue(), '22');
+  assert.equal(await form.locator('[id$="-host-port"]').inputValue(), '22');
   await form.getByRole('radio', { name: 'Private key' }).check();
   await button(form, 'Save').click();
   await form.getByText(/Paste or choose a private key, or pick/).waitFor();
-  const paste = form.locator('#private-key-paste');
+  const paste = form.locator('[id$="-private-key-paste"]');
   assert.equal(await paste.getAttribute('aria-invalid'), 'true');
   assert.match(
-    await describedBy('#private-key-paste'),
+    await describedBy('[id$="-private-key-paste"]'),
     /Paste or choose a private key/,
   );
   await form.getByRole('radio', { name: 'Password', exact: true }).check();
-  const password = form.locator('#host-password');
+  const password = form.locator('[id$="-host-password"]');
   await password.fill('synthetic-password');
   await form.getByRole('checkbox', { name: 'Remember on this device' }).check();
   await shot('add-host');
@@ -310,6 +339,13 @@ try {
   const trust = page.getByRole('dialog', { name: 'Trust this server?' });
   await trust.getByText('SHA256:first-use').waitFor();
   await trust.getByText('ssh-ed25519').waitFor();
+  // Each fingerprint stands beside its label, to be compared.
+  const term = await trust
+    .locator('dt', { hasText: 'Fingerprint' })
+    .boundingBox();
+  const value = await trust.getByText('SHA256:first-use').boundingBox();
+  assert(Math.abs(term.y - value.y) < term.height, 'label beside fingerprint');
+  assert(value.x > term.x + term.width, 'fingerprint after its label');
   const trustButton = button(trust, 'Trust and connect');
   assert(await trustButton.isDisabled(), 'trust is not available at once');
   // Still typing, before and after the button becomes available.
@@ -323,13 +359,23 @@ try {
   await page.waitForTimeout(200);
   assert(await trust.isVisible());
   assert.equal(answers.length, 0, 'typing must not answer the question');
+  // Nor does a click beside it.
+  await page.mouse.click(5, 5);
+  await page.waitForTimeout(200);
+  assert(await trust.isVisible(), 'a backdrop click must not cancel');
+  assert.equal(answers.length, 0);
   await shot('trust');
+  // A question is modal: no palette and no host search over it.
+  await page.keyboard.press('Control+k');
+  await page.keyboard.press('/');
+  assert.equal(await page.locator('#palette-query').count(), 0);
+  assert(await trust.isVisible());
   await trustButton.click();
   await trust.waitFor({ state: 'hidden' });
   assert.deepEqual(answers.at(-1), { type: 'trust' });
 
   // Nobody is typing: the button gets the focus after a moment.
-  await button(page, 'Close demo.invalid tab').focus();
+  await page.getByRole('tab', { name: 'demo.invalid', exact: true }).focus();
   ask({
     id: 'key-again',
     kind: 'host-key',
@@ -347,7 +393,7 @@ try {
   assert.equal(answers.length, 2);
   assert.deepEqual(answers.at(-1), { type: 'trust' });
 
-  await button(page, 'Close demo.invalid tab').focus();
+  await page.getByRole('tab', { name: 'demo.invalid', exact: true }).focus();
   ask({
     id: 'held',
     kind: 'host-key',
@@ -413,8 +459,16 @@ try {
     const dialog = page.locator('dialog.ssh-prompt[open]');
     await dialog.waitFor();
     assert.equal(
-      await dialog.getAttribute('aria-labelledby'),
-      'ssh-prompt-title',
+      await dialog.evaluate((node) =>
+        document
+          .getElementById(node.getAttribute('aria-labelledby'))
+          .textContent.trim(),
+      ),
+      {
+        password: 'Password required',
+        passphrase: 'Key passphrase required',
+        interactive: 'The server asks a question',
+      }[kind],
     );
     const field = dialog.locator('input');
     // During the guard window: swallowed, and Tab does not move in.
@@ -444,7 +498,7 @@ try {
     assert(await inElsewhere(), 'focus returns');
   }
   // Nobody typing: the field gets the focus, but only after the window.
-  await button(page, 'Close demo.invalid tab').focus();
+  await page.getByRole('tab', { name: 'demo.invalid', exact: true }).focus();
   ask({ id: 'early', kind: 'password', retry: false, canRemember: false });
   const early = page.locator('dialog.ssh-prompt[open]');
   await early.waitFor();
@@ -464,7 +518,7 @@ try {
   await early.waitFor({ state: 'hidden' });
   assert.deepEqual(answers.at(-1), { type: 'cancel' });
   await elsewhere.evaluate((node) => node.remove());
-  await button(page, 'Close demo.invalid tab').focus();
+  await page.getByRole('tab', { name: 'demo.invalid', exact: true }).focus();
 
   ask({ id: 'pw', kind: 'password', retry: true, canRemember: true });
   const passwordDialog = page.getByRole('dialog', {
@@ -548,6 +602,9 @@ try {
     'the banner must not move the terminal',
   );
   assert((await rows.innerText()).includes('earlier'));
+  // The touch keys (shown with a coarse pointer) stay while the link is down.
+  const keyBar = pane.locator('[aria-label="Terminal keys"]');
+  assert.equal(await keyBar.count(), 1, 'keys while reconnecting');
   const binary = () => sent.filter((m) => typeof m !== 'string');
   let before = binary().length;
   await pane.locator('.xterm-helper-textarea').focus();
@@ -560,6 +617,23 @@ try {
     .getByText('Connection lost. Press Enter to reconnect.')
     .waitFor();
   await pane.getByRole('status', { name: 'Connection lost' }).waitFor();
+  assert.equal(await keyBar.count(), 1, 'keys while lost');
+  // By keyboard alone: out of the terminal to Reconnect, then to the rail.
+  const inside = (selector) =>
+    page.evaluate(
+      (selector) => !!document.activeElement.closest(selector),
+      selector,
+    );
+  await pane.locator('.xterm-helper-textarea').focus();
+  await page.keyboard.press('Control+Shift+L');
+  assert.equal(await focused(), 'Reconnect now');
+  await page.keyboard.press('Shift+Tab');
+  assert(await inside('.tab-tools'));
+  await page.keyboard.press('Shift+Tab');
+  assert(await inside('.tab-scroll'));
+  for (let i = 0; i < 6 && !(await inside('.rail')); i++)
+    await page.keyboard.press('Shift+Tab');
+  assert(await inside('.rail'));
   before = binary().length;
   await pane.locator('.xterm-helper-textarea').focus();
   await page.keyboard.press('Enter');
@@ -599,6 +673,38 @@ try {
   );
   state({ state: 'open' });
   await banner.waitFor({ state: 'hidden' });
+
+  // In a terminal the table's chords stay here, all other keys go out.
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const screenInput = pane.locator('.xterm-helper-textarea');
+  await screenInput.focus();
+  const frames = binary().length;
+  await page.keyboard.press('Control+Shift+F');
+  const needle = pane.getByRole('textbox', { name: 'Find in terminal' });
+  await needle.fill('EARLIER');
+  await pane.getByText('1 of 1', { exact: true }).waitFor();
+  await needle.fill('absent');
+  await pane.getByText('No matches').waitFor();
+  await page.keyboard.press('Escape');
+  await needle.waitFor({ state: 'detached' });
+  await page.keyboard.press('Control+Shift+A');
+  await page.keyboard.press('Control+Shift+C');
+  await until(
+    async () =>
+      (await page.evaluate(() => navigator.clipboard.readText())).includes(
+        'earlier output',
+      ),
+    'copy',
+  );
+  await page.keyboard.press('Control+Shift+K');
+  await page.locator('#palette-query').waitFor();
+  await page.keyboard.press('Escape');
+  await page.locator('#palette-query').waitFor({ state: 'detached' });
+  assert.equal(binary().length, frames, 'the chords send nothing');
+  await screenInput.focus();
+  await page.keyboard.press('Control+k');
+  await until(() => binary().length === frames + 1, 'Ctrl+K');
+  assert.equal(binary().at(-1).toString(), '\x0b', 'Ctrl+K is the program’s');
 
   // A large paste travels in pieces.
   before = binary().length;
@@ -653,7 +759,7 @@ try {
   assert.equal(forgot().length, 0, 'typing must not forget the key');
   await page.keyboard.press('Escape');
   await warning.waitFor({ state: 'hidden' });
-  await button(page, 'Close demo.invalid tab').focus();
+  await page.getByRole('tab', { name: 'demo.invalid', exact: true }).focus();
   await button(banner, 'Forget old key…').click();
   await warning.getByText('SHA256:stored').waitFor();
   await shot('changed-key');
@@ -694,7 +800,7 @@ try {
   // Closing a live session asks first; the banner's Close does not.
   state({ state: 'open' });
   await pane.getByRole('status', { name: 'Terminal open' }).waitFor();
-  await button(page, 'Close demo.invalid tab').click();
+  await closeTab(page, 'demo.invalid');
   const closing = page.getByRole('dialog', { name: 'Close this session?' });
   await button(closing, 'Keep open').click();
   assert.equal(await page.locator('.terminal-pane').count(), 1);
@@ -741,7 +847,6 @@ try {
     });
   };
   await button(page, 'Browse files on demo.invalid').click();
-  await button(page, 'Connect and browse').click();
   await passwordDialog.getByText(/· files/).waitFor();
   await passwordDialog
     .getByLabel('Password', { exact: true })
@@ -802,7 +907,7 @@ try {
 
   // Test connection, a wrong passphrase and a saved password in the editor.
   await button(page, 'Actions for demo.invalid').click();
-  await button(page, 'Edit demo.invalid').first().click();
+  await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
   await form.getByText('A password is saved on this device.').waitFor();
   const saves = writes.length;
   await button(form, 'Test connection').click();
@@ -854,7 +959,7 @@ try {
     status: 400,
     json: { error: 'The server rejected the sign-in.', code: 'auth-failed' },
   };
-  await form.locator('#host-port').fill('2222');
+  await form.locator('[id$="-host-port"]').fill('2222');
   await button(form, 'Test connection').click();
   await form
     .getByRole('alert')
@@ -884,7 +989,10 @@ try {
     .filter({ hasText: 'does not unlock' })
     .waitFor();
   assert.equal(await unlock.getAttribute('aria-invalid'), 'true');
-  assert.match(await describedBy('#host-passphrase'), /does not unlock/);
+  assert.match(
+    await describedBy('[id$="-host-passphrase"]'),
+    /does not unlock/,
+  );
   assert.equal(await page.locator('.app-error').count(), 0);
   await unlock.fill('right');
   await button(form, 'Save').click();
@@ -897,7 +1005,7 @@ try {
   const editHost = async () => {
     await page.reload();
     await button(page, 'Actions for demo.invalid').click();
-    await button(page, 'Edit demo.invalid').first().click();
+    await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
     await form.waitFor();
   };
   const radio = (name) => form.getByRole('radio', { name, exact: true });
@@ -943,14 +1051,17 @@ try {
   await editHost();
   assert(await radio('Ask every time / agent').isChecked());
   await button(form, 'Forget saved password').waitFor();
-  await form.getByText('Advanced · name, folder, tags, pin').click();
-  await form.locator('#host-folder').fill('lab');
+  await form.getByText('Organize · name, folder, tags, pin').click();
+  await form.locator('[id$="-host-folder"]').fill('lab');
   await button(form, 'Forget saved password').click();
   await form
     .getByText('A password is saved on this device.')
     .waitFor({ state: 'hidden' });
-  assert(await form.locator('#host-folder').isVisible(), 'Advanced stays open');
-  assert.equal(await form.locator('#host-folder').inputValue(), 'lab');
+  assert(
+    await form.locator('[id$="-host-folder"]').isVisible(),
+    'Advanced stays open',
+  );
+  assert.equal(await form.locator('[id$="-host-folder"]').inputValue(), 'lab');
   assert.equal((await store()).folder, 'lab');
   await page.reload();
 
@@ -984,7 +1095,7 @@ try {
     }),
   ];
   await page
-    .getByRole('navigation', { name: 'Workspace navigation' })
+    .getByRole('navigation', { name: 'Main' })
     .getByRole('button', { name: 'Network', exact: true })
     .click();
   const network = page.locator('.network-view');
@@ -1047,7 +1158,7 @@ try {
   assert.equal(await button(banner, 'Forget old key…').count(), 0);
 
   await page
-    .getByRole('navigation', { name: 'Workspace navigation' })
+    .getByRole('navigation', { name: 'Main' })
     .getByRole('button', { name: 'Network', exact: true })
     .click();
   await tunnelRow('changed')
@@ -1056,7 +1167,7 @@ try {
   assert.equal(await button(network, 'Forget old key…').count(), 0);
   // Docker offers the same next steps. With --known-hosts, no forgetting.
   await page
-    .getByRole('navigation', { name: 'Workspace navigation' })
+    .getByRole('navigation', { name: 'Main' })
     .getByRole('button', { name: 'Docker', exact: true })
     .click();
   const docker = page.locator('.docker-view');
@@ -1089,6 +1200,289 @@ try {
   await docker.getByRole('button', { name: 'Refresh' }).click();
   await docker.getByText('Docker unknown key.').waitFor();
   await docker.getByText(/Update that file/).waitFor();
+
+  // The terminal itself, in a new session.
+  await page.reload();
+  const before2 = sockets.length;
+  await page
+    .getByRole('button', { name: 'Connect to demo.invalid', exact: true })
+    .last()
+    .click();
+  await until(() => sockets.length === before2 + 1, 'another terminal');
+  const write = (data) => sockets.at(-1).send(Buffer.from(data));
+  state({ state: 'open' });
+  await pane.getByRole('status', { name: 'Terminal open' }).waitFor();
+  const lines = () =>
+    pane
+      .locator('.xterm-rows > div')
+      .evaluateAll((all) =>
+        all.map((row) => row.textContent.replace(/\u00a0/g, ' ').trimEnd()),
+      );
+
+  // The runtime's separator after a reconnect, byte for byte: the message is
+  // directly below the old output, on the main screen.
+  const literal = (
+    await readFile(
+      new URL('../../../crates/runtime/src/terminal.rs', import.meta.url),
+      'utf8',
+    )
+  ).match(/const SEPARATOR: &\[u8\] = b"([\s\S]*?)";/)[1];
+  const separator = literal
+    .replace(/\\\r?\n\s*/g, '')
+    .replace(/\\x([0-9a-f]{2})/g, (_, hex) =>
+      String.fromCharCode(parseInt(hex, 16)),
+    )
+    .replace(/\\r/g, '\r')
+    .replace(/\\n/g, '\n');
+  const MARK = '--- Reconnected. This is a new shell. ---';
+  const program =
+    '\x1b[H\x1b[2Jfull screen\x1b[3;7r\x1b[?1000h\x1b[?2004h\x1b[10;1Hstatus';
+  const numbered = (count) =>
+    Array.from({ length: count }, (_, i) => `line ${i}`).join('\r\n');
+  for (const [name, output, last] of [
+    ['half-full screen', numbered(12), 'line 11'],
+    ['scroll region', 'one\r\ntwo\x1b[3;7r\x1b[2;4H', 'two'],
+    ['1049', `one\r\ntwo\x1b[?1049h${program}`, 'two'],
+    ['47', `one\r\ntwo\x1b7\x1b[?47h${program}`, 'two'],
+    ['full history', numbered(12000), 'line 11999'],
+  ]) {
+    write('\x1bc' + output + separator);
+    let screen = [];
+    await until(
+      async () => {
+        screen = await lines();
+        const at = screen.indexOf(MARK);
+        return at > 0 && screen[at - 1] === last;
+      },
+      `separator after ${name}: ${JSON.stringify(screen)}`,
+    );
+    assert(!screen.includes('full screen'), name);
+  }
+  // 10,000 lines of history, and no more.
+  await pane.locator('.xterm-helper-textarea').focus();
+  await page.keyboard.press('Control+Shift+F');
+  await needle.fill('line 1999');
+  await pane.getByText('1 of 1', { exact: true }).waitFor();
+  await needle.fill('line 1500');
+  await pane.getByText('No matches').waitFor();
+  await needle.fill('line 1199');
+  await pane.getByText('10 of 10', { exact: true }).waitFor();
+  await button(pane, 'Previous match').click();
+  await pane.getByText('9 of 10', { exact: true }).waitFor();
+  await button(pane, 'Next match').click();
+  await pane.getByText('10 of 10', { exact: true }).waitFor();
+  await button(pane, 'Close find').click();
+
+  const row = await pane.locator('.xterm-rows > div').first().boundingBox();
+  assert(Math.abs(row.height - 17) <= 1, `row height ${row.height}`);
+
+  // A link is opened only after the whole address was shown and confirmed.
+  await page.evaluate(() => {
+    window.opened = [];
+    window.open = (...args) => (window.opened.push(args), null);
+  });
+  const links = page.getByRole('dialog', { name: 'Open this link?' });
+  const clickFirstRow = async (ctrl) => {
+    await page.mouse.move(row.x + 200, row.y + 100);
+    await page.mouse.move(row.x + 12, row.y + row.height / 2);
+    if (ctrl) await page.keyboard.down('Control');
+    await page.mouse.down();
+    await page.mouse.up();
+    if (ctrl) await page.keyboard.up('Control');
+  };
+  const osc8 = (url) => `\x1b]8;;${url}\x1b\\label\x1b]8;;\x1b\\`;
+  for (const [text, href] of [
+    [
+      'https://example.invalid/a/long/path?q=1',
+      'https://example.invalid/a/long/path?q=1',
+    ],
+    [osc8('https://named.invalid/'), 'https://named.invalid/'],
+  ]) {
+    write('\x1bc' + text);
+    await until(async () => !!(await lines())[0], 'link text');
+    await clickFirstRow(false);
+    await page.waitForTimeout(200);
+    assert.equal(await links.count(), 0, 'a plain click only selects');
+    await clickFirstRow(true);
+    await links.getByText(href, { exact: true }).waitFor();
+    await button(links, 'Cancel').click();
+    await links.waitFor({ state: 'hidden' });
+    assert.deepEqual(await page.evaluate(() => window.opened), []);
+  }
+  await clickFirstRow(true);
+  await button(links, 'Copy link').click();
+  await until(
+    async () =>
+      (await page.evaluate(() => navigator.clipboard.readText())) ===
+      'https://named.invalid/',
+    'link copied',
+  );
+  await clickFirstRow(true);
+  await button(links, 'Open').click();
+  assert.deepEqual(await page.evaluate(() => window.opened), [
+    ['https://named.invalid/', '_blank', 'noopener,noreferrer'],
+  ]);
+  write('\x1bc' + osc8('file:///etc/hostname'));
+  await until(async () => (await lines())[0] === 'label', 'file link');
+  await clickFirstRow(true);
+  await page.waitForTimeout(200);
+  assert.equal(await links.count(), 0, 'only http and https');
+
+  // Several changes of size in a row tell the program once.
+  const sizes = () =>
+    sent.filter((m) => typeof m === 'string' && m.startsWith('{"cols"')).length;
+  await page.waitForTimeout(200);
+  const sizesBefore = sizes();
+  await pane.locator('.terminal-surface').evaluate(async (surface) => {
+    for (let width = 700; width >= 500; width -= 50) {
+      surface.style.width = `${width}px`;
+      await new Promise((done) => setTimeout(done, 20));
+    }
+  });
+  await page.waitForTimeout(300);
+  assert.equal(sizes(), sizesBefore + 1, 'one resize message');
+  // A few pixels that change neither columns nor rows are not news.
+  const widen = async (width) => {
+    await pane
+      .locator('.terminal-surface')
+      .evaluate((surface, width) => (surface.style.width = width), width);
+    await page.waitForTimeout(300);
+  };
+  await widen('600px');
+  const settled = sizes();
+  await widen('600.5px');
+  assert.equal(sizes(), settled, 'no message for an unchanged size');
+  await pane
+    .locator('.terminal-surface')
+    .evaluate((surface) => (surface.style.width = ''));
+
+  // Keys for a touch screen; Ctrl holds for the next key.
+  const keys = pane.getByRole('toolbar', { name: 'Terminal keys' });
+  assert(!(await keys.isVisible()), 'only with a coarse pointer');
+  const touch = await page.context().newCDPSession(page);
+  await touch.send('Emulation.setTouchEmulationEnabled', {
+    enabled: true,
+    maxTouchPoints: 5,
+  });
+  await keys.waitFor();
+  write('\x1bc');
+  await pane.locator('.xterm-helper-textarea').focus();
+  const typed = binary().length;
+  for (const name of ['Esc', 'Tab', 'Up arrow'])
+    await button(keys, name).click();
+  await button(keys, 'Ctrl').click();
+  await page.keyboard.type('c');
+  await button(keys, 'Ctrl').click();
+  await button(keys, 'Left arrow').click();
+  await page.keyboard.type('c');
+  await until(() => binary().length === typed + 6, 'touch keys');
+  assert.deepEqual(binary().slice(typed).map(String), [
+    '\x1b',
+    '\t',
+    '\x1b[A',
+    '\x03',
+    '\x1b[1;5D',
+    'c',
+  ]);
+  await touch.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await keys.waitFor({ state: 'hidden' });
+
+  // 10 MiB of text, and Ctrl+C in the middle of it.
+  const chunk = Buffer.from(
+    Array.from(
+      { length: 819 },
+      (_, i) => `${i} ${'synthetic output '.repeat(5)}`.slice(0, 78) + '\r\n',
+    ).join(''),
+  );
+  const flood = async (renderer) => {
+    await pane.locator('.xterm-helper-textarea').focus();
+    await page.evaluate(() => {
+      window.longest = 0;
+      new PerformanceObserver((list) => {
+        for (const entry of list.getEntries())
+          window.longest = Math.max(window.longest, entry.duration);
+      }).observe({ type: 'longtask' });
+    });
+    const from = binary().length;
+    const received = (pattern) =>
+      binary()
+        .slice(from)
+        .some((m) => pattern.test(m.toString()));
+    const started = performance.now();
+    for (let i = 0; i < 160; i++) sockets.at(-1).send(chunk);
+    // The terminal answers this once it has read everything before it.
+    sockets.at(-1).send(Buffer.from('\x1b[6n'));
+    const pressedAt = performance.now();
+    await page.keyboard.press('Control+c');
+    await until(() => received(/\x03/), 'Ctrl+C');
+    const interrupt = Math.round(performance.now() - pressedAt);
+    while (!received(/\x1b\[\d+;\d+R/)) {
+      assert(performance.now() - started < 60000, `${renderer}: not read`);
+      await page.waitForTimeout(20);
+    }
+    const elapsed = Math.round(performance.now() - started);
+    const longest = Math.round(await page.evaluate(() => window.longest));
+    console.log(
+      `10 MiB, ${renderer}: ${elapsed} ms, longest task ${longest} ms, Ctrl+C ${interrupt} ms`,
+    );
+    // Twice the budget, as for every timing that runs in CI.
+    assert(elapsed <= 6000, `${renderer}: ${elapsed} ms`);
+    assert(longest <= 200, `${renderer}: ${longest} ms task`);
+    assert(interrupt <= 400, `${renderer}: Ctrl+C ${interrupt} ms`);
+  };
+  await flood('DOM renderer');
+
+  // The side panel ends a session without a button of the pane.
+  await page
+    .getByRole('navigation', { name: 'Main' })
+    .getByRole('button', { name: 'Connections', exact: true })
+    .click();
+  await button(page, 'Disconnect demo.invalid').click();
+  await pane.getByRole('status', { name: 'Disconnected' }).waitFor();
+  // The startup flag is named only when access was refused.
+  for (const [status, hinted] of [
+    [400, false],
+    [403, true],
+  ]) {
+    ticketStatus = status;
+    await button(pane, 'Reconnect').click();
+    const alert = pane.getByRole('alert').filter({ hasText: `${status}.` });
+    await alert.waitFor();
+    assert.equal(
+      (await alert.innerText()).includes('--enable-terminal'),
+      hinted,
+      `${status}`,
+    );
+  }
+  ticketStatus = 0;
+
+  // The same with WebGL, where this Chrome has it.
+  await page.evaluate(() => localStorage.setItem('test-webgl', '1'));
+  await page.reload();
+  const before3 = sockets.length;
+  await page
+    .getByRole('button', { name: 'Connect to demo.invalid', exact: true })
+    .last()
+    .click();
+  await until(() => sockets.length === before3 + 1, 'WebGL terminal');
+  state({ state: 'open' });
+  await pane.getByRole('status', { name: 'Terminal open' }).waitFor();
+  await pane.locator('.xterm-screen canvas').first().waitFor();
+  await flood('WebGL renderer');
+  // A lost context hands the screen, with its text, to the DOM renderer.
+  write('\x1bckept across the loss');
+  await pane.locator('.xterm-screen canvas').evaluateAll((all) => {
+    for (const canvas of all)
+      canvas
+        .getContext('webgl2')
+        ?.getExtension('WEBGL_lose_context')
+        ?.loseContext();
+  });
+  await until(
+    async () => (await lines())[0] === 'kept across the loss',
+    'DOM renderer after context loss',
+  );
+  await page.evaluate(() => localStorage.removeItem('test-webgl'));
 
   const stored = await page.evaluate(() =>
     JSON.stringify([{ ...localStorage }, { ...sessionStorage }]),

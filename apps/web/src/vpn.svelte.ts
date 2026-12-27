@@ -16,6 +16,7 @@ export const isBusy = (stage: VpnStage | undefined) =>
 let status = $state.raw<VpnStatus | null>(null),
   profiles = $state(0),
   received = $state(0);
+let tunnels = $state(0);
 export const vpn = {
   get status() {
     return status;
@@ -23,6 +24,10 @@ export const vpn = {
   /** How many VPN profiles are saved. */
   get profiles() {
     return profiles;
+  },
+  /** How many tunnels run. */
+  get tunnels() {
+    return tunnels;
   },
   /** When the status arrived. */
   get received() {
@@ -45,6 +50,8 @@ export function acceptVpn(at: number, next: VpnStatus | null) {
 /** All rows but one are off, because only one VPN runs at a time. */
 export function acceptRows(at: number, rows: NetworkRow[]) {
   profiles = rows.filter((row) => row.vpn).length;
+  if (at >= accepted)
+    tunnels = rows.filter((row) => !row.vpn && row.running).length;
   acceptVpn(
     at,
     rows.find((row) => row.vpn && row.vpn.stage !== 'off')?.vpn ?? null,

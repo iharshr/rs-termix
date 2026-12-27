@@ -1,0 +1,302 @@
+// Terraform and Ansible projects: the file, its form, the review and the output of a run.
+import {
+    Btn, ComboBox, PlainLabel as Label, LineEdit, PlainMuted as Muted, OutputLog, PickList,
+    ScrollView, TextEdit, ListView, Button, ButtonSize, ButtonVariant, MenuButton
+} from "widgets.slint";
+import { ConfirmDialog, DialogSize } from "kit/overlay.slint";
+import { Theme } from "tokens.slint";
+import { ProjectField } from "types.slint";
+
+export struct PlanRow { word:string, name:string, attributes:string, tone:int }
+
+// Terraform and Ansible. `R/desktop/projects.rs` fills it and answers `action`.
+export global ProjectsUi {
+    callback action(panel: string, name: string, arg: string);
+    // Local folders open without Git.
+    pure callback clones(string) -> bool;
+    in-out property <string> source;
+    in-out property <string> branch;
+    in-out property <[string]> files;
+    in-out property <[string]> recent;
+    in-out property <int> index: -1;
+    in-out property <string> file;
+    in-out property <string> text;
+    in-out property <string> before;
+    in-out property <string> detail: "Open a local folder or clone a GitHub repository to get started.";
+    in-out property <string> review;
+    in-out property <string> review-action;
+    in-out property <[string]> inventories;
+    in-out property <[ProjectField]> fields;
+    in-out property <bool> busy;
+    in-out property <bool> trust;
+    in-out property <bool> form: true;
+    in-out property <string> inventory;
+    in-out property <string> limit: "all";
+    in-out property <string> tags;
+    in-out property <string> output;
+    in-out property <bool> show-output;
+    in-out property <string> running;
+    in-out property <string> running-name;
+    in-out property <bool> stopping;
+    in-out property <string> tool-status;
+    in-out property <bool> checking-tools;
+    in-out property <bool> no-terraform;
+    in-out property <bool> no-ansible;
+    in-out property <bool> no-git;
+    // The action that waits for "Trust this project?".
+    in-out property <string> trust-ask;
+    in-out property <string> trust-verb;
+    in-out property <string> trust-text;
+    // The job in the editor's place.
+    in-out property <string> run-title;
+    in-out property <string> phase;
+    in-out property <string> elapsed;
+    in-out property <string> run-detail;
+    in-out property <bool> run-failed;
+    in-out property <bool> planned;
+    in-out property <string> totals;
+    in-out property <[PlanRow]> resources;
+    in-out property <bool> apply-offered;
+    in-out property <bool> apply-expired;
+    in-out property <string> apply-valid;
+    in-out property <bool> output-open;
+    // The question before a reviewed action other than a save.
+    in-out property <string> question-title;
+    in-out property <string> question-verb;
+    in-out property <[string]> question-items;
+    in-out property <bool> question-danger;
+}
+
+component RunView inherits Rectangle {
+    VerticalLayout {
+        padding:8px; spacing:6px;
+        HorizontalLayout {
+            height:28px; spacing:8px;
+            Label {
+                text:ProjectsUi.running!="" ? (ProjectsUi.phase=="" ? "Running" : ProjectsUi.phase) : ProjectsUi.run-title;
+                font-weight:700; overflow:elide; horizontal-stretch:1;
+            }
+            if ProjectsUi.running!="": Muted { text:ProjectsUi.elapsed; vertical-alignment:center; }
+            if ProjectsUi.running!="": Button {
+                text:"Cancel run"; variant:danger; size:sm; busy:ProjectsUi.stopping; busy-label:"Cancelling…";
+                clicked=>{ ProjectsUi.action("","stop",""); }
+            }
+            if ProjectsUi.running=="": Button { text:"Back to editor"; size:sm; clicked=>{ ProjectsUi.show-output=false; } }
+        }
+        Muted {
+            text:ProjectsUi.run-detail; wrap:word-wrap; max-height:52px; overflow:elide;
+            color:ProjectsUi.run-failed ? Theme.bad : Theme.text;
+        }
+        if ProjectsUi.planned && ProjectsUi.running=="": Label { text:ProjectsUi.totals; wrap:word-wrap; font-weight:700; }
+        if ProjectsUi.planned && ProjectsUi.running=="" && ProjectsUi.resources.length>0: ListView {
+            vertical-stretch:ProjectsUi.output-open ? 0 : 1; min-height:66px;
+            max-height:ProjectsUi.output-open ? 132px : 10000px;
+            for row in ProjectsUi.resources: HorizontalLayout {
+                height:22px; spacing:8px;
+                Label {
+                    width:90px; text:row.word;
+                    color:row.tone==1 ? Theme.bad : row.tone==2 ? Theme.warn : row.tone==3 ? Theme.ok : Theme.text-2;
+                }
+                Label { text:row.name; overflow:elide; horizontal-stretch:2; min-width:0px; }
+                if row.attributes!="": Muted { text:row.attributes; overflow:elide; horizontal-stretch:1; min-width:0px; }
+            }
+        }
+        if ProjectsUi.apply-offered && ProjectsUi.running=="": HorizontalLayout {
+            height:30px; spacing:8px; alignment:start;
+            Button {
+                text:"Apply this plan…"; variant:primary; busy:ProjectsUi.busy; enabled:!ProjectsUi.apply-expired;
+                reason:ProjectsUi.apply-expired ? ProjectsUi.apply-valid : "";
+                clicked=>{ ProjectsUi.action("","apply-review",""); }
+            }
+            Muted { text:ProjectsUi.apply-valid; vertical-alignment:center; }
+        }
+        if ProjectsUi.planned && ProjectsUi.running=="": HorizontalLayout {
+            height:24px; alignment:start;
+            Button {
+                text:ProjectsUi.output-open ? "Hide output" : "Show the plan output"; size:sm; variant:ghost;
+                clicked=>{ ProjectsUi.output-open = !ProjectsUi.output-open; }
+            }
+        }
+        // The log fills its parent, so it gets one of its own.
+        if ProjectsUi.running!="" || !ProjectsUi.planned || ProjectsUi.output-open || ProjectsUi.run-failed: Rectangle {
+            vertical-stretch:1; min-height:60px;
+            OutputLog {
+                text:ProjectsUi.output;
+                placeholder-text:ProjectsUi.running!="" ? "Waiting for output…" : "No output yet. Run a command to see it here.";
+            }
+        }
+    }
+}
+
+export component ProjectsPane inherits Rectangle {
+    in property <length> page-width;
+    in property <length> window-height;
+    clip:true;
+    private property <bool> saving:ProjectsUi.review!="" && ProjectsUi.review-action=="save";
+    private property <bool> terraform:ProjectsUi.file.ends-with(".tf") || ProjectsUi.file.ends-with(".tfvars");
+    private property <bool> playbook:ProjectsUi.file.ends-with(".yml") || ProjectsUi.file.ends-with(".yaml");
+    private property <string> reason:
+        root.terraform && ProjectsUi.no-terraform ? "Terraform is not installed on the computer running rs-termix. Install it, then check again. If you changed PATH, restart rs-termix first."
+        : root.playbook && ProjectsUi.no-ansible ? "Ansible is not installed on the computer running rs-termix. Install it, then check again. If you changed PATH, restart rs-termix first."
+        : ProjectsUi.text != ProjectsUi.before ? "Save this draft before running tools."
+        : ProjectsUi.running != "" ? "Wait for the running job to finish."
+        : root.playbook && ProjectsUi.inventories.length==0 ? "This project has no inventory file (hosts, inventory or .ini)."
+        : root.playbook && ProjectsUi.inventory=="" ? "Choose an inventory file."
+        : root.playbook && ProjectsUi.limit=="" ? "Enter a host limit."
+        : "";
+    private property <bool> can-run:root.reason=="" && !ProjectsUi.busy;
+    // A new list makes its ComboBox select the first file, although none is open.
+    private property <int> chosen:ProjectsUi.index;
+    changed chosen => { if ProjectsUi.index!=-1 && ProjectsUi.file=="" && !ProjectsUi.busy {ProjectsUi.index=-1;} }
+    ScrollView { VerticalLayout {
+    min-width:460px;
+    min-height:root.saving ? 420px : 640px;
+    padding:16px; spacing:8px;
+    HorizontalLayout { height:30px; spacing:8px;
+        Label { text:"Infrastructure projects"; font-size:18px; font-weight:700; }
+        Muted { text:ProjectsUi.trust ? "Trusted" : "Terraform · Ansible"; color:ProjectsUi.trust ? Theme.ok : Theme.text-2; horizontal-alignment:right; vertical-alignment:center; }
+        if ProjectsUi.trust: Button { text:"Revoke"; size:sm; variant:ghost; enabled:!ProjectsUi.busy; clicked=>{ProjectsUi.action("","revoke","");} }
+    }
+    if !root.saving: HorizontalLayout { height:32px; spacing:6px;
+        LineEdit { text<=>ProjectsUi.source; placeholder-text:root.page-width<650px ? "/path or GitHub repo" : "Absolute folder path or GitHub owner/repository"; edited(v)=>{ProjectsUi.action("","cancel","");} enabled:!ProjectsUi.busy; }
+        Btn { text:"Folder…"; enabled:!ProjectsUi.busy; clicked=>{ProjectsUi.action("","folder","");} }
+        Btn { text:"File…"; enabled:!ProjectsUi.busy; clicked=>{ProjectsUi.action("","picker","");} }
+        Btn { text:"Open / clone"; accent:true; enabled:!ProjectsUi.busy && !(ProjectsUi.no-git && ProjectsUi.clones(ProjectsUi.source)); clicked=>{ProjectsUi.action("","connect","");} }
+    }
+    // The kit button cannot cut its words short, so a label over it does.
+    if !root.saving && ProjectsUi.recent.length>0 && ProjectsUi.files.length==0: VerticalLayout { spacing:2px;
+        Muted { text:"Recent projects"; }
+        for path[i] in ProjectsUi.recent: Rectangle {
+            visible:i<5;
+            height:i<5 ? 28px : 0px;
+            if i<5: Button {
+                width:100%; height:100%;
+                label:"Open " + path; variant:ghost; enabled:!ProjectsUi.busy;
+                clicked=>{ProjectsUi.source=path;ProjectsUi.branch="";ProjectsUi.action("","connect","");}
+                Label { x:8px; width:parent.width - 16px; height:parent.height; text:path; overflow:elide; vertical-alignment:center; accessible-role:none; }
+            }
+        }
+    }
+    if !root.saving && !ProjectsUi.show-output: HorizontalLayout { height:32px; spacing:8px;
+        Muted { text:"Branch"; }
+        LineEdit { text<=>ProjectsUi.branch; placeholder-text:"Default branch"; edited(v)=>{ProjectsUi.action("","cancel","");} width:160px; enabled:!ProjectsUi.busy; }
+        Muted { text:"File"; }
+        ComboBox { model:ProjectsUi.files; current-index<=>ProjectsUi.index; enabled:!ProjectsUi.busy; selected(i)=>{ProjectsUi.action("","read",i);} }
+    }
+    if !root.saving && !ProjectsUi.show-output: HorizontalLayout { height:32px; spacing:8px;
+        Btn { text:ProjectsUi.form ? "View source" : "Visual editor"; clicked=>{ProjectsUi.form=!ProjectsUi.form;ProjectsUi.show-output=false;} }
+        Btn { text:"Refresh form"; enabled:!ProjectsUi.busy; clicked=>{ProjectsUi.action("","inspect","");} }
+        Btn { text:"Review save"; enabled:!ProjectsUi.busy; accent:true; clicked=>{ProjectsUi.action("","save","");} }
+        Btn { text:"AI draft →"; enabled:!ProjectsUi.busy; clicked=>{ProjectsUi.action("","ai","");} }
+        Rectangle { horizontal-stretch:1; }
+    }
+    if !root.saving: Rectangle {
+        vertical-stretch:1; min-height:ProjectsUi.show-output && ProjectsUi.planned ? 340px : 220px; background:#131410; border-width:1px; border-color:#30312b;
+        if ProjectsUi.show-output: RunView { width:100%; height:100%; }
+        if !ProjectsUi.show-output && !ProjectsUi.form: TextEdit { text<=>ProjectsUi.text; enabled:!ProjectsUi.busy; wrap:no-wrap; }
+        if !ProjectsUi.show-output && ProjectsUi.form: ScrollView { VerticalLayout { padding:12px; spacing:6px;
+            if ProjectsUi.fields.length==0: Muted { text:"Open a file to edit its source and structured fields."; height:36px; }
+            for field[i] in ProjectsUi.fields: HorizontalLayout { height:32px; spacing:12px;
+                if field.block: Label { text:field.label; horizontal-stretch:1; overflow:elide; color:#ff9633; }
+                if !field.block: Label { text:field.label; width:root.page-width<700px ? 150px : 260px; overflow:elide; color:#c6c8be; }
+                if !field.block: LineEdit { text:field.value; enabled:!ProjectsUi.busy; edited(value)=>{ProjectsUi.action("","field",i+"\n"+value);} }
+            }
+        } }
+    }
+    if root.saving: VerticalLayout { vertical-stretch:1; spacing:6px;
+        Label { text:"Save changes to " + ProjectsUi.file + "?"; color:Theme.accent-text; height:24px; overflow:elide; }
+        TextEdit { text:ProjectsUi.review; read-only:true; height:70px; }
+        HorizontalLayout { spacing:8px; vertical-stretch:1;
+            VerticalLayout { Muted {text:"BEFORE · saved source";} TextEdit { text:ProjectsUi.before; read-only:true; wrap:no-wrap; } }
+            VerticalLayout { Muted {text:"AFTER · current draft";} TextEdit { text:ProjectsUi.text; read-only:true; wrap:no-wrap; } }
+        }
+        HorizontalLayout { height:32px; spacing:8px; alignment:start;
+            Btn { text:"Cancel"; enabled:!ProjectsUi.busy; clicked=>{ProjectsUi.action("","cancel","");} }
+            Btn { text:"Save file"; accent:true; enabled:!ProjectsUi.busy; clicked=>{ProjectsUi.action("","approve","");} }
+        }
+    }
+    if !root.saving: HorizontalLayout { height:30px; spacing:8px;
+        Muted { text:ProjectsUi.file; overflow:elide; }
+    }
+    if !root.saving && (ProjectsUi.file.ends-with(".yml") || ProjectsUi.file.ends-with(".yaml")): VerticalLayout { spacing:5px;
+        HorizontalLayout { height:30px; spacing:6px;
+            Muted { text:"Inventory"; width:85px; }
+            LineEdit { text<=>ProjectsUi.inventory; placeholder-text:"Relative inventory path (required)"; enabled:!ProjectsUi.busy; }
+            PickList { model:ProjectsUi.inventories; enabled:!ProjectsUi.busy; selected(value)=>{ProjectsUi.inventory=value;} }
+        }
+        HorizontalLayout { height:30px; spacing:6px;
+            Muted { text:"Limit"; width:85px; }
+            LineEdit { text<=>ProjectsUi.limit; placeholder-text:"all, host or group (required)"; enabled:!ProjectsUi.busy; }
+            Muted { text:"Tags"; }
+            LineEdit { text<=>ProjectsUi.tags; placeholder-text:"Optional"; enabled:!ProjectsUi.busy; }
+        }
+    }
+    if !root.saving: HorizontalLayout { height:32px; spacing:6px; alignment:start;
+        if root.terraform: Button {
+            text:"Plan"; variant:primary; enabled:root.can-run; reason:root.reason;
+            clicked=>{ProjectsUi.action("","run","preview");}
+        }
+        if root.playbook: Button {
+            text:"Check…"; variant:primary; enabled:root.can-run; reason:root.reason;
+            clicked=>{ProjectsUi.action("","run","check");}
+        }
+        if root.terraform: MenuButton {
+            text:"Advanced";
+            items:[
+                { label:"Init…", disabled:!root.can-run, reason:root.reason },
+                { label:"Validate…", disabled:!root.can-run, reason:root.reason },
+                { label:"Plan only…", disabled:!root.can-run, reason:root.reason },
+            ];
+            selected(i)=>{ ProjectsUi.action("","run", i==0 ? "init" : i==1 ? "validate" : "plan"); }
+        }
+        if root.playbook: MenuButton {
+            text:"Advanced";
+            items:[
+                { label:"Syntax check…", disabled:!root.can-run, reason:root.reason },
+                { label:"Run playbook…", disabled:!root.can-run, reason:root.reason },
+            ];
+            selected(i)=>{ ProjectsUi.action("","run", i==0 ? "syntax" : "run"); }
+        }
+        Button { text:"Discard draft"; variant:ghost; enabled:!ProjectsUi.busy; clicked=>{ProjectsUi.action("","discard","");} }
+    }
+    if !root.saving && (root.terraform || root.playbook) && root.reason!="": Muted {
+        text:root.reason; wrap:word-wrap; color:Theme.warn;
+    }
+    if !root.saving: HorizontalLayout { height:30px; spacing:6px;
+        Label { horizontal-stretch:1; overflow:elide; color:ProjectsUi.running!="" ? #ff9633 : #a5a79e;
+            text:ProjectsUi.stopping ? "Stopping " + ProjectsUi.running-name + "…" : ProjectsUi.running!="" ? "Running " + ProjectsUi.running-name + "…" : ProjectsUi.busy ? "Working…" : "No command running"; }
+        if ProjectsUi.show-output: Btn { text:"Copy output"; enabled:ProjectsUi.output!=""; clicked=>{ProjectsUi.action("","copy-output","");} }
+        Btn { width:106px; text:ProjectsUi.show-output ? "Show editor" : "Show output"; clicked=>{ProjectsUi.show-output=!ProjectsUi.show-output;} }
+    }
+    if !root.saving: HorizontalLayout { height:30px; spacing:6px;
+        Muted { horizontal-stretch:1; overflow:elide; color:(ProjectsUi.no-terraform && (ProjectsUi.file.ends-with(".tf") || ProjectsUi.file.ends-with(".tfvars"))) || (ProjectsUi.no-ansible && (ProjectsUi.file.ends-with(".yml") || ProjectsUi.file.ends-with(".yaml"))) || (ProjectsUi.no-git && ProjectsUi.clones(ProjectsUi.source)) ? #ffb074 : #a5a79e;
+            text:ProjectsUi.tool-status=="" ? "Checking installed tools…" : ProjectsUi.tool-status; }
+        Btn { width:106px; text:ProjectsUi.checking-tools ? "Checking…" : "Check again"; label:"Check installed tools again"; enabled:!ProjectsUi.checking-tools; clicked=>{ProjectsUi.action("","tools","");} }
+    }
+    if !root.saving: TextEdit { height:root.window-height<700px ? 55px : 90px; text:ProjectsUi.detail; read-only:true; }
+} }
+    ConfirmDialog {
+        width:parent.width; height:parent.height;
+        open:ProjectsUi.trust-ask!="";
+        danger:false;
+        title:"Trust this project?";
+        text:ProjectsUi.trust-text;
+        verb:ProjectsUi.trust-verb;
+        confirmed=>{ ProjectsUi.action("","trust-confirm",""); }
+        closed(why)=>{ ProjectsUi.action("","trust-cancel",""); }
+    }
+    ConfirmDialog {
+        width:parent.width; height:parent.height;
+        open:ProjectsUi.review!="" && ProjectsUi.review-action!="save";
+        size:DialogSize.md;
+        danger:ProjectsUi.question-danger;
+        guard:true;
+        busy:ProjectsUi.busy;
+        title:ProjectsUi.question-title;
+        text:ProjectsUi.review;
+        items:ProjectsUi.question-items;
+        verb:ProjectsUi.question-verb;
+        confirmed=>{ ProjectsUi.action("","approve",""); }
+        closed(why)=>{ ProjectsUi.action("","cancel",""); }
+    }
+}

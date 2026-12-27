@@ -1,7 +1,15 @@
 //! Native project editor. Source revisions and approval tickets stay in the controller.
-use super::{Client, MainWindow, ProjectField, rows};
+use super::{
+    Client, MainWindow, PlanRow, ProjectField, ProjectsUi,
+    dashboard::{clean, duration},
+    rows,
+};
 use crate::projects::{Field, Reply, Request, ToolError, ToolStatus};
-use slint::Model;
+use slint::{ComponentHandle, Model};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -19,6 +27,11 @@ pub(super) struct State {
     running: Option<String>,
     checking_tools: bool,
     busy: bool,
+    /// What the last plan binds: project, file and revision.
+    planned: Option<(String, String, String)>,
+    /// Until when the saved plan can be applied.
+    valid_until: Option<Instant>,
+    clock: Option<Rc<slint::Timer>>,
 }
 impl State {
     pub(super) fn start(&mut self, action: &str) {
@@ -69,6 +82,192 @@ pub(super) fn closing(action: &str, can_interrupt: bool) -> (&'static str, &'sta
     }
 }
 
+/// The reply's plan, whose own type is private to the engine.
+#[derive(serde::Deserialize)]
+struct Summary {
+    create: usize,
+    update: usize,
+    replace: usize,
+    delete: usize,
+    read: usize,
+    outputs: usize,
+    resources: Vec<Resource>,
+}
+
+#[derive(serde::Deserialize)]
+struct Resource {
+    address: String,
+    action: String,
+    count: usize,
+    attributes: Vec<String>,
+}
+
+fn plan_of(reply: &Reply) -> Option<Summary> {
+    let plan = serde_json::to_value(reply.plan.as_ref()?).ok()?;
+    serde_json::from_value(plan).ok()
+}
+
+/// Only files that can be an inventory: hosts, inventory, *.ini and the YAML
+/// files of an inventory folder.
+fn inventories(files: &[String], playbook: &str) -> Vec<String> {
+    files
+        .iter()
+        .filter(|path| {
+            let lower = path.to_lowercase();
+            let mut parts: Vec<&str> = lower.split('/').collect();
+            let name = parts.pop().unwrap_or_default();
+            let (stem, extension) = name.split_once('.').unwrap_or((name, ""));
+            path.as_str() != playbook
+                && (matches!(stem, "hosts" | "inventory")
+                    && matches!(extension, "" | "ini" | "yml" | "yaml")
+                    || name.ends_with(".ini")
+                    || parts
+                        .iter()
+                        .any(|p| matches!(*p, "inventory" | "inventories"))
+                        && (name.ends_with(".yml") || name.ends_with(".yaml")))
+        })
+        .cloned()
+        .collect()
+}
+
+fn show_inventories(ui: &MainWindow, files: &[String], playbook: &str) {
+    let found = inventories(files, playbook);
+    if ui.get_project_inventory().is_empty() && found.len() == 1 {
+        ui.set_project_inventory(found[0].as_str().into());
+    }
+    ui.set_project_inventories(rows(found.into_iter().map(Into::into).collect()));
+}
+
+fn resource_name(row: &Resource) -> String {
+    let address: String = clean(&row.address).chars().take(300).collect();
+    if row.count > 1 {
+        format!("{address} ×{}", row.count)
+    } else {
+        address
+    }
+}
+
+fn counted(plan: &Summary, action: &str) -> usize {
+    let found = plan.resources.iter().filter(|r| r.action == action);
+    found.map(|r| r.count).sum()
+}
+
+fn totals(plan: &Summary) -> String {
+    let mut parts = vec![
+        format!("{} to add", plan.create),
+        format!("{} to change", plan.update),
+        format!("{} to destroy", plan.delete),
+    ];
+    for (count, words) in [
+        (plan.replace, "to replace"),
+        (plan.read, "to read"),
+        (counted(plan, "import"), "to import"),
+        (counted(plan, "move"), "to move"),
+        (counted(plan, "other"), "to change otherwise"),
+    ] {
+        if count > 0 {
+            parts.push(format!("{count} {words}"));
+        }
+    }
+    if plan.outputs > 0 {
+        let s = if plan.outputs == 1 { "" } else { "s" };
+        parts.push(format!("{} output{s} change", plan.outputs));
+    }
+    parts.join(", ")
+}
+
+/// Deletions first, then replacements.
+fn plan_rows(plan: &Summary) -> Vec<PlanRow> {
+    let mut resources: Vec<&Resource> = plan.resources.iter().collect();
+    resources.sort_by_key(|r| match r.action.as_str() {
+        "delete" => 0,
+        "replace" => 1,
+        "read" => 3,
+        _ => 2,
+    });
+    resources
+        .into_iter()
+        .map(|row| {
+            let (word, tone) = match row.action.as_str() {
+                "create" => ("+ add", 3),
+                "update" => ("~ change", 0),
+                "replace" => ("± replace", 2),
+                "delete" => ("- destroy", 1),
+                "read" => ("< read", 0),
+                "import" => ("↓ import", 0),
+                "move" => ("→ move", 0),
+                _ => ("? other", 2),
+            };
+            PlanRow {
+                word: word.into(),
+                name: resource_name(row).into(),
+                attributes: clean(&row.attributes.join(", ")).into(),
+                tone,
+            }
+        })
+        .collect()
+}
+
+/// The question before Apply. Every count comes from the plan's resources.
+fn apply_sentence(plan: &Summary) -> String {
+    let list = |action: &str| {
+        let names: Vec<String> = plan
+            .resources
+            .iter()
+            .filter(|r| r.action == action)
+            .map(resource_name)
+            .collect();
+        let more = names.len().saturating_sub(20);
+        let mut text = names.into_iter().take(20).collect::<Vec<_>>().join(", ");
+        if more > 0 {
+            text.push_str(&format!(", and {more} more"));
+        }
+        text
+    };
+    let mut parts = vec![
+        format!("Adds {}", plan.create),
+        format!("changes {}", plan.update),
+    ];
+    if plan.replace > 0 {
+        parts.push(format!("replaces {}: {}", plan.replace, list("replace")));
+    }
+    let imported = counted(plan, "import");
+    if imported > 0 {
+        parts.push(format!("imports {imported}"));
+    }
+    let moved = counted(plan, "move");
+    if moved > 0 {
+        parts.push(format!("moves {moved}"));
+    }
+    let other = counted(plan, "other");
+    if other > 0 {
+        parts.push(format!("changes {other} otherwise: {}", list("other")));
+    }
+    parts.push(if plan.delete > 0 {
+        format!("destroys {}: {}", plan.delete, list("delete"))
+    } else {
+        "destroys nothing".into()
+    });
+    let mut text = String::new();
+    for part in parts {
+        if !text.is_empty() {
+            text.push_str(if text.contains(':') { "; " } else { ", " });
+        }
+        text.push_str(&part);
+    }
+    text.push('.');
+    if plan.outputs > 0 {
+        let s = if plan.outputs == 1 { "" } else { "s" };
+        text.push_str(&format!(" Changes {} output value{s}.", plan.outputs));
+    }
+    format!("{text} This changes real infrastructure and cannot be undone automatically.")
+}
+
+/// As [`clean`], but the line breaks stay.
+fn clean_lines(text: &str) -> String {
+    text.split('\n').map(clean).collect::<Vec<_>>().join("\n")
+}
+
 /// Select the open file in the list, also after another one could not be opened.
 fn show_open_file(ui: &MainWindow) {
     let (files, open) = (ui.get_project_files(), ui.get_project_file());
@@ -99,6 +298,13 @@ fn tool_summary(tools: &[ToolStatus]) -> String {
 }
 
 impl Client {
+    pub(super) fn install_projects(&self, ui: &MainWindow) {
+        let pane = ui.global::<ProjectsUi>();
+        pane.on_clones(|source| clones(&source));
+        pane.on_action(self.handler(|client, ui, _, name, arg| {
+            client.action(ui, &format!("project-{name}"), arg);
+        }));
+    }
     pub(super) fn project_action(&self, ui: &MainWindow, action: &str, arg: &str) {
         match action {
             "project-stop" => return self.project_stop(ui),
@@ -192,6 +398,22 @@ impl Client {
             .expect("Slint UI thread");
             return;
         }
+        if action == "project-trust-cancel" {
+            ui.global::<ProjectsUi>().set_trust_ask("".into());
+            return;
+        }
+        if action == "project-trust-confirm" || action == "project-revoke" {
+            let request = Request {
+                action: "trust".into(),
+                project: self.project_state.borrow().project.clone(),
+                on: action == "project-trust-confirm",
+                ..Default::default()
+            };
+            return self.project_request(ui, request);
+        }
+        if action == "project-run" && !ui.get_project_trust() {
+            return self.ask_trust(ui, arg);
+        }
         if action == "project-cancel" {
             self.project_state.borrow_mut().pending = None;
             ui.set_project_review("".into());
@@ -257,6 +479,7 @@ impl Client {
             revision: state.revision.clone(),
             ..Default::default()
         };
+        let planned = state.planned.clone();
         match action {
             "project-open" => request.action = "recent".into(),
             "project-connect" | "project-read" => {
@@ -295,12 +518,24 @@ impl Client {
                     return;
                 }
                 request.action = arg.into();
-                request.trusted = ui.get_project_trust();
                 if request.file.ends_with(".yaml") || request.file.ends_with(".yml") {
                     request.inventory = ui.get_project_inventory().to_string();
                     request.limit = ui.get_project_limit().to_string();
                     request.tags = ui.get_project_tags().to_string();
                 }
+            }
+            "project-apply-review" => {
+                if dirty {
+                    ui.set_project_detail(
+                        "Review and save your draft before running commands.".into(),
+                    );
+                    return;
+                }
+                let Some((project, file, revision)) = planned else {
+                    return;
+                };
+                (request.project, request.file, request.revision) = (project, file, revision);
+                request.action = "apply".into();
             }
             "project-ai" => {
                 request.action = "ai".into();
@@ -313,7 +548,6 @@ impl Client {
                 if pending.text != ui.get_project_text().as_str() && pending.action == "save"
                     || pending.action != "save"
                         && (dirty
-                            || pending.trusted != ui.get_project_trust()
                             || ((pending.file.ends_with(".yaml")
                                 || pending.file.ends_with(".yml"))
                                 && (pending.inventory != ui.get_project_inventory().as_str()
@@ -330,6 +564,142 @@ impl Client {
         drop(state);
         self.project_request(ui, request);
     }
+    fn ask_trust(&self, ui: &MainWindow, action: &str) {
+        let pane = ui.global::<ProjectsUi>();
+        let terraform = matches!(action, "preview" | "init" | "validate" | "plan");
+        let what = if terraform {
+            "Planning runs code from this folder on the computer running rs-termix with your permissions: Terraform providers, modules and data sources."
+        } else {
+            "This runs code from this folder on the computer running rs-termix with your permissions: playbooks, inventory scripts and plugins."
+        };
+        let folder = clean(&self.project_state.borrow().connected);
+        pane.set_trust_text(
+            format!("{what} rs-termix does not sandbox it. Only continue if you know where the project came from.\n\n{folder}")
+                .into(),
+        );
+        pane.set_trust_verb(
+            match action {
+                "preview" | "plan" => "Trust and plan".to_owned(),
+                "check" | "syntax" => "Trust and check".to_owned(),
+                "run" => "Trust and run".to_owned(),
+                other => format!("Trust and {other}"),
+            }
+            .into(),
+        );
+        pane.set_trust_ask(action.into());
+    }
+
+    /// Forget the last plan: it can no longer be applied.
+    fn drop_plan(&self, ui: &MainWindow) {
+        let pane = ui.global::<ProjectsUi>();
+        let mut state = self.project_state.borrow_mut();
+        state.planned = None;
+        state.valid_until = None;
+        state.clock = None;
+        pane.set_apply_offered(false);
+    }
+
+    /// The time left to apply, while the page can be seen.
+    fn show_validity(&self, ui: &MainWindow) {
+        let Some(until) = self.project_state.borrow().valid_until else {
+            return;
+        };
+        if ui.get_window_hidden() {
+            return;
+        }
+        let pane = ui.global::<ProjectsUi>();
+        let left = until.saturating_duration_since(Instant::now()).as_secs();
+        let text = match left {
+            0 => "This plan expired or was used. Plan again to apply.".to_owned(),
+            1..60 => "Valid for less than 1 min".to_owned(),
+            _ => format!("Valid for {} min", left / 60),
+        };
+        pane.set_apply_expired(left == 0);
+        pane.set_apply_valid(text.into());
+    }
+
+    /// The job in the editor's place: its phase, then what the plan changes.
+    fn show_run(&self, ui: &MainWindow, request: &Request, reply: &Reply) {
+        let pane = ui.global::<ProjectsUi>();
+        let action = if reply.action.is_empty() {
+            request.action.as_str()
+        } else {
+            reply.action.as_str()
+        };
+        let file = if reply.file.is_empty() {
+            request.file.as_str()
+        } else {
+            reply.file.as_str()
+        };
+        let name = match action {
+            "preview" => "plan",
+            "syntax" => "syntax check",
+            other => other,
+        };
+        pane.set_run_title(clean(&format!("{name} {file}")).into());
+        pane.set_run_detail(clean(&reply.detail).into());
+        let failed = reply.detail.starts_with("Failed.") || reply.detail.starts_with("Cancelled.");
+        pane.set_run_failed(failed);
+        if reply.running {
+            pane.set_phase(clean(&reply.phase).into());
+            if !ui.get_window_hidden() {
+                pane.set_elapsed(duration(reply.elapsed).into());
+            }
+            pane.set_planned(false);
+            pane.set_apply_offered(false);
+            pane.set_output_open(false);
+            return;
+        }
+        let Some(plan) = plan_of(reply).filter(|_| !failed) else {
+            pane.set_planned(false);
+            pane.set_apply_offered(false);
+            return;
+        };
+        pane.set_planned(true);
+        let changes = !plan.resources.is_empty() || plan.outputs > 0;
+        pane.set_totals(if changes {
+            totals(&plan).into()
+        } else {
+            "No changes. Your infrastructure matches the configuration.".into()
+        });
+        pane.set_resources(rows(plan_rows(&plan)));
+        let offered = matches!(action, "preview" | "plan") && changes && reply.valid_for > 0;
+        pane.set_apply_offered(offered);
+        if !offered {
+            return;
+        }
+        let project = if reply.project.is_empty() {
+            request.project.clone()
+        } else {
+            reply.project.clone()
+        };
+        let revision = if reply.revision.is_empty() {
+            request.revision.clone()
+        } else {
+            reply.revision.clone()
+        };
+        let timer = Rc::new(slint::Timer::default());
+        let client = self.clone();
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(5),
+            move || {
+                if let Some(ui) = client.ui.upgrade()
+                    && ui.invoke_page_shown("projects".into())
+                {
+                    client.show_validity(&ui);
+                }
+            },
+        );
+        {
+            let mut state = self.project_state.borrow_mut();
+            state.planned = Some((project, file.to_owned(), revision));
+            state.valid_until = Some(Instant::now() + Duration::from_secs(reply.valid_for));
+            state.clock = Some(timer);
+        }
+        self.show_validity(ui);
+    }
+
     fn project_tools(&self, ui: &MainWindow) {
         if std::mem::replace(&mut self.project_state.borrow_mut().checking_tools, true) {
             return;
@@ -342,6 +712,10 @@ impl Client {
                 this.project_state.borrow_mut().checking_tools = false;
                 ui.set_project_checking_tools(false);
                 this.project_show_tools(ui, &tools);
+            },
+            |this, ui| {
+                this.project_state.borrow_mut().checking_tools = false;
+                ui.set_project_checking_tools(false);
             },
         );
     }
@@ -376,6 +750,7 @@ impl Client {
                     }
                 }
             },
+            |_, ui| ui.set_project_stopping(false),
         );
     }
     fn project_output(&self, ui: &MainWindow, output: String) {
@@ -402,6 +777,7 @@ impl Client {
         ui.set_project_busy(true);
         let service = self.projects.clone();
         let sent = request.clone();
+        let polled = request.action == "status";
         self.task(
             async move { service.request(request).await },
             move |this, ui, result| {
@@ -416,6 +792,12 @@ impl Client {
                             ui.set_project_show_output(!failed.output.is_empty());
                         }
                         this.project_state.borrow_mut().pending = None;
+                        ui.global::<ProjectsUi>().set_trust_ask("".into());
+                        if ui.get_project_show_output() {
+                            let pane = ui.global::<ProjectsUi>();
+                            pane.set_run_detail(clean_lines(&error.to_string()).into());
+                            pane.set_run_failed(true);
+                        }
                         // A file that could not be read is not open.
                         show_open_file(ui);
                         ui.set_project_review("".into());
@@ -423,9 +805,63 @@ impl Client {
                     }
                 }
             },
+            move |this, ui| this.project_lost(ui, polled),
         );
     }
+    /// A request ended without an answer.
+    pub(super) fn project_lost(&self, ui: &MainWindow, polled: bool) {
+        // A lost poll says nothing about the job, which runs on: ask again.
+        if polled {
+            self.project_poll(ui);
+            return;
+        }
+        self.project_state.borrow_mut().busy = false;
+        ui.set_project_busy(false);
+        // Nothing polls the job, as after a refused request.
+        self.project_stopped(ui);
+    }
+    /// Ask for the state of the running job in half a second.
+    fn project_poll(&self, ui: &MainWindow) {
+        self.project_state.borrow_mut().busy = true;
+        ui.set_project_busy(true);
+        let job = self.project_state.borrow().job.clone();
+        let client = self.clone();
+        slint::Timer::single_shot(std::time::Duration::from_millis(500), move || {
+            if let Some(ui) = client.ui.upgrade() {
+                client.project_request(
+                    &ui,
+                    Request {
+                        action: "status".into(),
+                        job,
+                        ..Default::default()
+                    },
+                );
+            }
+        });
+    }
     pub(super) fn project_reply(&self, ui: &MainWindow, mut request: Request, mut reply: Reply) {
+        if request.action == "trust" {
+            let pane = ui.global::<ProjectsUi>();
+            ui.set_project_trust(reply.trusted);
+            let pending = pane.get_trust_ask();
+            pane.set_trust_ask("".into());
+            if reply.trusted && !pending.is_empty() {
+                self.project_action(ui, "project-run", &pending);
+            }
+            return;
+        }
+        if matches!(request.action.as_str(), "connect" | "read") {
+            ui.set_project_trust(reply.trusted);
+        }
+        if matches!(request.action.as_str(), "connect" | "save") {
+            self.drop_plan(ui);
+        }
+        // A review reply asks; it is not a job.
+        if reply.ticket.is_empty()
+            && (request.action == "status" && !reply.job.is_empty() || reply.running)
+        {
+            self.show_run(ui, &request, &reply);
+        }
         let started = reply.running && request.action != "status";
         if started {
             ui.set_project_running(request.action.as_str().into());
@@ -443,19 +879,18 @@ impl Client {
             // These update the editor, which the output would cover.
             ui.set_project_show_output(false);
         }
+        let plan = plan_of(&reply);
         let mut state = self.project_state.borrow_mut();
-        ui.set_project_detail(
-            format!(
-                "{}{}",
-                reply.detail,
-                reply
-                    .changes
-                    .iter()
-                    .map(|c| format!("\n{}  {}", c.action, c.name))
-                    .collect::<String>()
-            )
-            .into(),
-        );
+        let listed: String = if reply.plan.is_some() {
+            String::new()
+        } else {
+            reply
+                .changes
+                .iter()
+                .map(|c| format!("\n{}  {}", c.action, c.name))
+                .collect()
+        };
+        ui.set_project_detail(clean_lines(&format!("{}{listed}", reply.detail)).into());
         if request.action == "recent" {
             ui.set_project_recent(rows(reply.recent.into_iter().map(Into::into).collect()));
         }
@@ -470,40 +905,21 @@ impl Client {
             ui.set_project_text("".into());
             ui.set_project_before("".into());
             ui.set_project_file("".into());
-            ui.set_project_trust(false);
             ui.set_project_inventory("".into());
             ui.set_project_limit("all".into());
             ui.set_project_tags("".into());
             ui.set_project_fields(rows(vec![]));
             ui.set_project_source(reply.source.into());
             ui.set_project_branch("".into());
-            ui.set_project_inventories(rows(
-                reply
-                    .files
-                    .iter()
-                    .filter(|f| f.ends_with(".ini") || f.ends_with(".yaml") || f.ends_with(".yml"))
-                    .cloned()
-                    .map(Into::into)
-                    .collect(),
-            ));
+            show_inventories(ui, &reply.files, "");
             ui.set_project_files(rows(reply.files.into_iter().map(Into::into).collect()));
             ui.set_project_index(-1);
             ui.set_project_review("".into());
         } else if request.action == "read" || request.action == "save" && reply.ticket.is_empty() {
             if request.action == "read" {
                 state.job.clear();
-                let files = ui.get_project_files();
-                ui.set_project_inventories(rows(
-                    (0..files.row_count())
-                        .filter_map(|i| files.row_data(i))
-                        .filter(|f| {
-                            f.as_str() != request.file
-                                && (f.ends_with(".ini")
-                                    || f.ends_with(".yaml")
-                                    || f.ends_with(".yml"))
-                        })
-                        .collect(),
-                ));
+                let files: Vec<String> = ui.get_project_files().iter().map(Into::into).collect();
+                show_inventories(ui, &files, &request.file);
             }
             state.saved = reply.text.clone();
             state.revision = reply.revision;
@@ -526,10 +942,10 @@ impl Client {
                     })
                     .collect(),
             ));
-            state.fields = reply.fields;
+            state.fields = std::mem::take(&mut reply.fields);
         }
         if !reply.ticket.is_empty() {
-            request.ticket = reply.ticket;
+            request.ticket = std::mem::take(&mut reply.ticket);
             state.pending = Some(request.clone());
             ui.set_project_review_action(request.action.clone().into());
             let risk = match request.action.as_str() {
@@ -587,7 +1003,49 @@ impl Client {
                     }
                 }
             }
-            ui.set_project_review(summary.into());
+            let pane = ui.global::<ProjectsUi>();
+            let folder = clean(&state.connected);
+            let file = clean(&request.file);
+            let (title, verb) = match request.action.as_str() {
+                "apply" => (
+                    format!("Apply this plan to {folder}?"),
+                    "Apply plan".to_owned(),
+                ),
+                "run" => (
+                    format!("Run the playbook {file}?"),
+                    "Run playbook".to_owned(),
+                ),
+                "check" => (
+                    format!("Check the playbook {file}?"),
+                    "Run check".to_owned(),
+                ),
+                "syntax" => (
+                    format!("Check the syntax of {file}?"),
+                    "Run syntax check".to_owned(),
+                ),
+                "save" => (String::new(), "Save file".to_owned()),
+                other => (format!("Run terraform {other}?"), format!("Run {other}")),
+            };
+            pane.set_question_title(title.into());
+            pane.set_question_verb(verb.into());
+            pane.set_question_danger(matches!(request.action.as_str(), "apply" | "run"));
+            let mut gone = Vec::new();
+            if request.action == "apply"
+                && let Some(plan) = plan
+            {
+                summary = apply_sentence(&plan);
+                gone = plan_rows(&plan)
+                    .into_iter()
+                    .filter(|r| r.tone == 1 || r.word == "± replace")
+                    .take(200)
+                    .map(|r| {
+                        let word = if r.tone == 1 { "destroy" } else { "replace" };
+                        format!("{word} {}", r.name).into()
+                    })
+                    .collect();
+            }
+            pane.set_question_items(rows(gone));
+            ui.set_project_review(clean_lines(&summary).into());
         } else if !reply.job.is_empty() || request.action == "status" {
             if !reply.job.is_empty() {
                 state.job = reply.job;
@@ -615,22 +1073,8 @@ impl Client {
             return;
         }
         if reply.running {
-            state.busy = true;
-            ui.set_project_busy(true);
-            let job = state.job.clone();
-            let client = self.clone();
-            slint::Timer::single_shot(std::time::Duration::from_millis(500), move || {
-                if let Some(ui) = client.ui.upgrade() {
-                    client.project_request(
-                        &ui,
-                        Request {
-                            action: "status".into(),
-                            job,
-                            ..Default::default()
-                        },
-                    );
-                }
-            });
+            drop(state);
+            self.project_poll(ui);
         }
     }
 }

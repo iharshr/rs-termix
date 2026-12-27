@@ -492,6 +492,110 @@ fn a_toast_is_reached_and_left_with_the_keyboard() {
 }
 
 #[test]
+fn a_toast_takes_the_focus_only_when_it_is_asked_for() {
+    let (stage, model) = toasts(vec![toast("first", Tone::Bad, "")]);
+    stage.ui.invoke_focus_opener();
+    stage.ui.invoke_show_toast_focus();
+    stage.settle();
+    assert_eq!(stage.focus(), "Message first");
+    stage.key(Key::Escape);
+    model.remove(0);
+    stage.settle();
+    assert_eq!(stage.focus(), "Opener");
+    // An error, then a success above it which leaves by itself.
+    model.insert(0, toast("error", Tone::Bad, ""));
+    stage.settle();
+    model.insert(0, toast("success", Tone::Ok, ""));
+    stage.settle();
+    stage.log();
+    stage.wait(5500);
+    assert_eq!(stage.log(), "dismissed success;");
+    model.remove(0);
+    stage.settle();
+    assert_eq!(stage.focus(), "Opener");
+}
+
+#[test]
+fn go_to_message_reaches_the_newest_each_time_it_is_asked() {
+    let (stage, model) = toasts(vec![
+        toast("new", Tone::Bad, ""),
+        toast("old", Tone::Bad, ""),
+    ]);
+    let ask = || {
+        stage.ui.invoke_show_toast_focus();
+        stage.settle();
+    };
+    for _ in 0..2 {
+        stage.ui.invoke_focus_opener();
+        ask();
+        assert_eq!(stage.focus(), "Message new");
+    }
+    stage.ui.invoke_focus_opener();
+    model.insert(0, toast("newer", Tone::Bad, ""));
+    stage.settle();
+    assert_eq!(stage.focus(), "Opener");
+    ask();
+    assert_eq!(stage.focus(), "Message newer");
+}
+
+#[test]
+fn asking_for_a_message_when_none_shows_is_forgotten() {
+    for dialog in [false, true] {
+        let (stage, model) = toasts(Vec::new());
+        if dialog {
+            model.insert(0, toast("old", Tone::Bad, ""));
+            stage.open("bare");
+        }
+        stage.ui.invoke_show_toast_focus();
+        stage.settle();
+        if dialog {
+            stage.key(Key::Escape);
+        } else {
+            model.insert(0, toast("old", Tone::Bad, ""));
+        }
+        stage.ui.invoke_focus_opener();
+        stage.settle();
+        model.insert(0, toast("new", Tone::Bad, ""));
+        stage.settle();
+        model.remove(0);
+        stage.settle();
+        assert_eq!(stage.focus(), "Opener", "dialog open: {dialog}");
+    }
+}
+
+#[test]
+fn a_request_made_while_the_toasts_are_coming_back_is_kept() {
+    let (stage, _model) = toasts(vec![toast("error", Tone::Bad, "")]);
+    stage.open("bare");
+    // As the command palette does: closed and asked in one go.
+    stage.ui.set_overlay("".into());
+    stage.ui.invoke_show_toast_focus();
+    stage.settle();
+    assert_eq!(stage.focus(), "Message error");
+    stage.ui.invoke_focus_opener();
+    stage.ui.invoke_show_toast_focus();
+    stage.settle();
+    assert_eq!(stage.focus(), "Message error");
+}
+
+#[test]
+fn a_dialog_ends_a_request_that_no_toast_has_taken() {
+    let (stage, _model) = toasts(Vec::new());
+    // Asked before the toast is made, then a dialog covers it.
+    stage.ui.set_toasts(ModelRc::new(VecModel::from(vec![toast(
+        "error",
+        Tone::Bad,
+        "",
+    )])));
+    stage.ui.invoke_show_toast_focus();
+    stage.open("bare");
+    // Closed by the program: the dialog gives the focus back before the toasts
+    // are made again, so nothing hides a toast that takes it.
+    stage.open("");
+    assert_eq!(stage.focus(), "Opener");
+}
+
+#[test]
 fn announcements_have_a_lasting_place() {
     let stage = gallery("text");
     stage.ui.set_polite("Host added.".into());

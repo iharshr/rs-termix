@@ -1,21 +1,28 @@
-//! No privileged helper. Only the selected machine's default engine is eligible.
+//! No privileged helper. Every command names its engine explicitly.
 use super::{
-    Op, Reply, Row, Target, backup, discovery,
+    Op, Reply, Row, Target, backup,
     failure::{self, Failure, Kind, Stderr},
+    guard,
+    jobs::{Stopped, cancelled},
+    logline,
+    resolve::{Env, Selected},
+    select::DockerEngine,
+    values::{Checked, ContainerId, ImageRef},
 };
 use crate::{
     ssh::{Exec, ExecOptions, Exit, SshError, StderrMode},
     terminal,
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::process::Stdio;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
     process::{Child, Command},
+    sync::watch,
     time::timeout,
 };
 
-const ENGINE: &str = "Docker is unavailable. Check the Docker CLI, default engine and permissions.";
+const ENGINE: &str = "Docker is unavailable. Check the Docker CLI, engine and permissions.";
 const REMOTE: &str =
     "SSH or Docker failed. Check host trust, key access and Docker permissions on the server.";
 const INVENTORY_LIMIT: u64 = 1024 * 1024;
@@ -33,6 +40,33 @@ fn clean_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     cmd
+}
+
+/// One output line of a job command.
+const LINE: usize = 4096;
+
+/// The local CLI with the environment that it may see.
+pub(super) fn local_command(env: &Env, program: &std::path::Path, args: &[&str]) -> Invocation {
+    let mut cmd = clean_command(program);
+    if args.contains(&"compose") {
+        cmd.env("COMPOSE_REMOVE_ORPHANS", "0");
+    }
+    cmd.envs(env.passed());
+    // Credential helpers and CLI plugins usually live beside the CLI.
+    if let Some(dir) = program.parent() {
+        let mut dirs: Vec<_> = env
+            .get("PATH")
+            .map(|path| std::env::split_paths(path).collect())
+            .unwrap_or_else(|| vec!["/usr/bin".into(), "/bin".into()]);
+        if !dirs.iter().any(|known| known == dir) {
+            dirs.insert(0, dir.to_owned());
+            if let Ok(joined) = std::env::join_paths(dirs) {
+                cmd.env("PATH", joined);
+            }
+        }
+    }
+    cmd.args(args);
+    Invocation::Local(cmd)
 }
 
 type Input = Box<dyn AsyncWrite + Send + Unpin>;
@@ -84,14 +118,14 @@ enum Process {
 }
 
 /// Why a command could not start or finish.
-enum Broken {
+pub(super) enum Broken {
     Io(std::io::Error),
     Ssh(SshError),
 }
 
 impl Running {
     /// Whether it succeeded, and its exit code.
-    async fn wait(&mut self) -> Result<(bool, Option<i32>), Broken> {
+    pub(super) async fn wait(&mut self) -> Result<(bool, Option<i32>), Broken> {
         match &mut self.process {
             Process::Child(child) => {
                 let status = child.wait().await.map_err(Broken::Io)?;
@@ -168,20 +202,34 @@ impl Target {
         Ok(Invocation::Local(cmd))
     }
 
+    pub(super) fn selected(&self) -> Result<&Selected> {
+        self.engine.as_ref().context("Select a Docker engine")
+    }
+
+    /// The engine CLI with its flags, for the script of a job.
+    pub(super) fn command(&self) -> Result<guard::Command> {
+        let engine = self.selected()?;
+        guard::Command::engine(engine.program, &engine.info)
+    }
+
     pub(super) fn remote_command(&self, args: &[&str]) -> Result<String> {
         ensure!(self.remote(), "Select a saved SSH host");
+        let engine = self.selected()?;
         // POSIX login shells interpret the single remote argument. Quote even
         // fixed format strings and preserve the literal Docker template text.
-        let mut script = String::from(
-            "unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH; docker --context default",
-        );
+        let mut script = String::from(engine.program);
         if args.first() == Some(&"compose") {
             script.insert_str(0, "export COMPOSE_REMOVE_ORPHANS=0; ");
         }
-        for arg in args {
-            script.push_str(" '");
-            script.push_str(&arg.replace('\'', "'\\''"));
-            script.push('\'');
+        for arg in engine
+            .info
+            .flags
+            .iter()
+            .map(String::as_str)
+            .chain(args.iter().copied())
+        {
+            script.push(' ');
+            script.push_str(&guard::quote(arg));
         }
         Ok(script)
     }
@@ -190,67 +238,23 @@ impl Target {
         if self.remote() {
             return self.ssh(&self.remote_command(args)?);
         }
-        let path = std::env::var_os("PATH");
-        let var_path = |key| std::env::var_os(key).map(PathBuf::from);
-        let program = discovery::find_docker(
-            path.as_deref(),
-            var_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).as_deref(),
-            var_path("ProgramFiles").as_deref(),
-            cfg!(windows),
-            discovery::executable,
-        )
-        .ok_or_else(|| self.failure(Kind::NotInstalled, None, ""))?;
-        let mut cmd = clean_command(&program);
-        if args.first() == Some(&"compose") {
-            cmd.env("COMPOSE_REMOVE_ORPHANS", "0");
-        }
-        // Allow credential helpers, never inherit provider keys, alternate
-        // Docker endpoints, or the SSH agent of the application process.
-        for key in [
-            "PATH",
-            "HOME",
-            "USER",
-            "SystemRoot",
-            "WINDIR",
-            "USERPROFILE",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "TEMP",
-            "TMP",
-            "XDG_RUNTIME_DIR",
-            "DBUS_SESSION_BUS_ADDRESS",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
-            }
-        }
-        // Credential helpers and CLI plugins usually live beside the CLI.
-        if let Some(dir) = program.parent() {
-            let mut dirs: Vec<_> = path
-                .as_deref()
-                .map(|path| std::env::split_paths(path).collect())
-                .unwrap_or_else(|| vec!["/usr/bin".into(), "/bin".into()]);
-            if !dirs.iter().any(|known| known == dir) {
-                dirs.insert(0, dir.to_owned());
-                if let Ok(joined) = std::env::join_paths(dirs) {
-                    cmd.env("PATH", joined);
-                }
-            }
-        }
-        cmd.args(["--context", "default"]).args(args);
-        Ok(Invocation::Local(cmd))
+        let engine = self.selected()?;
+        let program = engine.path.as_deref().context("Select a Docker engine")?;
+        let mut all: Vec<&str> = engine.info.flags.iter().map(String::as_str).collect();
+        all.extend_from_slice(args);
+        Ok(local_command(&self.env, program, &all))
     }
 
     fn unavailable(&self) -> &'static str {
         if self.remote() { REMOTE } else { ENGINE }
     }
 
-    fn failure(&self, kind: Kind, action: Option<&str>, stderr: &str) -> Failure {
+    pub(super) fn failure(&self, kind: Kind, action: Option<&str>, stderr: &str) -> Failure {
         Failure::new(kind, self.remote(), action, self.unavailable(), stderr)
     }
 
     /// `action` is None for a plain read, which has no step to name.
-    fn broken(&self, broken: Broken, action: Option<&str>) -> anyhow::Error {
+    pub(super) fn broken(&self, broken: Broken, action: Option<&str>) -> anyhow::Error {
         match broken {
             Broken::Io(error) => {
                 let context = action.unwrap_or_else(|| self.unavailable());
@@ -351,50 +355,155 @@ impl Target {
         self.finish(running, errors, action).await
     }
 
-    /// The app stays on the default context. When that engine is unreachable,
-    /// say whether another one is present.
+    /// When the account's own engine is unreachable, say which others there
+    /// are.
     async fn explain(&self, mut failure: Failure) -> Failure {
-        if matches!(failure.kind, Kind::DaemonDown | Kind::PermissionDenied) {
-            let hint = timeout(Duration::from_secs(8), self.other_engines()).await;
-            if let Ok(Some(hint)) = hint {
-                failure.append(&hint);
-            }
+        let auto = self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.choice == DockerEngine::Auto);
+        if auto && matches!(failure.kind, Kind::DaemonDown | Kind::PermissionDenied) {
+            failure.offer(self.found().await);
         }
         failure
     }
 
-    async fn other_engines(&self) -> Option<String> {
-        let args = ["context", "ls", "--format", "{{.Name}}"];
-        let mut command = if self.remote() {
-            let contexts = self.remote_command(&args).ok()?;
-            self.ssh(&format!("{contexts}; {}", discovery::REMOTE_SOCKETS))
-                .ok()?
-        } else {
-            self.docker(&args).ok()?
+    /// Run a job command that a cancel stops, on the server too. A server
+    /// command runs under the job guard of [`guard`]: the channel's input stays
+    /// open until it ends, and closing it stops the step. A local one is stopped
+    /// by ending the CLI.
+    pub(super) async fn run_cancellable(
+        &self,
+        mut invocation: Invocation,
+        action: &str,
+        cancel: &watch::Receiver<bool>,
+        on_line: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<()> {
+        if *cancel.borrow() {
+            return Err(Stopped::Cancelled.into());
+        }
+        if self.remote() {
+            invocation.stdin_piped();
+        }
+        invocation.stdout_piped();
+        let _guarded = self.job.guarded();
+        let (mut running, errors) = self.spawn(&mut invocation, action).await?;
+        let input = running.stdin.take();
+        let output = running.stdout.take();
+        let work = async {
+            if let Some(output) = output {
+                lines(output, on_line).await;
+            }
+            running.wait().await
         };
-        command.stdout_piped();
-        let (mut running, _errors) = self.spawn(&mut command, "Cannot list engines").await.ok()?;
-        let mut out = Vec::new();
-        running
-            .stdout
-            .take()?
-            .take(4096)
-            .read_to_end(&mut out)
+        tokio::pin!(work);
+        let (success, code) = tokio::select! {
+            biased;
+            ended = &mut work => ended.map_err(|broken| self.lost(broken, action))?,
+            () = cancelled(cancel.clone()) => {
+                // Dropping a local command kills it.
+                if !self.remote() {
+                    return Err(Stopped::Cancelled.into());
+                }
+                drop(input);
+                return match timeout(self.job.grace, work).await {
+                    Ok(Ok(_)) => Err(Stopped::Cancelled.into()),
+                    _ => Err(Stopped::Unconfirmed.into()),
+                };
+            }
+        };
+        drop(input);
+        if success {
+            return Ok(());
+        }
+        let text = errors.text().await;
+        let kind = failure::classify(self.remote(), code, &text);
+        Err(self
+            .explain(self.failure(kind, Some(action), &text))
             .await
-            .ok()?;
-        let sockets = if self.remote() {
-            Vec::new()
+            .into())
+    }
+
+    /// A lost connection also closes the input, which ends the job there.
+    fn lost(&self, broken: Broken, action: &str) -> anyhow::Error {
+        let closed = matches!(broken, Broken::Ssh(SshError::Closed));
+        let error = self.broken(broken, Some(action));
+        match error.downcast::<Failure>() {
+            Ok(mut failure) if closed => {
+                failure.append("The server stops this job.");
+                failure.into()
+            }
+            Ok(failure) => failure.into(),
+            Err(error) => error,
+        }
+    }
+
+    /// One command of a job: `command` under the guard on a server, `local` on
+    /// this device.
+    pub(super) async fn step_command(
+        &self,
+        command: &guard::Command,
+        local: &[&str],
+        action: &str,
+    ) -> Result<()> {
+        let invocation = if self.remote() {
+            self.ssh(&guard::Body::simple(command).remote())?
         } else {
-            let var_path = |key| std::env::var_os(key).map(PathBuf::from);
-            discovery::local_sockets(
-                var_path("HOME").as_deref(),
-                var_path("XDG_RUNTIME_DIR").as_deref(),
-            )
+            self.docker(local)?
         };
-        discovery::other_engines(&String::from_utf8_lossy(&out), sockets)
+        let report = self.job.report.clone();
+        self.run_cancellable(invocation, action, &self.job.cancel, &mut |line| {
+            report.line(&logline::clean(line).0);
+        })
+        .await
+    }
+
+    /// `VERB NOUN value` as a job.
+    pub(super) async fn step<T: Checked>(
+        &self,
+        noun: &'static str,
+        verb: &'static str,
+        value: &T,
+        text: &str,
+        action: &str,
+    ) -> Result<()> {
+        let command = self.command()?.args(&[noun, verb]).arg(value);
+        self.step_command(&command, &[noun, verb, text], action)
+            .await
+    }
+
+    /// `fixed` words and checked values as one command of a job.
+    pub(super) async fn act(
+        &self,
+        fixed: &[&'static str],
+        values: &[&dyn Checked],
+        action: &str,
+    ) -> Result<()> {
+        let mut command = self.command()?.args(fixed);
+        let mut local: Vec<&str> = fixed.to_vec();
+        for &value in values {
+            command = command.arg(value);
+            local.push(value.text());
+        }
+        self.step_command(&command, &local, action).await
+    }
+
+    pub(super) async fn pull(&self, image: &str, action: &str) -> Result<()> {
+        let value = ImageRef::parse(image)?;
+        self.step("image", "pull", &value, image, action).await
     }
 
     pub(super) async fn read(&self, args: &[&str], logs: bool) -> Result<String> {
+        let limit = if logs { LOG_LIMIT } else { INVENTORY_LIMIT };
+        self.read_up_to(args, logs, limit).await
+    }
+
+    /// A listing or a detail that must be complete: more than `limit` fails.
+    pub(super) async fn read_whole(&self, args: &[&str], limit: u64) -> Result<String> {
+        self.read_up_to(args, false, limit).await
+    }
+
+    async fn read_up_to(&self, args: &[&str], logs: bool, limit: u64) -> Result<String> {
         const FAILED: &str = "Cannot read Docker output";
         let mut command = self.docker(args)?;
         command.stdout_piped();
@@ -407,7 +516,6 @@ impl Target {
             let (running, errors) = self.spawn(&mut command, FAILED).await?;
             (running, Some(errors))
         };
-        let limit = if logs { LOG_LIMIT } else { INVENTORY_LIMIT };
         let stdout = running.stdout.take().context(FAILED)?;
         let stderr = running.stderr.take();
         let mut out = Vec::new();
@@ -463,6 +571,26 @@ impl Target {
         Ok(text)
     }
 
+    /// The current row of one container.
+    pub(super) async fn container(&self, id: &ContainerId) -> Option<super::listing::ContainerRow> {
+        let filter = format!("id={}", id.as_str());
+        let args = [
+            "container",
+            "ls",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            &filter,
+            "--format",
+            super::listing::CONTAINERS,
+        ];
+        let text = self.read(&args, false).await.ok()?;
+        super::listing::containers(&text)
+            .rows
+            .into_iter()
+            .find(|row| row.id == *id)
+    }
+
     pub(super) async fn query(&self, op: &Op) -> Result<Reply> {
         let mut response = Reply::default();
         match op {
@@ -470,8 +598,22 @@ impl Target {
                 response.rows = super::compose::list(self).await?;
                 response.detail = "Compose services · Review only definitions you trust. Updates can interrupt the selected service.".into();
             }
+            Op::Containers => return super::containers::list(self).await,
+            Op::Images => return super::images::list(self).await,
+            Op::Networks => return super::networks::list(self).await,
+            Op::Inspect { id, reveal } => {
+                let found = super::containers::inspect(self, id, *reveal).await?;
+                response.inspect = Some(Box::new(found));
+            }
+            Op::Reclaimable => response.groups = super::prune::report(self).await?,
             Op::Volumes => {
                 response.rows = super::volume::list(self).await?;
+                // The older rows are enough if the details cannot be read.
+                if let Ok(found) = super::volume::details(self).await {
+                    let found = found.shown();
+                    (response.total, response.skipped) = (found.total, found.skipped);
+                    response.volumes = found.rows;
+                }
                 response.detail = "Stop writers before backing up. Use a database-aware dump for a live database.".into();
             }
             Op::List => {
@@ -501,10 +643,11 @@ impl Target {
                     )
                     .await?;
                 response.rows = inventory(&containers, &images)?;
-                response.detail = format!("Default Docker engine · {}", counts(&response.rows));
+                let engine = &self.selected()?.info.label;
+                response.detail = format!("{engine} · {}", counts(&response.rows));
             }
             Op::Backups => {
-                response.rows = backup::list(self).await?;
+                (response.rows, response.backups) = backup::list(self).await?;
                 response.detail = "Image archives load images. Volume archives restore to a new volume. Neither starts your services.".into();
             }
             Op::Logs { id } => {
@@ -541,12 +684,25 @@ impl Target {
     pub(super) async fn execute(&self, op: Op) -> Result<String> {
         let mut saved = None;
         let (kind, verb, arg) = match op {
+            Op::Rename { id, name } => return super::containers::rename(self, &id, &name).await,
+            Op::Networkcreate {
+                name,
+                driver,
+                subnet,
+                internal,
+            } => {
+                let subnet = subnet.as_deref();
+                return super::networks::create(self, &name, &driver, subnet, internal).await;
+            }
             Op::VolumeBackup { .. } | Op::VolumeRestore { .. } => {
                 return super::volume::execute(self, op).await;
             }
             Op::Start { id } => ("container", "start", id),
             Op::Stop { id } => ("container", "stop", id),
             Op::Restart { id } => ("container", "restart", id),
+            Op::Pause { id } => ("container", "pause", id),
+            Op::Unpause { id } => ("container", "unpause", id),
+            Op::Kill { id } => ("container", "kill", id),
             Op::Pull { image } => ("image", "pull", image),
             Op::Update {
                 id,
@@ -563,15 +719,23 @@ impl Target {
                 return backup::save(self, &id, local, remote).await;
             }
             Op::Restore { file, remote } => return backup::load(self, &file, remote).await,
+            Op::Backupdelete { file, remote } => {
+                return backup::delete(self, &file, remote).await;
+            }
+            Op::Stack { verb, project, .. } => {
+                return super::project::verb(self, verb, &project).await;
+            }
             _ => bail!("No Docker action selected"),
         };
-        self.run(
-            &mut self.docker(&[kind, verb, &arg])?,
-            &format!("Docker {verb} failed"),
-        )
-        .await?;
+        let action = format!("Docker {verb} failed");
+        if verb == "pull" {
+            self.pull(&arg, &action).await?;
+        } else {
+            let id = ContainerId::parse(&arg)?;
+            self.step(kind, verb, &id, &arg, &action).await?;
+        }
         Ok(if verb == "pull" {
-            let result = "Image pulled. Running containers are unchanged.";
+            let result = "Image pulled. Running containers keep their current image.";
             if let Some(archive) = saved {
                 format!("{archive}\n{result}")
             } else {
@@ -580,6 +744,27 @@ impl Target {
         } else {
             format!("Docker {verb} finished. Refresh to see the current status.")
         })
+    }
+}
+
+/// Every line of a command's output, each cut at [`LINE`] bytes.
+async fn lines(mut output: Output, on_line: &mut (dyn FnMut(&str) + Send)) {
+    let mut chunk = [0u8; 4096];
+    let mut line = Vec::new();
+    while let Ok(read @ 1..) = output.read(&mut chunk).await {
+        for &byte in &chunk[..read] {
+            if byte == b'\n' || byte == b'\r' {
+                if !line.is_empty() {
+                    on_line(&String::from_utf8_lossy(&line));
+                    line.clear();
+                }
+            } else if line.len() < LINE {
+                line.push(byte);
+            }
+        }
+    }
+    if !line.is_empty() {
+        on_line(&String::from_utf8_lossy(&line));
     }
 }
 
@@ -737,19 +922,13 @@ mod tests {
     }
 
     #[test]
-    fn ssh_is_noninteractive_and_cannot_inherit_a_remote_docker_context() {
-        let target = Target {
-            identity: None,
-            lease: None,
-            route: None,
-            host: Some(Endpoint {
-                id: "fixture".into(),
-                address: "127.0.0.1".into(),
-                port: 2022,
-                username: "demo".into(),
-            }),
-            dir: Default::default(),
-        };
+    fn ssh_is_noninteractive_and_names_the_engine() {
+        let target = Target::test(Some(Endpoint {
+            id: "fixture".into(),
+            address: "127.0.0.1".into(),
+            port: 2022,
+            username: "demo".into(),
+        }));
         let command = target.docker(&["image", "pull", "demo:stable"]).unwrap();
         let Invocation::Local(cmd) = command else {
             panic!("system OpenSSH is a local process");
@@ -769,20 +948,16 @@ mod tests {
             assert!(args.contains(&option));
         }
         let script = args.last().unwrap();
-        assert!(script.starts_with("unset DOCKER_HOST DOCKER_CONTEXT "));
-        assert!(script.ends_with("docker --context default 'image' 'pull' 'demo:stable'"));
+        assert_eq!(
+            script,
+            &"docker '--context' 'default' 'image' 'pull' 'demo:stable'"
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn child_failures_are_captured_classified_and_redacted() {
-        let target = Target {
-            identity: None,
-            lease: None,
-            route: None,
-            host: None,
-            dir: Default::default(),
-        };
+        let target = Target::test(None);
         let fail = |script: &str| {
             let mut command = clean_command("/bin/sh");
             command.args(["-c", script]);

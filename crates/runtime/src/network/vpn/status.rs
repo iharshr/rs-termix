@@ -349,7 +349,7 @@ impl std::error::Error for VpnError {}
 mod tests {
     use super::*;
 
-    /// Every code of the contract, and whether it is tried again automatically.
+    /// Every code, and whether it is tried again automatically.
     const CODES: [(&str, bool); 30] = [
         ("cancelled", false),
         ("prompt-timeout", false),

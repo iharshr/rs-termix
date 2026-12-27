@@ -1,3 +1,5 @@
+import { linkFetch } from './state/link.svelte';
+
 export type SyncSettings = {
   railPinned: boolean;
   sidebarOpen: boolean;
@@ -61,7 +63,7 @@ export async function fetchDiagnostics(): Promise<Blob> {
   try {
     token = sessionStorage.getItem('termix-token') || '';
   } catch {}
-  const response = await fetch('/api/diagnostics', {
+  const response = await linkFetch('/api/diagnostics', {
     headers: {
       'X-Rs-Termix-Request': '1',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),

@@ -16,6 +16,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_ssh_engine.sql"),
     include_str!("../migrations/0003_vpn.sql"),
+    include_str!("../migrations/0004_tools.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_BACKUPS: usize = 3;
@@ -678,7 +679,10 @@ mod tests {
         reader.pool.close().await;
 
         let store = Store::open(&path).await.unwrap();
-        assert_eq!(number(&store, "PRAGMA user_version").await, 3);
+        assert_eq!(
+            number(&store, "PRAGMA user_version").await,
+            MIGRATIONS.len() as i64
+        );
         assert_version_two_rows(&store).await;
         assert!(store.vpn_options().await.unwrap().is_empty());
         assert!(store.vpn_material_kinds().await.unwrap().is_empty());
@@ -726,6 +730,132 @@ mod tests {
         assert_eq!(backups(&path).len(), 2);
 
         raw(&path, "DROP TABLE local_desktop").await;
+        assert_version_two_rows(&Store::open(&path).await.unwrap()).await;
+    }
+
+    /// Version three with rows in every table it has.
+    async fn version_three(path: &Path) {
+        version_two(path).await;
+        raw(path, MIGRATIONS[2]).await;
+        raw(
+            path,
+            &format!(
+                "INSERT INTO directory_bookmarks VALUES ('{HOST}','old.invalid',2222,'tester','/srv');
+                INSERT INTO host_scripts VALUES
+                    ('{DEVICE}','r1','{HOST}','old.invalid',2222,'tester','Uptime','uptime','/srv');
+                INSERT INTO local_layouts VALUES ('Synthetic','{{}}');
+                INSERT INTO layout_state VALUES (1,1,1,'Synthetic');
+                INSERT INTO project_paths VALUES (7,'/synthetic');
+                INSERT INTO sync_device VALUES (1,'{DEVICE}');
+                INSERT INTO local_ssh_secrets VALUES
+                    ('marker','{HOST}','old.invalid',2222,'tester','password','binding');
+                INSERT INTO local_vpn_options VALUES ('{DEVICE}',0,1,'v1:x','{{}}',1);
+                INSERT INTO local_vpn_material VALUES ('{DEVICE}','[\"ca\"]',zeroblob(40));
+                INSERT INTO local_vpn_passphrases VALUES ('marker','{DEVICE}','binding');
+                UPDATE local_desktop SET on_close='quit',notify=0;
+                PRAGMA user_version=3;"
+            ),
+        )
+        .await;
+    }
+    /// Every object of the schema: its name and SQL.
+    async fn objects(conn: &mut SqliteConnection) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT name,coalesce(sql,'') FROM sqlite_master ORDER BY name")
+            .fetch_all(conn)
+            .await
+            .unwrap()
+    }
+    /// Every row of every table, exactly as stored.
+    async fn dump(conn: &mut SqliteConnection) -> std::collections::BTreeMap<String, Vec<String>> {
+        let tables: Vec<(String, String)> = sqlx::query_as(
+            "SELECT m.name,(SELECT group_concat('quote('||c.name||')','||'',''||')
+                FROM pragma_table_info(m.name) c)
+             FROM sqlite_master m WHERE m.type='table'",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        let mut rows = std::collections::BTreeMap::new();
+        for (table, columns) in tables {
+            let sql = format!("SELECT {columns} FROM {table} ORDER BY 1");
+            let found = sqlx::query_scalar(&sql).fetch_all(&mut *conn).await;
+            rows.insert(table, found.unwrap());
+        }
+        rows
+    }
+    async fn connection(path: &Path) -> SqliteConnection {
+        SqliteConnection::connect_with(&options(path).read_only(true))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn version_three_gains_the_tool_tables_and_keeps_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("three.db");
+        version_three(&path).await;
+        let mut old = connection(&path).await;
+        let (old_objects, old_rows) = (objects(&mut old).await, dump(&mut old).await);
+        old.close().await.unwrap();
+        assert_eq!(old_rows.len(), 20);
+        assert!(old_rows.values().all(|rows| !rows.is_empty()));
+
+        let store = Store::open(&path).await.unwrap();
+        assert_eq!(number(&store, "PRAGMA user_version").await, 4);
+        assert_version_two_rows(&store).await;
+        assert!(store.monitored_hosts().await.unwrap().is_empty());
+        assert_eq!(store.docker_engine(None).await.unwrap(), None);
+        store.pool.close().await;
+        let mut new = connection(&path).await;
+        let mut rows = dump(&mut new).await;
+        let new_objects = objects(&mut new).await;
+        new.close().await.unwrap();
+        let added: Vec<_> = rows
+            .extract_if(.., |table, _| !old_rows.contains_key(table))
+            .collect();
+        assert_eq!(rows, old_rows);
+        assert_eq!(added.len(), 6);
+        assert!(added.iter().all(|(_, rows)| rows.is_empty()));
+        assert!(old_objects.iter().all(|o| new_objects.contains(o)));
+        // No trigger, neither for sync nor for anything else.
+        assert!(
+            new_objects
+                .iter()
+                .filter(|o| !old_objects.contains(o))
+                .all(|(_, sql)| sql.is_empty() || sql.starts_with("CREATE TABLE"))
+        );
+
+        // A new database gets the same schema.
+        let fresh = dir.path().join("fresh.db");
+        Store::open(&fresh).await.unwrap().pool.close().await;
+        let mut fresh = connection(&fresh).await;
+        assert_eq!(objects(&mut fresh).await, new_objects);
+        fresh.close().await.unwrap();
+
+        // The copy is a working version three database, and there is only one.
+        Store::open(&path).await.unwrap().pool.close().await;
+        let saved = backups(&path);
+        assert_eq!(saved.len(), 1);
+        assert!(file_name(&saved[0]).unwrap().starts_with("three.db.v3-"));
+        let mut copy = connection(&saved[0]).await;
+        assert_eq!(version(&mut copy, 3).await.unwrap(), 3);
+        assert_eq!(dump(&mut copy).await, old_rows);
+        copy.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_tools_upgrade_leaves_version_three() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("three.db");
+        version_three(&path).await;
+        // The last table exists already, so the step fails near its end.
+        raw(&path, "CREATE TABLE local_compose_projects (x)").await;
+        assert!(Store::open(&path).await.is_err());
+        let mut old = connection(&path).await;
+        assert_eq!(version(&mut old, 3).await.unwrap(), 3);
+        assert_eq!(dump(&mut old).await.len(), 21);
+        old.close().await.unwrap();
+        raw(&path, "DROP TABLE local_compose_projects").await;
         assert_version_two_rows(&Store::open(&path).await.unwrap()).await;
     }
 

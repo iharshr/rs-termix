@@ -27,7 +27,7 @@ export type Failure = Error & {
 export const message = (error: unknown) =>
   error instanceof Error ? error.message : 'The request failed.';
 
-// In the order of the contract, each with the app that people know.
+// In the order they are offered, each with the app that people know.
 export const PROTOCOLS = [
   {
     value: 'anyconnect',

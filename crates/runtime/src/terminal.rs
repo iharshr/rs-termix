@@ -312,13 +312,19 @@ pub(super) struct Session {
     _backend: Backend,
 }
 impl Session {
+    /// Another way to the same input, for a task that outlives its borrow.
+    /// It does not keep the session's input open.
+    #[cfg(any(feature = "desktop", test))]
+    pub(super) fn writer(&self) -> Writer {
+        Writer(self.input.downgrade())
+    }
     pub(super) fn state(&self) -> watch::Receiver<State> {
         self.state.clone()
     }
     /// For callers that cannot wait. False if the input was not taken.
     #[cfg(any(feature = "desktop", test))]
     pub(super) fn write(&self, bytes: Vec<u8>) -> bool {
-        bytes.len() <= 65536 && self.input.try_send(bytes).is_ok()
+        queue(&self.input, bytes)
     }
     /// Waits until there is room. False once the session is over.
     pub(super) async fn send(&self, bytes: Vec<u8>) -> bool {
@@ -332,6 +338,48 @@ impl Session {
     /// Only the latest size counts, so this never has to wait.
     pub(super) fn resize(&self, cols: u16, rows: u16) -> bool {
         cols > 0 && rows > 0 && self.size.send((cols, rows)).is_ok()
+    }
+}
+
+#[cfg(any(feature = "desktop", test))]
+fn queue(input: &mpsc::Sender<Vec<u8>>, bytes: Vec<u8>) -> bool {
+    bytes.len() <= 65536 && input.try_send(bytes).is_ok()
+}
+
+/// Writes the input of a session from elsewhere. Everything fails once the
+/// session is dropped. The sender is weak because a local process's input
+/// thread only ends when the channel closes.
+#[cfg(any(feature = "desktop", test))]
+#[derive(Clone)]
+pub(super) struct Writer(mpsc::WeakSender<Vec<u8>>);
+#[cfg(any(feature = "desktop", test))]
+impl Writer {
+    /// Never waits, for replies to the program. False if the bytes were not
+    /// queued: the queue is full, they are too many or the session is over.
+    pub(super) fn write(&self, bytes: Vec<u8>) -> bool {
+        self.0.upgrade().is_some_and(|input| queue(&input, bytes))
+    }
+    /// Waits until there is room, for large pastes. False once the session is
+    /// over; a part may have been sent by then.
+    pub(super) async fn send(&self, bytes: Vec<u8>) -> bool {
+        for piece in bytes.chunks(PIECE) {
+            // Upgraded for each piece, so a long paste does not hold it open.
+            let Some(input) = self.0.upgrade() else {
+                return false;
+            };
+            if input.send(piece.to_vec()).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+    /// Waits until nothing is queued, so that `write` has all of the room again.
+    /// False once the session is over.
+    pub(super) async fn drained(&self) -> bool {
+        let Some(input) = self.0.upgrade() else {
+            return false;
+        };
+        input.reserve_many(INPUT_QUEUE).await.is_ok()
     }
 }
 
@@ -379,6 +427,13 @@ fn wires() -> (Attach, mpsc::Receiver<Vec<u8>>, Ports) {
     };
     (Box::new(session), output, ports)
 }
+/// A session whose input nobody reads, until the test does.
+#[cfg(all(test, feature = "desktop"))]
+pub(super) fn unread() -> (Session, mpsc::Receiver<Vec<u8>>) {
+    let (session, _output, ports) = wires();
+    let task = tokio::spawn(std::future::pending::<()>());
+    (session(task.abort_handle()), ports.input)
+}
 impl Ports {
     /// The last state, then the end of the output.
     fn end(self, result: Result<Option<u32>, SshError>) {
@@ -407,6 +462,111 @@ async fn drive(
             builtin(&opener, ports).await
         }
         EngineChoice::System => system(engine, &target, host, launch, ports).await,
+    }
+}
+
+/// A shell in a container, ready to start. `target` and `script` run it on a
+/// server, `local` on this device.
+#[derive(Clone)]
+pub(crate) struct ContainerLaunch {
+    pub target: Option<Host>,
+    pub local: Option<CommandBuilder>,
+    pub script: Option<String>,
+    /// For the tab's title.
+    pub label: String,
+}
+
+/// An image without a shell, or without the program, ends like this at once.
+const NO_PROGRAM_WITHIN: Duration = Duration::from_secs(2);
+const NO_PROGRAM: &str = "[rs-termix] This container has no shell. Enter another program to run.";
+
+/// OpenSSH runs in a terminal from the start, so the time of signing in cannot
+/// be told from the time of the program. The server measures it instead.
+fn timed_on_server(script: &str) -> String {
+    let limit = NO_PROGRAM_WITHIN.as_secs();
+    let body = format!(
+        "s=$(date +%s); ({script}); c=$?; case $c in 126|127) \
+         [ $(($(date +%s) - s)) -lt {limit} ] && printf '\\n%s\\n' '{NO_PROGRAM}';; esac; exit $c"
+    );
+    format!("exec /bin/sh -c '{}'", body.replace('\'', "'\\''"))
+}
+
+/// Like [`connect`]. Like a script, it is never reconnected by itself.
+pub(super) fn connect_container(
+    engine: Engine,
+    launch: ContainerLaunch,
+) -> (Session, mpsc::Receiver<Vec<u8>>) {
+    let (session, output, mut ports) = wires();
+    let task = tokio::spawn(async move {
+        let mut states = ports.state.subscribe();
+        let mut opened = None;
+        let mut server_tells = false;
+        let result = {
+            let run = drive_container(&engine, launch, &mut ports, &mut server_tells);
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut run => break result,
+                    _ = states.wait_for(|s| *s == State::Open), if opened.is_none() => {
+                        opened = Some(Instant::now());
+                    }
+                }
+            }
+        };
+        // It can end before it was seen as open.
+        let quick = match opened {
+            Some(at) => at.elapsed() < NO_PROGRAM_WITHIN,
+            None => *states.borrow() == State::Open,
+        };
+        if quick && !server_tells && matches!(result, Ok(Some(126 | 127))) {
+            let line = format!("\r\n{NO_PROGRAM}\r\n");
+            let _ = ports.output.send(line.into_bytes()).await;
+        }
+        ports.end(result);
+    });
+    (session(task.abort_handle()), output)
+}
+
+async fn drive_container(
+    engine: &Engine,
+    launch: ContainerLaunch,
+    ports: &mut Ports,
+    server_tells: &mut bool,
+) -> Result<Option<u32>, SshError> {
+    if let Some(command) = launch.local {
+        let started = tokio::task::spawn_blocking(move || start(command, None));
+        let Ok(Ok((session, output))) = started.await else {
+            let line = b"\r\nCannot start the Docker CLI on this device.\r\n".to_vec();
+            let _ = ports.output.send(line).await;
+            return Err(SshError::Internal);
+        };
+        return Ok(attached(session, output, ports).await);
+    }
+    let (Some(host), Some(script)) = (launch.target, launch.script) else {
+        return Err(SshError::Internal);
+    };
+    let target = Target::new(&host)?;
+    match engine.route(&target).await? {
+        EngineChoice::Builtin => {
+            let opener = Opener {
+                engine,
+                target: &target,
+                command: Some(script),
+                script: true,
+            };
+            builtin(&opener, ports).await
+        }
+        EngineChoice::System => {
+            let identity = resolve_identity(engine, &target, &host).await?;
+            *server_tells = true;
+            let script = timed_on_server(&script);
+            let started = tokio::task::spawn_blocking(move || {
+                let command = ssh_with_remote_command(&host, Some(script), identity.as_ref())?;
+                start(command, identity)
+            });
+            openssh(started.await, ports).await
+        }
     }
 }
 
@@ -546,10 +706,15 @@ impl Opener<'_> {
 }
 
 /// Undo what a program that lost its terminal may have left behind, then mark
-/// where the new shell starts. The old screen stays above.
-const SEPARATOR: &[u8] = b"\x1b[?47l\x1b[r\x1b[0m\x1b(B\x1b[4l\x1b[?1l\x1b>\x1b[?7h\x1b[?25h\
+/// where the new shell starts, directly below the old text.
+///
+/// Leaving the alternate screen restores the cursor saved on the main screen,
+/// even if the main screen is already active (xterm.js), hence the first save.
+/// Resetting the scroll region moves the cursor, hence the second.
+const SEPARATOR: &[u8] = b"\x1b7\x1b[?1049l\x1b7\x1b[r\x1b[?6l\x1b8\x1b[0m\x1b(B\
+\x1b[4l\x1b[?1l\x1b>\x1b[?7h\x1b[?25h\
 \x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\
-\x1b[999;1H\r\n--- Reconnected. This is a new shell. ---\r\n";
+\r\n\x1b[J--- Reconnected. This is a new shell. ---\r\n";
 
 async fn builtin(opener: &Opener<'_>, ports: &mut Ports) -> Result<Option<u32>, SshError> {
     let ask = Interaction::Ask(Purpose::Terminal);
@@ -663,8 +828,18 @@ async fn system(
     launch: Launch,
     ports: &mut Ports,
 ) -> Result<Option<u32>, SshError> {
-    let identity = if let Some(id) = &target.host_id {
-        let endpoint = Endpoint::from(&host);
+    let identity = resolve_identity(engine, target, &host).await?;
+    let started = tokio::task::spawn_blocking(move || start_openssh(&host, &launch, identity));
+    openssh(started.await, ports).await
+}
+/// The key of the saved host, ready for OpenSSH.
+async fn resolve_identity(
+    engine: &Engine,
+    target: &Target,
+    host: &Host,
+) -> Result<Option<Identity>, SshError> {
+    Ok(if let Some(id) = &target.host_id {
+        let endpoint = Endpoint::from(host);
         let identity = crate::identity::resolve(engine.store(), &endpoint).await;
         // Resolving also fails for a removed or retargeted host. Checked last,
         // so that a change in between is not reported as a locked key.
@@ -676,9 +851,14 @@ async fn system(
         identity.map_err(|_| SshError::KeyLocked)?
     } else {
         None
-    };
-    let started = tokio::task::spawn_blocking(move || start_openssh(&host, &launch, identity));
-    let Ok(Ok((session, output))) = started.await else {
+    })
+}
+type Started = anyhow::Result<(Session, mpsc::Receiver<Vec<u8>>)>;
+async fn openssh(
+    started: Result<Started, tokio::task::JoinError>,
+    ports: &mut Ports,
+) -> Result<Option<u32>, SshError> {
+    let Ok(Ok((session, output))) = started else {
         let _ = ports
             .output
             .send(
@@ -892,6 +1072,17 @@ pub(super) async fn run(
     bridge(sink, stream, session, output, (prompts, label)).await;
 }
 
+/// Serve a browser a shell in a container.
+pub(super) async fn run_container(socket: WebSocket, engine: Engine, launch: ContainerLaunch) {
+    let host = launch.target.as_ref();
+    let label = host.and_then(|host| Target::new(host).ok());
+    let label = label.map(|target| target.label()).unwrap_or_default();
+    let prompts = engine.prompts().clone();
+    let (session, output) = connect_container(engine, launch);
+    let (sink, stream) = socket.split();
+    bridge(sink, stream, session, output, (prompts, label)).await;
+}
+
 /// Connect a socket to a session until either ends. The page also gets control
 /// messages: states, and a hint when a question for this destination is open.
 async fn bridge(
@@ -1027,6 +1218,25 @@ fn stop_child(child: &mut dyn portable_pty::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// What OpenSSH runs for a container shell: the server says that there is
+    /// no shell, however long signing in took.
+    #[cfg(unix)]
+    #[test]
+    fn the_server_times_a_missing_shell() {
+        for (script, told) in [
+            ("exec sh -c 'exit 126'", true),
+            ("exec sh -c 'exit 3'", false),
+            ("exec sh -c 'sleep 4; exit 127'", false),
+        ] {
+            let run = std::process::Command::new("/bin/sh")
+                .args(["-c", &timed_on_server(script)])
+                .output()
+                .unwrap();
+            let shown = String::from_utf8_lossy(&run.stdout);
+            assert_eq!(shown.contains(NO_PROGRAM), told, "{script}: {shown}");
+            assert_ne!(run.status.code(), Some(0), "{script}");
+        }
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn script_runs_exact_body_in_its_directory_and_reports_status() {
@@ -1192,6 +1402,99 @@ mod tests {
         let mut invalid = h;
         invalid.address = "user@host".into();
         assert!(ssh_command(&invalid, None, None).is_err());
+    }
+
+    /// Sizes are in pieces of input, the unit of the queue.
+    #[tokio::test]
+    async fn a_writer_never_blocks_sends_in_order_and_ends_with_its_session() {
+        let (attach, _output, mut ports) = wires();
+        let session = attach(tokio::spawn(async {}).abort_handle());
+        let writer = session.writer();
+
+        for _ in 0..INPUT_QUEUE {
+            assert!(writer.write(b"r".to_vec()));
+        }
+        assert!(!writer.write(b"full".to_vec()));
+        for _ in 0..INPUT_QUEUE {
+            assert_eq!(ports.input.try_recv().unwrap(), b"r");
+        }
+        assert!(ports.input.try_recv().is_err());
+
+        // More than the queue holds.
+        let paste: Vec<u8> = (0..(INPUT_QUEUE + 3) * PIECE)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let sending = tokio::spawn({
+            let (writer, paste) = (writer.clone(), paste.clone());
+            async move { writer.send(paste).await }
+        });
+        let mut got = Vec::new();
+        while got.len() < paste.len() {
+            got.extend(ports.input.recv().await.unwrap());
+        }
+        assert!(sending.await.unwrap());
+        assert!(got == paste);
+
+        drop(session);
+        assert!(!writer.write(b"late".to_vec()));
+        assert!(!writer.send(b"late".to_vec()).await);
+        // The writer does not hold the channel open.
+        assert_eq!(ports.input.recv().await, None);
+    }
+
+    /// Against the desktop's terminal core. The web has the same cases in
+    /// xterm.js.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn the_separator_goes_directly_below_the_old_text() {
+        use rs_termix_term::{Core, Palette, Rgb, Rgba, Size};
+        const MARK: &str = "--- Reconnected. This is a new shell. ---";
+        let palette = Palette {
+            background: Rgb::default(),
+            foreground: Rgb::default(),
+            cursor: Rgb::default(),
+            cursor_text: Rgb::default(),
+            selection: Rgba::default(),
+            selection_text: Rgb::default(),
+            matched: Rgba::default(),
+            match_line: Rgb::default(),
+            match_current: Rgb::default(),
+            match_current_text: Rgb::default(),
+            ansi: [Rgb::default(); 16],
+        };
+        let size = Size {
+            columns: 80,
+            rows: 10,
+            cell: (8, 17),
+        };
+        let after = |left_behind: &str| {
+            let mut core = Core::new(size, 20, palette.clone());
+            core.feed(left_behind.as_bytes());
+            core.feed(SEPARATOR);
+            // As in a new terminal: main screen, no mouse, focus or paste modes.
+            let fresh = Core::new(size, 20, palette.clone()).modes();
+            assert_eq!(core.modes(), fresh, "{left_behind:?}");
+            core
+        };
+        let program = "\x1b[H\x1b[2Jfull screen\x1b[3;7r\x1b[?1000h\x1b[?2004h\x1b[10;1Hstatus";
+        for (case, left_behind) in [
+            ("half full", "one\r\ntwo".to_owned()),
+            ("scroll region", "one\r\ntwo\x1b[3;7r\x1b[2;4H".to_owned()),
+            ("1049", format!("one\r\ntwo\x1b[?1049h{program}")),
+            ("47", format!("one\r\ntwo\x1b[?47h{program}")),
+        ] {
+            let text = after(&left_behind).text();
+            assert_eq!(text, format!("one\ntwo\n{MARK}"), "{case}");
+        }
+
+        let lines: String = (0..100).map(|i| format!("\r\nline {i}")).collect();
+        let core = after(&lines);
+        assert_eq!(core.scrolled(), (0, 20), "full history");
+        let text = core.text();
+        assert!(
+            text.ends_with(&format!("line 98\nline 99\n{MARK}")),
+            "{text}"
+        );
     }
 
     use crate::ssh::{

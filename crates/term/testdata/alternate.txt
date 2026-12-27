@@ -1,0 +1,16 @@
+size 40x10
+history 0
+title None
+modes {APP_CURSOR, ALT_SCREEN, ALT_SCROLL}
+cursor (11, 3) None blinks=false
+replies ""
+ 0 |                                        |
+ 1 |                                        |
+ 2 |                                        |
+ 3 |second nine                             |
+ 4 |                                        |
+ 5 |                                        |
+ 6 |                                        |
+ 7 |                                        |
+ 8 |                                        |
+ 9 |                                        |

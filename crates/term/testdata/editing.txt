@@ -1,0 +1,16 @@
+size 40x10
+history 0
+title None
+modes {ALT_SCROLL}
+cursor (30, 5) Some(Cursor { column: 30, shape: Block, wide: false }) blinks=false
+replies ""
+ 0 |abcd   efxy        zz                   |
+ 1 |01234                                   |
+ 2 |      6789                              |
+ 3 |          !                             |
+ 4 |xyzabc                                  |
+ 5 |                             A          |
+ 6 |F                                       |
+ 7 | 8  5   3                               |
+ 8 |E                                       |
+ 9 |         2                              |

@@ -1,0 +1,21 @@
+size 40x10
+history 0
+title None
+modes {ALT_SCROLL}
+cursor (12, 8) Some(Cursor { column: 12, shape: Block, wide: false }) blinks=false
+replies ""
+ 0 |                                      界|
+ 1 |x                                       |
+ 2 |                                        |
+ 3 |界y                                     |
+ 4 |字b                                     |
+ 5 |                                       z|
+ 6 | ! ?                                    |
+ 7 |                                       r|
+ 8 |한글 ｶﾅ ＡＢ                            |
+ 9 |                                        |
+row 0 columns 38..40: wide
+row 3 columns 0..2: wide
+row 4 columns 0..2: wide
+row 8 columns 0..4: wide
+row 8 columns 8..12: wide

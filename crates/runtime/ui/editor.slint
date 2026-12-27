@@ -1,0 +1,493 @@
+// The host editor, the question before a host is deleted and the one before the window
+// closes over a running job.
+import {
+    Banner, Btn, Button, Checkbox, ConfirmDialog, IconButton, KitIcons, Modal, PlainLabel as Label,
+    PlainMuted as Muted, Prose, RadioGroup, ScrollView, Select, TextField, Theme, Title, Tone
+} from "widgets.slint";
+
+// The host editor and the question before a delete. `R/desktop/catalog.rs` fills it
+// and answers `action`.
+export global EditorUi {
+    callback action(panel: string, name: string, arg: string);
+    in-out property <bool> open;
+    in-out property <string> host-id;
+    in-out property <string> name;
+    in-out property <string> address;
+    in-out property <string> port: "22";
+    in-out property <string> user;
+    in-out property <string> folder;
+    in-out property <string> tags;
+    in-out property <string> key;
+    in-out property <bool> pinned;
+    in-out property <bool> key-attached;
+    in-out property <bool> key-new;
+    in-out property <bool> key-remove;
+    in-out property <bool> delete-open;
+    // The host that the question before a delete names.
+    in-out property <string> delete-name;
+    // Save was asked for and has not answered: what is in the form is on its way.
+    in-out property <bool> save-pending;
+    // Cancel was asked for meanwhile. The editor waits for the answer.
+    in-out property <bool> cancel-asked;
+    in-out property <string> password;
+    in-out property <string> passphrase;
+    in-out property <bool> remember;
+    in-out property <bool> saved-password;
+    in-out property <bool> saved-passphrase;
+    in-out property <int> auth: 2;
+    in-out property <int> engine: 0;
+    in-out property <bool> loading;
+    in-out property <bool> testing;
+    in-out property <string> test-passed;
+    in-out property <bool> keyring-available: true;
+    // What the last save, test or key import says. Only the editor shows it.
+    in-out property <string> error;
+    // Which field `error` belongs to, while it still says `field-message`.
+    in-out property <string> error-field;
+    in-out property <string> field-message;
+    // A new number asks for the focus on that field.
+    in-out property <int> error-ticket;
+    in-out property <bool> organize-open;
+    // What the form held when it was opened. Closing a changed one asks first.
+    in-out property <[string]> pristine;
+    in-out property <bool> discard-open;
+    in-out property <string> discard-name;
+    // What was asked for while unsaved changes were in the way.
+    in-out property <string> then-action;
+    in-out property <string> then-arg;
+    // Counts editors and key choices, so that a late reply is dropped.
+    in-out property <int> session;
+    in-out property <bool> key-reading;
+    in-out property <string> key-type;
+}
+
+export component HostEditor inherits Modal {
+    enter=>{ if EditorUi.discard-open { question.focus-cancel(); } else { address-field.focus(); } }
+    first=>{ if EditorUi.host-id != "" { delete-host.focus(); } else { close-editor.focus(); } }
+    last=>{ if connect-host.enabled { connect-host.focus(); } else { cancel-editor.focus(); } }
+    dismissed=>{EditorUi.action("","editor-cancel","");}
+
+    // Scrolls a control that took the focus into view.
+    function reveal(at: length, tall: length) {
+        if at < editor-scroll.absolute-position.y {
+            editor-scroll.content-y += editor-scroll.absolute-position.y - at;
+        } else if at + tall > editor-scroll.absolute-position.y + editor-scroll.visible-height {
+            editor-scroll.content-y -= at + tall - editor-scroll.absolute-position.y - editor-scroll.visible-height;
+        }
+    }
+    pure function under(field: string) -> string {
+        return EditorUi.error-field == field && EditorUi.error == EditorUi.field-message ? EditorUi.error : "";
+    }
+    function typed-in(field: string) {
+        if root.under(field) != "" { EditorUi.error = ""; }
+    }
+    function submit() { EditorUi.action("", "save-connect", ""); }
+
+    property <int> wanted: EditorUi.error-ticket;
+    changed wanted => {
+        if EditorUi.error-field == "address" { address-field.focus(); }
+        else if EditorUi.error-field == "user" { user-field.focus(); }
+        else if EditorUi.error-field == "port" { port-field.focus(); }
+    }
+
+    Rectangle {
+        width: min(600px, parent.width - 40px);
+        height: min(parent.height - 20px, 660px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Theme.panel;
+        border-radius: Theme.r-3;
+        border-width: Theme.border-width;
+        border-color: Theme.line-strong;
+        accessible-role: groupbox;
+        accessible-label: heading.text;
+        VerticalLayout {
+            HorizontalLayout {
+                padding: Theme.s-6;
+                padding-bottom: Theme.s-4;
+                spacing: Theme.s-4;
+                vertical-stretch: 0;
+                heading := Title {
+                    text: EditorUi.host-id == "" ? "Add host" : "Edit host";
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                delete-host := Button {
+                    visible: EditorUi.host-id != "";
+                    width: EditorUi.host-id != "" ? self.min-width : 0px;
+                    text: "Delete…";
+                    size: sm;
+                    variant: ghost;
+                    enabled: EditorUi.host-id != "";
+                    clicked => { EditorUi.action("", "delete", EditorUi.host-id); }
+                }
+                close-editor := IconButton {
+                    label: "Close editor";
+                    icon: KitIcons.close;
+                    size: sm;
+                    variant: ghost;
+                    clicked => { EditorUi.action("", "editor-cancel", ""); }
+                }
+            }
+            editor-scroll := ScrollView {
+                vertical-stretch: 1;
+                min-height: 0px;
+                VerticalLayout {
+                    width: parent.visible-width;
+                    padding: Theme.s-6;
+                    padding-top: Theme.s-2;
+                    spacing: Theme.s-5;
+                    alignment: start;
+                    address-field := TextField {
+                        label: "Address / IP";
+                        value <=> EditorUi.address;
+                        read-only: EditorUi.save-pending;
+                        error: root.under("address");
+                        edited(text) => { root.typed-in("address"); }
+                        accepted(text) => { root.submit(); }
+                        changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.s-5;
+                        user-field := TextField {
+                            label: "Username";
+                            value <=> EditorUi.user;
+                            read-only: EditorUi.save-pending;
+                            error: root.under("user");
+                            edited(text) => { root.typed-in("user"); }
+                            accepted(text) => { root.submit(); }
+                            changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                        }
+                        port-field := TextField {
+                            label: "Port";
+                            value <=> EditorUi.port;
+                            read-only: EditorUi.save-pending;
+                            error: root.under("port");
+                            min-width: 120px;
+                            max-width: 160px;
+                            edited(text) => { root.typed-in("port"); }
+                            accepted(text) => { root.submit(); }
+                            changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                        }
+                    }
+                    RadioGroup {
+                        label: "Authentication";
+                        horizontal: true;
+                        options: [
+                            { label: "Private key" },
+                            { label: "Password" },
+                            { label: "Ask every time / agent" },
+                        ];
+                        current <=> EditorUi.auth;
+                        enabled: !EditorUi.loading && !EditorUi.save-pending;
+                        changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                    }
+                    if EditorUi.auth == 0: Rectangle {
+                        border-width: Theme.border-width;
+                        border-color: root.under("key") != "" ? Theme.bad : Theme.line;
+                        border-radius: Theme.r-2;
+                        accessible-role: groupbox;
+                        accessible-label: "Private key";
+                        VerticalLayout {
+                            padding: Theme.s-5;
+                            spacing: Theme.s-4;
+                            Label {
+                                text: EditorUi.key-reading ? "Reading private key…" : EditorUi.key-new ? "New private key attached"
+                                    : EditorUi.key-remove ? "Private key will be removed"
+                                    : EditorUi.key-attached ? "Private key attached" : "No private key attached";
+                                wrap: word-wrap;
+                            }
+                            if EditorUi.key-new: Prose { text: "Detected: " + EditorUi.key-type; }
+                            if root.under("key") != "": Prose {
+                                text: root.under("key");
+                                color: Theme.bad;
+                                accessible-live-region: AccessibleLiveness.assertive;
+                            }
+                            Prose {
+                                text: "PEM or OpenSSH, up to 64 KiB. Paste key reads the clipboard and never shows the key. Keys stay on this device and are excluded from sync. Without a key here, the keys in ~/.ssh are tried.";
+                                color: Theme.text-2;
+                            }
+                            HorizontalLayout {
+                                spacing: Theme.s-4;
+                                alignment: start;
+                                Button {
+                                    text: "Paste key";
+                                    size: sm;
+                                    clicked => { EditorUi.action("", "key-paste", ""); }
+                                    changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                                }
+                                Button {
+                                    text: "Choose key file…";
+                                    size: sm;
+                                    clicked => { EditorUi.action("", "key-file", ""); }
+                                    changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                                }
+                                if EditorUi.key-new || (EditorUi.key-attached && !EditorUi.key-remove): Button {
+                                    text: "Remove key";
+                                    size: sm;
+                                    clicked => { EditorUi.action("", "key-remove", ""); }
+                                }
+                                if EditorUi.key-new || EditorUi.key-remove: Button {
+                                    text: EditorUi.key-attached ? "Keep existing key" : "Clear key";
+                                    size: sm;
+                                    clicked => { EditorUi.action("", "key-keep", ""); }
+                                }
+                            }
+                            if EditorUi.key-new || EditorUi.saved-passphrase || (EditorUi.key-attached && !EditorUi.key-remove): TextField {
+                                label: "Key passphrase";
+                                optional: true;
+                                value <=> EditorUi.passphrase;
+                                read-only: EditorUi.save-pending;
+                                secret: true;
+                                revealable: false;
+                                error: root.under("passphrase");
+                                placeholder: EditorUi.saved-passphrase ? (EditorUi.keyring-available && !EditorUi.remember ? "Saved · forgotten when you save" : "Saved · leave empty to keep it") : "Asked when needed";
+                                edited(text) => { root.typed-in("passphrase"); }
+                                accepted(text) => { root.submit(); }
+                                changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                            }
+                        }
+                    }
+                    if EditorUi.auth == 1: TextField {
+                        label: "Password";
+                        value <=> EditorUi.password;
+                        read-only: EditorUi.save-pending;
+                        secret: true;
+                        revealable: false;
+                        error: root.under("password");
+                        placeholder: EditorUi.saved-password ? (EditorUi.keyring-available && !EditorUi.remember ? "Saved · forgotten when you save" : "Saved · leave empty to keep it") : "Leave empty to be asked when connecting";
+                        edited(text) => { root.typed-in("password"); }
+                        accepted(text) => { root.submit(); }
+                        changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                    }
+                    if EditorUi.auth == 2: Prose {
+                        text: EditorUi.key-attached ? "The attached private key is still tried first. Remove it under Private key to be asked instead." : "Tries your SSH agent and the keys in ~/.ssh, then asks for what the server needs.";
+                    }
+                    if EditorUi.auth == 2 && (EditorUi.saved-password || EditorUi.saved-passphrase): Prose {
+                        text: "Switching to this choice forgets the saved password and passphrase when you save.";
+                    }
+                    if EditorUi.auth != 2: HorizontalLayout {
+                        spacing: Theme.s-4;
+                        alignment: space-between;
+                        if EditorUi.keyring-available: Checkbox {
+                            label: "Remember on this device";
+                            checked <=> EditorUi.remember;
+                            enabled: !EditorUi.save-pending;
+                            changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                        }
+                        if !EditorUi.keyring-available: Prose {
+                            text: "No system keyring found. Kept in memory until you quit.";
+                            horizontal-stretch: 1;
+                        }
+                        if EditorUi.auth == 0 && EditorUi.saved-passphrase: Button {
+                            text: "Forget saved passphrase";
+                            size: sm;
+                            clicked => { EditorUi.action("", "ssh-forget-passphrase", EditorUi.host-id); }
+                        }
+                        if EditorUi.auth == 1 && EditorUi.saved-password: Button {
+                            text: "Forget saved password";
+                            size: sm;
+                            clicked => { EditorUi.action("", "ssh-forget-password", EditorUi.host-id); }
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            text: "Organize · name, folder, tags, pin";
+                            icon: EditorUi.organize-open ? KitIcons.chevron-down : KitIcons.chevron-right;
+                            variant: ghost;
+                            expandable: true;
+                            expanded: EditorUi.organize-open;
+                            clicked => { EditorUi.organize-open = !EditorUi.organize-open; }
+                            changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                        }
+                    }
+                    if EditorUi.organize-open: VerticalLayout {
+                        spacing: Theme.s-5;
+                        TextField {
+                            label: "Friendly name";
+                            optional: true;
+                            value <=> EditorUi.name;
+                            read-only: EditorUi.save-pending;
+                            accepted(text) => { root.submit(); }
+                            changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                        }
+                        TextField {
+                            label: "Folder";
+                            optional: true;
+                            hint: "Use / to create nested folders.";
+                            value <=> EditorUi.folder;
+                            read-only: EditorUi.save-pending;
+                            accepted(text) => { root.submit(); }
+                            changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                        }
+                        TextField {
+                            label: "Tags";
+                            optional: true;
+                            hint: "Separate tags with commas.";
+                            value <=> EditorUi.tags;
+                            read-only: EditorUi.save-pending;
+                            accepted(text) => { root.submit(); }
+                            changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                        }
+                        Checkbox {
+                            label: "Pin host";
+                            checked <=> EditorUi.pinned;
+                            enabled: !EditorUi.save-pending;
+                            changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                        }
+                    }
+                    Select {
+                        label: "SSH engine";
+                        options: ["Built in", "System OpenSSH"];
+                        current <=> EditorUi.engine;
+                        enabled: !EditorUi.loading && !EditorUi.save-pending;
+                        changed has-focus => { if self.has-focus { root.reveal(self.absolute-position.y, self.height); } }
+                    }
+                    Prose {
+                        text: EditorUi.engine == 1 ? "System OpenSSH asks its questions inside the terminal and does not use a saved password. Files, tunnels and Docker need a key or agent." : EditorUi.host-id == "" ? "Keys and passwords stay on this device and are excluded from sync." : "Changing the server, user or port removes the existing key, saved password, folders and scripts.";
+                        color: Theme.text-2;
+                    }
+                }
+            }
+            VerticalLayout {
+                padding: Theme.s-6;
+                padding-top: Theme.s-4;
+                spacing: Theme.s-4;
+                vertical-stretch: 0;
+                if EditorUi.error != "" && !(EditorUi.error-field != "" && EditorUi.error == EditorUi.field-message): Banner {
+                    tone: EditorUi.error == EditorUi.test-passed ? Tone.ok : Tone.bad;
+                    text: EditorUi.error;
+                }
+                HorizontalLayout {
+                    spacing: Theme.s-4;
+                    if EditorUi.host-id != "": Button {
+                        text: EditorUi.testing ? "Cancel test" : "Test connection";
+                        enabled: !EditorUi.loading && !EditorUi.key-reading && (EditorUi.testing || EditorUi.engine == 0);
+                        reason: EditorUi.engine == 1 ? "The test uses the built-in engine" : "";
+                        clicked => { EditorUi.action("", "ssh-test", ""); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    cancel-editor := Button {
+                        text: "Cancel";
+                        busy: EditorUi.cancel-asked;
+                        busy-label: "Closes when saved";
+                        clicked => { EditorUi.action("", "editor-cancel", ""); }
+                    }
+                    Button {
+                        text: "Save";
+                        enabled: !EditorUi.key-reading;
+                        busy: EditorUi.save-pending;
+                        busy-label: "Saving";
+                        clicked => { EditorUi.action("", "save", ""); }
+                    }
+                    connect-host := Button {
+                        text: "Save & Connect";
+                        variant: primary;
+                        enabled: !EditorUi.key-reading;
+                        busy: EditorUi.save-pending;
+                        busy-label: "Saving";
+                        clicked => { root.submit(); }
+                    }
+                }
+            }
+        }
+    }
+    question := ConfirmDialog {
+        width: parent.width;
+        height: parent.height;
+        open: EditorUi.discard-open;
+        dirty: true;
+        title: "Discard changes to " + EditorUi.discard-name + "?";
+        text: "What you changed or pasted here is not saved. It cannot be undone.";
+        verb: "Discard changes";
+        confirmed => { EditorUi.action("", "editor-discard", ""); }
+        closed(why) => { EditorUi.action("", "editor-keep", ""); }
+        restore-focus => { address-field.focus(); }
+    }
+}
+export component DeleteHostDialog inherits Modal {
+    private property <string> title: "Delete " + EditorUi.delete-name + "?";
+    enter=>{keep-host.focus();}
+    first=>{keep-host.focus();}
+    last=>{delete-host.focus();}
+    Rectangle{
+        width:472px;
+        // Grows with a long name.
+        height:max(156px,body.preferred-height);
+        x:(parent.width - self.width)/2;
+        y:(parent.height - self.height)/2;
+        background:#191a17;
+        accessible-role:groupbox;
+        accessible-label:root.title;
+        border-radius:5px;
+        border-width:1px;
+        border-color:#946431;
+        body := VerticalLayout{
+            padding:16px;
+            spacing:12px;
+            Label{
+                text:root.title;
+                font-size:18px;
+                wrap:word-wrap;
+            }
+            Muted{
+                text:"This also removes the host’s saved folders and scripts. It cannot be undone.";
+                wrap:word-wrap;
+            }
+            HorizontalLayout{
+                spacing:10px;
+                Rectangle{}
+                keep-host := Btn{ text:"Cancel"; clicked=>{root.dismissed();} }
+                delete-host := Btn{
+                    text:"Delete host";
+                    danger:true;
+                    clicked=>{EditorUi.action("","confirm-delete",EditorUi.host-id);}
+                }
+            }
+        }
+    }
+}
+export component CloseDialog inherits Modal {
+    in property <string> close-warning;
+    in property <string> close-warning-text;
+    in property <string> close-warning-button;
+    callback action(string,string);
+    private property <string> title:root.close-warning=="apply" ? "Terraform is still applying changes" : root.close-warning=="busy" ? "Quit rs-termix?" : "A playbook is still running";
+    enter=>{keep-open.focus();}
+    first=>{keep-open.focus();}
+    last=>{close-anyway.focus();}
+    Rectangle{
+        width:min(496px,parent.width - 40px);
+        // Grows with the sentence that names what runs.
+        height:max(204px,body.preferred-height);
+        x:(parent.width - self.width)/2;
+        y:(parent.height - self.height)/2;
+        background:#191a17;
+        accessible-role:groupbox;
+        accessible-label:root.title;
+        border-radius:5px;
+        border-width:1px;
+        border-color:#946431;
+        body := VerticalLayout{
+            padding:16px;
+            spacing:12px;
+            Label{
+                text:root.title;
+                font-size:18px;
+                overflow:elide;
+            }
+            Muted{
+                text:root.close-warning-text;
+                wrap:word-wrap;
+            }
+            HorizontalLayout{
+                height:30px;
+                spacing:10px;
+                Rectangle{}
+                keep-open := Btn{ text:"Keep open"; accent:true; clicked=>{root.dismissed();} }
+                close-anyway := Btn{ text:root.close-warning-button; danger:true; clicked=>{root.action("window-close","");} }
+            }
+        }
+    }
+}

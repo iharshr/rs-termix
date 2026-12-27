@@ -21,6 +21,7 @@ export function tip(
   return (anchor) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let panel: { move: () => void } | undefined;
+    let gone = false;
     const id = `ui-tip-${++count}`;
 
     function show() {
@@ -77,7 +78,12 @@ export function tip(
       if (!anchor.matches(':focus-visible')) hide();
     }
     function focus() {
-      if (anchor.matches(':focus-visible')) show();
+      // After the task: a closing dialog gives the focus back inside an effect
+      // cleanup, where a tooltip cannot be mounted.
+      if (anchor.matches(':focus-visible'))
+        queueMicrotask(() => {
+          if (!gone && anchor.matches(':focus-visible')) show();
+        });
     }
 
     const events: [string, (event: Event) => void][] = [
@@ -90,6 +96,7 @@ export function tip(
     for (const [name, handler] of events)
       anchor.addEventListener(name, handler);
     return () => {
+      gone = true;
       hide();
       for (const [name, handler] of events)
         anchor.removeEventListener(name, handler);

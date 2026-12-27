@@ -6,11 +6,14 @@ use super::{
     failure::{Failure, Kind},
     *,
 };
+use crate::ssh::testing::Piece;
 use crate::ssh::{
     PromptKind,
     testing::{Account, End, Lab, Reply as Exec, Server, agreeable, eventually, options, secret},
 };
 use rs_termix_core::{Host, SshPreferences};
+use std::path::Path;
+use tokio::sync::mpsc;
 
 fn container() -> String {
     "a".repeat(64)
@@ -21,6 +24,73 @@ fn missing() -> String {
 fn image() -> String {
     format!("sha256:{}", "b".repeat(64))
 }
+/// What the script that asks a server for its engine prints.
+const PAINT: &str = ":rs-termix-engine\ndocker\ndocker\ndefault\nplain\nunix:///var/run/docker.sock\n[\"29.1.0\",\"Engine\"]\n";
+const MARKER: &str = ":rs-termix-engine";
+
+/// `script`, except for the command that asks for the engine.
+fn answer(server: &Server, script: impl Fn(&str) -> Exec + Send + Sync + 'static) {
+    server.on_exec(move |line| {
+        if line.contains(MARKER) {
+            Exec::text(PAINT)
+        } else {
+            script(line)
+        }
+    });
+}
+
+/// A command other than that one reached the server.
+fn started(server: &Server) -> bool {
+    server
+        .log()
+        .iter()
+        .any(|l| l.starts_with("exec ") && !l.contains(MARKER))
+}
+
+/// An executable script, written by a child process: a file that this process
+/// still holds open cannot be run.
+pub(super) fn executable(path: &Path, text: &str) {
+    use std::io::Write;
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 700 \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+/// Run a command line like the account's shell. The channel input stays open
+/// until it ends, or the job guard would stop it.
+fn shell(home: &Path, line: &str, path: &str) -> Exec {
+    let mut child = std::process::Command::new("/bin/sh")
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", home)
+        .current_dir(home)
+        .arg("-c")
+        .arg(line)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _input = child.stdin.take();
+    let output = child.wait_with_output().unwrap();
+    Exec {
+        stdout: output.stdout,
+        stderr: output.stderr,
+        exit: End::Code(output.status.code().unwrap_or(1).try_into().unwrap()),
+        stdin: false,
+    }
+}
+
 /// Larger than the channel pipes.
 const ARCHIVE: usize = 3 * 1024 * 1024 + 7;
 
@@ -32,35 +102,37 @@ struct Remote {
 impl Remote {
     fn install(server: &Server) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let fake = r#"docker() {
-  printf '%s\n' "$*" >> "$HOME/calls"
-  shift 2
-  if [ "${3:-}" = "MISSING" ]; then echo 'Error response from daemon: No such container: c' >&2; return 1; fi
-  case "$1 $2" in
-    "container ls") printf 'CONTAINER\tweb\tdemo:stable\tUp 3 hours\n' ;;
-    "image ls") printf 'IMAGE\tdemo:stable\t3MB\n' ;;
-    "container logs") echo 'app output'; echo 'app warning' >&2 ;;
-    "container start"|"container stop") echo "$3" ;;
-    "image save") head -c ARCHIVE /dev/zero ;;
-    "image load") cat > "$HOME/loaded"; echo 'Loaded image' ;;
-    "run --rm") head -c ARCHIVE /dev/zero ;;
-    "volume create") printf '%s' "${4#*=}" > "$HOME/label" ;;
-    "volume inspect")
-      case "$4" in
-        *Labels*) cat "$HOME/label" ;;
-        *) echo "$5" ;;
-      esac ;;
-  esac
-}
+        let fake = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/calls"
+shift 2
+if [ "${3:-}" = "MISSING" ]; then echo 'Error response from daemon: No such container: c' >&2; exit 1; fi
+case "$1 $2" in
+  "container ls")
+    if [ "${5:-}" = "--filter" ]; then echo '["CONTAINER","web","demo:stable","running","Up 1 second","","2026-12-25 12:28:16 +0000 UTC","",""]'
+    else printf 'CONTAINER\tweb\tdemo:stable\tUp 3 hours\n'; fi ;;
+  "image ls") printf 'IMAGE\tdemo:stable\t3MB\n' ;;
+  "container logs") echo 'app output'; echo 'app warning' >&2 ;;
+  "container start"|"container stop") echo "$3" ;;
+  "image save") head -c ARCHIVE /dev/zero ;;
+  "image load") cat > "$HOME/loaded"; echo 'Loaded image' ;;
+  "run --rm") head -c ARCHIVE /dev/zero ;;
+  "volume create") printf '%s' "${4#*=}" > "$HOME/label" ;;
+  "volume inspect")
+    case "$4" in
+      *Labels*) cat "$HOME/label" ;;
+      *) echo "$5" ;;
+    esac ;;
+esac
 "#
         .replace("MISSING", &missing())
         .replace("CONTAINER", &container())
         .replace("IMAGE", &image())
         .replace("ARCHIVE", &ARCHIVE.to_string());
-        // Sourced, not executed: a freshly written program can be busy.
-        std::fs::write(home.path().join("fake.sh"), fake).unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        executable(&bin.join("docker"), &fake);
         let path = home.path().to_owned();
-        server.on_exec(move |line| {
+        answer(server, move |line| {
             // The script runs before the channel input arrives, so a load from
             // this device only records its input.
             if line.ends_with("'image' 'load'") || line.contains("'-i' 'alpine:3.22'") {
@@ -69,21 +141,8 @@ impl Remote {
                     ..Exec::default()
                 };
             }
-            let output = std::process::Command::new("/bin/sh")
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", &path)
-                .current_dir(&path)
-                .arg("-c")
-                .arg(format!(". \"$HOME/fake.sh\"\n{line}"))
-                .output()
-                .unwrap();
-            Exec {
-                stdout: output.stdout,
-                stderr: output.stderr,
-                exit: End::Code(output.status.code().unwrap_or(1).try_into().unwrap()),
-                stdin: false,
-            }
+            let programs = format!("{}:/usr/bin:/bin", path.join("bin").display());
+            shell(&path, line, &programs)
         });
         Self { home }
     }
@@ -153,7 +212,10 @@ impl Setup {
 
     async fn target(&self) -> Target {
         let host = Some(Endpoint::from(&self.host));
-        self.manager.target(&self.lab.store, host).await.unwrap()
+        let mut target = self.manager.target(&self.lab.store, host).await.unwrap();
+        let selected = self.manager.select(&self.lab.store, &mut target, false);
+        selected.await.unwrap();
+        target
     }
 }
 
@@ -204,35 +266,50 @@ async fn docker_lists_and_reads_logs_over_one_connection_with_prompts() {
     )));
     let log = setup.server.log();
     let commands: Vec<_> = log.iter().filter(|l| l.starts_with("exec ")).collect();
-    assert_eq!(commands.len(), 5);
+    // The engine is asked for once, then named on every command.
+    let (asked, named): (Vec<_>, Vec<_>) = commands.iter().partition(|l| l.contains(MARKER));
+    assert_eq!((asked.len(), named.len()), (1, 5));
     assert!(
-        commands
+        named
             .iter()
-            .all(|l| l.starts_with("exec unset DOCKER_HOST DOCKER_CONTEXT "))
+            .all(|l: &&&String| l.starts_with("exec docker '--context' 'default' "))
     );
 }
 
 #[tokio::test]
-async fn docker_start_and_stop_run_as_reviewed_jobs() {
+async fn docker_start_and_stop_are_one_click() {
     let setup = setup().await;
     let _user = setup.lab.answer(agreeable("right"));
-    let started = setup.modify(Op::Start { id: container() }).await;
-    assert!(started.starts_with("Completed. Docker start finished"));
-    let stopped = setup.modify(Op::Stop { id: container() }).await;
-    assert!(stopped.starts_with("Completed. Docker stop finished"));
-    let failed = setup.modify(Op::Stop { id: missing() }).await;
+    for (op, verb) in [
+        (Op::Start { id: container() }, "start"),
+        (Op::Stop { id: container() }, "stop"),
+    ] {
+        let reply = setup.apply(op, None).await.unwrap();
+        assert!(reply.ticket.is_none() && !reply.running);
+        assert!(
+            reply
+                .detail
+                .starts_with(&format!("Completed. Docker {verb} finished")),
+            "{}",
+            reply.detail
+        );
+        assert_eq!(reply.containers.len(), 1);
+        assert!(setup.remote.calls().contains(&format!(
+            "--context default container {verb} {}\n",
+            container()
+        )));
+    }
+    let failed = setup.apply(Op::Stop { id: missing() }, None).await;
+    let failed = failed.err().unwrap().to_string();
     assert!(
         failed.starts_with("Failed. Docker stop failed. No such container"),
         "{failed}"
     );
     assert!(failed.ends_with(UNKNOWN));
-    let calls = setup.remote.calls();
-    for verb in ["start", "stop"] {
-        assert!(calls.contains(&format!(
-            "--context default container {verb} {}\n",
-            container()
-        )));
-    }
+    let ticket = setup
+        .apply(Op::Start { id: container() }, Some("t".into()))
+        .await;
+    assert!(ticket.is_err());
     assert_eq!(setup.server.accepted(), 1);
 }
 
@@ -263,14 +340,12 @@ async fn docker_command_failures_keep_their_type_on_an_exec_channel() {
         // From a remote command, 255 is not an SSH failure.
         (255, "Permission denied (publickey).\n", Kind::Other),
     ] {
-        setup.server.on_exec(move |_| Exec::fail(code, stderr));
+        answer(&setup.server, move |_| Exec::fail(code, stderr));
         let error = target.read(&["image", "ls"], false).await.unwrap_err();
         assert_eq!(kind(error).0, expected, "{code} {stderr}");
     }
 
-    setup
-        .server
-        .on_exec(|_| Exec::fail(1, "boom password=hunter2\n"));
+    answer(&setup.server, |_| Exec::fail(1, "boom password=hunter2\n"));
     let mut command = target.docker(&["image", "pull", "demo"]).unwrap();
     let error = target.run(&mut command, "Docker pull failed").await;
     let (found, text) = kind(error.unwrap_err());
@@ -278,7 +353,7 @@ async fn docker_command_failures_keep_their_type_on_an_exec_channel() {
     assert!(text.starts_with("Docker pull failed. Docker reported: boom"));
     assert!(text.contains("[redacted]") && !text.contains("hunter2"));
 
-    setup.server.on_exec(|_| Exec {
+    answer(&setup.server, |_| Exec {
         exit: End::Signal("TERM"),
         ..Exec::default()
     });
@@ -291,16 +366,13 @@ async fn docker_connection_loss_is_an_ssh_failure_not_a_short_result() {
     let setup = setup().await;
     let _user = setup.lab.answer(agreeable("right"));
     let target = setup.target().await;
-    setup.server.on_exec(|_| Exec {
+    answer(&setup.server, |_| Exec {
         stdout: b"partial".to_vec(),
         exit: End::Hang,
         ..Exec::default()
     });
     let reading = tokio::spawn(async move { target.read(&["image", "ls"], false).await });
-    eventually("the command started", || {
-        setup.server.log().iter().any(|l| l.starts_with("exec "))
-    })
-    .await;
+    eventually("the command started", || started(&setup.server)).await;
     setup.server.drop_connections();
     let error = reading.await.unwrap().unwrap_err();
     let failure = error.downcast_ref::<Failure>().unwrap();
@@ -437,30 +509,124 @@ async fn docker_volume_archives_use_the_exec_channel() {
     assert_eq!(setup.server.accepted(), 1);
 }
 
-#[tokio::test]
-async fn docker_cancel_closes_the_channel() {
-    let setup = setup().await;
-    let _user = setup.lab.answer(agreeable("right"));
-    setup.server.on_exec(|_| Exec {
-        exit: End::Hang,
-        ..Exec::default()
+/// A job command that prints until the test drops the sender, and that ends
+/// with 143 when its input closes, like the guard.
+fn streaming(server: &Server) -> mpsc::Sender<Piece> {
+    let (sender, pieces) = mpsc::channel(4);
+    let pieces = std::sync::Mutex::new(Some(pieces));
+    answer(server, move |_| {
+        let pieces = pieces.lock().unwrap().take().unwrap();
+        Exec {
+            stdin: true,
+            ..Exec::stream(pieces)
+        }
     });
-    let op = Op::Pull {
+    sender
+}
+
+#[tokio::test]
+async fn docker_cancel_ends_the_command_on_the_server() {
+    let mut setup = setup().await;
+    setup.manager.direct = Duration::from_millis(10);
+    let _user = setup.lab.answer(agreeable("right"));
+    let pull = Op::Pull {
         image: "demo:stable".into(),
     };
-    let ticket = setup.apply(op.clone(), None).await.unwrap().ticket;
-    let job = setup.apply(op, ticket).await.unwrap().job.unwrap();
+
+    // One that ends by itself completes.
+    let lines = streaming(&setup.server);
+    let job = setup.apply(pull.clone(), None).await.unwrap().job.unwrap();
+    lines
+        .send(Piece::Out(b"a: Pulling\n".to_vec()))
+        .await
+        .unwrap();
+    let mut shown = None;
+    for _ in 0..500 {
+        let status = setup.apply(Op::Status { job: job.clone() }, None).await;
+        shown = status.unwrap().progress.and_then(|p| p.line);
+        if shown.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(shown.as_deref(), Some("a: Pulling"));
+    // The same object is locked while it runs, and the job is found again.
+    let again = setup.apply(pull.clone(), None).await.err().unwrap();
+    assert!(again.to_string().contains("still running"), "{again}");
+    let jobs = setup.apply(Op::Jobs, None).await.unwrap().jobs;
+    assert_eq!(
+        (jobs.len(), jobs[0].id == job, jobs[0].running),
+        (1, true, true)
+    );
+    assert_eq!(setup.manager.busy().len(), 1);
+    drop(lines);
+    assert!(
+        setup
+            .wait(&job)
+            .await
+            .starts_with("Completed. Image pulled.")
+    );
+
+    // A cancel closes the input and waits for the end.
+    let _lines = streaming(&setup.server);
+    let job = setup.apply(pull, None).await.unwrap().job.unwrap();
     eventually("the pull started", || {
-        setup.server.log().iter().any(|l| l.starts_with("exec "))
+        setup
+            .server
+            .log()
+            .iter()
+            .filter(|l| l.contains("pull"))
+            .count()
+            == 2
     })
     .await;
-    assert_eq!(setup.server.count("close"), 0);
     setup
         .apply(Op::Cancel { job: job.clone() }, None)
         .await
         .unwrap();
     assert!(setup.wait(&job).await.starts_with("Cancelled."));
-    eventually("the channel closed", || setup.server.count("close") == 1).await;
+    assert!(setup.server.log().iter().any(|l| l.starts_with("eof ")));
+    assert!(setup.manager.busy().is_empty());
+}
+
+/// The built-in engine's side of a cancel. What the script itself leaves behind
+/// is tested with real shells in `guard` and `run_cancellable`.
+#[tokio::test]
+async fn docker_a_cancelled_archive_is_not_fetched_or_published() {
+    let setup = setup().await;
+    let _user = setup.lab.answer(agreeable("right"));
+    let (lines, pieces) = tokio::sync::mpsc::channel(1);
+    let save = Exec::stream(pieces);
+    answer(&setup.server, move |line| {
+        if line.contains("docker-backups") && line.contains("save") {
+            let mut save = save.clone();
+            save.stdin = true;
+            save
+        } else {
+            Exec::default()
+        }
+    });
+    let op = Op::Backup {
+        id: image(),
+        local: true,
+        remote: true,
+    };
+    let ticket = setup.apply(op.clone(), None).await.unwrap().ticket;
+    let job = setup.apply(op, ticket).await.unwrap().job.unwrap();
+    eventually("the save started", || {
+        setup.server.log().iter().any(|l| l.contains("save"))
+    })
+    .await;
+    setup
+        .apply(Op::Cancel { job: job.clone() }, None)
+        .await
+        .unwrap();
+    assert!(setup.wait(&job).await.starts_with("Cancelled."));
+    let log = setup.server.log();
+    assert!(log.iter().any(|l| l.starts_with("eof ")));
+    assert!(!log.iter().any(|l| l.contains("cat \"$d")), "{log:?}");
+    assert!(!setup.manager.dir.exists());
+    drop(lines);
 }
 
 #[tokio::test]
@@ -494,7 +660,9 @@ async fn docker_uses_system_openssh_when_the_host_or_runtime_asks() {
         .set_ssh_preferences(&setup.host.id, &system)
         .await
         .unwrap();
-    let target = setup.target().await;
+    let host = Some(Endpoint::from(&setup.host));
+    let mut target = setup.manager.target(store, host).await.unwrap();
+    target.engine = Target::test(None).engine;
     assert!(target.lease.is_none());
     assert!(matches!(
         target.docker(&["image", "ls"]).unwrap(),
@@ -558,7 +726,7 @@ async fn docker_compose_rolls_back_on_a_new_connection_after_a_lost_one() {
     std::fs::write(home.join("compose.sh"), fake).unwrap();
     let ups = std::sync::atomic::AtomicUsize::new(0);
     let dir = home.clone();
-    setup.server.on_exec(move |command| {
+    answer(&setup.server, move |command| {
         if command.contains("'up'") {
             let n = ups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             std::fs::write(dir.join("service"), &states[n.min(1)]).unwrap();
@@ -616,7 +784,7 @@ async fn docker_compose_rolls_back_on_a_new_connection_after_a_lost_one() {
 async fn docker_extra_connections_never_ask_inside_an_operation() {
     let server = Server::start(Account::question("Code", "123456")).await;
     server.max_sessions(1);
-    server.on_exec(|_| Exec {
+    answer(&server, |_| Exec {
         exit: End::Hang,
         ..Exec::default()
     });
@@ -647,15 +815,12 @@ async fn docker_extra_connections_never_ask_inside_an_operation() {
 async fn docker_named_steps_keep_the_engine_code() {
     let setup = setup().await;
     let _user = setup.lab.answer(agreeable("right"));
-    setup.server.on_exec(|_| Exec {
+    answer(&setup.server, |_| Exec {
         exit: End::Hang,
         ..Exec::default()
     });
     let lose = async {
-        eventually("the command started", || {
-            setup.server.log().iter().any(|l| l.starts_with("exec "))
-        })
-        .await;
+        eventually("the command started", || started(&setup.server)).await;
         setup.server.drop_connections();
     };
     let (reply, ()) = tokio::join!(setup.apply(Op::Volumes, None), lose);
@@ -672,36 +837,33 @@ async fn docker_named_steps_keep_the_engine_code() {
 
 #[tokio::test]
 async fn docker_jobs_report_the_code_of_a_lost_connection() {
-    let setup = setup().await;
+    let mut setup = setup().await;
     let _user = setup.lab.answer(agreeable("right"));
-    setup.server.on_exec(|_| Exec {
+    answer(&setup.server, |_| Exec {
         exit: End::Hang,
         ..Exec::default()
     });
+    setup.manager.direct = Duration::from_millis(1);
     let op = Op::Stop { id: container() };
-    let ticket = setup.apply(op.clone(), None).await.unwrap().ticket;
-    let job = setup.apply(op, ticket).await.unwrap().job.unwrap();
-    eventually("the command started", || {
-        setup.server.log().iter().any(|l| l.starts_with("exec "))
-    })
-    .await;
+    let job = setup.apply(op, None).await.unwrap().job.unwrap();
+    eventually("the command started", || started(&setup.server)).await;
     setup.server.drop_connections();
     let ended = setup.ended(&job).await;
     assert_eq!(ended.code, Some("closed"));
     assert!(ended.detail.starts_with("Failed. Docker stop failed."));
     assert_eq!(serde_json::to_value(&ended).unwrap()["code"], "closed");
 
-    // Docker's own failures have none.
-    setup
-        .server
-        .on_exec(|_| Exec::fail(1, "Error: No such container: a\n"));
-    let op = Op::Stop { id: container() };
-    let ticket = setup.apply(op.clone(), None).await.unwrap().ticket;
-    let job = setup.apply(op, ticket).await.unwrap().job.unwrap();
-    let ended = setup.ended(&job).await;
-    assert!(ended.detail.contains("No such container"));
-    let reply = serde_json::to_value(&ended).unwrap();
-    assert_eq!(reply.get("code"), None);
+    // Docker's own failures have the code of their kind.
+    answer(&setup.server, |_| {
+        Exec::fail(1, "Error: No such container: a\n")
+    });
+    setup.manager.direct = Duration::from_secs(10);
+    let failed = setup.apply(Op::Stop { id: container() }, None).await;
+    let failed = failed.err().unwrap();
+    assert!(failed.to_string().contains("No such container"), "{failed}");
+    let jobs = setup.apply(Op::Jobs, None).await.unwrap().jobs;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].code, Some("no-container"));
 }
 
 #[tokio::test]
@@ -720,7 +882,11 @@ async fn docker_tickets_are_checked_before_a_sign_in_that_may_outlast_them() {
         host,
     };
     let user = setup.lab.answer(agreeable("123456"));
-    let op = Op::Start { id: container() };
+    let op = Op::Backup {
+        id: image(),
+        local: true,
+        remote: false,
+    };
     let age = |ticket: &str, by: Duration| {
         let mut registry = setup.manager.registry.lock().unwrap();
         registry.pending.get_mut(ticket).unwrap().created -= by;
@@ -734,10 +900,14 @@ async fn docker_tickets_are_checked_before_a_sign_in_that_may_outlast_them() {
     let prompts = setup.lab.engine.prompts();
 
     // Refused without a question.
-    age(&expired, TTL);
+    age(&expired, REVIEW);
     let error = setup.apply(op.clone(), Some(expired)).await.err().unwrap();
     assert!(error.to_string().contains("Review expired"), "{error}");
-    let other = Op::Stop { id: container() };
+    let other = Op::Backup {
+        id: image(),
+        local: false,
+        remote: true,
+    };
     let error = setup.apply(other, Some(changed)).await.err().unwrap();
     assert!(error.to_string().contains("changed"), "{error}");
     assert!(prompts.list().is_empty());
@@ -745,7 +915,7 @@ async fn docker_tickets_are_checked_before_a_sign_in_that_may_outlast_them() {
 
     // Confirmed just in time, answered too late for the ticket.
     let left = Duration::from_secs(1);
-    age(&valid, TTL - left);
+    age(&valid, REVIEW - left);
     let answer = async {
         eventually("the question", || prompts.list().len() == 1).await;
         // Used up already, so a second click starts nothing.
@@ -757,6 +927,6 @@ async fn docker_tickets_are_checked_before_a_sign_in_that_may_outlast_them() {
     let (started, _user) = tokio::join!(setup.apply(op.clone(), Some(valid.clone())), answer);
     let job = started.unwrap().job.unwrap();
     assert!(setup.wait(&job).await.starts_with("Completed."));
-    let starts = setup.remote.calls().matches("container start").count();
+    let starts = setup.remote.calls().matches("image save").count();
     assert_eq!(starts, 1);
 }

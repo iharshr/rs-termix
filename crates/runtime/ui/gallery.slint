@@ -232,7 +232,7 @@ export component Gallery inherits Window {
     function add(text: string) { root.log += text + ";"; }
     public function focus-opener() { opener.focus(); }
     public function show-toast-focus() { toast-host.focus-first-toast(); }
-    // The order of the contract: the opener, else the next thing that is there.
+    // In this order: the opener, else the next thing that is there.
     function give-back() {
         root.add("restore");
         if root.opener-there { opener.focus(); } else { second.focus(); }

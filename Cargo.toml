@@ -182,5 +182,17 @@ codegen-units = 1
 opt-level = "z"
 codegen-units = 1
 
+# The desktop terminal parses and draws here, so speed decides. The parser is
+# generic and is compiled inside rs-termix-term.
+[profile.release.package.rs-termix-term]
+opt-level = 3
+codegen-units = 1
+
+[profile.release.package.alacritty_terminal]
+opt-level = 3
+
+[profile.release.package.vte]
+opt-level = 3
+
 [profile.dev]
 debug = 0

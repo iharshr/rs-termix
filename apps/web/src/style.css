@@ -176,6 +176,53 @@ kbd {
   background: #f5914512;
   border-left-color: var(--accent);
 }
+/* An open side panel is not the page one is on: no accent. */
+.rail > button.open {
+  color: var(--text);
+  background: #ffffff0e;
+  border-left-color: var(--muted);
+}
+.rail > button.shown::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 16px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.rail-badge {
+  position: absolute;
+  top: 6px;
+  left: 24px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #a8cb90;
+  font-style: normal;
+}
+.rail-badge.held {
+  top: 3px;
+  left: 21px;
+  width: auto;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--bg);
+  font-size: 9px;
+  line-height: 13px;
+}
+.nav-backdrop {
+  position: fixed;
+  inset: 0 0 0 210px;
+  z-index: 39;
+  padding: 0;
+  border: 0;
+  background: #0008;
+}
 .rail > button > span {
   display: none;
   pointer-events: none;
@@ -239,6 +286,13 @@ kbd {
   display: flex;
   position: relative;
 }
+.tab-strip {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: min(240px, 100%);
+  user-select: none;
+}
 .tab-scroll {
   display: flex;
   flex: 1;
@@ -246,16 +300,55 @@ kbd {
   overflow-x: auto;
   scrollbar-width: none;
 }
+.tab-scroll[data-more-left] {
+  mask-image: linear-gradient(to right, transparent, #000 24px);
+}
+.tab-scroll[data-more-right] {
+  mask-image: linear-gradient(to left, transparent, #000 24px);
+}
+.tab-scroll[data-more-left][data-more-right] {
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 24px,
+    #000 calc(100% - 24px),
+    transparent
+  );
+}
+.tab-arrow {
+  flex: 0 0 24px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  color: var(--muted);
+  border-radius: 0;
+  touch-action: none;
+}
+.tab-arrow svg {
+  width: 15px;
+  height: 15px;
+}
+.tab-insert {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  width: 2px;
+  background: var(--accent);
+  pointer-events: none;
+}
 .workspace-tab {
   display: flex;
   align-items: stretch;
-  margin: 4px 2px;
   border: 1px solid var(--line);
-  border-radius: 6px;
   overflow: hidden;
-  flex-shrink: 0;
-  position: relative;
+  flex: 0 1 auto;
+  /* Shrink to 120 px, or less where the title is short. */
+  min-width: min(120px, calc(var(--chars) * 1ch + 80px));
   max-width: min(246px, 100%);
+  position: relative;
+}
+.workspace-tab.dragged {
+  opacity: 0.6;
 }
 .workspace-tab.selected:after {
   content: '';
@@ -268,15 +361,16 @@ kbd {
 }
 .workspace-tab > button[role='tab'] {
   display: flex;
+  flex: 1;
   align-items: center;
   gap: 7px;
   border-radius: 0;
   min-width: 0;
-  padding: 0 10px;
+  padding: 0 4px 0 10px;
   color: var(--muted);
   font-weight: 500;
 }
-.workspace-tab > button[role='tab'] > span {
+.workspace-tab > button[role='tab'] > .tab-title {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -291,25 +385,53 @@ kbd {
   color: var(--text);
   background: transparent;
 }
+.workspace-tab[data-tab='dashboard'] {
+  flex: none;
+  min-width: 0;
+}
 .workspace-tab[data-tab='dashboard'] > button {
   padding-inline: 12px;
 }
-.workspace-tab[data-tab='dashboard'] > button > span {
+.workspace-tab[data-tab='dashboard'] > button > .tab-title {
   display: none;
 }
+/* For the pointer: it shows on the active tab, on hover and with focus. */
 .workspace-tab .close-tab {
   align-self: center;
   display: grid;
   place-items: center;
-  flex: 0 0 26px;
-  height: 26px;
-  margin-right: 4px;
+  flex: 0 0 28px;
+  height: 28px;
+  margin-right: 2px;
   padding: 0;
   color: var(--muted);
+  opacity: 0;
+}
+.workspace-tab:is(.selected, :hover, :focus-within) .close-tab {
+  opacity: 1;
+}
+/* A finger must not hit a button that does not show. */
+@media (hover: none) {
+  .workspace-tab:not(.selected) .close-tab {
+    pointer-events: none;
+  }
 }
 .close-tab svg {
   width: 12px;
   height: 12px;
+}
+@media (pointer: coarse) {
+  .app-shell {
+    --bar-height: 48px;
+  }
+  .workspace-tab .close-tab {
+    flex-basis: 44px;
+    height: 44px;
+  }
+}
+.tab-count {
+  font-size: 10px;
+  font-weight: 600;
 }
 .tab-tools {
   display: flex;
@@ -382,36 +504,6 @@ kbd {
   height: 100%;
   overflow: auto;
 }
-.app-error,
-.app-notice {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 15px;
-  padding: 4px 12px;
-  font-size: 11px;
-  border-bottom: 1px solid var(--line);
-  overflow-wrap: anywhere;
-}
-.app-error {
-  background: #311c18;
-  color: #f0a192;
-}
-.app-notice {
-  background: #20251b;
-  color: #bed0ac;
-}
-.app-error button,
-.app-notice button {
-  display: flex;
-  padding: 5px;
-  color: inherit;
-}
-.app-error svg,
-.app-notice svg {
-  width: 16px;
-  height: 16px;
-}
 .flow-panel {
   padding: var(--page-inset);
 }
@@ -439,7 +531,7 @@ kbd {
   background: var(--panel);
   max-width: 100%;
 }
-.workspace-panel:not(.flow-panel) > .flow-card {
+.workspace-panel:not(.flow-panel) > .pane-body > .flow-card {
   margin: var(--page-inset);
 }
 .flow-card code {
@@ -450,6 +542,11 @@ kbd {
   color: var(--muted);
   font-size: 11px;
   margin-top: 6px;
+}
+.access-card pre {
+  margin: 8px 0;
+  white-space: pre-wrap;
+  user-select: all;
 }
 .primary,
 .secondary,
@@ -712,7 +809,14 @@ dd {
   max-height: min(380px, 55dvh);
   overflow: auto;
 }
-.palette-results > button {
+.palette-results h3 {
+  padding: 6px 9px 2px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.palette-results [role='option'] {
+  cursor: pointer;
   display: flex;
   gap: 12px;
   align-items: center;
@@ -722,7 +826,7 @@ dd {
   overflow-wrap: anywhere;
   text-align: left;
 }
-.palette-results > button > span {
+.palette-results [role='option'] > span {
   flex: 1;
 }
 .palette-results small {
@@ -730,7 +834,7 @@ dd {
   color: var(--muted);
   margin-top: 2px;
 }
-.palette-results > button > kbd {
+.palette-results [role='option'] > kbd {
   margin-left: auto;
 }
 .palette-results > p {
@@ -745,6 +849,7 @@ dd {
   overflow: hidden;
 }
 .terminal-pane {
+  position: relative;
   container-type: inline-size;
   min-width: 0;
   min-height: 0;
@@ -859,12 +964,25 @@ dd {
   background: #a8cb90;
 }
 .tab-state[data-state='connecting'],
-.tab-state[data-state='reconnecting'] {
-  background: var(--accent);
-}
-.tab-state[data-state='closed'] {
+.tab-state[data-state='reconnecting'],
+.tab-state[data-state='busy'] {
   background: transparent;
-  border: 1px solid var(--muted);
+  border: 1.5px solid #7fb4e0;
+  border-right-color: transparent;
+}
+.tab-state[data-state='question'] {
+  width: 8px;
+  border-radius: 0;
+  background: #e8c268;
+  clip-path: polygon(50% 0, 100% 100%, 0 100%);
+}
+.tab-state[data-state='failed'] {
+  background: #e5736b;
+}
+.tab-state[data-state='output'] {
+  width: 4px;
+  height: 4px;
+  background: var(--text);
 }
 .terminal-state.waiting {
   color: var(--accent);
@@ -921,6 +1039,29 @@ dd {
   padding: 5px;
   overflow: hidden;
 }
+.terminal-find {
+  position: absolute;
+  z-index: 6;
+  top: 6px;
+  right: 16px;
+  max-width: calc(100% - 24px);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 4px 3px 8px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 11px;
+}
+.terminal-find input {
+  width: 160px;
+  min-width: 0;
+}
+.terminal-find svg {
+  width: 14px;
+  height: 14px;
+}
 .terminal-error {
   margin: 10px;
   flex-shrink: 0;
@@ -967,15 +1108,10 @@ dd {
     z-index: 30;
   }
   .workspace-tab > button[role='tab'] {
-    padding-inline: 10px;
+    padding-inline: 10px 4px;
     font-size: 10px;
     gap: 6px;
     max-width: 190px;
-  }
-  .workspace-tab > button[role='tab'] > span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .tab-tools > button {
     width: 36px;
@@ -1016,13 +1152,8 @@ dd {
   .workspace-tab[data-tab='dashboard'] > button {
     padding-inline: 11px;
   }
-  .app-error,
-  .app-notice {
-    font-size: 11px;
-    padding: 7px 10px;
-  }
 }
-.palette-results > button.highlighted {
+.palette-results [role='option'].highlighted {
   background: #f5914515;
   color: var(--accent);
 }
@@ -1030,7 +1161,7 @@ dd {
 .rail svg,
 .workspace-tab svg,
 .palette-input > svg,
-.palette-results > button > svg,
+.palette-results [role='option'] > svg,
 .dialog-heading > svg,
 .icon-button > svg {
   width: 15px;
@@ -1181,7 +1312,7 @@ dd {
   max-width: 150px;
   padding: 5px 8px;
 }
-.vpn-chip .text {
+.vpn-chip > span > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1240,7 +1371,7 @@ dd {
     flex-wrap: wrap;
     flex: none;
   }
-  .workspace-tabs > .tab-scroll {
+  .workspace-tabs > .tab-strip {
     min-height: var(--bar-height);
   }
   .tab-tools {
@@ -1251,12 +1382,6 @@ dd {
   }
   .tab-tools .selection-count {
     margin-right: auto;
-  }
-  .workspace-tab {
-    max-width: min(246px, 100%);
-  }
-  .workspace-tab > button[role='tab'] {
-    flex: 1;
   }
 }
 
@@ -1309,6 +1434,11 @@ dd {
   background: #191a17;
   overflow: auto;
   box-shadow: -8px 0 24px #0005;
+}
+/* The conversation takes the height below the heading. */
+.assistant-drawer:not(.hidden) {
+  display: flex;
+  flex-direction: column;
 }
 .assistant-drawer > header,
 .assistant-drawer > header strong {
@@ -1394,6 +1524,12 @@ dd {
   margin: 3px 2px;
   border-radius: 6px;
 }
+.tab-tools > .tab-picker {
+  display: inline-flex;
+  width: auto;
+  gap: 3px;
+  padding-inline: 8px;
+}
 
 @media (min-width: 701px) {
   .workspace-content > .cross-divider {
@@ -1420,4 +1556,148 @@ dd {
   .workspace-content.three-panes.stacked > .cross-divider {
     top: var(--split-size);
   }
+}
+
+.main-workspace > main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.workspace-panel {
+  container: pane / inline-size;
+}
+.terminal-pane {
+  container: pane / inline-size;
+}
+/* Outside a split the body adds no box of its own. */
+.pane-body {
+  display: contents;
+}
+.workspace-content > .workspace-panel.in-split:not(.hidden) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+.in-split > .pane-body {
+  display: block;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.in-split.flow-panel > .pane-body {
+  padding: var(--page-inset);
+}
+.pane-header,
+.terminal-pane.in-split > .terminal-header {
+  flex: none;
+  height: 32px;
+  min-height: 32px;
+  border-top: 2px solid transparent;
+}
+.pane-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 6px 0 9px;
+  border-bottom: 1px solid var(--line);
+  background: #141513;
+  font-size: 11px;
+}
+.pane-header > svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+}
+.pane-title {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+.pane-state {
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pane-header > .pane-close {
+  flex: none;
+  margin-left: auto;
+}
+.pane-header > .pane-close svg {
+  width: 14px;
+  height: 14px;
+}
+[data-focused] > .pane-header,
+.terminal-pane.in-split[data-focused] > .terminal-header {
+  border-top-color: var(--accent);
+}
+.status-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 6px;
+  border-top: 1px solid var(--line);
+  background: #141513;
+  overflow: hidden;
+}
+.status-bar > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0 7px;
+  white-space: nowrap;
+  color: var(--muted);
+}
+.status-bar svg {
+  width: 13px;
+  height: 13px;
+}
+.status-space {
+  flex: 1;
+}
+@media (max-width: 700px) {
+  .status-bar {
+    display: none;
+  }
+}
+@media (max-width: 700px) and (pointer: coarse) {
+  .app-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .main-workspace {
+    grid-column: 1;
+  }
+  .rail.drawer {
+    display: none;
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 210px;
+    container-type: inline-size;
+    box-shadow: 10px 0 40px #0008;
+  }
+  .rail.drawer.open {
+    display: flex;
+  }
+  .rail.drawer > button {
+    min-height: 44px;
+  }
+  .sidebar {
+    left: 0;
+  }
+  .drawer-backdrop {
+    left: min(var(--sidebar-width), calc(100vw - 24px));
+  }
+}
+.palette-none {
+  padding: 6px 15px 16px;
 }

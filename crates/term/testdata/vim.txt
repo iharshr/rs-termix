@@ -1,0 +1,108 @@
+size 80x24
+history 0
+title None
+modes {APP_CURSOR, APP_KEYPAD, BRACKETED_PASTE, ALT_SCREEN, ALT_SCROLL}
+cursor (14, 9) Some(Cursor { column: 14, shape: Block, wide: true }) blinks=false
+replies "\u{1b}[4;408;640t"
+ 0 |     35 }                                                                       |
+ 1 |     36                                                                         |
+ 2 |     37 fn item_6(a: u32, b: &str) -> Option<String> { // comment 6             |
+ 3 |     38     let x = "text 6";                                                   |
+ 4 |     39     if a > 6 { return Some(format!("{b} {x}")); }                       |
+ 5 |     40     None                                                                |
+ 6 |     41 }                                                                       |
+ 7 |     42                                                                         |
+ 8 |     43     let x = "text 7";                                                   |
+ 9 |     44 hello 界                                                                |
+10 |     45     if a > 7 { return Some(format!("{b} {x}")); }                       |
+11 |sample.rs [+]                                                                   |
+12 |     34     None                                                                |
+13 |     35 }                                                                       |
+14 |     36                                                                         |
+15 |     37 fn item_6(a: u32, b: &str) -> Option<String> { // comment 6             |
+16 |     38     let x = "text 6";                                                   |
+17 |     39     if a > 6 { return Some(format!("{b} {x}")); }                       |
+18 |     40     None                                                                |
+19 |     41 }                                                                       |
+20 |     42                                                                         |
+21 |     43     let x = "text 7";                                                   |
+22 |sample.rs [+]                                                                   |
+23 |                                                                                |
+row 0 columns 0..8: fg=130
+row 1 columns 0..8: fg=130
+row 2 columns 0..10: fg=130
+row 2 columns 11..17: fg=6
+row 2 columns 21..24: fg=2
+row 2 columns 29..33: fg=2
+row 2 columns 35..37: fg=130
+row 2 columns 38..44: fg=2
+row 2 columns 44..45: fg=130
+row 2 columns 45..51: fg=2
+row 2 columns 51..52: fg=130
+row 2 columns 55..67: fg=4
+row 3 columns 0..8: fg=130
+row 3 columns 12..15: fg=130
+row 3 columns 18..19: fg=130
+row 3 columns 20..28: fg=1
+row 4 columns 0..8: fg=130
+row 4 columns 12..14: fg=130
+row 4 columns 17..18: fg=130
+row 4 columns 19..20: fg=1
+row 4 columns 23..29: fg=130
+row 4 columns 30..34: fg=1
+row 4 columns 35..42: fg=5
+row 4 columns 43..52: fg=1
+row 5 columns 0..8: fg=130
+row 5 columns 12..16: fg=1
+row 6 columns 0..8: fg=130
+row 7 columns 0..8: fg=130
+row 8 columns 0..8: fg=130
+row 8 columns 12..15: fg=130
+row 8 columns 18..19: fg=130
+row 8 columns 20..28: fg=1
+row 9 columns 0..8: fg=130
+row 9 columns 14..16: wide
+row 10 columns 0..8: fg=130
+row 10 columns 12..14: fg=130
+row 10 columns 17..18: fg=130
+row 10 columns 19..20: fg=1
+row 10 columns 23..29: fg=130
+row 10 columns 30..34: fg=1
+row 10 columns 35..42: fg=5
+row 10 columns 43..52: fg=1
+row 11 columns 0..80: {BOLD, REVERSE}
+row 12 columns 0..8: fg=130
+row 12 columns 12..16: fg=1
+row 13 columns 0..8: fg=130
+row 14 columns 0..8: fg=130
+row 15 columns 0..10: fg=130
+row 15 columns 11..17: fg=6
+row 15 columns 21..24: fg=2
+row 15 columns 29..33: fg=2
+row 15 columns 35..37: fg=130
+row 15 columns 38..44: fg=2
+row 15 columns 44..45: fg=130
+row 15 columns 45..51: fg=2
+row 15 columns 51..52: fg=130
+row 15 columns 55..67: fg=4
+row 16 columns 0..8: fg=130
+row 16 columns 12..15: fg=130
+row 16 columns 18..19: fg=130
+row 16 columns 20..28: fg=1
+row 17 columns 0..8: fg=130
+row 17 columns 12..14: fg=130
+row 17 columns 17..18: fg=130
+row 17 columns 19..20: fg=1
+row 17 columns 23..29: fg=130
+row 17 columns 30..34: fg=1
+row 17 columns 35..42: fg=5
+row 17 columns 43..52: fg=1
+row 18 columns 0..8: fg=130
+row 18 columns 12..16: fg=1
+row 19 columns 0..8: fg=130
+row 20 columns 0..8: fg=130
+row 21 columns 0..8: fg=130
+row 21 columns 12..15: fg=130
+row 21 columns 18..19: fg=130
+row 21 columns 20..28: fg=1
+row 22 columns 0..80: {REVERSE}

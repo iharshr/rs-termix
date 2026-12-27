@@ -63,6 +63,11 @@ try {
   await page.goto(server.resolvedUrls.local[0]);
   await page.getByRole('button', { name: 'Add host', exact: true }).click();
   const form = page.getByRole('form', { name: 'Host details' });
+  // At this width the footer keeps Save in the menu.
+  const save = async () => {
+    await form.getByRole('button', { name: 'More actions' }).click();
+    await page.getByRole('menuitem', { name: 'Save', exact: true }).click();
+  };
   await form
     .getByLabel('Address / IP', { exact: true })
     .fill('synthetic.invalid');
@@ -78,6 +83,37 @@ try {
   await form.getByRole('alert').filter({ hasText: '64 KiB' }).waitFor();
   assert.equal(await form.locator('button[type=submit]').isDisabled(), true);
   assert.equal(writes.length, 0);
+  // A rejected file can be cleared, and blocks nothing but the key.
+  const submit = form.locator('button[type=submit]');
+  await form.getByRole('button', { name: 'Clear key', exact: true }).click();
+  assert.equal(await submit.isDisabled(), false);
+  await file.setInputFiles({
+    name: 'oversize',
+    mimeType: 'text/plain',
+    buffer: Buffer.alloc(65537, 65),
+  });
+  await form.getByRole('alert').filter({ hasText: '64 KiB' }).waitFor();
+  await form.getByRole('radio', { name: 'Password', exact: true }).check();
+  assert.equal(await submit.isDisabled(), false);
+  await form.getByRole('radio', { name: 'Private key', exact: true }).check();
+  assert.equal(await submit.isDisabled(), true);
+  // A file dropped beside the key zone stays out of the browser's hands.
+  assert.deepEqual(
+    await form.evaluate((element) =>
+      ['dragover', 'drop'].map((type) => {
+        const data = new DataTransfer();
+        data.items.add(new File(['synthetic'], 'synthetic.pem'));
+        const event = new DragEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          dataTransfer: data,
+        });
+        element.querySelector('footer').dispatchEvent(event);
+        return event.defaultPrevented;
+      }),
+    ),
+    [true, true],
+  );
   await page.evaluate(() => {
     const original = File.prototype.text;
     File.prototype.text = async function () {
@@ -112,7 +148,7 @@ try {
     '',
   );
   assert.equal(await page.getByText(key, { exact: true }).count(), 0);
-  await form.getByRole('button', { name: 'Save', exact: true }).click();
+  await save();
   await page
     .getByText('Synthetic key validation failed', { exact: true })
     .waitFor();
@@ -120,7 +156,7 @@ try {
     .getByRole('status')
     .filter({ hasText: 'New private key attached' })
     .waitFor();
-  await form.getByRole('button', { name: 'Save', exact: true }).click();
+  await save();
   await page
     .getByRole('button', { name: 'Edit synthetic.invalid', exact: true })
     .click();
@@ -145,6 +181,16 @@ try {
     .getByRole('status')
     .filter({ hasText: 'New private key attached' })
     .waitFor();
+  // A pasted key or a typed passphrase alone is a change worth asking about.
+  const keepAfterAsking = async () => {
+    await form.getByRole('button', { name: 'More actions' }).click();
+    await page.getByRole('menuitem', { name: 'Cancel', exact: true }).click();
+    await page
+      .getByRole('dialog', { name: 'Discard changes to synthetic.invalid?' })
+      .getByRole('button', { name: 'Cancel', exact: true })
+      .click();
+  };
+  await keepAfterAsking();
   await form
     .getByRole('button', { name: 'Keep existing key', exact: true })
     .click();
@@ -152,8 +198,12 @@ try {
     .getByRole('status')
     .filter({ hasText: 'Private key attached' })
     .waitFor();
+  const unlock = form.getByLabel('Key passphrase', { exact: true });
+  await unlock.fill('synthetic-passphrase');
+  await keepAfterAsking();
+  await unlock.fill('');
   await form.getByRole('button', { name: 'Remove key', exact: true }).click();
-  await form.getByRole('button', { name: 'Save', exact: true }).click();
+  await save();
   await page.waitForFunction(
     () => !document.querySelector('form[aria-label="Host details"]'),
   );
@@ -186,12 +236,12 @@ if (process.platform === 'linux') {
     });
     await page.goto(app.url);
     await page
-      .getByRole('navigation', { name: 'Workspace navigation' })
+      .getByRole('navigation', { name: 'Main' })
       .getByRole('button', { name: 'Add host', exact: true })
       .click();
     const form = page.getByRole('form', { name: 'Host details' });
-    await form.locator('#host-address').fill('example.invalid');
-    await form.locator('#host-username').fill('fixture');
+    await form.locator('[id$="-host-address"]').fill('example.invalid');
+    await form.locator('[id$="-host-username"]').fill('fixture');
     await form.getByRole('radio', { name: 'Private key', exact: true }).check();
     await form.getByLabel('Choose private key file').setInputFiles({
       name: 'synthetic.pem',
@@ -199,6 +249,7 @@ if (process.platform === 'linux') {
       buffer: Buffer.from(privateKey),
     });
     await form.getByText('New private key attached', { exact: true }).waitFor();
+    await form.getByText('Detected: RSA key (PEM)', { exact: true }).waitFor();
     await form.getByRole('button', { name: 'Save', exact: true }).click();
     await form.waitFor({ state: 'detached' });
     const [host] = await (await api('/api/hosts')).json();

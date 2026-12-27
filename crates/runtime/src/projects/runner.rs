@@ -7,6 +7,7 @@ use tokio::process::Command;
 
 use super::{
     Change, Reply, Request,
+    plan::{self, Summary},
     process::{self, Control, Failure},
 };
 
@@ -21,7 +22,7 @@ pub(super) fn tool(req: &Request) -> &'static str {
 pub(super) fn validate(req: &Request) -> Result<()> {
     let extension = Path::new(&req.file).extension().and_then(|s| s.to_str());
     match req.action.as_str() {
-        "init" | "validate" | "plan" | "apply" => {
+        "init" | "validate" | "plan" | "apply" | "preview" => {
             ensure!(
                 matches!(extension, Some("tf" | "tfvars")),
                 "Select a Terraform file"
@@ -204,6 +205,8 @@ pub(super) fn prepare(command: &mut Command) -> &mut Command {
         .env("CHECKPOINT_DISABLE", "1")
         .env("TF_IN_AUTOMATION", "1")
         .env("TF_INPUT", "0")
+        // A run must not change what was just fingerprinted.
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("ANSIBLE_STDOUT_CALLBACK", "default")
         .env("ANSIBLE_NOCOLOR", "1")
         .env("ANSIBLE_LOAD_CALLBACK_PLUGINS", "0")
@@ -211,7 +214,7 @@ pub(super) fn prepare(command: &mut Command) -> &mut Command {
         .env("ANSIBLE_HOST_KEY_CHECKING", "True")
 }
 
-async fn invoke(
+pub(super) async fn invoke(
     executable: &Path,
     directory: &Path,
     args: &[String],
@@ -350,6 +353,7 @@ pub(super) async fn execute(
         );
     }
     let mut digest = String::new();
+    let mut summary = None;
     let changes = if req.action == "plan" {
         // The bytes hashed here must still be present after rendering the
         // redacted review, on Apply preview and again at final confirmation.
@@ -361,7 +365,10 @@ pub(super) async fn execute(
             ok,
             "Saved plan inspection failed; check the local tool output"
         );
-        terraform_changes(&json)?
+        let shown = plan::summarize(&json)?;
+        let changes = changes_of(&shown);
+        summary = Some(shown);
+        changes
     } else if tool(req) == "ansible-playbook" {
         ansible_changes(&bytes)
     } else {
@@ -388,6 +395,7 @@ pub(super) async fn execute(
                 }
             ),
             changes,
+            plan: summary,
             ..Default::default()
         },
         digest,
@@ -411,54 +419,20 @@ fn validation_detail(bytes: &[u8]) -> String {
     )
 }
 
-fn terraform_changes(bytes: &[u8]) -> Result<Vec<Change>> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|_| anyhow::anyhow!("Saved plan JSON could not be parsed; values withheld"))?;
-    let mut result = Vec::new();
-    if let Some(resources) = value.get("resource_changes").and_then(|v| v.as_array()) {
-        ensure!(resources.len() <= 10000, "Too many plan changes to review");
-        for resource in resources {
-            let actions = resource
-                .pointer("/change/actions")
-                .and_then(|v| v.as_array());
-            let has =
-                |name: &str| actions.is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)));
-            if has("no-op") {
-                continue;
-            }
-            let action = if has("create") && has("delete") {
-                "replace"
-            } else if has("delete") {
-                "delete"
-            } else if has("create") {
-                "create"
-            } else if has("update") {
-                "update"
-            } else if has("read") {
-                "read"
-            } else {
-                "other"
+/// The plan in the older list form of `Reply.changes`: one entry for each
+/// resource instance, because its readers count entries.
+pub(super) fn changes_of(summary: &Summary) -> Vec<Change> {
+    summary
+        .resources
+        .iter()
+        .flat_map(|row| {
+            let change = Change {
+                name: row.address.clone(),
+                action: row.action.into(),
             };
-            // for_each keys can be sensitive. Keep only the address before its first index.
-            let name = resource
-                .get("address")
-                .and_then(|v| v.as_str())
-                .unwrap_or("resource")
-                .split('[')
-                .next()
-                .unwrap_or("resource");
-            let name: String = name
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || "_.-".contains(*c))
-                .take(256)
-                .collect();
-            result.push(Change {
-                name,
-                action: action.into(),
-            });
-        }
-    }
-    Ok(result)
+            std::iter::repeat_n(change, row.count)
+        })
+        .collect()
 }
 
 fn ansible_changes(bytes: &[u8]) -> Vec<Change> {
@@ -601,19 +575,6 @@ mod tests {
         assert!(!output.contains("SOURCE_LINE"));
     }
 
-    #[test]
-    fn plan_projection_discards_values_and_keys() {
-        let changes = terraform_changes(br#"{"resource_changes":[{"address":"module.web.server.app[\"SECRET\"]","change":{"actions":["delete","create"],"before":{"password":"SECRET"}}},{"address":"x.y","change":{"actions":["no-op"]}}],"output_changes":{"secret":"SECRET"}}"#).unwrap();
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].name, "module.web.server.app");
-        assert_eq!(changes[0].action, "replace");
-        assert!(
-            terraform_changes(b"SECRET broken JSON")
-                .unwrap_err()
-                .to_string()
-                .contains("values withheld")
-        );
-    }
     #[test]
     fn recap_retains_counts_only() {
         let changes = ansible_changes(b"SECRET task log\nPLAY RECAP *****\nsecret-host : ok=2 changed=1 unreachable=0 failed=1 skipped=0 rescued=0 ignored=0\n");

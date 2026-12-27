@@ -1,0 +1,26 @@
+rs-termix-stats 1
+@cpu
+cpu  13468759 641369 5986114 320684698 2758578 855159 427579 0 0 0
+cpu  13468810 641371 5986135 320685022 2758582 855162 427580 0 0 0
+@mem
+MemTotal:        8184832 kB
+MemFree:         2560348 kB
+MemAvailable:    6018792 kB
+Buffers:           97260 kB
+Cached:          3288504 kB
+SwapTotal:       3145724 kB
+SwapFree:        3145212 kB
+@load
+0.09 0.14 0.11 1/131 16
+@uptime
+431027.82 3206846.98
+@cores
+8
+@os
+PRETTY_NAME="Alpine Linux v3.25"
+@net
+    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+  eth0:     206       3    0    0    0     0          0         0      612       8    0    0    0     0       0          0
+@disk
+overlay              205375464  91260448 113086655  45% /
+@end

@@ -1,0 +1,1346 @@
+// The window around the panes: rail, tab strip, pane headers, status bar and the
+// popover with all open tabs and layouts.
+import {
+    Badge, Button, ButtonSize, ButtonVariant, Checkbox, DotState, FocusRing, IconButton, KitIcons,
+    Label, Menu, MenuAction, MenuButton, Micro, Modal, Muted, ScrollView, StatusDot, Strong,
+    TextField, Theme, Tip, Title, Tone
+} from "widgets.slint";
+import { HeldRow, WorkspaceTab } from "types.slint";
+import { NetworkUi, VpnChip } from "network.slint";
+import { Entry, KeyArea, ShellUi } from "areas.slint";
+
+// One entry of the rail. Orange is the page of the focused pane, a grey bar an open
+// side panel or drawer, a small dot a page that another pane shows.
+component RailButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> pressed;
+    in property <bool> elsewhere;
+    in property <bool> online;
+    in property <string> count;
+    in property <bool> wide: root.width > 60px;
+    // Its place in the rail, and the place that Tab stops at.
+    in property <int> slot;
+    in property <int> stop;
+    callback clicked();
+    // -1 up, 1 down, -100 the first, 100 the last.
+    callback move(by: int);
+    callback reached();
+    property <bool> wanted: ShellUi.enter == "rail:" + root.slot;
+    changed wanted => { if self.wanted { ShellUi.enter = ""; scope.focus(); } }
+    property <bool> by-pointer;
+    function activate() {
+        tip.blurred();
+        root.clicked();
+    }
+    // The rail gives a little before it runs out of the smallest window.
+    min-height: 36px;
+    preferred-height: 38px;
+    max-height: 38px;
+    horizontal-stretch: 1;
+    forward-focus: scope;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: root.pressed;
+    accessible-checked: root.pressed;
+    accessible-description: root.count != "" ? root.count + " waiting for a decision" : root.online ? "Connected" :
+        root.elsewhere ? "Shown in another pane" : "";
+    accessible-action-default => { root.activate(); }
+    scope := FocusScope {
+        focus-on-tab-navigation: root.stop == root.slot;
+        focus-gained(reason) => {
+            root.reached();
+            if reason != FocusReason.pointer-click && !root.by-pointer && !root.wide { tip.focused(); }
+        }
+        focus-lost => {
+            root.by-pointer = false;
+            tip.blurred();
+        }
+        key-pressed(event) => {
+            root.by-pointer = false;
+            if event.text == Key.Return || event.text == Key.Space {
+                if !event.repeat { root.activate(); }
+                return accept;
+            }
+            if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                root.move(event.text == Key.UpArrow ? -1 : 1);
+                return accept;
+            }
+            if event.text == Key.Home || event.text == Key.End {
+                root.move(event.text == Key.Home ? -100 : 100);
+                return accept;
+            }
+            return reject;
+        }
+    }
+    Rectangle {
+        background: root.active ? Theme.selected : root.pressed || touch.has-hover ? Theme.hover : transparent;
+    }
+    Rectangle {
+        x: 0px;
+        width: 2px;
+        background: root.active ? Theme.accent : root.pressed ? Theme.text-2 : transparent;
+    }
+    Image {
+        x: 12px;
+        y: (parent.height - self.height) / 2;
+        width: Theme.icon-md;
+        height: Theme.icon-md;
+        source: root.icon;
+        colorize: root.active ? Theme.accent-text : Theme.text-2;
+        accessible-role: none;
+    }
+    if root.wide: Label {
+        x: 42px;
+        width: parent.width - 50px;
+        height: parent.height;
+        text: root.label;
+        color: root.active ? Theme.accent-text : Theme.text;
+        overflow: elide;
+        accessible-role: none;
+    }
+    if root.count != "": Badge {
+        width: self.min-width;
+        x: 21px;
+        y: 2px;
+        tone: warn;
+        text: root.count;
+        accessible-role: none;
+    }
+    if root.online: Rectangle {
+        x: 27px;
+        y: 7px;
+        width: 7px;
+        height: 7px;
+        border-radius: 4px;
+        background: Theme.ok;
+    }
+    if root.elsewhere: Rectangle {
+        x: 28px;
+        y: parent.height - 12px;
+        width: 5px;
+        height: 5px;
+        border-radius: 3px;
+        background: Theme.text-2;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.by-pointer = true;
+            scope.focus();
+            root.activate();
+        }
+    }
+    tip := Tip {
+        width: 100%;
+        height: 100%;
+        text: root.wide ? "" : root.label;
+    }
+    FocusRing {
+        shown: scope.has-focus && !root.by-pointer;
+        inset: true;
+    }
+}
+
+// Navigation: the side panels, the pages and the window itself.
+export component NavRail inherits Rectangle {
+    in property <string> sidebar;
+    in property <bool> sidebar-open;
+    // The page of the focused pane, the only one that is marked.
+    in property <string> focused-page;
+    in-out property <bool> rail-hover;
+    in property <string> selected-host;
+    in-out property <bool> ai-open;
+    in-out property <bool> rail-pinned;
+    in property <length> window-width;
+    in property <length> window-height;
+    in property <int> held;
+    pure callback page-shown(string)->bool;
+    callback show-sidebar(string);
+    callback close-sidebar();
+    callback navigate(string);
+    callback focus-search();
+    callback action(string,string);
+    // The labels are wanted no longer: somebody clicked.
+    callback used();
+    background: Theme.bar;
+    border-width: 1px;
+    border-color: Theme.line;
+    accessible-role: navigation;
+    accessible-label: "Main";
+    // Fourteen places; the pin button (12) is there only in a wide window.
+    property <int> stop;
+    function move(from: int, by: int) {
+        let to = by == -100 ? 0 : by == 100 ? 13 : mod(from + by + 14, 14);
+        ShellUi.enter = "rail:" + (to == 12 && root.window-width < 1100px ? (by < 0 ? 11 : 13) : to);
+    }
+    function toggle(mode: string) {
+        if root.sidebar-open && root.sidebar == mode { root.close-sidebar(); } else { root.show-sidebar(mode); }
+    }
+    function leave() {
+        root.rail-hover = false;
+        root.used();
+    }
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+        RailButton {
+            slot: 0; stop: root.stop;
+            reached => { root.stop = 0; }
+            move(by) => { root.move(0, by); }
+            icon: @image-url("search.svg");
+            min-height: 40px;
+            preferred-height: 40px;
+            max-height: 40px;
+            label: "Search hosts";
+            clicked => {
+                root.used();
+                root.show-sidebar("hosts");
+                root.focus-search();
+            }
+        }
+        RailButton {
+            slot: 1; stop: root.stop;
+            reached => { root.stop = 1; }
+            move(by) => { root.move(1, by); }
+            icon: @image-url("hosts.svg");
+            label: "Saved hosts";
+            pressed: root.sidebar-open && root.sidebar == "hosts";
+            clicked => { root.used(); root.toggle("hosts"); }
+        }
+        RailButton {
+            slot: 2; stop: root.stop;
+            reached => { root.stop = 2; }
+            move(by) => { root.move(2, by); }
+            icon: @image-url("plug.svg");
+            label: "Connections";
+            pressed: root.sidebar-open && root.sidebar == "connections";
+            clicked => { root.used(); root.toggle("connections"); }
+        }
+        RailButton {
+            slot: 3; stop: root.stop;
+            reached => { root.stop = 3; }
+            move(by) => { root.move(3, by); }
+            icon: @image-url("quick.svg");
+            label: "Quick connect";
+            pressed: root.sidebar-open && root.sidebar == "quick";
+            clicked => { root.used(); root.toggle("quick"); }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.line;
+        }
+        RailButton {
+            slot: 4; stop: root.stop;
+            reached => { root.stop = 4; }
+            move(by) => { root.move(4, by); }
+            icon: @image-url("files.svg");
+            label: "File manager";
+            active: root.focused-page == "files" || root.focused-page == "destinations";
+            elsewhere: !self.active && (root.page-shown("files") || root.page-shown("destinations"));
+            clicked => { root.leave(); root.action("files", root.selected-host); }
+        }
+        RailButton {
+            slot: 5; stop: root.stop;
+            reached => { root.stop = 5; }
+            move(by) => { root.move(5, by); }
+            icon: @image-url("scripts.svg");
+            label: "Scripts";
+            active: root.focused-page == "scripts";
+            elsewhere: !self.active && root.page-shown("scripts");
+            clicked => { root.leave(); root.action("scripts", root.selected-host); }
+        }
+        RailButton {
+            slot: 6; stop: root.stop;
+            reached => { root.stop = 6; }
+            move(by) => { root.move(6, by); }
+            icon: @image-url("ai.svg");
+            label: "AI assistant";
+            pressed: root.ai-open;
+            clicked => { root.leave(); root.ai-open = !root.ai-open; }
+        }
+        RailButton {
+            slot: 7; stop: root.stop;
+            reached => { root.stop = 7; }
+            move(by) => { root.move(7, by); }
+            icon: @image-url("mcp.svg");
+            label: "MCP setup";
+            active: root.focused-page == "mcp";
+            elsewhere: !self.active && root.page-shown("mcp");
+            clicked => { root.leave(); root.navigate("mcp"); }
+        }
+        RailButton {
+            slot: 8; stop: root.stop;
+            reached => { root.stop = 8; }
+            move(by) => { root.move(8, by); }
+            icon: @image-url("network.svg");
+            label: "Network";
+            active: root.focused-page == "network";
+            elsewhere: !self.active && root.page-shown("network");
+            online: NetworkUi.active;
+            clicked => { root.leave(); root.action("network-open", ""); }
+        }
+        RailButton {
+            slot: 9; stop: root.stop;
+            reached => { root.stop = 9; }
+            move(by) => { root.move(9, by); }
+            icon: @image-url("files.svg");
+            label: "Projects";
+            active: root.focused-page == "projects";
+            elsewhere: !self.active && root.page-shown("projects");
+            clicked => { root.leave(); root.action("project-open", ""); }
+        }
+        RailButton {
+            slot: 10; stop: root.stop;
+            reached => { root.stop = 10; }
+            move(by) => { root.move(10, by); }
+            icon: @image-url("docker.svg");
+            label: "Docker";
+            active: root.focused-page == "docker";
+            elsewhere: !self.active && root.page-shown("docker");
+            clicked => { root.leave(); root.action("docker-open", ""); }
+        }
+        RailButton {
+            slot: 11; stop: root.stop;
+            reached => { root.stop = 11; }
+            move(by) => { root.move(11, by); }
+            icon: @image-url("account.svg");
+            label: "Account & sync";
+            active: root.focused-page == "account";
+            elsewhere: !self.active && root.page-shown("account");
+            count: root.held > 0 ? root.held : "";
+            clicked => { root.leave(); root.action("account-open", ""); }
+        }
+        Rectangle { }
+        if root.window-width >= 1100px: RailButton {
+            slot: 12; stop: root.stop;
+            reached => { root.stop = 12; }
+            move(by) => { root.move(12, by); }
+            icon: @image-url("pin.svg");
+            label: root.rail-pinned ? "Unpin navigation" : "Pin navigation";
+            pressed: root.rail-pinned;
+            clicked => {
+                root.leave();
+                root.rail-pinned = !root.rail-pinned;
+                root.action("account-settings", "");
+            }
+        }
+        RailButton {
+            slot: 13; stop: root.stop;
+            reached => { root.stop = 13; }
+            move(by) => { root.move(13, by); }
+            icon: @image-url("quit.svg");
+            label: "Quit rs-termix";
+            clicked => { root.leave(); root.action("app-quit", ""); }
+        }
+        // The rail is full at the smallest height.
+        if root.window-height >= 600px: Muted {
+            text: "RS";
+            horizontal-alignment: center;
+            height: 25px;
+        }
+    }
+}
+
+// One tab. It owns its hit targets: a click selects, a middle click closes, a right
+// click opens the menu and a drag reorders. Dragging never selects or starts a session.
+component TabChip inherits Rectangle {
+    in property <string> title;
+    in property <string> tool;
+    // 1 new output, 2 connected, 3 busy, 4 failed, 5 needs an answer.
+    in property <int> marker;
+    in property <string> state;
+    in property <bool> active;
+    // The Dashboard: always there, never dragged or closed.
+    in property <bool> pinned;
+    in property <int> focus-ticket;
+    in property <string> key;
+    // Tab stops at the current tab only.
+    in property <bool> stop;
+    out property <bool> dragging;
+    // -1 left, 1 right, -1000 the first, 1000 the last.
+    callback move(by: int);
+    property <bool> wanted: ShellUi.enter == "tab:" + root.key;
+    changed wanted => { if self.wanted { ShellUi.enter = ""; key-focus.focus(); } }
+    callback select(bool);
+    callback close();
+    callback close-and-move-on();
+    callback menu(x: length, y: length);
+    // The pointer relative to this tab while dragging, and the end of the drag.
+    callback drag(x: length);
+    callback dropped();
+    callback cancelled();
+    private property <string> full-title: root.tool == "" ? root.title : root.tool + " · " + root.title;
+    private property <bool> shift;
+    private property <bool> by-pointer;
+    private property <length> marker-space: root.marker > 0 ? 16px : 0px;
+    function focus-tab() { key-focus.focus(); }
+    changed focus-ticket => { if self.focus-ticket > 0 { key-focus.focus(); } }
+    init => { if self.focus-ticket > 0 { key-focus.focus(); } }
+    height: 30px;
+    accessible-role: tab;
+    accessible-label: root.full-title;
+    accessible-description: (root.state == "" ? "" : root.state + ". ") + (root.pinned ? "" : "Delete closes this tab.");
+    accessible-item-selectable: true;
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.select(false); }
+    Rectangle {
+        border-radius: Theme.r-2;
+        border-width: Theme.border-width;
+        border-color: root.active ? Theme.accent-press : hover.has-hover ? Theme.line-strong : Theme.line;
+        background: root.active ? Theme.selected : hover.has-hover || cross.has-hover ? Theme.hover : transparent;
+        opacity: root.dragging ? 0.6 : 1;
+    }
+    key-focus := FocusScope {
+        focus-on-tab-navigation: root.stop;
+        focus-lost => { root.by-pointer = false; tip.blurred(); }
+        focus-gained(reason) => {
+            if reason != FocusReason.pointer-click && !root.by-pointer { tip.focused(); }
+        }
+        key-pressed(event) => {
+            root.by-pointer = false;
+            if root.dragging && event.text == Key.Escape {
+                root.dragging = false;
+                root.cancelled();
+                return accept;
+            }
+            if event.text == Key.Return || event.text == Key.Space { root.select(event.modifiers.shift); return accept; }
+            if !root.pinned && (event.text == Key.Delete || (Platform.os == OperatingSystemType.macos && event.text == Key.Backspace)) {
+                if !event.repeat { root.close-and-move-on(); }
+                return accept;
+            }
+            if !root.pinned && (event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift)) {
+                root.menu(Theme.s-4, root.height);
+                return accept;
+            }
+            if !root.pinned && event.modifiers.alt && (event.text == Key.LeftArrow || event.text == Key.RightArrow) {
+                root.drag(event.text == Key.LeftArrow ? -1px : -2px);
+                return accept;
+            }
+            if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                root.move(event.text == Key.LeftArrow ? -1 : 1);
+                return accept;
+            }
+            if event.text == Key.Home || event.text == Key.End {
+                root.move(event.text == Key.Home ? -1000 : 1000);
+                return accept;
+            }
+            return reject;
+        }
+    }
+    if root.marker == 1: Rectangle {
+        x: 11px;
+        y: (parent.height - self.height) / 2;
+        width: 6px;
+        height: 6px;
+        border-radius: 3px;
+        background: Theme.text;
+    }
+    if root.marker > 1: StatusDot {
+        x: 8px;
+        y: (parent.height - self.height) / 2;
+        width: self.min-width;
+        height: self.min-height;
+        hide-label: true;
+        state: root.marker == 2 ? DotState.on : root.marker == 3 ? DotState.busy : root.marker == 4 ? DotState.bad : DotState.warn;
+        accessible-role: none;
+    }
+    if root.tool != "": Image {
+        x: 8px + root.marker-space;
+        y: (parent.height - self.height) / 2;
+        width: Theme.icon-sm;
+        height: Theme.icon-sm;
+        source: root.tool == "Files" ? @image-url("files.svg") : @image-url("scripts.svg");
+        accessible-role: none;
+    }
+    Label {
+        x: 10px + root.marker-space + (root.tool == "" ? 0px : 18px);
+        width: max(0px, parent.width - self.x - (root.pinned ? 2px : 30px));
+        height: parent.height;
+        text: root.title;
+        overflow: elide;
+        color: root.active ? Theme.accent-text : Theme.text;
+        accessible-role: none;
+    }
+    hover := TouchArea {
+        width: root.pinned ? parent.width : parent.width - 30px;
+        x: 0px;
+        mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                root.by-pointer = true;
+                if event.button == PointerEventButton.left {
+                    key-focus.focus();
+                    root.shift = event.modifiers.shift;
+                    root.dragging = false;
+                } else if event.button == PointerEventButton.right && !root.pinned {
+                    root.menu(self.mouse-x, self.mouse-y);
+                }
+            }
+            if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                if root.dragging {
+                    root.dragging = false;
+                    root.dropped();
+                } else if self.has-hover {
+                    root.select(root.shift);
+                }
+            }
+            if event.kind == PointerEventKind.up && event.button == PointerEventButton.middle && !root.pinned && self.has-hover {
+                root.close();
+            }
+            if event.kind == PointerEventKind.cancel && root.dragging { root.dragging = false; root.cancelled(); }
+        }
+        moved => {
+            if !root.pinned && self.pressed && key-focus.has-focus && (root.dragging || abs(self.mouse-x - self.pressed-x) > 6px) {
+                root.dragging = true;
+                root.drag(max(0px, self.mouse-x));
+            }
+        }
+    }
+    // For the pointer only: the keyboard has Delete and the menu.
+    if !root.pinned && (root.active || hover.has-hover || cross.has-hover || key-focus.has-focus): Rectangle {
+        x: parent.width - 29px;
+        y: (parent.height - self.height) / 2;
+        width: 28px;
+        height: 28px;
+        border-radius: Theme.r-2;
+        background: cross.has-hover ? Theme.line-strong : transparent;
+        Image {
+            width: Theme.icon-sm;
+            height: Theme.icon-sm;
+            source: KitIcons.close;
+            colorize: Theme.text-2;
+            accessible-role: none;
+        }
+    }
+    cross := TouchArea {
+        enabled: !root.pinned && (root.active || hover.has-hover || self.has-hover || key-focus.has-focus);
+        x: parent.width - 29px;
+        width: 28px;
+        mouse-cursor: pointer;
+        clicked => { root.close(); }
+    }
+    tip := Tip {
+        width: 100%;
+        height: 100%;
+        text: root.state == "" ? root.full-title : root.full-title + " · " + root.state;
+    }
+    FocusRing {
+        shown: key-focus.has-focus && !root.by-pointer;
+        inset: true;
+    }
+}
+
+// A button at an end of the strip that scrolls while it is held.
+component ScrollArrow inherits Rectangle {
+    in property <string> label;
+    in property <string> glyph;
+    callback step();
+    width: 28px;
+    height: 30px;
+    border-radius: Theme.r-2;
+    background: touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.step(); }
+    Label { text: root.glyph; horizontal-alignment: center; accessible-role: none; }
+    touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.step();
+                repeat.first = true;
+            }
+        }
+    }
+    repeat := Timer {
+        property <bool> first;
+        interval: self.first ? 400ms : 100ms;
+        running: touch.pressed;
+        triggered => {
+            self.first = false;
+            root.step();
+        }
+    }
+    Tip { width: 100%; height: 100%; text: root.label; }
+}
+
+// The open tabs. They shrink to 120 px and then scroll; the open one stays in view.
+component TabStrip inherits Rectangle {
+    in property <[WorkspaceTab]> tabs;
+    // The tab of the pane in use.
+    in property <string> current;
+    pure callback tab-shown(string)->bool;
+    callback action(string,string);
+    callback tab-move(int,int);
+    private property <int> count: root.tabs.length;
+    private property <bool> overflow: root.count * 120px > self.width;
+    private property <length> area: max(1px, self.width - (root.overflow ? 60px : 0px));
+    private property <length> stride: max(120px, min(174px, root.area / max(1, root.count)));
+    private property <length> furthest: max(0px, root.count * root.stride - root.area);
+    private property <length> offset;
+    // The tab that is dragged, the gap it would go to and where the pointer is.
+    private property <int> dragged: -1;
+    private property <int> gap;
+    private property <length> pointer;
+    // The tab the focus is asked for, and the tab of the open menu.
+    private property <string> focus-id;
+    private property <int> focus-ticket;
+    private property <string> menu-id;
+    private property <int> menu-index;
+    private property <bool> menu-terminal;
+    changed furthest => { self.offset = min(self.offset, self.furthest); }
+    function scroll-to(value: length) { self.offset = clamp(value, 0px, root.furthest); }
+    function reveal(index: int) {
+        root.scroll-to(clamp(root.offset, (index + 1) * root.stride - root.area, index * root.stride));
+    }
+    function place(x: length) {
+        root.pointer = x;
+        root.gap = clamp(floor(x / root.stride + 0.5), 0, root.count);
+    }
+    function drop() {
+        if root.dragged >= 0 {
+            let to = root.gap > root.dragged ? root.gap - 1 : root.gap;
+            if to != root.dragged { root.tab-move(root.dragged, to); }
+        }
+        root.dragged = -1;
+    }
+    function give-focus(id: string) {
+        root.focus-id = id;
+        root.focus-ticket += 1;
+    }
+    // The Dashboard stands before the first tab and after the last one.
+    function step(from: int, by: int) {
+        let to = by == -1000 ? -1 : by == 1000 ? root.count - 1 : from + by;
+        if to < 0 || to >= root.count {
+            ShellUi.enter = "tab:dashboard";
+        } else {
+            root.reveal(to);
+            ShellUi.enter = "tab:" + root.tabs[to].id;
+        }
+    }
+    // From the Dashboard.
+    public function enter-from-dashboard(by: int) {
+        if root.count > 0 { root.step(-1, by == -1 ? root.count : by == -1000 ? 0 : by); }
+    }
+    function open-menu(id: string, index: int, terminal: bool, x: length, y: length) {
+        root.menu-id = id;
+        root.menu-index = index;
+        root.menu-terminal = terminal;
+        menu.open-at(x, y);
+    }
+    TouchArea {
+        scroll-event(event) => {
+            if !root.overflow { return reject; }
+            root.scroll-to(root.offset - (abs(event.delta-y / 1px) > abs(event.delta-x / 1px) ? event.delta-y : event.delta-x));
+            return accept;
+        }
+        viewport := Rectangle {
+            x: root.overflow ? 30px : 0px;
+            width: root.area;
+            clip: true;
+            accessible-role: tab-list;
+            accessible-label: "Workspace tabs";
+            for tab[index] in root.tabs: TabChip {
+                x: index * root.stride - root.offset;
+                y: (parent.height - self.height) / 2;
+                width: max(1px, root.stride - 3px);
+                title: tab.title;
+                key: tab.id;
+                stop: tab.id == root.current;
+                move(by) => { root.step(index, by); }
+                marker: tab.marker;
+                state: tab.state;
+                active: root.tab-shown(tab.id);
+                tool: tab.id.starts-with("files:") ? "Files" : tab.id.starts-with("scripts:") ? "Scripts" : "";
+                focus-ticket: root.focus-id == tab.id ? root.focus-ticket : 0;
+                // The strip follows the open tab, also when it gets narrower.
+                private property <length> shown-in: self.active ? root.area + root.stride : 0px;
+                changed shown-in => { if self.active { root.reveal(index); } }
+                init => { if self.active { root.reveal(index); } }
+                select(shift) => { root.action(shift ? "workspace-split" : "workspace-select", tab.id); }
+                close => { root.action("tab-close", tab.id); }
+                close-and-move-on => {
+                    root.give-focus(index + 1 < root.count ? root.tabs[index + 1].id : index > 0 ? root.tabs[index - 1].id : "");
+                    root.action("tab-close", tab.id);
+                }
+                menu(x, y) => { root.open-menu(tab.id, index, tab.terminal, viewport.x + self.x + x, self.y + y); }
+                drag(x) => {
+                    // The arrow keys move by one and mean it with a negative place.
+                    if x < 0px {
+                        root.give-focus(tab.id);
+                        root.tab-move(index, clamp(index + (x == -1px ? -1 : 1), 0, root.count - 1));
+                    } else {
+                        root.dragged = index;
+                        root.place(index * root.stride + x);
+                    }
+                }
+                dropped => { root.drop(); }
+                cancelled => { root.dragged = -1; }
+            }
+        }
+    }
+    // More tabs that way.
+    if root.overflow && root.offset > 0px: Rectangle {
+        x: viewport.x;
+        width: 14px;
+        background: @linear-gradient(90deg, Theme.bar 0%, Theme.bar.transparentize(1) 100%);
+    }
+    if root.overflow && root.offset < root.furthest: Rectangle {
+        x: viewport.x + viewport.width - self.width;
+        width: 14px;
+        background: @linear-gradient(90deg, Theme.bar.transparentize(1) 0%, Theme.bar 100%);
+    }
+    if root.overflow && root.offset > 0px: ScrollArrow {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        glyph: "‹";
+        label: "Scroll tabs left";
+        step => { root.scroll-to(root.offset - root.stride); }
+    }
+    if root.overflow && root.offset < root.furthest: ScrollArrow {
+        x: parent.width - self.width;
+        y: (parent.height - self.height) / 2;
+        glyph: "›";
+        label: "Scroll tabs right";
+        step => { root.scroll-to(root.offset + root.stride); }
+    }
+    if root.dragged >= 0: Rectangle {
+        x: viewport.x + clamp(root.gap * root.stride - root.offset - 2px, 0px, viewport.width - 2px);
+        y: 4px;
+        width: 2px;
+        height: parent.height - 8px;
+        background: Theme.accent;
+    }
+    // Dragging near an end scrolls on.
+    if root.dragged >= 0: Rectangle {
+        width: 0px;
+        Timer {
+            interval: 30ms;
+            running: true;
+            triggered => {
+                let at = root.pointer - root.offset;
+                let way = at < 32px ? -8px : at > root.area - 32px ? 8px : 0px;
+                let before = root.offset;
+                root.scroll-to(root.offset + way);
+                root.place(root.pointer + root.offset - before);
+            }
+        }
+    }
+    menu := Menu {
+        x: 0px;
+        y: 0px;
+        label: "Tab";
+        items: [
+            { label: "Close", keys: "Delete" },
+            { label: "Close others", disabled: root.count < 2 },
+            { label: "Close to the right", disabled: root.menu-index >= root.count - 1 },
+            { label: "Split right", separator: true },
+            { label: "Split down" },
+            { label: "Duplicate", disabled: !root.menu-terminal, reason: "Terminals only" },
+            { label: "Move left", separator: true, disabled: root.menu-index == 0 },
+            { label: "Move right", disabled: root.menu-index >= root.count - 1 },
+        ];
+        selected(index) => {
+            if index == 0 { root.action("tab-close", root.menu-id); }
+            if index == 1 { root.action("tab-close-others", root.menu-id); }
+            if index == 2 { root.action("tab-close-right", root.menu-id); }
+            if index == 3 { root.action("tab-split-right", root.menu-id); }
+            if index == 4 { root.action("tab-split-down", root.menu-id); }
+            if index == 5 { root.action("tab-duplicate", root.menu-id); }
+            if index == 6 { root.tab-move(root.menu-index, root.menu-index - 1); }
+            if index == 7 { root.tab-move(root.menu-index, root.menu-index + 1); }
+        }
+        restore-focus => { root.give-focus(root.menu-id); }
+    }
+}
+
+// The tab strip and the tools beside it.
+export component TopBar inherits Rectangle {
+    in property <bool> sidebar-open;
+    in property <string> sidebar;
+    in property <length> workspace-width;
+    in property <[WorkspaceTab]> workspace-tabs;
+    in-out property <bool> layout-open;
+    in-out property <bool> ai-open;
+    in property <[HeldRow]> account-held;
+    in property <string> account-login;
+    in property <bool> split;
+    in property <bool> narrow-tools;
+    in property <string> current;
+    // The tool that Tab stops at: palette, tabs list, AI, account, split, direction.
+    property <int> tool;
+    function move-tool(from: int, by: int) {
+        let count = root.workspace-tabs.length > 0 ? 6 : 4;
+        root.tool = mod(from + by + count, count);
+        ShellUi.enter = "tool:" + root.tool;
+    }
+    pure callback page-shown(string)->bool;
+    pure callback tab-shown(string)->bool;
+    callback show-sidebar(string);
+    callback tab-move(int,int);
+    callback action(string,string);
+    // The tools keep their words only while the strip keeps 240 px.
+    private property <bool> wide: root.workspace-width >= (NetworkUi.chip == "" ? 830px : 930px);
+    height: Theme.bar-tabs;
+    background: Theme.bar;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    Entry { name: "area:2"; }
+    KeyArea {
+    area: 2;
+    width: 100%;
+    height: 100%;
+    HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 4px;
+        spacing: 2px;
+        if !root.sidebar-open: VerticalLayout {
+            alignment: center;
+            Button {
+                size: sm;
+                variant: ghost;
+                text: "›";
+                label: "Open sidebar";
+                clicked => { root.show-sidebar(root.sidebar); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            TabChip {
+                property <bool> short: !root.wide && root.workspace-width < 640px;
+                width: self.short ? 30px : 112px;
+                height: 30px;
+                title: self.short ? "▦" : "▦ Dashboard";
+                pinned: true;
+                key: "dashboard";
+                stop: root.current == "dashboard" || root.current == "";
+                move(by) => { strip.enter-from-dashboard(by); }
+                active: root.page-shown("dashboard");
+                select(shift) => { root.action(shift ? "workspace-split" : "workspace-select", "dashboard"); }
+            }
+        }
+        strip := TabStrip {
+            current: root.current;
+            horizontal-stretch: 1;
+            min-width: 120px;
+            tabs: root.workspace-tabs;
+            tab-shown(id) => { return root.tab-shown(id); }
+            action(name, arg) => { root.action(name, arg); }
+            tab-move(from, to) => { root.tab-move(from, to); }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                property <bool> wanted: ShellUi.enter == "tool:0";
+                changed wanted => { if self.wanted { ShellUi.enter = ""; self.focus(); } }
+                tab-stop: root.tool == 0;
+                key-pressed(event) => {
+                    if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                        root.move-tool(0, event.text == Key.LeftArrow ? -1 : 1);
+                        return accept;
+                    }
+                    return reject;
+                }
+                size: sm;
+                variant: ghost;
+                icon: @image-url("search.svg");
+                label: "Open command palette";
+                clicked => { root.action("palette", ""); }
+            }
+        }
+        if NetworkUi.chip != "": VerticalLayout {
+            alignment: center;
+            VpnChip {
+                height: Theme.h-sm;
+                compact: !root.wide;
+                active: root.page-shown("network");
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Button {
+                property <bool> wanted: ShellUi.enter == "tool:1";
+                changed wanted => { if self.wanted { ShellUi.enter = ""; self.focus(); } }
+                tab-stop: root.tool == 1;
+                key-pressed(event) => {
+                    if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                        root.move-tool(1, event.text == Key.LeftArrow ? -1 : 1);
+                        return accept;
+                    }
+                    return reject;
+                }
+                size: sm;
+                variant: ghost;
+                icon: @image-url("layouts.svg");
+                text: root.workspace-tabs.length + 1;
+                label: "All tabs and layouts · " + (root.workspace-tabs.length + 1) + " open";
+                tip: self.label;
+                toggle: true;
+                pressed: root.layout-open;
+                clicked => {
+                    root.layout-open = true;
+                    root.action("layout-list", "");
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Button {
+                property <bool> wanted: ShellUi.enter == "tool:2";
+                changed wanted => { if self.wanted { ShellUi.enter = ""; self.focus(); } }
+                tab-stop: root.tool == 2;
+                key-pressed(event) => {
+                    if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                        root.move-tool(2, event.text == Key.LeftArrow ? -1 : 1);
+                        return accept;
+                    }
+                    return reject;
+                }
+                size: sm;
+                variant: ghost;
+                icon: @image-url("ai.svg");
+                text: "AI";
+                icon-only: !root.wide;
+                label: "AI assistant";
+                tip: self.icon-only ? self.label : "";
+                toggle: true;
+                pressed: root.ai-open;
+                clicked => { root.ai-open = !root.ai-open; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Button {
+                property <bool> wanted: ShellUi.enter == "tool:3";
+                changed wanted => { if self.wanted { ShellUi.enter = ""; self.focus(); } }
+                tab-stop: root.tool == 3;
+                key-pressed(event) => {
+                    if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                        root.move-tool(3, event.text == Key.LeftArrow ? -1 : 1);
+                        return accept;
+                    }
+                    return reject;
+                }
+                size: sm;
+                variant: ghost;
+                icon: @image-url("account.svg");
+                text: root.account-held.length > 0 ? root.account-held.length + " to decide" : root.account-login == "" ? "Sign in" : root.account-login;
+                icon-only: !root.wide;
+                label: root.account-login == "" ? "Account · Sign in" : "Account · " + root.account-login + (root.account-held.length > 0 ? " · " + root.account-held.length + " synced changes need a decision" : "");
+                tip: self.icon-only ? self.label : "";
+                toggle: true;
+                pressed: root.page-shown("account") || root.account-held.length > 0;
+                clicked => { root.action("account-open", ""); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle { width: 1px; height: 20px; background: Theme.line-strong; }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                property <bool> wanted: ShellUi.enter == "tool:4";
+                changed wanted => { if self.wanted { ShellUi.enter = ""; self.focus(); } }
+                tab-stop: root.tool == 4;
+                key-pressed(event) => {
+                    if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                        root.move-tool(4, event.text == Key.LeftArrow ? -1 : 1);
+                        return accept;
+                    }
+                    return reject;
+                }
+                size: sm;
+                variant: ghost;
+                icon: @image-url("split.svg");
+                label: root.split ? "Exit split" : "Split selected tabs · Shift-click a tab";
+                toggle: true;
+                pressed: root.split;
+                enabled: root.workspace-tabs.length > 0;
+                reason: root.workspace-tabs.length > 0 ? "" : "Open a tab to split.";
+                clicked => { root.action("split", ""); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                property <bool> wanted: ShellUi.enter == "tool:5";
+                changed wanted => { if self.wanted { ShellUi.enter = ""; self.focus(); } }
+                tab-stop: root.tool == 5;
+                key-pressed(event) => {
+                    if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                        root.move-tool(5, event.text == Key.LeftArrow ? -1 : 1);
+                        return accept;
+                    }
+                    return reject;
+                }
+                size: sm;
+                variant: ghost;
+                icon: @image-url("direction.svg");
+                label: "Change split direction";
+                enabled: root.workspace-tabs.length > 0 && !(root.split && root.narrow-tools);
+                reason: root.split && root.narrow-tools ? "Widen the window for side-by-side tools." : root.workspace-tabs.length > 0 ? "" : "Open a tab to split.";
+                clicked => { root.action("split-direction", ""); }
+            }
+        }
+    }
+    }
+}
+
+// The header that every pane of a split has. A terminal draws its own, with the same height.
+export component PaneHeader inherits Rectangle {
+    in property <string> page;
+    in property <string> title;
+    in property <string> state;
+    // The pane in use has the accent line.
+    in property <bool> current;
+    in property <bool> closable: true;
+    callback close();
+    height: Theme.bar-pane;
+    background: Theme.bar;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    Rectangle { y: 0px; height: 2px; background: root.current ? Theme.accent : transparent; }
+    HorizontalLayout {
+        padding-left: Theme.s-5;
+        padding-right: Theme.s-2;
+        spacing: Theme.s-4;
+        VerticalLayout {
+            alignment: center;
+            Image {
+                width: Theme.icon-sm;
+                height: Theme.icon-sm;
+                source: root.page == "files" || root.page == "destinations" || root.page == "projects" ? @image-url("files.svg")
+                    : root.page == "scripts" ? @image-url("scripts.svg") : root.page == "account" ? @image-url("account.svg")
+                    : root.page == "mcp" ? @image-url("mcp.svg") : root.page == "network" ? @image-url("network.svg")
+                    : root.page == "docker" ? @image-url("docker.svg") : @image-url("hosts.svg");
+                colorize: root.current ? Theme.accent-text : Theme.text-2;
+                accessible-role: none;
+            }
+        }
+        Label {
+            text: root.title;
+            horizontal-stretch: 1;
+            overflow: elide;
+            color: root.current ? Theme.accent-text : Theme.text;
+            accessible-role: none;
+        }
+        if root.state != "" && root.width >= Theme.pane-narrow: Muted { text: root.state; }
+        if root.closable: VerticalLayout {
+            alignment: center;
+            IconButton {
+                size: sm;
+                variant: ghost;
+                icon: KitIcons.close;
+                label: "Close " + root.title + " pane";
+                clicked => { root.close(); }
+            }
+        }
+    }
+}
+
+// The bar at the bottom of the window. What has nothing to say is absent.
+export component StatusBar inherits Rectangle {
+    in property <int> connected;
+    in property <int> tunnels;
+    in property <int> transfers;
+    in property <string> job;
+    in property <bool> sync-attention;
+    callback show-connected();
+    callback show-tunnels();
+    callback show-transfers();
+    callback show-job();
+    callback show-sync();
+    height: Theme.bar-status;
+    background: Theme.bar;
+    accessible-role: content-info;
+    accessible-label: "Status";
+    // The items: connections, tunnels, transfers, job, sync.
+    pure function there(item: int) -> bool {
+        return item == 0 ? root.connected > 0 : item == 1 ? root.tunnels > 0 : item == 2 ? root.transfers > 0
+            : item == 3 ? root.job != "" : root.sync-attention;
+    }
+    pure function after(from: int, by: int) -> int {
+        return root.there(mod(from + by + 5, 5)) ? mod(from + by + 5, 5)
+            : root.there(mod(from + 2 * by + 10, 5)) ? mod(from + 2 * by + 10, 5)
+            : root.there(mod(from + 3 * by + 15, 5)) ? mod(from + 3 * by + 15, 5)
+            : root.there(mod(from + 4 * by + 20, 5)) ? mod(from + 4 * by + 20, 5) : from;
+    }
+    property <int> chosen;
+    property <int> stop: root.there(root.chosen) ? root.chosen : root.after(4, 1);
+    function move(from: int, by: int) {
+        root.chosen = root.after(from, by);
+        ShellUi.enter = "status:" + root.chosen;
+    }
+    Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    Entry { name: "area:5"; }
+    KeyArea {
+    area: 5;
+    width: 100%;
+    height: 100%;
+    HorizontalLayout {
+        padding-left: Theme.s-4;
+        padding-right: Theme.s-4;
+        spacing: Theme.s-4;
+        if root.connected > 0: Button {
+            property <bool> wanted: ShellUi.enter == "status:0";
+            changed wanted => { if self.wanted { ShellUi.enter = ""; self.focus(); } }
+            tab-stop: root.stop == 0;
+            key-pressed(event) => {
+                if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                    root.move(0, event.text == Key.LeftArrow ? -1 : 1);
+                    return accept;
+                }
+                return reject;
+            }
+            size: sm;
+            variant: ghost;
+            text: root.connected + " connected";
+            clicked => { root.show-connected(); }
+        }
+        if root.tunnels > 0: Button {
+            property <bool> wanted: ShellUi.enter == "status:1";
+            changed wanted => { if self.wanted { ShellUi.enter = ""; self.focus(); } }
+            tab-stop: root.stop == 1;
+            key-pressed(event) => {
+                if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                    root.move(1, event.text == Key.LeftArrow ? -1 : 1);
+                    return accept;
+                }
+                return reject;
+            }
+            size: sm;
+            variant: ghost;
+            text: root.tunnels + (root.tunnels == 1 ? " tunnel" : " tunnels");
+            clicked => { root.show-tunnels(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if root.transfers > 0: Button {
+            property <bool> wanted: ShellUi.enter == "status:2";
+            changed wanted => { if self.wanted { ShellUi.enter = ""; self.focus(); } }
+            tab-stop: root.stop == 2;
+            key-pressed(event) => {
+                if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                    root.move(2, event.text == Key.LeftArrow ? -1 : 1);
+                    return accept;
+                }
+                return reject;
+            }
+            size: sm;
+            variant: ghost;
+            text: root.transfers + (root.transfers == 1 ? " transfer" : " transfers");
+            clicked => { root.show-transfers(); }
+        }
+        if root.job != "": Button {
+            property <bool> wanted: ShellUi.enter == "status:3";
+            changed wanted => { if self.wanted { ShellUi.enter = ""; self.focus(); } }
+            tab-stop: root.stop == 3;
+            key-pressed(event) => {
+                if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                    root.move(3, event.text == Key.LeftArrow ? -1 : 1);
+                    return accept;
+                }
+                return reject;
+            }
+            size: sm;
+            variant: ghost;
+            text: root.job;
+            clicked => { root.show-job(); }
+        }
+        if root.sync-attention: Button {
+            property <bool> wanted: ShellUi.enter == "status:4";
+            changed wanted => { if self.wanted { ShellUi.enter = ""; self.focus(); } }
+            tab-stop: root.stop == 4;
+            key-pressed(event) => {
+                if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                    root.move(4, event.text == Key.LeftArrow ? -1 : 1);
+                    return accept;
+                }
+                return reject;
+            }
+            size: sm;
+            variant: ghost;
+            text: "Sync needs a look";
+            clicked => { root.show-sync(); }
+        }
+    }
+    }
+}
+
+// All open tabs, then the saved workspace layouts and the choice to restore the last one.
+export component LayoutsPopover inherits Modal {
+    in property <[WorkspaceTab]> tabs;
+    in property <[string]> layout-names;
+    in-out property <string> layout-name;
+    in property <bool> layout-busy;
+    in property <string> layout-notice;
+    in-out property <string> delete-layout;
+    in property <bool> restore-startup;
+    in property <bool> startup-busy;
+    in property <string> startup-notice;
+    pure callback tab-shown(string)->bool;
+    callback tab-move(int,int);
+    callback action(string,string);
+    background: Theme.scrim;
+    first => { close-layouts.focus(); }
+    last => { startup-choice.focus(); }
+    property <bool> restored: root.restore-startup;
+    changed restored => { startup-choice.checked = root.restore-startup; }
+    Rectangle {
+        x: parent.width - self.width - 10px;
+        y: 42px;
+        width: min(480px, parent.width - 24px);
+        height: min(parent.height - 56px, 320px + (root.tabs.length + 1) * 34px + clamp(root.layout-names.length, 1, 6) * 34px);
+        background: Theme.panel;
+        border-color: Theme.line-strong;
+        border-width: 1px;
+        border-radius: Theme.r-3;
+        accessible-role: groupbox;
+        accessible-label: "All tabs";
+        TouchArea { }
+        VerticalLayout {
+            padding: Theme.s-6;
+            spacing: Theme.s-4;
+            HorizontalLayout {
+                spacing: Theme.s-4;
+                Title { text: "All tabs"; horizontal-stretch: 1; }
+                close-layouts := IconButton {
+                    size: sm;
+                    variant: ghost;
+                    icon: KitIcons.close;
+                    label: "Close layouts";
+                    clicked => { root.dismissed(); }
+                }
+            }
+            ScrollView {
+                VerticalLayout {
+                    spacing: Theme.s-2;
+                    padding-right: Theme.s-2;
+                    alignment: start;
+                    HorizontalLayout {
+                        spacing: Theme.s-2;
+                        Button {
+                            horizontal-stretch: 1;
+                            size: sm;
+                            variant: ghost;
+                            text: "Dashboard";
+                            toggle: true;
+                            pressed: root.tab-shown("dashboard");
+                            clicked => { root.action("workspace-select", "dashboard"); root.dismissed(); }
+                        }
+                    }
+                    for tab[index] in root.tabs: HorizontalLayout {
+                        spacing: Theme.s-2;
+                        Button {
+                            horizontal-stretch: 1;
+                            size: sm;
+                            variant: ghost;
+                            text: (tab.id.starts-with("files:") ? "Files · " : tab.id.starts-with("scripts:") ? "Scripts · " : "") + tab.title
+                                + (tab.state == "" ? "" : " · " + tab.state);
+                            label: tab.title;
+                            toggle: true;
+                            pressed: root.tab-shown(tab.id);
+                            clicked => { root.action("workspace-select", tab.id); root.dismissed(); }
+                        }
+                        Button {
+                            size: sm;
+                            variant: ghost;
+                            text: "←";
+                            label: "Move " + tab.title + " left";
+                            enabled: index > 0;
+                            clicked => { root.tab-move(index, index - 1); }
+                        }
+                        Button {
+                            size: sm;
+                            variant: ghost;
+                            text: "→";
+                            label: "Move " + tab.title + " right";
+                            enabled: index + 1 < root.tabs.length;
+                            clicked => { root.tab-move(index, index + 1); }
+                        }
+                        IconButton {
+                            size: sm;
+                            variant: ghost;
+                            icon: KitIcons.close;
+                            label: "Close " + tab.title;
+                            clicked => { root.action("tab-close", tab.id); }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.line; }
+                    Strong { text: "Workspace layouts"; }
+                    Muted {
+                        text: "Save tabs, pane sizes and the assistant. Named layouts sync when you enable GitHub sync.";
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.s-4;
+                        TextField {
+                            label: "Layout name";
+                            hide-label: true;
+                            placeholder: "Name this layout";
+                            value <=> root.layout-name;
+                            enabled: !root.layout-busy;
+                            accepted => {
+                                if root.layout-name != "" && !root.layout-busy { root.action("layout-save", root.layout-name); }
+                            }
+                        }
+                        Button {
+                            text: "Save";
+                            variant: primary;
+                            enabled: root.layout-name != "" && !root.layout-busy;
+                            clicked => { root.action("layout-save", root.layout-name); }
+                        }
+                    }
+                    Muted {
+                        text: root.layout-busy ? "Working…" : root.layout-notice != "" ? root.layout-notice : "Use an existing name to update its layout.";
+                        color: root.layout-notice != "" ? Theme.warn : Theme.text-2;
+                        overflow: elide;
+                    }
+                    if root.layout-names.length == 0: Muted {
+                        text: "No saved layouts yet";
+                        horizontal-alignment: center;
+                    }
+                    for name in root.layout-names: HorizontalLayout {
+                        spacing: Theme.s-4;
+                        Label { text: name; overflow: elide; horizontal-stretch: 1; }
+                        Button {
+                            size: sm;
+                            text: "Restore";
+                            label: "Restore " + name;
+                            enabled: !root.layout-busy;
+                            clicked => { root.action("layout-load", name); }
+                        }
+                        MenuButton {
+                            size: sm;
+                            variant: ghost;
+                            icon: @image-url("more.svg");
+                            icon-only: true;
+                            label: "More for " + name;
+                            enabled: !root.layout-busy;
+                            items: [ { label: "Delete layout…", danger: true } ];
+                            selected(index) => { root.delete-layout = name; }
+                        }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Theme.line; }
+            startup-choice := Checkbox {
+                label: "Restore last workspace on startup";
+                checked: root.restore-startup;
+                enabled: !root.startup-busy;
+                toggled(checked) => {
+                    root.action("startup-preference", checked ? "on" : "off");
+                    self.checked = root.restore-startup;
+                }
+            }
+            Muted {
+                text: root.startup-busy ? "Saving preference…" : root.startup-notice != "" ? root.startup-notice :
+                    root.restore-startup ? "On this device only. Terminals reopen offline. Quick Connect, commands and drafts stay out of layouts." :
+                    "Start with Dashboard on this device. Restoring a layout keeps open tabs and waits for you to connect.";
+                wrap: word-wrap;
+                height: 36px;
+            }
+        }
+    }
+}

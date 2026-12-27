@@ -1,5 +1,5 @@
 {
-  "about": "The states of every kit component, the same in both front ends. Both galleries and both kit tests are made from this file. `pointer` states are produced by the test on the default specimen; all others have a specimen of their own. `matrix` is section 2.6 of the stage 5 contract, `display` the components without a row there.",
+  "about": "The states of every kit component, the same in both front ends. Both galleries and both kit tests are made from this file. `pointer` states are produced by the test on the default specimen; all others have a specimen of their own. `matrix` lists the states that components must cover, `display` the components without a row there.",
   "always": ["default", "focus"],
   "pointer": ["focus", "hover", "pressed"],
   "matrix": {

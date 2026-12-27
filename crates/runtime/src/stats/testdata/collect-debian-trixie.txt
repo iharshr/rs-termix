@@ -1,0 +1,26 @@
+rs-termix-stats 1
+@cpu
+cpu  11152807 531085 4956801 265542952 2284240 708114 354057 0 0 0
+cpu  11152857 531087 4956822 265543272 2284244 708117 354058 0 0 0
+@mem
+MemTotal:       16578228 kB
+MemFree:         6428112 kB
+MemAvailable:   11893376 kB
+Buffers:          388204 kB
+Cached:          5241960 kB
+SwapTotal:       4194300 kB
+SwapFree:        4193020 kB
+@load
+1.18 0.94 0.71 3/367 16
+@uptime
+356912.57 2655429.52
+@cores
+8
+@os
+PRETTY_NAME="Debian GNU/Linux 13 (trixie)"
+@net
+    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+  eth0:     206       3    0    0    0     0          0         0      612       8    0    0    0     0       0          0
+@disk
+overlay          205375464  58231904 146112691      29% /
+@end

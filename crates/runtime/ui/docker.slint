@@ -1,0 +1,785 @@
+// Docker here or on a saved host: containers, images, volumes, networks,
+// Compose services and backups.
+import {
+    Badge, Banner, BusyBar, Button, ButtonSize, ButtonVariant, CheckBox, Checkbox, ComboBox, ConfirmDialog,
+    Dialog, DialogSize, EmptyState, Label, LineEdit, ListView, MenuAction, MenuButton, Muted, OutputLog, Select, Strong,
+    TextEdit, TextField, Theme, Title, Tone, ToolPane
+} from "widgets.slint";
+
+export struct DockerItem {
+    id: string, name: string, sub: string, state: string, tone: Tone,
+    // A Compose project above its containers.
+    group: bool, checked: bool, busy: bool,
+    // The one button by state, and the action it sends.
+    primary: string, primary-op: string, logs: bool,
+    menu: [MenuAction], menu-ops: [string],
+}
+export struct DockerChart { label: string, value: string, bars: [float] }
+export struct DockerShell { id: string, title: string }
+// A Compose project, one of its services, or a saved archive.
+export struct DockerEntry {
+    kind: string, id: string, project: string, name: string, sub: string, note: string,
+    state: string, tone: Tone, busy: bool,
+    // Which project actions exist.
+    up: bool, start: bool, stop: bool, restart: bool, logs: bool, down: bool, forget: bool,
+    // A service with the reviewed update, and whether it can be rolled back.
+    update: bool, recovery: bool,
+    // An archive of this device or of the server, of a volume or an image.
+    local: bool, volume: bool, restore: bool,
+}
+export struct DockerGroup { kind: string, label: string, detail: string, checked: bool, empty: bool }
+
+// Docker. `R/desktop/docker.rs` fills it and answers `action`.
+export global DockerUi {
+    callback action(panel: string, name: string, arg: string);
+    out property <bool> working: root.busy || root.running;
+    // A question of this page is open.
+    out property <bool> asks: root.review-title != "" || root.cleanup-open || root.rename-id != "" || root.network-open
+        || root.open-shown || root.restore-id != "";
+    // Compose projects with their services, or the archives.
+    in-out property <[DockerEntry]> entries;
+    // The path on a server of the Compose file to open.
+    in-out property <bool> open-shown;
+    in-out property <string> open-path;
+    in-out property <string> open-error;
+    // The volume archive that waits for the name of its new volume.
+    in-out property <string> restore-id;
+    in-out property <string> restore-name;
+    in-out property <string> restore-new;
+    // A volume that a failed restore left behind.
+    in-out property <string> partial;
+    in-out property <[string]> hosts;
+    in-out property <int> host-index: 0;
+    in-out property <string> image;
+    in-out property <string> volume-name;
+    in-out property <bool> live: false;
+    in-out property <string> trusted-id;
+    in-out property <string> detail;
+    in-out property <string> review;
+    in-out property <bool> local: true;
+    in-out property <bool> remote: false;
+    in-out property <bool> busy;
+    in-out property <bool> running;
+    in-out property <string> tab: "containers";
+
+    in-out property <[DockerItem]> items;
+    // The tab has a list that was read.
+    in-out property <bool> loaded;
+    in-out property <string> engine;
+    in-out property <[MenuAction]> engines;
+    in-out property <bool> unencrypted;
+    in-out property <string> filter;
+    in-out property <bool> running-only;
+    in-out property <int> hidden;
+    in-out property <string> note;
+    in-out property <int> selected;
+    // The error as text, and the one button that helps.
+    in-out property <string> error;
+    in-out property <string> fix;
+    in-out property <bool> offline;
+    in-out property <string> job-label;
+    in-out property <string> job-line;
+    in-out property <bool> stalled;
+
+    in-out property <string> review-title;
+    in-out property <string> review-body;
+    in-out property <string> review-verb;
+    in-out property <[string]> review-items;
+    in-out property <string> review-check;
+    in-out property <bool> review-checked;
+    in-out property <string> review-type;
+    in-out property <string> review-error;
+    // A prune, which may also need the second agreement for volumes.
+    in-out property <bool> review-cleanup;
+
+    in-out property <bool> cleanup-open;
+    in-out property <[DockerGroup]> groups;
+    in-out property <string> rename-id;
+    in-out property <string> rename-name;
+    in-out property <bool> network-open;
+    in-out property <string> network-name;
+    in-out property <string> network-subnet;
+    in-out property <[string]> drivers;
+    in-out property <int> driver;
+    in-out property <bool> network-internal;
+
+    // The detail of one container; closed while the id is empty.
+    in-out property <string> panel-id;
+    // The logs of a whole project: no stats, inspect or shell.
+    in-out property <bool> panel-project;
+    in-out property <string> panel-name;
+    in-out property <string> panel-tab: "logs";
+    in-out property <string> log-text;
+    in-out property <string> log-note;
+    in-out property <string> log-ended;
+    in-out property <string> log-search;
+    // All, stdout, stderr.
+    in-out property <int> log-stream;
+    // 100, 500, 1000, 5000 lines.
+    in-out property <int> log-tail: 1;
+    in-out property <bool> log-stamps;
+    in-out property <bool> log-paused;
+    in-out property <[DockerChart]> charts;
+    in-out property <[float]> spark;
+    in-out property <string> stats-note;
+    in-out property <bool> stats-ended;
+    in-out property <string> inspect-summary;
+    in-out property <string> inspect-raw;
+    in-out property <bool> inspect-revealed;
+    in-out property <[DockerShell]> shells;
+    in-out property <string> shell-user;
+    in-out property <string> shell-program;
+    in-out property <bool> shell-busy;
+}
+
+component ItemRow inherits Rectangle {
+    in property <DockerItem> item;
+    height: root.item.group ? 28px : 52px;
+    if root.item.group: Strong {
+        x: Theme.s-4;
+        width: parent.width - 2 * Theme.s-4;
+        height: 100%;
+        vertical-alignment: center;
+        text: root.item.name;
+        overflow: elide;
+    }
+    if !root.item.group: Rectangle {
+        border-width: 0px;
+        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+        HorizontalLayout {
+            padding-left: Theme.s-4;
+            padding-right: Theme.s-4;
+            spacing: Theme.s-4;
+            if DockerUi.tab == "containers": VerticalLayout {
+                alignment: center;
+                Checkbox {
+                    label: "Select " + root.item.name;
+                    hide-label: true;
+                    checked: root.item.checked;
+                    toggled => { DockerUi.action("", "check", root.item.id); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                min-width: 80px;
+                Label { text: root.item.name; overflow: elide; min-width: 0px; }
+                Muted { text: root.item.sub; overflow: elide; min-width: 0px; }
+            }
+            if root.item.state != "": VerticalLayout {
+                alignment: center;
+                Badge { text: root.item.state; tone: root.item.tone; }
+            }
+            if root.item.primary != "": VerticalLayout {
+                alignment: center;
+                Button {
+                    text: root.item.primary;
+                    label: root.item.primary + " " + root.item.name;
+                    size: sm;
+                    busy: root.item.busy;
+                    clicked => { DockerUi.action("", root.item.primary-op, root.item.id); }
+                }
+            }
+            if root.item.logs: VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Logs";
+                    label: "Logs of " + root.item.name;
+                    size: sm;
+                    variant: ghost;
+                    clicked => { DockerUi.action("", "logs-open", root.item.id); }
+                }
+            }
+            if root.item.logs && root.item.primary == "Stop": VerticalLayout {
+                alignment: center;
+                Button {
+                    text: "Terminal";
+                    label: "Terminal of " + root.item.name;
+                    size: sm;
+                    variant: ghost;
+                    clicked => { DockerUi.action("", "shell-open", root.item.id); }
+                }
+            }
+            if root.item.menu.length > 0: VerticalLayout {
+                alignment: center;
+                MenuButton {
+                    text: "More";
+                    label: "Actions for " + root.item.name;
+                    size: sm;
+                    enabled: !root.item.busy;
+                    items: root.item.menu;
+                    selected(index) => { DockerUi.action("", root.item.menu-ops[index], root.item.id); }
+                }
+            }
+        }
+    }
+}
+
+component Bars inherits Rectangle {
+    in property <[float]> values;
+    clip: true;
+    for v[i] in root.values: Rectangle {
+        x: parent.width - (root.values.length - i) * parent.width / 60;
+        width: max(1px, parent.width / 60 - 1px);
+        height: max(1px, parent.height * v);
+        y: parent.height - self.height;
+        background: Theme.accent;
+    }
+}
+
+component ContainerDetail inherits Rectangle {
+    background: Theme.raised;
+    accessible-role: region;
+    accessible-label: "Container " + DockerUi.panel-name;
+    TouchArea { }
+    Rectangle { x: 0px; width: 1px; background: Theme.line; }
+    Timer {
+        interval: 300ms;
+        running: true;
+        triggered => { DockerUi.action("", "panel-tick", ""); }
+    }
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        HorizontalLayout {
+            height: 30px;
+            spacing: 8px;
+            Strong {
+                text: DockerUi.panel-name;
+                overflow: elide;
+                min-width: 0px;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            if DockerUi.spark.length > 0: Bars { width: 80px; values: DockerUi.spark; }
+            Button { text: "Close"; label: "Close container detail"; size: sm; clicked => { DockerUi.action("", "panel-close", ""); } }
+        }
+        if !DockerUi.panel-project: HorizontalLayout {
+            height: 30px;
+            spacing: 4px;
+            alignment: start;
+            for t in [
+                { id: "logs", label: "Logs" }, { id: "stats", label: "Stats" },
+                { id: "inspect", label: "Inspect" }, { id: "terminal", label: "Terminal" },
+            ]: Button {
+                text: t.label;
+                label: "Container " + t.label;
+                variant: ghost;
+                size: sm;
+                toggle: true;
+                pressed: DockerUi.panel-tab == t.id;
+                clicked => { DockerUi.action("", "panel-tab", t.id); }
+            }
+        }
+        if DockerUi.panel-tab == "logs": VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                height: 32px;
+                spacing: 6px;
+                Button {
+                    text: DockerUi.log-paused ? "Resume" : "Pause";
+                    clicked => {
+                        DockerUi.log-paused = !DockerUi.log-paused;
+                        DockerUi.action("", "log-view", "");
+                    }
+                }
+                LineEdit {
+                    horizontal-stretch: 1;
+                    min-width: 60px;
+                    placeholder-text: "Search";
+                    accessible-label: "Search logs";
+                    text <=> DockerUi.log-search;
+                    edited => { DockerUi.action("", "log-view", ""); }
+                }
+                ComboBox {
+                    width: 104px;
+                    accessible-label: "Log stream";
+                    model: ["All", "stdout", "stderr"];
+                    current-index <=> DockerUi.log-stream;
+                    selected => { DockerUi.action("", "log-view", ""); }
+                }
+            }
+            HorizontalLayout {
+                height: 30px;
+                spacing: 6px;
+                CheckBox { text: "Timestamps"; checked <=> DockerUi.log-stamps; toggled => { DockerUi.action("", "log-view", ""); } }
+                ComboBox {
+                    width: 96px;
+                    accessible-label: "Lines to load";
+                    model: ["100", "500", "1000", "5000"];
+                    current-index <=> DockerUi.log-tail;
+                    selected => { DockerUi.action("", "log-restart", ""); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Copy"; label: "Copy logs"; size: sm; clicked => { DockerUi.action("", "log-copy", ""); } }
+                Button { text: "Save…"; label: "Save logs"; size: sm; clicked => { DockerUi.action("", "log-save", ""); } }
+            }
+            if DockerUi.log-note != "": Muted { text: DockerUi.log-note; wrap: word-wrap; }
+            if DockerUi.log-ended != "": HorizontalLayout {
+                spacing: 8px;
+                Label { text: DockerUi.log-ended; wrap: word-wrap; horizontal-stretch: 1; }
+                Button { text: "Reconnect"; label: "Reconnect logs"; size: sm; clicked => { DockerUi.action("", "log-restart", ""); } }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                OutputLog { text: DockerUi.log-text; accessible-label: "Container logs"; }
+            }
+        }
+        if DockerUi.panel-tab == "stats": VerticalLayout {
+            spacing: 8px;
+            if DockerUi.stats-note != "": Label { text: DockerUi.stats-note; wrap: word-wrap; }
+            if DockerUi.stats-ended: HorizontalLayout {
+                alignment: start;
+                Button { text: "Reconnect"; label: "Reconnect stats"; size: sm; clicked => { DockerUi.action("", "stats-restart", ""); } }
+            }
+            for c in DockerUi.charts: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 4px;
+                accessible-role: text;
+                accessible-label: c.label + " " + c.value;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Muted { text: c.label; }
+                    Label { text: c.value; overflow: elide; horizontal-stretch: 1; min-width: 0px; horizontal-alignment: right; }
+                }
+                Bars { vertical-stretch: 1; min-height: 24px; values: c.bars; }
+                Rectangle { height: 1px; background: Theme.line; }
+            }
+            if DockerUi.charts.length == 0: Rectangle { vertical-stretch: 1; }
+        }
+        if DockerUi.panel-tab == "inspect": VerticalLayout {
+            spacing: 8px;
+            TextEdit { text: DockerUi.inspect-summary; read-only: true; wrap: word-wrap; vertical-stretch: 1; accessible-label: "Summary"; }
+            HorizontalLayout {
+                height: 30px;
+                spacing: 8px;
+                Muted { text: "Raw JSON"; vertical-alignment: center; }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: DockerUi.inspect-revealed ? "Hide values" : "Show values";
+                    size: sm;
+                    clicked => { DockerUi.action("", "reveal", ""); }
+                }
+            }
+            TextEdit { text: DockerUi.inspect-raw; read-only: true; vertical-stretch: 2; accessible-label: "Raw JSON"; }
+        }
+        if DockerUi.panel-tab == "terminal": VerticalLayout {
+            spacing: 8px;
+            alignment: start;
+            LineEdit { placeholder-text: "User (optional)"; accessible-label: "User"; text <=> DockerUi.shell-user; }
+            LineEdit { placeholder-text: "Program (optional, default: a shell)"; accessible-label: "Program"; text <=> DockerUi.shell-program; }
+            HorizontalLayout {
+                alignment: start;
+                Button { text: "New shell"; busy: DockerUi.shell-busy; busy-label: "Opening"; clicked => { DockerUi.action("", "shell-new", ""); } }
+            }
+            if DockerUi.shells.length > 0: Muted { text: "Open shells of this container"; }
+            for s[i] in DockerUi.shells: HorizontalLayout {
+                spacing: 8px;
+                Label { text: s.title; overflow: elide; horizontal-stretch: 1; min-width: 0px; vertical-alignment: center; }
+                Button { text: "Show"; label: "Show shell " + (i + 1); size: sm; clicked => { DockerUi.action("", "shell-show", s.id); } }
+            }
+            if DockerUi.detail != "": Label { text: DockerUi.detail; wrap: word-wrap; }
+        }
+    }
+}
+
+component EntryRow inherits Rectangle {
+    in property <DockerEntry> entry;
+    VerticalLayout {
+        padding-left: root.entry.kind == "service" ? Theme.s-4 * 2 : Theme.s-4;
+        padding-right: Theme.s-4;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 8px;
+            if root.entry.kind == "service" && root.entry.id != "": Button {
+                text: root.entry.name;
+                label: "Open " + root.entry.project + " / " + root.entry.name;
+                size: sm;
+                variant: ghost;
+                clicked => { DockerUi.action("", "service-open", root.entry.id); }
+            }
+            if root.entry.kind != "service" || root.entry.id == "": Strong {
+                text: root.entry.name;
+                overflow: elide;
+                min-width: 0px;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            if root.entry.state != "": VerticalLayout {
+                alignment: center;
+                Badge { text: root.entry.state; tone: root.entry.tone; }
+            }
+            Rectangle { horizontal-stretch: 1; min-width: 0px; }
+        }
+        if root.entry.sub != "": Muted { text: root.entry.sub; overflow: elide; min-width: 0px; }
+        if root.entry.note != "": Muted { text: root.entry.note; wrap: word-wrap; }
+        if root.entry.kind == "project": HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            if root.entry.up: Button { text: "Up…"; label: "Up " + root.entry.name; size: sm; enabled: !root.entry.busy; clicked => { DockerUi.action("", "stack-up", root.entry.project); } }
+            if root.entry.start: Button { text: "Start"; label: "Start " + root.entry.name; size: sm; busy: root.entry.busy; clicked => { DockerUi.action("", "stack-start", root.entry.project); } }
+            if root.entry.restart: Button { text: "Restart"; label: "Restart " + root.entry.name; size: sm; enabled: !root.entry.busy; clicked => { DockerUi.action("", "stack-restart", root.entry.project); } }
+            if root.entry.stop: Button { text: "Stop"; label: "Stop " + root.entry.name; size: sm; busy: root.entry.busy; clicked => { DockerUi.action("", "stack-stop", root.entry.project); } }
+            if root.entry.up: Button { text: "Pull"; label: "Pull " + root.entry.name; size: sm; enabled: !root.entry.busy; clicked => { DockerUi.action("", "stack-pull", root.entry.project); } }
+            if root.entry.logs: Button { text: "Logs"; label: "Logs of project " + root.entry.name; size: sm; variant: ghost; clicked => { DockerUi.action("", "stack-logs", root.entry.project); } }
+            if root.entry.down: Button { text: "Down…"; label: "Down " + root.entry.name; size: sm; variant: ghost; enabled: !root.entry.busy; clicked => { DockerUi.action("", "stack-down", root.entry.project); } }
+            if root.entry.forget: Button { text: "Forget"; label: "Forget " + root.entry.name; size: sm; variant: ghost; enabled: !root.entry.busy; clicked => { DockerUi.action("", "stack-forget", root.entry.project); } }
+        }
+        if root.entry.update: HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            Checkbox {
+                label: "I trust this file";
+                checked: DockerUi.trusted-id == root.entry.id;
+                toggled(on) => { DockerUi.trusted-id = on ? root.entry.id : ""; DockerUi.action("", "options", ""); }
+            }
+            if DockerUi.trusted-id == root.entry.id: Button { text: "Back up & update"; size: sm; clicked => { DockerUi.action("", "deploy", root.entry.id); } }
+            if root.entry.recovery && DockerUi.trusted-id == root.entry.id: Button { text: "Roll back"; size: sm; clicked => { DockerUi.action("", "rollback", root.entry.id); } }
+        }
+        if root.entry.kind == "archive": HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            if root.entry.local: Button { text: "Save as…"; label: "Save " + root.entry.id + " as"; size: sm; clicked => { DockerUi.action("", "archive-save", root.entry.id); } }
+            if root.entry.restore: Button {
+                text: root.entry.volume ? "Restore to new volume…" : "Restore image";
+                size: sm;
+                enabled: !root.entry.busy;
+                clicked => { DockerUi.action("", "archive-restore", (root.entry.volume ? "vol_" : "") + root.entry.id); }
+            }
+            Button { text: "Delete…"; label: "Delete " + root.entry.id; size: sm; variant: ghost; enabled: !root.entry.busy; clicked => { DockerUi.action("", "archive-delete", root.entry.id); } }
+        }
+        Rectangle { height: 1px; background: Theme.line; }
+    }
+}
+
+export component DockerPane inherits Rectangle {
+    in property <length> page-width;
+    in property <length> window-height;
+    property <bool> listed: DockerUi.tab != "compose" && DockerUi.tab != "backups";
+
+    // Beside the list on a wide pane, over it on a narrow one.
+    property <length> detail-width: root.width >= 1000px ? max(440px, root.width * 0.5) : root.width;
+
+    ToolPane {
+        x: 0px;
+        width: DockerUi.panel-id != "" && root.width >= 1000px ? root.width - root.detail-width : root.width;
+        height: 100%;
+        usable-height: 420px;
+        VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+            HorizontalLayout {
+                height: 30px;
+                spacing: 8px;
+                Title { text: "Docker"; vertical-alignment: center; }
+                ComboBox {
+                    model: DockerUi.hosts;
+                    current-index <=> DockerUi.host-index;
+                    selected(index) => { DockerUi.action("", "target", ""); }
+                }
+                if DockerUi.engines.length > 0: MenuButton {
+                    text: DockerUi.engine == "" ? "Engine" : DockerUi.engine;
+                    label: "Engine: " + DockerUi.engine;
+                    size: sm;
+                    items: DockerUi.engines;
+                    selected(index) => { DockerUi.action("", "engine", index); }
+                }
+                if DockerUi.engines.length == 0 && DockerUi.engine != "": Muted { text: DockerUi.engine; vertical-alignment: center; overflow: elide; }
+                if DockerUi.unencrypted: Badge { text: "Unencrypted connection"; tone: warn; }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Refresh"; busy: DockerUi.busy; busy-label: "Loading"; clicked => { DockerUi.action("", "refresh", ""); } }
+                Button { text: "Clean up…"; clicked => { DockerUi.action("", "cleanup", ""); } }
+            }
+            Rectangle { height: 3px; if DockerUi.working: BusyBar { width: parent.width; height: parent.height; } }
+            if DockerUi.running: HorizontalLayout {
+                height: 30px;
+                spacing: 8px;
+                Label {
+                    text: (DockerUi.job-label == "" ? "Docker operation running…" : DockerUi.job-label)
+                        + (DockerUi.job-line == "" ? "" : " · " + DockerUi.job-line);
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    vertical-alignment: center;
+                }
+                if DockerUi.stalled: Button { text: "Keep waiting"; size: sm; clicked => { DockerUi.action("", "keep-waiting", ""); } }
+                Button { text: "Cancel job"; size: sm; clicked => { DockerUi.action("", "job-cancel", ""); } }
+            }
+            HorizontalLayout {
+                height: 30px;
+                spacing: 4px;
+                for t in [
+                    { id: "containers", label: "Containers" }, { id: "images", label: "Images" },
+                    { id: "volumes", label: "Volumes" }, { id: "networks", label: "Networks" },
+                    { id: "compose", label: "Compose" }, { id: "backups", label: "Backups" },
+                ]: Button {
+                    text: t.label;
+                    variant: ghost;
+                    toggle: true;
+                    pressed: DockerUi.tab == t.id;
+                    clicked => { DockerUi.action("", "tab", t.id); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            HorizontalLayout {
+                height: 32px;
+                spacing: 8px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "Filter";
+                    accessible-label: "Filter";
+                    text <=> DockerUi.filter;
+                    edited => { DockerUi.action("", "filter", ""); }
+                }
+                if DockerUi.tab == "containers": CheckBox {
+                    text: "Running only";
+                    checked <=> DockerUi.running-only;
+                    toggled => { DockerUi.action("", "filter", ""); }
+                }
+                if DockerUi.tab == "networks": Button { text: "New network…"; clicked => { DockerUi.action("", "network-new", ""); } }
+                if DockerUi.tab == "compose": Button { text: "Open Compose file…"; clicked => { DockerUi.action("", "open-file", ""); } }
+            }
+            if DockerUi.tab == "containers" && DockerUi.selected > 0: HorizontalLayout {
+                height: 30px;
+                spacing: 6px;
+                alignment: start;
+                Muted { text: DockerUi.selected + " selected"; vertical-alignment: center; }
+                Button { text: "Start selected"; size: sm; clicked => { DockerUi.action("", "bulk", "start"); } }
+                Button { text: "Stop selected"; size: sm; clicked => { DockerUi.action("", "bulk", "stop"); } }
+                Button { text: "Restart selected"; size: sm; clicked => { DockerUi.action("", "bulk", "restart"); } }
+                Button { text: "Remove selected…"; size: sm; clicked => { DockerUi.action("", "bulk", "remove"); } }
+            }
+            if DockerUi.tab == "images": HorizontalLayout {
+                height: 32px;
+                spacing: 8px;
+                LineEdit {
+                    text <=> DockerUi.image;
+                    placeholder-text: "Image reference (registry/name:tag)";
+                    edited => { DockerUi.action("", "options", ""); }
+                    accepted => { DockerUi.action("", "pull", ""); }
+                }
+                Button { text: "Pull"; enabled: DockerUi.image != ""; clicked => { DockerUi.action("", "pull", ""); } }
+            }
+            if DockerUi.tab == "images" || DockerUi.tab == "compose" || DockerUi.tab == "volumes": HorizontalLayout {
+                height: 30px;
+                spacing: 12px;
+                Muted { text: "Backups go"; vertical-alignment: center; }
+                CheckBox { text: "On workstation"; checked <=> DockerUi.local; toggled => { DockerUi.action("", "options", ""); } }
+                if DockerUi.host-index > 0: CheckBox { text: "On remote server"; checked <=> DockerUi.remote; toggled => { DockerUi.action("", "options", ""); } }
+                if DockerUi.tab == "volumes": CheckBox { text: "Allow live volume backup (may be inconsistent)"; checked <=> DockerUi.live; toggled => { DockerUi.action("", "options", ""); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if DockerUi.tab == "compose": Muted {
+                text: "Only trust files you know. Back up & update recreates one service and rolls back its image on failure. Volume data stays separate.";
+                wrap: word-wrap;
+            }
+            if DockerUi.tab == "backups": Muted {
+                text: "Load only trusted archives. A volume is always restored into a new one.";
+                wrap: word-wrap;
+            }
+            if DockerUi.partial != "": Banner {
+                tone: warn;
+                text: "The failed restore left the volume " + DockerUi.partial + " with partial data.";
+                action: "Remove partial volume…";
+                acted => { DockerUi.action("", "partial-remove", ""); }
+            }
+            if DockerUi.error != "": Banner {
+                tone: bad;
+                title: DockerUi.offline ? "Connection lost" : "";
+                text: DockerUi.error;
+                action: DockerUi.fix;
+                acted => { DockerUi.action("", "fix", ""); }
+            }
+            if DockerUi.note != "": Muted { text: DockerUi.note; wrap: word-wrap; }
+
+            // The list, or one of its states.
+            if root.listed && DockerUi.items.length > 0: ListView {
+                vertical-stretch: 1;
+                opacity: DockerUi.offline ? 0.6 : 1;
+                for d in DockerUi.items: ItemRow { item: d; }
+            }
+            if root.listed && DockerUi.items.length == 0: VerticalLayout {
+                vertical-stretch: 1;
+                alignment: center;
+                spacing: 8px;
+                if !DockerUi.loaded && DockerUi.busy: Muted { text: "Loading " + DockerUi.tab + "…"; horizontal-alignment: center; }
+                if DockerUi.loaded && DockerUi.error == "" && DockerUi.filter != "": EmptyState {
+                    title: "No items match " + DockerUi.filter;
+                    compact: true;
+                }
+                if DockerUi.loaded && DockerUi.error == "" && DockerUi.filter != "": HorizontalLayout {
+                    alignment: center;
+                    Button { text: "Clear filter"; clicked => { DockerUi.action("", "clear-filter", ""); } }
+                }
+                if DockerUi.loaded && DockerUi.error == "" && DockerUi.filter == "" && DockerUi.hidden == 0: EmptyState {
+                    title: DockerUi.tab == "containers" ? "No containers yet. Open a Compose file, or start one from a terminal."
+                        : DockerUi.tab == "images" ? "No images yet. Pull one above."
+                        : DockerUi.tab == "networks" ? "No networks listed." : "No volumes listed.";
+                    compact: true;
+                }
+            }
+            if root.listed && DockerUi.hidden > 0 && DockerUi.filter == "": HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                Muted { text: DockerUi.hidden + " stopped containers are hidden"; vertical-alignment: center; }
+                Button { text: "Show all"; size: sm; clicked => { DockerUi.action("", "show-all", ""); } }
+            }
+            if !root.listed && DockerUi.entries.length > 0: ListView {
+                vertical-stretch: 1;
+                opacity: DockerUi.offline ? 0.6 : 1;
+                for d in DockerUi.entries: EntryRow { entry: d; }
+            }
+            if !root.listed && DockerUi.entries.length == 0: VerticalLayout {
+                vertical-stretch: 1;
+                alignment: center;
+                spacing: 8px;
+                if !DockerUi.loaded && DockerUi.busy: Muted { text: "Loading " + DockerUi.tab + "…"; horizontal-alignment: center; }
+                if DockerUi.loaded && DockerUi.error == "": EmptyState {
+                    title: DockerUi.filter != "" ? "No items match " + DockerUi.filter
+                        : DockerUi.tab == "compose" ? "No Compose projects yet. Open a Compose file, or start one from a terminal."
+                        : "No saved archives. Back up an image or a volume to make one.";
+                    compact: true;
+                }
+                if DockerUi.loaded && DockerUi.error == "" && DockerUi.filter != "": HorizontalLayout {
+                    alignment: center;
+                    Button { text: "Clear filter"; clicked => { DockerUi.action("", "clear-filter", ""); } }
+                }
+            }
+            if DockerUi.detail != "" && DockerUi.detail != DockerUi.error: TextEdit {
+                text: DockerUi.detail;
+                read-only: true;
+                height: root.window-height < 700px ? 64px : 88px;
+            }
+        }
+    }
+
+    if DockerUi.panel-id != "": ContainerDetail {
+        width: root.detail-width;
+        x: root.width - self.width;
+        y: 0px;
+        height: root.height;
+    }
+
+    ConfirmDialog {
+        width: parent.width;
+        height: parent.height;
+        open: DockerUi.review-title != "" && !DockerUi.review-cleanup;
+        guard: true;
+        title: DockerUi.review-title;
+        text: DockerUi.review-body;
+        verb: DockerUi.review-verb;
+        items: DockerUi.review-items;
+        checkbox: DockerUi.review-check;
+        checkbox-checked <=> DockerUi.review-checked;
+        type-to-confirm: DockerUi.review-type;
+        busy: DockerUi.busy;
+        error: DockerUi.review-error;
+        confirmed => { DockerUi.action("", "confirm", ""); }
+        closed(why) => { DockerUi.action("", "cancel-review", ""); }
+        changed checkbox-checked => { if self.open { DockerUi.action("", "review-check", ""); } }
+    }
+    ConfirmDialog {
+        width: parent.width;
+        height: parent.height;
+        open: DockerUi.review-title != "" && DockerUi.review-cleanup;
+        guard: true;
+        title: DockerUi.review-title;
+        text: DockerUi.review-body;
+        verb: DockerUi.review-verb;
+        items: DockerUi.review-items;
+        checkbox: DockerUi.review-check;
+        checkbox-checked <=> DockerUi.review-checked;
+        action-enabled: DockerUi.review-check == "" || DockerUi.review-checked;
+        action-reason: DockerUi.review-check == "" ? "" : "Agree to delete the volumes first.";
+        busy: DockerUi.busy;
+        error: DockerUi.review-error;
+        confirmed => { DockerUi.action("", "confirm", ""); }
+        closed(why) => { DockerUi.action("", "cancel-review", ""); }
+    }
+    Dialog {
+        width: parent.width;
+        height: parent.height;
+        open: DockerUi.cleanup-open;
+        title: "Clean up";
+        size: md;
+        action: "Review…";
+        busy: DockerUi.busy;
+        confirmed => { DockerUi.action("", "cleanup-review", ""); }
+        closed(why) => { DockerUi.action("", "cleanup-close", ""); }
+        if DockerUi.groups.length == 0: Muted { text: DockerUi.busy ? "Looking for unused data…" : "Nothing to clean up."; }
+        for g[index] in DockerUi.groups: VerticalLayout {
+            spacing: 2px;
+            Checkbox {
+                label: g.label;
+                checked: g.checked;
+                enabled: !g.empty;
+                toggled => { DockerUi.action("", "group", index); }
+            }
+            if g.detail != "": Muted { text: g.detail; wrap: word-wrap; }
+        }
+    }
+    Dialog {
+        width: parent.width;
+        height: parent.height;
+        open: DockerUi.rename-id != "";
+        title: "Rename container";
+        action: "Rename";
+        action-enabled: DockerUi.rename-name != "";
+        confirmed => { DockerUi.action("", "rename-confirm", ""); }
+        closed(why) => { DockerUi.rename-id = ""; }
+        TextField {
+            label: "New name";
+            value <=> DockerUi.rename-name;
+            accepted => { DockerUi.action("", "rename-confirm", ""); }
+        }
+    }
+    Dialog {
+        width: parent.width;
+        height: parent.height;
+        open: DockerUi.network-open;
+        title: "New network";
+        action: "Create network";
+        action-enabled: DockerUi.network-name != "";
+        confirmed => { DockerUi.action("", "network-create", ""); }
+        closed(why) => { DockerUi.network-open = false; }
+        TextField { label: "Name"; value <=> DockerUi.network-name; }
+        Select { label: "Driver"; options: DockerUi.drivers; current <=> DockerUi.driver; }
+        TextField { label: "Subnet"; optional: true; value <=> DockerUi.network-subnet; placeholder: "10.10.0.0/24"; }
+        Checkbox { label: "Internal (no access outside)"; checked <=> DockerUi.network-internal; }
+    }
+    Dialog {
+        width: parent.width;
+        height: parent.height;
+        open: DockerUi.open-shown;
+        title: "Open Compose file";
+        action: "Open";
+        action-enabled: DockerUi.open-path != "";
+        busy: DockerUi.busy;
+        error: DockerUi.open-error;
+        confirmed => { DockerUi.action("", "open-file-confirm", ""); }
+        closed(why) => { DockerUi.open-shown = false; }
+        TextField {
+            label: "Path of the Compose file";
+            value <=> DockerUi.open-path;
+            placeholder: "/srv/app/compose.yaml";
+            accepted => { DockerUi.action("", "open-file-confirm", ""); }
+        }
+    }
+    Dialog {
+        width: parent.width;
+        height: parent.height;
+        open: DockerUi.restore-id != "";
+        title: "Restore " + DockerUi.restore-name + " to a new volume";
+        action: "Review restore";
+        action-enabled: DockerUi.restore-new != "";
+        confirmed => { DockerUi.action("", "restore-confirm", ""); }
+        closed(why) => { DockerUi.restore-id = ""; }
+        TextField {
+            label: "New volume name";
+            value <=> DockerUi.restore-new;
+            accepted => { DockerUi.action("", "restore-confirm", ""); }
+        }
+    }
+}

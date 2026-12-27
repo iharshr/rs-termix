@@ -4,7 +4,13 @@ use std::{
 };
 fn main() {
     #[cfg(feature = "desktop")]
-    slint_build::compile("ui/app.slint").expect("compile the Slint desktop workspace");
+    {
+        // The window tests find elements by their names, which needs debug info.
+        let debug = env::var("PROFILE").is_ok_and(|p| p == "debug");
+        let config = slint_build::CompilerConfiguration::new().with_debug_info(debug);
+        slint_build::compile_with_config("ui/app.slint", config)
+            .expect("compile the Slint desktop workspace");
+    }
     let dist = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../apps/web/dist");
     println!("cargo:rerun-if-changed={}", dist.display());
     let mut entries = Vec::new();

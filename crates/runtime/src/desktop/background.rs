@@ -1,4 +1,5 @@
 //! What goes on without a window: the tray icon, hiding and quitting, and notifications.
+use super::notice::Notice as _;
 use super::{Client, MainWindow, NetRow, NetworkUi, Tray, TrayMark, TrayVpn, rows};
 use crate::{
     network::{Stage, VpnError, VpnStatus},
@@ -213,15 +214,24 @@ impl Client {
             |this, ui, result| {
                 if result.is_err() {
                     this.set_desktop_settings(ui, before);
-                    ui.set_status("Could not save this setting. Try again.".into());
+                    ui.failed("Could not save this setting. Try again.".into());
                 }
             },
+            // No busy state.
+            |_, _| {},
         );
     }
 
     pub(super) fn count_uptime(&self, ui: &MainWindow) {
         let state = &self.background;
         let minutes = state.opened.elapsed().as_secs() / 60;
+        // The test images must not depend on how long the run has taken.
+        #[cfg(test)]
+        let minutes = if super::tests::shots().is_some() {
+            0
+        } else {
+            minutes
+        };
         ui.set_uptime_text(format!("{minutes}m").into());
         let client = self.clone();
         let minute = Duration::from_secs(60);
@@ -367,21 +377,26 @@ impl Client {
         };
         #[cfg(not(test))]
         let exists = tray_exists();
-        self.task(exists, |this, ui, exists| {
-            let state = &this.background;
-            state.shows_tray.set(exists);
-            if !state.hidden() {
-                return;
-            }
-            if !state.explained.replace(true) {
-                state.tell(if exists {
-                    "rs-termix is still running. Open it from the tray, or start it again."
-                } else {
-                    "rs-termix is still running. Start rs-termix again to open it."
-                });
-            }
-            this.connections_changed(ui);
-        });
+        self.task(
+            exists,
+            |this, ui, exists| {
+                let state = &this.background;
+                state.shows_tray.set(exists);
+                if !state.hidden() {
+                    return;
+                }
+                if !state.explained.replace(true) {
+                    state.tell(if exists {
+                        "rs-termix is still running. Open it from the tray, or start it again."
+                    } else {
+                        "rs-termix is still running. Start rs-termix again to open it."
+                    });
+                }
+                this.connections_changed(ui);
+            },
+            // No busy state.
+            |_, _| {},
+        );
     }
 
     /// From the tray, a second start, or a question that the user is waiting for.
@@ -397,16 +412,25 @@ impl Client {
             self.count_uptime(ui);
             self.network_visible(ui);
             self.watch_tunnels();
+            // Not every desktop gives the window the focus, which would say this.
+            self.sync_terminals(ui);
         }
     }
 
     /// Hidden, with no icon and nothing that it would still be there for. A command of a
-    /// project or a job of Docker would end with the process.
+    /// project or a job of Docker would end with the process, and so would unsaved
+    /// changes in the host editor.
     fn alone(&self, ui: &MainWindow) -> bool {
         self.ends_unseen()
             && !self.connections_active()
             && self.project_state.borrow().changing().is_none()
             && !ui.get_docker_running()
+            // An action that runs at once is not yet "running" on its page.
+            && self.docker.busy().is_empty()
+            && self.files.busy().is_empty()
+            && self.tools.borrow().transfers().next().is_none()
+            && self.unsaved_editor(ui).is_none()
+            && self.unsaved_files(ui).is_none()
     }
     /// The window leaves by itself once nothing is connected.
     pub(super) fn ends_unseen(&self) -> bool {
@@ -471,7 +495,7 @@ impl Client {
         let _ = slint::quit_event_loop();
     }
 
-    /// Section 8.4 of the contract. Nothing is said about what the user watches.
+    /// Nothing is said about what the user watches.
     pub(super) fn vpn_notices(&self, _ui: &MainWindow, status: &VpnStatus) {
         let state = &self.background;
         let now = (status.id.clone(), status.stage);

@@ -120,24 +120,34 @@ impl Pool {
             .filter(|c| matches(c))
             .collect()
     }
-    /// Stop offering matching connections. Current users keep them.
-    pub(super) fn retire(&self, matches: impl Fn(&Connection) -> bool) {
-        let mut retired = vec![];
+    /// Remove matching connections from the pool.
+    fn take(&self, matches: impl Fn(&Connection) -> bool) -> Vec<Arc<Connection>> {
+        let mut taken = vec![];
         for entry in lock(&self.entries).values() {
             let mut connections = lock(&entry.connections);
-            let (gone, kept) = std::mem::take(&mut *connections)
+            let (gone, kept): (Vec<_>, _) = std::mem::take(&mut *connections)
                 .into_iter()
                 .partition(|c| matches(c));
             *connections = kept;
-            retired.push(gone);
+            taken.extend(gone);
         }
-        drop::<Vec<Vec<_>>>(retired);
+        taken
+    }
+    /// Stop offering matching connections. Current users keep them.
+    pub(super) fn retire(&self, matches: impl Fn(&Connection) -> bool) {
+        for connection in self.take(matches) {
+            connection.retire();
+        }
     }
     /// Close matching connections, also those in use.
     pub(super) async fn close(&self, grace: Duration, matches: impl Fn(&Connection) -> bool) {
-        let connections = self.matching(&matches);
-        self.retire(matches);
+        // Not `retire`: that cuts an idle connection before it can say goodbye.
+        // Taken first, so that none can join the pool and be missed below, and
+        // held, so that an idle one lasts until then.
+        let taken = self.take(&matches);
+        let connections = self.matching(matches);
         futures_util::future::join_all(connections.iter().map(|c| c.close(grace))).await;
+        drop(taken);
     }
     pub(super) async fn shutdown(&self, grace: Duration) {
         self.closing.store(true, Ordering::Release);
@@ -216,12 +226,39 @@ async fn sweeper(engine: Weak<Inner>, wake: Arc<Notify>) {
 
 impl Engine {
     fn lease(&self, connection: Arc<Connection>, ask: Interaction) -> Lease {
-        connection.leases.fetch_add(1, Ordering::AcqRel);
+        connection.leases.fetch_add(1, Ordering::SeqCst);
         Lease {
             engine: self.clone(),
             connection,
             ask,
+            passive: false,
         }
+    }
+
+    /// A passive lease on a connection that somebody else is using right now.
+    /// It never dials, asks, or waits for a dial. None also if the credentials
+    /// have changed since that connection signed in.
+    pub(crate) async fn borrow(&self, target: &Target) -> Option<Lease> {
+        let stamp = self.inner.credentials(target).await.ok()?.stamp();
+        let pool = &self.inner.pool;
+        if pool.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        // Under the lock throughout: an entry that is cloned has to be given
+        // back like in `Held`.
+        let entries = lock(&pool.entries);
+        let connections = lock(&entries.get(target)?.connections);
+        let used = connections
+            .iter()
+            .filter(|c| c.alive() && c.stamp == stamp && c.leases.load(Ordering::Acquire) > 0);
+        // Not one without a free session if there is another.
+        let connection = used.min_by_key(|c| c.sessions.load(Ordering::Acquire))?;
+        Some(Lease {
+            engine: self.clone(),
+            connection: connection.clone(),
+            ask: Interaction::Silent,
+            passive: true,
+        })
     }
 
     /// Lease a pooled connection that `fits`. This forgets dead connections and
@@ -236,7 +273,13 @@ impl Engine {
         fits: impl Fn(&Arc<Connection>) -> bool,
     ) -> (Option<Lease>, bool) {
         let mut connections = lock(&entry.connections);
-        connections.retain(|c| c.alive() && c.stamp == stamp);
+        connections.retain(|c| {
+            let current = c.alive() && c.stamp == stamp;
+            if !current {
+                c.retire();
+            }
+            current
+        });
         let found = connections.iter().find(|c| fits(c));
         let lease = found.map(|c| self.lease(c.clone(), ask));
         (lease, connections.len() >= CONNECTIONS)
@@ -335,26 +378,40 @@ impl Engine {
     }
 }
 
-/// The use of one connection. It stays open while there are leases.
+/// The use of one connection. It stays open while there are leases, not counting
+/// passive ones: those use what is open and end with it.
 pub(crate) struct Lease {
     pub(super) engine: Engine,
     pub(super) connection: Arc<Connection>,
     pub(super) ask: Interaction,
+    /// From `borrow`. Neither counted nor a use of the connection.
+    pub(super) passive: bool,
 }
 impl Clone for Lease {
     fn clone(&self) -> Self {
+        if self.passive {
+            return Self {
+                engine: self.engine.clone(),
+                connection: self.connection.clone(),
+                ask: self.ask,
+                passive: true,
+            };
+        }
         self.engine.lease(self.connection.clone(), self.ask)
     }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.connection.touch();
-        if self.connection.leases.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if !self.passive && self.connection.released() {
             self.engine.inner.pool.wake.notify_one();
         }
     }
 }
 impl Lease {
+    /// The [`Engine::stamp`] that this connection signed in with.
+    pub(crate) fn stamp(&self) -> &str {
+        &self.connection.stamp
+    }
     /// Some once the connection is gone.
     pub(crate) fn closed(&self) -> watch::Receiver<Option<SshError>> {
         self.connection.closed.clone()

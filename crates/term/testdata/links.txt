@@ -1,0 +1,21 @@
+size 40x10
+history 0
+title None
+modes {ALT_SCROLL}
+cursor (35, 2) Some(Cursor { column: 35, shape: Block, wide: false }) blinks=false
+replies ""
+ 0 |one two script                          |
+ 1 |toofile http://b.example/ppppppppppppppp|
+ 2 |pppppppppppppppppppppppppppppp. end     |
+ 3 |                                        |
+ 4 |                                        |
+ 5 |                                        |
+ 6 |                                        |
+ 7 |                                        |
+ 8 |                                        |
+ 9 |                                        |
+row 0 columns 0..3: link=https://a.example/one
+row 0 columns 4..7: link=https://a.example/two;b
+row 1 columns 0..3: link=https://a.example/two;b
+row 1 columns 8..40: link=http://b.example/ppppppppppppppppppppppppppppppppppppppppppppp
+row 2 columns 0..30: link=http://b.example/ppppppppppppppppppppppppppppppppppppppppppppp

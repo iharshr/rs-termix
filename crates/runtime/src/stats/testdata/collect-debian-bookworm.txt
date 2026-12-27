@@ -1,0 +1,26 @@
+rs-termix-stats 1
+@cpu
+cpu  4241032 201953 1884901 100976862 868618 269271 134635 0 0 0
+cpu  4241059 201954 1884911 100977022 868620 269272 134635 0 0 0
+@mem
+MemTotal:        8123720 kB
+MemFree:         1834220 kB
+MemAvailable:    5210448 kB
+Buffers:          214532 kB
+Cached:          3102884 kB
+SwapTotal:       2097148 kB
+SwapFree:        2095100 kB
+@load
+0.42 0.31 0.27 2/214 16
+@uptime
+271443.18 1009768.63
+@cores
+4
+@os
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+@net
+    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
+  eth0:     206       3    0    0    0     0          0         0      542       7    0    0    0     0       0          0
+@disk
+overlay          102687672  21458312  80711690      22% /
+@end

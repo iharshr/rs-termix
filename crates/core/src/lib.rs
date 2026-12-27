@@ -10,11 +10,13 @@ mod inventory;
 mod layouts;
 mod local_keys;
 mod local_ssh;
+mod local_tools;
 mod local_vpn;
 pub use inventory::WorkspaceCounts;
 pub use layouts::{Layout, LayoutTab};
 pub use local_keys::KeyChange;
 pub use local_ssh::{HostKey, SshPreferences, SshSecretRef};
+pub use local_tools::{ComposeProject, FileEndpoint, FileProtocol};
 pub use local_vpn::{DesktopSettings, MaterialChange, VpnOptions, VpnPassphrase};
 pub mod vpn_material;
 /// The portable OpenVPN settings and their only validation.
@@ -236,6 +238,7 @@ impl Store {
         scripts::reconcile(&mut tx).await?;
         local_keys::reconcile(&mut tx).await?;
         local_ssh::reconcile(&mut tx).await?;
+        local_tools::reconcile(&mut tx).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(deleted)
     }
@@ -353,6 +356,9 @@ impl Store {
         // the catalog or waking the change tracker for another sync.
         let hosts_changed = local.profiles() != merged.profiles();
         if hosts_changed {
+            for p in merged.profiles() {
+                local_tools::before_change(&mut tx, &p.id, p.port, &p.username).await?;
+            }
             sqlx::query("DELETE FROM hosts")
                 .execute(&mut *tx)
                 .await
@@ -368,6 +374,7 @@ impl Store {
             scripts::reconcile(&mut tx).await?;
             local_keys::reconcile(&mut tx).await?;
             local_ssh::reconcile(&mut tx).await?;
+            local_tools::reconcile(&mut tx).await?;
         }
         if hosts_changed || local.bookmarks() != merged.bookmarks() {
             sqlx::query("DELETE FROM directory_bookmarks")

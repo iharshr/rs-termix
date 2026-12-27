@@ -22,7 +22,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -178,7 +178,10 @@ pub(super) struct Connection {
     pub runtime: tokio::runtime::Handle,
     /// Open shells, commands and SFTP sessions.
     pub sessions: AtomicUsize,
+    /// Without the passive ones.
     pub leases: AtomicUsize,
+    /// The pool does not offer it any more, so it ends with its last lease.
+    retired: AtomicBool,
     /// When the last lease ended, in milliseconds after `opened`.
     idle: AtomicU64,
     opened: Instant,
@@ -199,6 +202,23 @@ impl Connection {
     }
     pub(super) fn take_notice(&self) -> Option<&'static str> {
         lock(&self.notice).take()
+    }
+    /// Not offered any more. Its leases keep it, a passive one alone does not.
+    /// Here and in `released`, either the count or the flag is seen.
+    pub(super) fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        if self.leases.load(Ordering::SeqCst) == 0 {
+            lock(&self.kill).take();
+        }
+    }
+    /// A lease ended. True if it was the last one.
+    pub(super) fn released(&self) -> bool {
+        self.touch();
+        let last = self.leases.fetch_sub(1, Ordering::SeqCst) == 1;
+        if last && self.retired.load(Ordering::SeqCst) {
+            lock(&self.kill).take();
+        }
+        last
     }
     /// Say goodbye, then close the socket after `grace` whatever the server does.
     pub(super) async fn close(&self, grace: Duration) {
@@ -470,6 +490,7 @@ pub(super) async fn establish(
         runtime: tokio::runtime::Handle::current(),
         sessions: AtomicUsize::new(0),
         leases: AtomicUsize::new(0),
+        retired: AtomicBool::new(false),
         idle: AtomicU64::new(0),
         opened: Instant::now(),
         notice: Mutex::new(notice),

@@ -1,5 +1,11 @@
 //! Named volume archives use an isolated helper and separate archive namespace.
-use super::{Op, Row, Target, backup, failure::Failure};
+use super::{
+    Op, Row, Target, backup,
+    failure::{Failure, Kind},
+    guard::{self, Arg},
+    listing::{self, Listing, VolumeRow},
+    values::{ArchiveName, ArchivePrefix, Token, VolumeName},
+};
 use anyhow::{Context, Result, bail, ensure};
 use tokio::io::AsyncWriteExt;
 
@@ -20,6 +26,18 @@ async fn output(target: &Target, args: &[&str]) -> Result<String> {
         .read(args, false)
         .await
         .map_err(|e| Failure::in_step(e, "Docker volume operation failed."))
+}
+
+/// Whether the CLI ran and said no, so that it created nothing. After a timeout
+/// or a lost connection to the server or the daemon the engine may have acted.
+fn refused(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Failure>().is_some_and(|failure| {
+        failure.ssh.is_none()
+            && !matches!(
+                failure.kind,
+                Kind::SshConnection | Kind::DaemonDown | Kind::Timeout
+            )
+    })
 }
 
 pub(super) async fn list(target: &Target) -> Result<Vec<Row>> {
@@ -48,6 +66,25 @@ pub(super) async fn list(target: &Target) -> Result<Vec<Row>> {
         })
         .collect()
 }
+/// Every volume with the time it was created, which stands in for an ID.
+pub(super) async fn details(target: &Target) -> Result<Listing<VolumeRow>> {
+    named(target, &["volume", "ls", "--format", listing::VOLUMES]).await
+}
+
+/// As [`details`], of the volumes that the listing `args` names.
+pub(super) async fn named(target: &Target, args: &[&str]) -> Result<Listing<VolumeRow>> {
+    let listed = target.read_whole(args, listing::LISTING_LIMIT).await?;
+    let mut volumes = listing::volumes(&listed);
+    for chunk in volumes.rows.chunks_mut(64) {
+        let mut args = vec!["volume", "inspect", "--format", listing::VOLUME_DETAILS];
+        let names: Vec<_> = chunk.iter().map(|v| v.name.clone()).collect();
+        args.extend(names.iter().map(VolumeName::as_str));
+        let found = target.read_whole(&args, listing::LISTING_LIMIT).await?;
+        listing::volume_details(chunk, &found);
+    }
+    Ok(volumes)
+}
+
 pub(super) fn review(target: &Target, op: &Op) -> Result<String> {
     let (name, remote, detail) = match op {
         Op::VolumeBackup {
@@ -93,42 +130,78 @@ pub(super) fn review(target: &Target, op: &Op) -> Result<String> {
         "Remote archive requires an SSH target"
     );
     Ok(format!(
-        "{detail}\nDefault Docker context. Uses the alpine:3.22 helper with networking disabled. Docker will pull it if missing."
+        "{detail}\nUses the alpine:3.22 helper with networking disabled. Docker will pull it if missing."
     ))
 }
-fn helper(mount: &str, restore: bool) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "run",
-        "--rm",
-        "--pull=missing",
-        "--network",
-        "none",
-        "--read-only",
-        "--security-opt",
-        "no-new-privileges",
-        "--mount",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    args.push(mount.into());
+/// The container that reads or writes the volume. It is named after the job, so
+/// that a cancel can remove it.
+fn helper_name(token: &Token) -> String {
+    format!("rs-termix-{}", token.as_str())
+}
+
+const ISOLATED: [&str; 7] = [
+    "--pull=missing",
+    "--network",
+    "none",
+    "--read-only",
+    "--security-opt",
+    "no-new-privileges",
+    "--mount",
+];
+
+fn mount(restore: bool) -> (&'static str, &'static str) {
+    let after = if restore {
+        ",dst=/volume,volume-nocopy"
+    } else {
+        ",dst=/volume,readonly,volume-nocopy"
+    };
+    ("type=volume,src=", after)
+}
+
+fn tar(restore: bool) -> &'static [&'static str] {
     if restore {
-        args.push("-i".into());
+        &["-i", "alpine:3.22", "tar", "-xpf", "-", "-C", "/volume"]
+    } else {
+        &["alpine:3.22", "tar", "-cpf", "-", "-C", "/volume", "."]
     }
-    args.extend(["alpine:3.22", "tar"].into_iter().map(str::to_owned));
-    args.extend(
-        if restore {
-            ["-xpf", "-", "-C", "/volume"]
-        } else {
-            ["-cpf", "-", "-C", "/volume"]
-        }
-        .into_iter()
-        .map(str::to_owned),
-    );
-    if !restore {
-        args.push(".".into());
-    }
+}
+
+fn helper(volume: &VolumeName, token: &Token, restore: bool) -> Vec<String> {
+    let (before, after) = mount(restore);
+    let mut args = vec![
+        "run".into(),
+        "--rm".into(),
+        "--name".into(),
+        helper_name(token),
+    ];
+    args.extend(ISOLATED.map(str::to_owned));
+    args.push(format!("{before}{}{after}", volume.as_str()));
+    args.extend(tar(restore).iter().map(|&a| a.to_owned()));
     args
+}
+
+/// [`helper`] for the script of a job, and the command that removes it.
+fn scripted(
+    target: &Target,
+    volume: &VolumeName,
+    token: &Token,
+    restore: bool,
+) -> Result<(guard::Command, guard::Command)> {
+    let (before, after) = mount(restore);
+    // The token is checked, so the name is.
+    let name = || Arg::joined("rs-termix-", token, "");
+    let run = target
+        .command()?
+        .args(&["run", "--rm", "--name"])
+        .arg(name())
+        .args(&ISOLATED)
+        .arg(Arg::joined(before, volume, after))
+        .args(tar(restore));
+    let remove = target
+        .command()?
+        .args(&["container", "rm", "--force"])
+        .arg(name());
+    Ok((run, remove))
 }
 pub(super) async fn execute(target: &Target, op: Op) -> Result<String> {
     review(target, &op)?;
@@ -157,21 +230,19 @@ pub(super) async fn execute(target: &Target, op: Op) -> Result<String> {
                     "Volume has running containers; stop writers or explicitly permit a live backup"
                 );
             }
-            let args = helper(
-                &format!("type=volume,src={name},dst=/volume,readonly,volume-nocopy"),
-                false,
-            );
-            let refs: Vec<_> = args.iter().map(String::as_str).collect();
+            let volume = VolumeName::parse(&name)?;
+            let token = backup::token()?;
             let prefix = backup::volume_prefix(&name);
             if remote {
-                return backup::save_remote_command(
-                    target,
-                    &prefix,
-                    &target.remote_command(&refs)?,
-                    local,
-                )
-                .await;
+                let (run, remove) = scripted(target, &volume, &token, false)?;
+                let prefix = ArchivePrefix::volume(&volume);
+                let remove = Some(&remove);
+                return backup::save_remote(target, &prefix, &run, &token, remove, local, None)
+                    .await;
             }
+            let args = helper(&volume, &token, false);
+            let refs: Vec<_> = args.iter().map(String::as_str).collect();
+            target.job.helper(Some(helper_name(&token)));
             let (temp, mut file) = backup::temporary(&target.dir).await?;
             let mut cmd = target.docker(&refs)?;
             cmd.stdout_piped();
@@ -180,6 +251,7 @@ pub(super) async fn execute(target: &Target, op: Op) -> Result<String> {
             let (digest, size) = backup::stream(
                 &mut running.stdout.take().context("Missing backup stream")?,
                 &mut file,
+                &target.job.report,
             )
             .await?;
             target
@@ -215,7 +287,11 @@ pub(super) async fn execute(target: &Target, op: Op) -> Result<String> {
                 !existing.lines().any(|line| line == name),
                 "Restore requires a new volume name"
             );
-            output(
+            // Offered for removal if the job does not finish. Set before the
+            // create, which a cancel may interrupt after the engine acted. The
+            // removal review requires this token on the volume.
+            target.job.partial(Some((name.clone(), token.clone())));
+            let created = output(
                 target,
                 &[
                     "volume",
@@ -225,7 +301,11 @@ pub(super) async fn execute(target: &Target, op: Op) -> Result<String> {
                     &name,
                 ],
             )
-            .await?;
+            .await;
+            if created.as_ref().is_err_and(refused) {
+                target.job.partial(None);
+            }
+            created?;
             let label = output(
                 target,
                 &[
@@ -237,29 +317,26 @@ pub(super) async fn execute(target: &Target, op: Op) -> Result<String> {
                 ],
             )
             .await?;
-            ensure!(
-                label.trim() == token,
-                "Volume creation raced with another creator; restore refused"
-            );
-            let args = helper(
-                &format!("type=volume,src={name},dst=/volume,volume-nocopy"),
-                true,
-            );
-            let refs: Vec<_> = args.iter().map(String::as_str).collect();
-            let mut cmd = if remote {
-                let docker = target.remote_command(&refs)?;
-                let script = format!(
-                    "set -eu; d={}; test ! -L \"$d\"; p=\"$d/{file}\"; test -f \"$p\"; test ! -L \"$p\"; printf '%s  %s\\n' '{expected}' \"$p\" | sha256sum -c - >/dev/null; {docker} < \"$p\"",
-                    backup::REMOTE_DIR
-                );
-                target.ssh(&script)?
-            } else {
-                target.docker(&refs)?
-            };
-            if !remote {
-                cmd.stdin_piped();
+            if label.trim() != token {
+                target.job.partial(None);
+                bail!("Volume creation raced with another creator; restore refused");
             }
+            let volume = VolumeName::parse(&name)?;
+            let token = backup::token()?;
             const FAILED: &str = "Volume restore failed; new volume may contain partial data";
+            if remote {
+                let (run, remove) = scripted(target, &volume, &token, true)?;
+                let file = ArchiveName::parse(&file)?;
+                let body = guard::load_archive(&run, &file, &token).undo(&remove);
+                backup::run_body(target, &body, FAILED).await?;
+                target.job.partial(None);
+                return Ok(format!("Verified and restored volume {name}"));
+            }
+            let args = helper(&volume, &token, true);
+            let refs: Vec<_> = args.iter().map(String::as_str).collect();
+            let mut cmd = target.docker(&refs)?;
+            cmd.stdin_piped();
+            target.job.helper(Some(helper_name(&token)));
             let (mut running, errors) = target
                 .spawn(&mut cmd, "Cannot start volume restore")
                 .await?;
@@ -274,6 +351,7 @@ pub(super) async fn execute(target: &Target, op: Op) -> Result<String> {
             }
             target.finish(running, errors, FAILED).await?;
             sent.context(FAILED)?;
+            target.job.partial(None);
             Ok(format!("Verified and restored volume {name}"))
         }
         _ => bail!("Not a volume modification"),
@@ -289,9 +367,12 @@ mod tests {
             assert!(valid(name).is_err());
         }
         valid("data_1.foo-bar").unwrap();
-        let args = helper(
-            "type=volume,src=data,dst=/volume,readonly,volume-nocopy",
-            false,
+        let volume = VolumeName::parse("data").unwrap();
+        let token = Token::parse(&"0".repeat(32)).unwrap();
+        let args = helper(&volume, &token, false);
+        assert!(
+            args.iter()
+                .any(|s| s == "type=volume,src=data,dst=/volume,readonly,volume-nocopy")
         );
         assert!(args.iter().any(|s| s == "none"));
         assert!(!args.iter().any(|s| s == "sh"));

@@ -584,6 +584,8 @@ impl Client {
                     this.open_files(ui, target, paths);
                 }
             },
+            // No busy state.
+            |_, _| {},
         );
     }
 
@@ -609,6 +611,8 @@ impl Client {
                     this.notice(ui, &text, true);
                 }
             },
+            // No busy state.
+            |_, _| {},
         );
     }
 
@@ -802,6 +806,8 @@ impl Client {
                 state.form.openvpn = Some(read.openvpn);
                 state.form.file = Some(file);
             },
+            // No busy state.
+            |_, _| {},
         );
     }
 
@@ -1096,6 +1102,13 @@ impl Client {
             remember: sent.remember,
         };
         Want::new(&id, how)
+    }
+
+    /// The task of a save ended without an answer. The form can be used again.
+    pub(super) fn form_lost(&self, ui: &MainWindow, number: &str) {
+        if self.network_state.borrow().form.number.to_string() == number {
+            ui.global::<NetworkUi>().set_busy(false);
+        }
     }
 
     /// Every typed value stays.

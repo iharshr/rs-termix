@@ -938,7 +938,9 @@ async fn without_a_window(stage: &Test<'_>, _server: &Server, lab: &Lab, office:
     // A command of a project or a job of Docker ends with the process, so a hidden window
     // without a tray stays until it is done.
     state.desktop_has_tray.set(false);
-    for job in ["apply", "docker"] {
+    // A pull that runs at once is not yet shown as running.
+    for job in ["apply", "docker", "pull"] {
+        let mut held = None;
         publish(stage, status(Stage::Connected));
         state.quit_again();
         assert_eq!(close("auto"), (true, false));
@@ -946,8 +948,10 @@ async fn without_a_window(stage: &Test<'_>, _server: &Server, lab: &Lab, office:
         stage.until(|| !state.shows_tray()).await;
         if job == "apply" {
             client.project_state.borrow_mut().start(job);
-        } else {
+        } else if job == "docker" {
             ui.set_docker_running(true);
+        } else {
+            held = Some(client.docker.hold_job());
         }
         publish(stage, error(Stage::Failed, VpnError::Rejected));
         wait(2100).await;
@@ -955,6 +959,8 @@ async fn without_a_window(stage: &Test<'_>, _server: &Server, lab: &Lab, office:
         if job == "apply" {
             end_project();
         } else {
+            drop(held.take());
+            stage.until(|| client.docker.busy().is_empty()).await;
             ui.set_docker_running(false);
             client.connections_changed(ui);
         }
@@ -963,6 +969,27 @@ async fn without_a_window(stage: &Test<'_>, _server: &Server, lab: &Lab, office:
         shown();
         told(stage);
     }
+
+    // So would unsaved changes in the host editor, a pasted key included.
+    publish(stage, status(Stage::Connected));
+    state.quit_again();
+    client.action(ui, "new-host", "");
+    ui.set_edit_address("unsaved.invalid".into());
+    assert_eq!(close("auto"), (true, false));
+    wait(100).await;
+    stage.until(|| !state.shows_tray()).await;
+    publish(stage, error(Stage::Failed, VpnError::Rejected));
+    wait(2100).await;
+    assert!(!state.quitting());
+    state.quit_again();
+    ui.set_edit_address("".into());
+    client.connections_changed(ui);
+    wait(2100).await;
+    assert!(state.quitting());
+    shown();
+    client.action(ui, "editor-cancel", "");
+    assert!(!ui.get_editor_open());
+    told(stage);
 
     // A running tunnel is a connection too. Its end lets a window without a tray go.
     publish(stage, VpnStatus::off(office, "Office"));

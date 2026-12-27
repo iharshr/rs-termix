@@ -1,12 +1,31 @@
 //! The reasons a file operation can fail, in words that are safe to show.
 
-use super::LIMIT;
-use crate::ssh::SshError;
+use crate::{diagnostics::redact, ssh::SshError};
+use serde::Serialize;
 
 /// Longest excerpt of child or server output that may reach a user.
 const EXCERPT: usize = 200;
 
-#[derive(Debug, PartialEq, Eq)]
+/// Why an FTPS certificate was not accepted by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Reason {
+    UnknownIssuer,
+    WrongName,
+    Expired,
+    Other,
+}
+
+/// A certificate that needs the user's decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Certificate {
+    /// SHA-256 of the DER certificate in lower-case hexadecimal.
+    pub(crate) sha256: String,
+    pub(crate) reason: Reason,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FileFailure {
     HostKeyUnknown,
     HostKeyChanged,
@@ -20,10 +39,48 @@ pub(crate) enum FileFailure {
     PermissionDenied,
     NotFound,
     TooLarge,
+    /// Over the editor's limit, which is this many bytes.
+    TooLong(usize),
     DiskFull,
     WriteFailed,
     /// SFTP v3 does not say whether the folder or the disk is the reason.
     TemporaryFailed,
+    /// There is something at the destination already.
+    Exists,
+    /// The folder to remove is not empty.
+    NotEmpty,
+    /// SFTP v3 has no code for it: a rename that failed for no visible reason.
+    CrossDevice,
+    Cancelled,
+    /// The file is not the one that was opened in the editor.
+    FileChanged,
+    /// Binary or not UTF-8.
+    NotText,
+    TooManyEntries,
+    ReviewExpired,
+    /// The transfer has no slot yet.
+    Queued,
+    /// The transfer takes nothing more, or not this.
+    Closed,
+    /// FTPS was asked for and the server does not offer it. Nothing was sent.
+    EncryptionUnavailable,
+    CertificateUntrusted(Certificate),
+    CertificateChanged {
+        offered: String,
+        stored: String,
+    },
+    /// A copy over the original failed after it was emptied. The file at this
+    /// path holds the whole new content and must not be removed unasked.
+    KeptCopy(String),
+    /// A replacement over FTP did not finish, and the original stayed under this
+    /// path. It must not be removed.
+    Displaced(String),
+    /// Ask before a password is sent in clear.
+    PlainUnconfirmed,
+    /// The FTP password is not known in this run.
+    PasswordRequired,
+    /// A complete sentence for the user.
+    Unsupported(&'static str),
     /// The built-in SSH engine could not connect or lost the connection.
     Ssh(SshError),
     /// The session was lost while the server may have been changing something.
@@ -47,7 +104,7 @@ impl std::fmt::Display for FileFailure {
             }
             Self::LoginRejected => "The server rejected the FTP username or password.",
             Self::EncryptionRequired => {
-                "This server only accepts encrypted FTP, which Files does not support. Use SFTP if the server offers it."
+                "This server only accepts encrypted FTP, which plain FTP cannot do. Use FTPS or SFTP if the server offers it."
             }
             Self::Refused => {
                 "Connection refused. Check the address and port, and that the server is running."
@@ -61,11 +118,15 @@ impl std::fmt::Display for FileFailure {
             }
             Self::PermissionDenied => "Permission denied on the remote path.",
             Self::NotFound => "No such file or directory on the server.",
-            Self::TooLarge => {
+            Self::TooLarge => "The file is too large for Files.",
+            Self::TooLong(limit) => {
+                let (size, unit) = match limit % (1024 * 1024) {
+                    0 => (limit / (1024 * 1024), "MiB"),
+                    _ => (limit / 1024, "KiB"),
+                };
                 return write!(
                     f,
-                    "The file is larger than the {} MiB limit for Files.",
-                    LIMIT / (1024 * 1024)
+                    "The file is larger than the editor's {size} {unit} limit. Download it instead."
                 );
             }
             Self::DiskFull => "The server's disk is full or your quota is exceeded.",
@@ -75,6 +136,57 @@ impl std::fmt::Display for FileFailure {
             Self::TemporaryFailed => {
                 "Could not create a temporary file beside the original, so it was not changed. The folder may be read-only or the disk full."
             }
+            Self::Exists => "The destination already exists.",
+            Self::NotEmpty => "The folder is not empty.",
+            Self::CrossDevice => {
+                "The server cannot move this item to another file system. Download it and upload it there, or use a terminal."
+            }
+            Self::Cancelled => "Cancelled.",
+            Self::FileChanged => "The file changed on the server since you opened it.",
+            Self::NotText => "This file is not UTF-8 text. Download it instead.",
+            Self::TooManyEntries => {
+                "Too many items to review. Delete subfolders separately or use a terminal."
+            }
+            Self::ReviewExpired => "This review is too old. Review the list again.",
+            Self::Queued => "The transfer is waiting for its turn.",
+            Self::Closed => "The transfer is over.",
+            Self::EncryptionUnavailable => {
+                "This server does not offer encrypted FTP. Nothing was sent. Choose FTP without encryption only if you accept that the password and files can be read on the network."
+            }
+            Self::CertificateUntrusted(certificate) => match certificate.reason {
+                Reason::UnknownIssuer => {
+                    "This server's certificate was not issued by a known authority. Check its fingerprint with the server's administrator before you trust it."
+                }
+                Reason::WrongName => {
+                    "This server's certificate belongs to another name. Check its fingerprint with the server's administrator before you trust it."
+                }
+                Reason::Expired => {
+                    "This server's certificate has expired. Check its fingerprint with the server's administrator before you trust it."
+                }
+                Reason::Other => {
+                    "This server's certificate could not be verified. Check its fingerprint with the server's administrator before you trust it."
+                }
+            },
+            Self::CertificateChanged { .. } => {
+                "WARNING: this server's certificate has CHANGED. Someone may be intercepting the connection. Do not trust it until you have verified the new fingerprint with the server's administrator."
+            }
+            Self::KeptCopy(path) => {
+                return write!(
+                    f,
+                    "The original file may be damaged. The complete new content is kept on the server as {path}. Copy it over the original; do not delete it before that."
+                );
+            }
+            Self::Displaced(path) => {
+                return write!(
+                    f,
+                    "Replacing the file did not finish. The original is kept on the server as {path}. Check the file, and do not delete the original before that."
+                );
+            }
+            Self::PlainUnconfirmed => {
+                "FTP without encryption sends the password and files readable over the network. Confirm that you accept this for this server."
+            }
+            Self::PasswordRequired => "Enter the FTP password for this host.",
+            Self::Unsupported(why) => why,
             Self::Ssh(SshError::SftpRefused) => {
                 "SFTP is not available for this user on this server. Ask its administrator to enable the SFTP subsystem."
             }
@@ -85,7 +197,7 @@ impl std::fmt::Display for FileFailure {
             Self::Unfinished(reason) => {
                 let reason = reason
                     .as_ref()
-                    .map_or("The SFTP session ended unexpectedly.", SshError::message);
+                    .map_or("The session ended unexpectedly.", SshError::message);
                 return write!(
                     f,
                     "{reason} The change may be incomplete. Check the destination before retrying."
@@ -99,11 +211,45 @@ impl std::fmt::Display for FileFailure {
 impl std::error::Error for FileFailure {}
 
 impl FileFailure {
-    /// The SSH failure behind this one, for its stable code.
-    pub(super) fn ssh(&self) -> Option<&SshError> {
+    /// Stable, for clients. A failure of the SSH engine keeps its own.
+    pub(crate) fn code(&self) -> &'static str {
         match self {
-            Self::Ssh(error) | Self::Unfinished(Some(error)) => Some(error),
-            _ => None,
+            Self::HostKeyUnknown => "host-key-unknown",
+            Self::HostKeyChanged => "host-key-changed",
+            Self::AuthFailed => "auth-failed",
+            Self::LoginRejected => "login-rejected",
+            Self::EncryptionRequired => "encryption-required",
+            Self::Refused => "refused",
+            Self::Unreachable => "unreachable",
+            Self::Dns => "dns",
+            Self::Timeout => "timeout",
+            Self::PermissionDenied => "permission-denied",
+            Self::NotFound => "not-found",
+            Self::TooLarge | Self::TooLong(_) => "too-large",
+            Self::DiskFull => "disk-full",
+            Self::WriteFailed => "write-failed",
+            Self::TemporaryFailed => "temporary-failed",
+            Self::Exists => "exists",
+            Self::NotEmpty => "not-empty",
+            Self::CrossDevice => "cross-device",
+            Self::Cancelled => "cancelled",
+            Self::FileChanged => "file-changed",
+            Self::NotText => "not-text",
+            Self::TooManyEntries => "too-many-entries",
+            Self::ReviewExpired => "review-expired",
+            Self::Queued => "transfer-queued",
+            Self::Closed => "transfer-closed",
+            Self::EncryptionUnavailable => "encryption-unavailable",
+            Self::CertificateUntrusted(_) => "certificate-untrusted",
+            Self::CertificateChanged { .. } => "certificate-changed",
+            Self::KeptCopy(_) => "unfinished",
+            Self::Unsupported(_) => "unsupported",
+            Self::Displaced(_) => "unfinished",
+            Self::PlainUnconfirmed => "plain-ftp-unconfirmed",
+            Self::PasswordRequired => "password-required",
+            Self::Ssh(error) => error.code(),
+            Self::Unfinished(_) => "unfinished",
+            Self::Other(_) => "other",
         }
     }
 
@@ -165,7 +311,7 @@ fn excerpt(text: &str) -> String {
         .chars()
         .filter(|c| *c == '\n' || !c.is_control())
         .collect();
-    let mut text = crate::diagnostics::redact(&text);
+    let mut text = redact(&text);
     // An unrecognized object may hold anything, on any of its lines.
     if let Some(start) = text.find('{') {
         let end = text.rfind('}').filter(|end| *end > start);
@@ -246,7 +392,7 @@ mod tests {
             FileFailure::from_ssh(Some(255), "").to_string(),
             "File operation failed: SSH exited with status 255"
         );
-        assert!(FileFailure::TooLarge.to_string().contains("8 MiB"));
+        assert!(FileFailure::TooLarge.to_string().contains("too large"));
     }
 
     #[test]

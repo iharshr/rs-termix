@@ -1,0 +1,463 @@
+// The saved scripts of a host: a list, and the chosen script with its inputs.
+import {
+    Banner, Button, ConfirmDialog, EmptyState, MenuButton, Muted, Prose, ScrollView, Spinner, Strong,
+    Label, Metrics, TextArea, TextField, Theme, Title
+} from "widgets.slint";
+
+// What one Scripts tab shows.
+export struct ScriptPanel {
+    feedback:string,
+    id:string,
+    script-names:[string],
+    script-folders:[string],
+    script-target:string,
+    script-name:string,
+    script-command:string,
+    script-directory:string,
+    script-parameters:[string],
+    script-parameter-count:int,
+    script-v0:string,
+    script-v1:string,
+    script-v2:string,
+    script-v3:string,
+    script-preview:string,
+    script-mode:string,
+    script-delete:bool,
+    // The name, shell script and folder that an edit started from.
+    script-pristine:[string],
+    // What waits for the question about a changed draft. Empty: no question.
+    script-discard:string,
+    script-error:string,
+    script-delete-error:string,
+    script-busy:bool,
+}
+
+// Saved scripts. `panels` holds one row for each tab, the other fields are those of
+// the tab whose code runs. `R/desktop/scripts.rs` answers `action`; its panel is the tab.
+export global ScriptsUi {
+    callback action(panel: string, name: string, arg: string);
+    in-out property <[ScriptPanel]> panels;
+    in-out property <[string]> names;
+    in-out property <[string]> folders;
+    in-out property <string> target;
+    in-out property <string> name;
+    in-out property <string> command;
+    in-out property <string> directory;
+    in-out property <[string]> parameters;
+    in-out property <int> parameter-count;
+    in-out property <string> v0;
+    in-out property <string> v1;
+    in-out property <string> v2;
+    in-out property <string> v3;
+    in-out property <string> preview;
+    in-out property <string> mode;
+    in-out property <bool> deleting;
+    in-out property <[string]> pristine;
+    in-out property <string> discard;
+    // A failure of loading, saving or previewing; of deleting; a request runs.
+    in-out property <string> error;
+    in-out property <string> delete-error;
+    in-out property <bool> busy;
+}
+
+// Keeps a button at its own width.
+component Start inherits HorizontalLayout {
+    alignment: start;
+    spacing: Theme.s-4;
+    @children
+}
+
+component ScriptList inherits Rectangle {
+    in property <ScriptPanel> panel;
+    // A new value after the question about a draft closed moves the focus back.
+    in property <int> answered-count;
+    background: Theme.bar;
+    border-width: Theme.border-width;
+    border-color: Theme.line;
+    border-radius: Theme.r-2;
+    VerticalLayout {
+        padding: Theme.s-4;
+        spacing: Theme.s-2;
+        alignment: start;
+        Muted {
+            text: "Saved scripts";
+            accessible-role: text;
+        }
+        // The kit button cannot cut its words short, so a label over it does.
+        for name[index] in root.panel.script-names: Button {
+            property <int> go: root.answered-count;
+            changed go => { if root.panel.script-mode == "review" && self.pressed { self.focus(); } }
+            label: name;
+            variant: ghost;
+            toggle: true;
+            pressed: root.panel.script-name == name && root.panel.script-mode != "";
+            enabled: !root.panel.script-busy;
+            clicked => { ScriptsUi.action(root.panel.id, "script-select", index); }
+            Label {
+                x: Theme.s-4;
+                width: parent.width - 2 * self.x;
+                height: parent.height;
+                text: name;
+                overflow: elide;
+                horizontal-alignment: center;
+                color: parent.pressed ? Theme.accent-text : Theme.text;
+                opacity: parent.enabled ? 1 : Metrics.disabled;
+                accessible-role: none;
+            }
+        }
+    }
+}
+
+component ScriptDetail inherits VerticalLayout {
+    in-out property <ScriptPanel> panel;
+    // A new value after the delete question closed moves the focus back.
+    in property <int> closed-count;
+    // The same for the question about a draft.
+    in property <int> answered-count;
+    in property <bool> narrow;
+    // In a narrow pane the saved text starts closed.
+    property <bool> text-open: !root.narrow;
+    property <bool> filled: (root.panel.script-parameter-count < 1 || root.panel.script-v0 != "")
+        && (root.panel.script-parameter-count < 2 || root.panel.script-v1 != "")
+        && (root.panel.script-parameter-count < 3 || root.panel.script-v2 != "")
+        && (root.panel.script-parameter-count < 4 || root.panel.script-v3 != "");
+
+    function input() { ScriptsUi.action(root.panel.id, "script-input", ""); }
+    function preview() {
+        if root.filled && !root.panel.script-busy && root.panel.script-preview == "" {
+            ScriptsUi.action(root.panel.id, "script-review", "");
+        }
+    }
+
+    spacing: Theme.s-4;
+    alignment: start;
+
+    if root.panel.script-mode == "": EmptyState {
+        title: root.panel.script-target == "" ? "No host chosen"
+            : root.panel.script-names.length == 0 ? "Your commands, ready to run" : "Choose a script";
+        text: root.panel.script-target == "" ? "Select a host and open Scripts."
+            : root.panel.script-names.length == 0
+                ? "Choose New script to save a command for this host. Review the destination and command before each run."
+                : "Review the destination and exact command before every run.";
+    }
+
+    if root.panel.script-mode == "edit": VerticalLayout {
+        spacing: Theme.s-4;
+        alignment: start;
+        Title { text: root.panel.script-name == "" ? "New script" : "Edit script"; wrap: word-wrap; }
+        TextField {
+            property <int> go: root.answered-count;
+            changed go => { self.focus(); }
+            label: "Name";
+            value <=> root.panel.script-name;
+        }
+        TextField {
+            label: "Working directory";
+            placeholder: "Home directory (default)";
+            value <=> root.panel.script-directory;
+        }
+        if root.panel.script-folders.length > 0: VerticalLayout {
+            spacing: Theme.s-2;
+            alignment: start;
+            Muted { text: "Saved folders"; }
+            for folder in root.panel.script-folders: Start {
+                Button {
+                    text: folder;
+                    size: sm;
+                    variant: ghost;
+                    clicked => { ScriptsUi.action(root.panel.id, "script-folder", folder); }
+                }
+            }
+        }
+        TextArea {
+            label: "Shell script";
+            rows: 8;
+            hint: "/bin/sh. Use \"$RS_name\" or \"${RS_name}\" for up to four inputs, 8192 bytes at most. Do not save secrets.";
+            value <=> root.panel.script-command;
+        }
+        Start {
+            Button {
+                text: "Cancel";
+                enabled: !root.panel.script-busy;
+                clicked => { ScriptsUi.action(root.panel.id, "script-cancel", ""); }
+            }
+            Button {
+                text: "Save script";
+                variant: primary;
+                busy: root.panel.script-busy;
+                enabled: self.busy || (root.panel.script-name != "" && root.panel.script-command != "");
+                clicked => { ScriptsUi.action(root.panel.id, "script-save", ""); }
+            }
+        }
+    }
+
+    if root.panel.script-mode == "review": VerticalLayout {
+        spacing: Theme.s-4;
+        alignment: start;
+        HorizontalLayout {
+            spacing: Theme.s-4;
+            Strong {
+                text: root.panel.script-name;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: "Edit script";
+                enabled: !root.panel.script-busy;
+                clicked => { ScriptsUi.action(root.panel.id, "script-edit", ""); }
+            }
+            MenuButton {
+                property <int> go: root.closed-count;
+                changed go => { self.focus(); }
+                label: "Script actions";
+                icon: @image-url("more.svg");
+                icon-only: true;
+                variant: ghost;
+                items: [{ label: "Delete script…", danger: true, disabled: root.panel.script-busy }];
+                selected(index) => { ScriptsUi.action(root.panel.id, "script-remove", ""); }
+            }
+        }
+        Muted {
+            text: "Working directory · " + (root.panel.script-directory == "" ? "Home directory" : root.panel.script-directory);
+            wrap: word-wrap;
+        }
+        if root.panel.script-preview == "": VerticalLayout {
+            spacing: Theme.s-2;
+            alignment: start;
+            Start {
+                Button {
+                    text: "Script text";
+                    variant: ghost;
+                    expandable: true;
+                    expanded: root.text-open;
+                    clicked => { root.text-open = !root.text-open; }
+                }
+            }
+            if root.text-open: TextArea {
+                label: "Script text";
+                hide-label: true;
+                read-only: true;
+                rows: 6;
+                value: root.panel.script-command;
+            }
+        }
+        if root.panel.script-parameter-count > 0: TextField {
+            label: root.panel.script-parameters[0];
+            value <=> root.panel.script-v0;
+            edited => { root.input(); }
+            accepted => { root.preview(); }
+        }
+        if root.panel.script-parameter-count > 1: TextField {
+            label: root.panel.script-parameters[1];
+            value <=> root.panel.script-v1;
+            edited => { root.input(); }
+            accepted => { root.preview(); }
+        }
+        if root.panel.script-parameter-count > 2: TextField {
+            label: root.panel.script-parameters[2];
+            value <=> root.panel.script-v2;
+            edited => { root.input(); }
+            accepted => { root.preview(); }
+        }
+        if root.panel.script-parameter-count > 3: TextField {
+            label: root.panel.script-parameters[3];
+            value <=> root.panel.script-v3;
+            edited => { root.input(); }
+            accepted => { root.preview(); }
+        }
+        if root.panel.script-preview == "": Start {
+            Button {
+                text: "Preview script";
+                variant: primary;
+                busy: root.panel.script-busy;
+                enabled: self.busy || root.filled;
+                clicked => { root.preview(); }
+            }
+        }
+        if root.panel.script-preview != "": VerticalLayout {
+            spacing: Theme.s-4;
+            alignment: start;
+            Strong { text: "Review exact remote command"; wrap: word-wrap; }
+            Muted { text: root.panel.script-target; wrap: word-wrap; }
+            TextArea {
+                label: "Script preview";
+                hide-label: true;
+                read-only: true;
+                rows: 8;
+                value: root.panel.script-preview;
+            }
+            Banner {
+                tone: warn;
+                text: "Runs once with your remote user permissions and may change or delete data. Do not enter secrets. A separate SSH terminal opens.";
+            }
+            Start {
+                Button {
+                    text: "Cancel preview";
+                    clicked => { root.input(); }
+                }
+                Button {
+                    text: "Run script";
+                    variant: primary;
+                    enabled: !root.panel.script-busy;
+                    clicked => { ScriptsUi.action(root.panel.id, "script-run", ""); }
+                }
+            }
+        }
+    }
+}
+
+// The saved scripts of one tab.
+export component ScriptsPane inherits Rectangle {
+    in-out property <ScriptPanel> panel;
+    in property <bool> split;
+    // The tab is on the screen. A question in a hidden one waits, and takes
+    // the focus when it is shown again.
+    in property <bool> shown;
+    // The size the window gives this pane.
+    in property <length> page-width;
+    in property <length> page-height;
+    // With no host chosen, this pane's one control. It holds the focus, so that
+    // the window's chords work here too.
+    callback choose-host();
+    property <bool> narrow: root.page-width < 600px;
+    property <int> closed-count;
+    property <int> answered-count;
+
+    clip: true;
+    ScrollView {
+        VerticalLayout {
+            width: parent.visible-width;
+            padding: root.narrow ? Theme.inset-narrow : Theme.inset;
+            spacing: Theme.s-5;
+            alignment: start;
+            HorizontalLayout {
+                spacing: Theme.s-4;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Title { text: "Scripts"; }
+                    Muted {
+                        text: root.panel.script-target == "" ? "Select a host and open Scripts."
+                            : root.panel.script-target + " · /bin/sh";
+                        wrap: word-wrap;
+                    }
+                }
+                if root.panel.script-target == "": VerticalLayout {
+                    alignment: start;
+                    Button {
+                        text: "Choose a host";
+                        variant: primary;
+                        clicked => { root.choose-host(); }
+                    }
+                }
+                if root.panel.script-target != "": VerticalLayout {
+                    alignment: start;
+                    Button {
+                        property <int> go: root.closed-count + root.answered-count;
+                        // While the list is read again this button cannot take the focus.
+                        property <bool> idle: !root.panel.script-busy;
+                        property <bool> waiting;
+                        changed go => {
+                            if root.panel.script-mode == "" {
+                                if self.idle { self.focus(); } else { self.waiting = true; }
+                            }
+                        }
+                        changed idle => {
+                            if self.idle && self.waiting {
+                                self.waiting = false;
+                                if root.panel.script-mode == "" { self.focus(); }
+                            }
+                        }
+                        text: "New script";
+                        variant: root.panel.script-names.length == 0 && root.panel.script-mode == "" ? primary : secondary;
+                        enabled: !root.panel.script-busy;
+                        clicked => { ScriptsUi.action(root.panel.id, "script-new", ""); }
+                    }
+                }
+            }
+            if root.panel.script-error != "": Banner {
+                tone: bad;
+                text: root.panel.script-error;
+                dismissable: true;
+                dismissed => { root.panel.script-error = ""; }
+            }
+            if root.panel.script-busy: HorizontalLayout {
+                spacing: Theme.s-4;
+                alignment: start;
+                VerticalLayout { alignment: center; Spinner { } }
+                Muted {
+                    text: "Working…";
+                    accessible-role: text;
+                    accessible-live-region: AccessibleLiveness.polite;
+                }
+            }
+            if !root.narrow: HorizontalLayout {
+                spacing: Theme.s-5;
+                if root.panel.script-names.length > 0: VerticalLayout {
+                    alignment: start;
+                    ScriptList {
+                        width: 208px;
+                        panel: root.panel;
+                        answered-count: root.answered-count;
+                    }
+                }
+                ScriptDetail {
+                    horizontal-stretch: 1;
+                    panel <=> root.panel;
+                    closed-count: root.closed-count;
+                    answered-count: root.answered-count;
+                    narrow: false;
+                }
+            }
+            if root.narrow: VerticalLayout {
+                spacing: Theme.s-5;
+                if root.panel.script-names.length > 0: ScriptList {
+                    panel: root.panel;
+                    answered-count: root.answered-count;
+                }
+                ScriptDetail {
+                    panel <=> root.panel;
+                    closed-count: root.closed-count;
+                    answered-count: root.answered-count;
+                    narrow: true;
+                }
+            }
+        }
+    }
+    ConfirmDialog {
+        width: parent.width;
+        height: parent.height;
+        open: root.shown && root.panel.script-delete;
+        title: "Delete " + root.panel.script-name + "?";
+        text: "This removes the saved script from this host, and encrypted sync removes it on your other devices. It cannot be undone. Nothing changes on the remote host.";
+        verb: "Delete script";
+        busy: root.panel.script-busy;
+        error: root.panel.script-delete-error;
+        confirmed => { ScriptsUi.action(root.panel.id, "script-remove", ""); }
+        closed(why) => {
+            // A refused delete may mean that the script changed. Read it again.
+            let refused = root.panel.script-delete-error != "";
+            root.panel.script-delete = false;
+            root.panel.script-delete-error = "";
+            if refused { ScriptsUi.action(root.panel.id, "script-reload", ""); }
+            ScriptsUi.action(root.panel.id, "script-asks", "");
+        }
+        restore-focus => { if root.shown { root.closed-count += 1; } }
+    }
+    ConfirmDialog {
+        width: parent.width;
+        height: parent.height;
+        open: root.shown && root.panel.script-discard != "";
+        dirty: true;
+        title: root.panel.script-pristine.length == 0 || root.panel.script-pristine[0] == "" ? "Discard the new script?"
+            : "Discard changes to " + root.panel.script-pristine[0] + "?";
+        text: "What you changed here is not saved. It cannot be undone.";
+        cancel-text: "Keep editing";
+        verb: "Discard changes";
+        confirmed => { ScriptsUi.action(root.panel.id, "script-discard", ""); }
+        closed(why) => {
+            root.panel.script-discard = "";
+            ScriptsUi.action(root.panel.id, "script-asks", "");
+        }
+        restore-focus => { if root.shown { root.answered-count += 1; } }
+    }
+}

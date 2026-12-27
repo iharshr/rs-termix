@@ -9,7 +9,8 @@ export type Prompt = {
   hostId?: string | null;
   profileId?: string;
   target: string;
-  purpose: 'terminal' | 'files' | 'tunnel' | 'docker' | 'test' | 'vpn';
+  purpose:
+    'terminal' | 'files' | 'tunnel' | 'docker' | 'test' | 'vpn' | 'stats';
   expiresInMs: number;
 } & (
   | {

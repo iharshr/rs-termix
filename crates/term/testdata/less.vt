@@ -1,0 +1,165 @@
+[?1049h[22;0;0t[24;1H[?1h=fn item_0(a: u32, b: &str) -> Option<String> { // comment 0[m
+    let x = "text 0";[m
+    if a > 0 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+[m
+fn item_1(a: u32, b: &str) -> Option<String> { // comment 1[m
+    let x = "text 1";[m
+    if a > 1 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+[m
+fn item_2(a: u32, b: &str) -> Option<String> { // comment 2[m
+    let x = "text 2";[m
+    if a > 2 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+[m
+fn item_3(a: u32, b: &str) -> Option<String> { // comment 3[m
+    let x = "text 3";[m
+    if a > 3 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+[7msample.rs[27m[K[K[m
+fn item_4(a: u32, b: &str) -> Option<String> { // comment 4[m
+    let x = "text 4";[m
+    if a > 4 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+[m
+fn item_5(a: u32, b: &str) -> Option<String> { // comment 5[m
+    let x = "text 5";[m
+    if a > 5 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+[m
+fn item_6(a: u32, b: &str) -> Option<String> { // comment 6[m
+    let x = "text 6";[m
+    if a > 6 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+[m
+fn item_7(a: u32, b: &str) -> Option<String> { // comment 7[m
+    let x = "text 7";[m
+    if a > 7 { return Some(format!("{b} {x}")); }[m
+    None[m
+:[K[K}[m
+[m
+fn item_8(a: u32, b: &str) -> Option<String> { // comment 8[m
+    let x = "text 8";[m
+    if a > 8 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+[m
+fn item_9(a: u32, b: &str) -> Option<String> { // comment 9[m
+    let x = "text 9";[m
+    if a > 9 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+[m
+fn item_10(a: u32, b: &str) -> Option<String> { // comment 10[m
+    let x = "text 10";[m
+    if a > 10 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+[m
+fn item_11(a: u32, b: &str) -> Option<String> { // comment 11[m
+    let x = "text 11";[m
+    if a > 11 { return Some(format!("{b} {x}")); }[m
+:[K[K[HM    None[m
+[HM    if a > 7 { return Some(format!("{b} {x}")); }[m
+[HM    let x = "text 7";[m
+[HMfn item_7(a: u32, b: &str) -> Option<String> { // comment 7[m
+[HM[m
+[HM}[m
+[HM    None[m
+[HM    if a > 6 { return Some(format!("{b} {x}")); }[m
+[HM    let x = "text 6";[m
+[HMfn item_6(a: u32, b: &str) -> Option<String> { // comment 6[m
+[HM[m
+[HM}[m
+[HM    None[m
+[HM    if a > 5 { return Some(format!("{b} {x}")); }[m
+[HM    let x = "text 5";[m
+[HMfn item_5(a: u32, b: &str) -> Option<String> { // comment 5[m
+[HM[m
+[HM}[m
+[HM    None[m
+[HM    if a > 4 { return Some(format!("{b} {x}")); }[m
+[HM    let x = "text 4";[m
+[HMfn item_4(a: u32, b: &str) -> Option<String> { // comment 4[m
+[HM[m
+[24;1H[K:[K[K/[Kii[Ktt[Kee[Kmm[K__[K99[K[1;1H[K[m
+[2;1H[Kfn item_4(a: u32, b: &str) -> Option<String> { // comment 4[m
+[3;1H[K    let x = "text 4";[m
+[4;1H[K    if a > 4 { return Some(format!("{b} {x}")); }[m
+[5;1H[K    None[m
+[6;1H[K}[m
+[7;1H[K[m
+[8;1H[Kfn item_5(a: u32, b: &str) -> Option<String> { // comment 5[m
+[9;1H[K    let x = "text 5";[m
+[10;1H[K    if a > 5 { return Some(format!("{b} {x}")); }[m
+[11;1H[K    None[m
+[12;1H[K}[m
+[13;1H[K[m
+[14;1H[Kfn item_6(a: u32, b: &str) -> Option<String> { // comment 6[m
+[15;1H[K    let x = "text 6";[m
+[16;1H[K    if a > 6 { return Some(format!("{b} {x}")); }[m
+[17;1H[K    None[m
+[18;1H[K}[m
+[19;1H[K[m
+[20;1H[Kfn item_7(a: u32, b: &str) -> Option<String> { // comment 7[m
+[21;1H[K    let x = "text 7";[m
+[22;1H[K    if a > 7 { return Some(format!("{b} {x}")); }[m
+[23;1H[K    None[m
+[24;1H[1;1H[K[m
+[2;1H[Kfn item_4(a: u32, b: &str) -> Option<String> { // comment 4[m
+[3;1H[K    let x = "text 4";[m
+[4;1H[K    if a > 4 { return Some(format!("{b} {x}")); }[m
+[5;1H[K    None[m
+[6;1H[K}[m
+[7;1H[K[m
+[8;1H[Kfn item_5(a: u32, b: &str) -> Option<String> { // comment 5[m
+[9;1H[K    let x = "text 5";[m
+[10;1H[K    if a > 5 { return Some(format!("{b} {x}")); }[m
+[11;1H[K    None[m
+[12;1H[K}[m
+[13;1H[K[m
+[14;1H[Kfn item_6(a: u32, b: &str) -> Option<String> { // comment 6[m
+[15;1H[K    let x = "text 6";[m
+[16;1H[K    if a > 6 { return Some(format!("{b} {x}")); }[m
+[17;1H[K    None[m
+[18;1H[K}[m
+[19;1H[K[m
+[20;1H[Kfn item_7(a: u32, b: &str) -> Option<String> { // comment 7[m
+[21;1H[K    let x = "text 7";[m
+[22;1H[K    if a > 7 { return Some(format!("{b} {x}")); }[m
+[23;1H[K    None[m
+[24;1H...skipping...
+fn [7mitem_9[27m(a: u32, b: &str) -> Option<String> { // comment 9[m
+    let x = "text 9";[m
+    if a > 9 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+[m
+fn item_10(a: u32, b: &str) -> Option<String> { // comment 10[m
+    let x = "text 10";[m
+    if a > 10 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+[m
+fn item_11(a: u32, b: &str) -> Option<String> { // comment 11[m
+    let x = "text 11";[m
+    if a > 11 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+[m
+fn item_12(a: u32, b: &str) -> Option<String> { // comment 12[m
+    let x = "text 12";[m
+    if a > 12 { return Some(format!("{b} {x}")); }[m
+    None[m
+}[m
+:[K[K[m
+:[K[Kfn item_13(a: u32, b: &str) -> Option<String> { // comment 13[m
+:[K

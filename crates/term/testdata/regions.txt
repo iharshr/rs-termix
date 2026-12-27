@@ -1,0 +1,30 @@
+size 40x10
+history 3
+title None
+modes {ALT_SCROLL}
+cursor (1, 0) Some(Cursor { column: 1, shape: Block, wide: false }) blinks=false
+replies ""
+ 0 |x                                       |
+ 1 |line 6                                  |
+ 2 |line 7                                  |
+ 3 |  origin                                |
+ 4 |                                        |
+ 5 |line 9                                  |
+ 6 |line 10                      end        |
+ 7 |                                        |
+ 8 |                                        |
+ 9 |next                                    |
+all text
+line 1
+line 2
+above
+x
+line 6
+line 7
+  origin
+
+line 9
+line 10                      end
+
+
+next
