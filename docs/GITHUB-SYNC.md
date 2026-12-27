@@ -1,14 +1,12 @@
 # GitHub login and encrypted workspace sync
 
-Open **Account & sync** on desktop. To enable it in the browser, run the following command on the computer hosting your workspace. Use the complete private URL it prints.
+Open **Account & sync**. The page is headed **GitHub account & sync**. The desktop app needs no flag. For the browser, run the following command on the computer hosting your workspace and use the complete private URL it prints. Without the flag the page says that sync is off.
 
 ```sh
 rs-termix serve --enable-sync
 ```
 
 The browser controls the local runtime and its database. Keep the launch URL private. Closing a browser tab leaves the Rust worker running until you pause sync, sign out or stop the runtime. The desktop app starts no web server. Use one active sync runtime per SQLite file.
-
-[Desktop setup screen](images/desktop-account.png) · [Browser setup screen](images/web-account.png)
 
 ## Choose your sign-in method
 
@@ -18,15 +16,13 @@ The browser controls the local runtime and its database. Keep the launch URL pri
 
 GitHub requires the [`repo` scope to create private repositories](https://docs.github.com/en/rest/repos/repos#create-a-repository-for-the-authenticated-user) using OAuth. This [grants broad access](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps), including read and write access to public and private repositories available to that authorization. rs-termix limits OAuth sync to your personal `rs-termix-config` and checks the repository ID before applying changes. That safeguard is enforced by the client. The token itself has broader powers. Choose restricted access if you want GitHub to enforce a narrower grant.
 
-[OAuth on desktop](images/desktop-account-oauth.png) · [OAuth in the browser](images/web-account-oauth.png)
-
 ## Connect your first device
 
-1. Back up the local database with the app closed. Update every device before enabling workspace sync. Older builds cannot read version 3 snapshots.
+1. Back up the local database with the app closed. Update every device before enabling workspace sync. Older builds cannot read newer snapshots (see [saved layouts](#saved-layouts)).
 2. Select a method and click its sign-in button. Desktop and browser copy the short device code and open GitHub. Paste the code, check the app name and account, then authorize. If blocked, use **Copy code & open GitHub** or enter the displayed code manually at [github.com/login/device](https://github.com/login/device). Authorize only a code from a sign-in you initiated.
 3. The app looks for `YOUR-LOGIN/rs-termix-config`. It reuses a verified private repository or tries to create one. Restricted access may prompt for installation. With OAuth, **Retry OAuth setup** repeats a failed or interrupted lookup before any creation attempt. Check GitHub permissions or account restrictions if it fails again.
 4. OAuth uses the displayed personal repository. Restricted access also lets you choose another dedicated private repository as `owner/name`. Choose a strong unique passphrase of at least 12 characters and at most 4,096 UTF-8 bytes. Save it in your password manager. **Losing the passphrase can make the synced data unrecoverable.**
-5. Choose **Preview**. Review local and remote counts, including deletions. Check saved scripts for embedded secrets. A preview writes no local catalog or remote data. Approval is single-use, expires after two minutes and checks the reviewed database and remote version again.
+5. Choose **Preview encrypted sync**. Review local and remote counts, including deletions. Check saved scripts for embedded secrets. A preview writes no local catalog or remote data. Approval is single-use, expires after two minutes and checks the reviewed database and remote version again.
 6. Optionally enable **Remember on this device**. Choose **Apply reviewed changes & enable automatic sync**. This authorizes future merges of all supported categories, including deletions, without a new prompt for every edit. Local SQLite records remain readable by your operating system account.
 
 Signing out removes local credentials for the device. To revoke the broader grant across devices, open [Authorized OAuth Apps](https://github.com/settings/applications) and revoke **rs-termix Automatic Sync**. Other devices using OAuth will need to sign in again. You can use restricted access with the same personal repository and passphrase after installing the GitHub App there.
@@ -62,18 +58,18 @@ As an alternative, [create a fine-grained personal access token](https://github.
 | Named layouts, ordered tab and pane definitions, host IDs and destinations, divider positions and assistant visibility | Restore-on-startup switch, last workspace, drafts, terminal buffers, active connections and Quick Connect targets |
 | Script definitions including literal command text, remote working directory and destination | Prompted parameter values, execution approvals and output |
 | Local, remote and SOCKS tunnel definitions with the exact SSH endpoint | Live listeners, processes and connections |
-| OpenConnect gateway, protocol and optional username hint | VPN passwords, certificates and active sessions |
+| OpenVPN and OpenConnect definitions: servers, type, options and optional username | VPN passwords, keys, certificates, saved trust and active sessions |
 | Pinned navigation, sidebar visibility and width, stacked or side-by-side terminal layout | Window placement, open sessions, API keys, AI chats, project paths, files and plans |
 
 **Literal text in a saved script is included.** Avoid embedding credentials in scripts. Sync never executes a command, opens a port, connects to SSH, activates a VPN or transfers host trust. Review received commands and destinations before use. Retargeting or deleting a host clears its bound scripts and bookmarks, except that a change arriving through sync is [held](#held-changes) on a device that would lose data. Tunnels retain their original endpoint and require a fresh edit after the destination changes.
 
 ## Saved layouts
 
-Open **Layouts** in the header, enter a name and save. When automatic sync is enabled, use **Sync now** for an immediate update or wait for the next check. Open **Layouts** on the second device and choose **Restore**. You can share up to 32 names, each up to 96 UTF-8 bytes. A layout has up to 100 tabs and four visible panes. Desktop pins Dashboard first and skips the browser import screen. Web skips the native MCP setup tab. Both skip destinations whose ID, address, username or port changed. Restoring an existing tab preserves the live session. Other terminals wait for **Connect**.
+Open **Layouts** in the header (on desktop, the **All tabs and layouts** button), enter a name and choose **Save layout**. When automatic sync is enabled, use **Sync now** for an immediate update or wait for the next check. Open it on the second device and choose the layout to restore it. You can share up to 32 names, each up to 96 UTF-8 bytes. A layout has up to 100 tabs and four visible panes. Desktop pins Dashboard first and skips the browser import screen. Web skips the native MCP setup tab. Both skip destinations whose ID, address, username or port changed. Restoring an existing tab preserves the live session. Other terminals wait for **Connect**.
 
 **Upgrade all clients before syncing layouts.** Desktop keeps existing named layouts in SQLite. Opening the updated web app on the old browser origin imports its local layouts into the runtime database. An existing name in SQLite wins. The browser keeps the previous list under `termix-legacy-layout-backup`. If sync is active, these saved layouts are eligible for the next automatic update.
 
-The first synced layout upgrades the encrypted workspace from v3 to v4. A vault stays on v4 after the last layout is deleted. Older builds cannot read v4. Different names merge independently. If two devices edit the same name differently, or one deletes it while another edits it, sync stops before writing. Preserve the arrangement you want under a new name, reconcile the original on both devices and use **Sync now**.
+The first synced layout upgrades the encrypted workspace from v3 to v4. A vault stays on v4 after the last layout is deleted. Older builds cannot read v4. A network profile with a newer field, such as any OpenVPN profile, a group, a reported system or a needed certificate file, upgrades the vault to v5. Releases up to v0.3.1 cannot read v5. Different names merge independently. If two devices edit the same name differently, or one deletes it while another edits it, sync stops before writing. Preserve the arrangement you want under a new name, reconcile the original on both devices and use **Sync now**.
 
 **Restore last workspace on startup** is off by default. It uses a separate local copy. Desktop updates it on normal exit. Web stores it as you work in browser storage scoped to the origin, including the port. Use a stable local port for repeat visits. Switching it off clears the copy and keeps your named layouts.
 
@@ -126,6 +122,6 @@ rs-termix sync OWNER/rs-termix-config --workspace
 rs-termix sync OWNER/rs-termix-config --workspace --apply
 ```
 
-The CLI recalculates the merge when applying. Without `--workspace`, existing scripts continue to preview and publish only profiles and folder bookmarks. This legacy mode refuses v3 and v4 vaults. The older profile-only v1 format upgrades to v2 in legacy mode.
+The CLI recalculates the merge when applying. Without `--workspace`, existing scripts continue to preview and publish only profiles and folder bookmarks. This legacy mode refuses v3 and newer vaults. The older profile-only v1 format upgrades to v2 in legacy mode.
 
 See [verification](VERIFICATION.md#live-encrypted-sync-without-github-cli) for the live GitHub round trip, its scope and credential-store checks.

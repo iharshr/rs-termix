@@ -2,147 +2,151 @@
 
 **Goal** — replace a daily Termix workflow with a fast, local-first SSH workspace. A user should be able to migrate existing hosts, connect in one click, split a terminal, open a bookmarked directory, run a reviewed script, and send a folder to another machine. Browser access, AI, MCP and encrypted configuration sync belong in the first release.
 
-This is the target design. The [README](../README.md) describes the current executable. The [roadmap](ROADMAP.md) tracks the gap between them, including release gates. The [migration guide](TERMIX-IMPORT.md) defines which data can move today. This is an independent project. It does not load Termix plugins or share a live database with Termix.
+This is a map of version 0.4.0: what is where, and which rule each boundary protects. Parts that are not built are marked **planned**. The [README](../README.md) describes the executable. The [roadmap](ROADMAP.md) tracks what is left, including release gates. The [migration guide](TERMIX-IMPORT.md) defines which data can move today. This is an independent project. It does not load Termix plugins or share a live database with Termix.
 
 ## 1. Where an operation runs
 
-Every connection belongs to one runtime. The UI shows **This device** or the gateway name beside the session. This distinction matters when choosing a file, opening a tunnel, granting an agent access or troubleshooting a missing SSH key.
+Every connection belongs to one runtime.
 
 | Mode | Owner of sessions and local files | Persistence | When to use it |
 | --- | --- | --- | --- |
-| Desktop, local | Rust engine in the desktop app | Device SQLite and vault | Direct SSH from a laptop, including offline profile browsing |
+| Desktop, local | Rust engine in the desktop app | Device SQLite | Direct SSH from a laptop, including offline profile browsing |
 | Browser, local preview | Rust CLI on loopback | CLI SQLite database | Try the app on one trusted machine |
-| Browser, remote | Authenticated self-hosted gateway | Gateway SQLite and vault | Access from other devices without an open laptop |
-| Desktop, remote | Selected gateway | Gateway SQLite and vault | Continue a gateway session from a native window |
-| Mobile, later | Gateway first, then an optional foreground engine | Gateway or device as selected | Phone access with platform key storage and lifecycle support |
+| Browser, remote (**planned**) | Authenticated self-hosted gateway | Gateway SQLite and vault | Access from other devices without an open laptop |
+| Desktop, remote (**planned**) | Selected gateway | Gateway SQLite and vault | Continue a gateway session from a native window |
+| Mobile (**planned**) | Gateway first, then an optional foreground engine | Gateway or device | Phone access with platform key storage |
 
-The browser sends terminal bytes over a WebSocket. The runtime initiates SSH. A gateway is a trusted machine because it can see session content and any credentials it uses. Connecting to an existing gateway and copying profiles to a second runtime are different operations.
+The runtime initiates SSH. The browser exchanges terminal bytes with it over a WebSocket. A gateway will be a trusted machine, because it can see session content and any credentials it uses.
 
 ```mermaid
 flowchart TB
-  subgraph Clients
-    D[Desktop · Slint]
-    W[Browser · Svelte]
-    P[Mobile · later]
-    M[Codex, Claude and MCP clients]
-  end
-  D -->|In-process calls| L[Local Rust runtime]
-  D -->|HTTPS / WSS| G[Gateway Rust runtime]
-  W -->|HTTPS / WSS| G
-  P -->|HTTPS / WSS| G
-  M -->|stdio bridge| L
-  M -->|authorized Streamable HTTP| G
-  L --> LD[(Local SQLite + vault)]
-  G --> GD[(Gateway SQLite + vault)]
-  L --> H[SSH / SFTP targets]
-  G --> H
-  L --> A[Selected AI provider or official runner]
-  G --> A
-  L --> R[Private GitHub config repository · encrypted data]
-  G --> R
+  D[Desktop · Slint] -->|In-process calls| R[Rust runtime]
+  W[Browser · Svelte] -->|HTTP and WebSocket on 127.0.0.1| R
+  M[MCP clients] -->|stdio| R
+  R --> DB[(SQLite)]
+  R --> K[OS keyring and device key]
+  R --> H[SSH, SFTP, FTP and VPN targets]
+  R --> A[Selected AI provider or official runner]
+  R --> G[Private GitHub repository · encrypted data]
 ```
 
-The local preview combines the browser and runtime on one computer, over HTTP at 127.0.0.1. The remote gateway in the diagram is a separate release goal. Keep the preview off the public internet. Do not expose it through a tunnel or reverse proxy.
+The local preview serves HTTP at 127.0.0.1 and checks the exact `Host`, `Origin` and a bearer token from the printed URL. Keep it off the public internet. Do not expose it through a tunnel or reverse proxy.
 
 ## 2. Runtime boundaries
 
-Use a modular Rust application with a Tokio runtime. Keep the shared engine independent of UI toolkits and transport frameworks. Slint callbacks and Axum routes call the same storage, SSH, file and chat services. The MCP server has read-only host discovery. Future tools with side effects must pass the approval checks below.
+One Rust application on a Tokio runtime. The shared services stay independent of UI toolkits: Slint callbacks and Axum routes call the same managers.
 
 | Component | Responsibility | Boundary |
 | --- | --- | --- |
-| `crates/core` | Profile validation, stable IDs, import, storage via SQLx | Takes typed values or bounded export bytes, returns sanitized records |
-| `crates/runtime` | CLI, Axum HTTP, terminal WebSockets, MCP stdio, provider integration, embedded web assets | Owns network listeners, subprocesses and policy enforcement |
-| `crates/sync` | Versioned snapshots, age encryption, deterministic three-way merge | Takes explicit records, a base and secrets from the caller |
-| `apps/web` | Svelte, TypeScript, Vite, xterm.js | Browser rendering, authenticated HTTP requests, terminal bytes via WebSocket |
-| `crates/runtime/src/desktop` and `crates/runtime/ui` | Slint, winit, software rendering, VT100 screens, native pickers | UI state stays on the main thread. Workers perform storage and network operations. No HTTP listener on desktop |
-| Gateway, planned | Identity, authorization, session ownership, quotas, remote MCP | Runs the same engine. Only the runtime opens sockets to managed hosts |
-| Mobile shell, planned | Safe areas, soft keyboard, biometric unlock, share targets, foreground recovery | Reuses the engine where the OS permits and the gateway elsewhere |
+| `crates/core` | Profile validation, stable IDs, import, SQLite storage and migrations | Takes typed values or bounded export bytes, returns sanitized records |
+| `crates/runtime` | CLI, HTTP, SSH engine, files, Docker, stats, projects, network and VPN, scripts, AI, MCP, account, embedded web assets | Owns network listeners, subprocesses and policy |
+| `crates/sync` | Versioned snapshots, age encryption, three-way merge | No network, file or keyring access. Callers supply bytes and the common ancestor |
+| `crates/term` | Terminal emulation, limits, selection, search, links and drawing for the desktop | Knows neither Slint nor SSH. Types of its dependencies are not public |
+| `crates/ui-kit-tests` | Gallery and display-free tests of the desktop component kit | The product does not depend on it |
+| `apps/web` | Svelte 5, TypeScript, Vite, xterm.js | Browser rendering and authenticated requests |
+| `crates/runtime/src/desktop` and `crates/runtime/ui` | Slint window, software rendering, native pickers | UI state stays on the main thread. Workers do storage and network work. No HTTP listener |
+| Gateway, **planned** | Identity, authorization, session ownership, quotas, remote MCP | Runs the same engine |
 
-Build the Svelte assets with Node first, then embed them in each Rust release. Each OS and CPU has a separate executable. Running it without arguments starts the native Slint workspace. The same binary can serve the browser app explicitly or act as an MCP subprocess. The `--no-default-features` build omits the desktop dependencies. Node and a webview are unnecessary at runtime. The SSH engine is part of the executable. Profiles, credentials and the optional system OpenSSH client live outside it.
+The Svelte assets are built with Node, compressed and embedded in the executable. A request inflates only the asset it asks for. Node and a webview are not needed at runtime. Running the executable without arguments starts the desktop. The `--no-default-features` build omits the desktop dependencies. Each browser feature needs its own launch flag: `serve --enable-terminal` (terminals, files, stats, script runs and tunnels), `--enable-vpn`, `--enable-docker`, `--enable-projects`, `--enable-sync` and `--enable-ai-runners`.
 
-The native view loads the local SQLite catalog before opening a window. It groups matching hosts on pages of 32. Each SSH tab owns a session and VT screen. Only visible terminal panes need a raster image, up to four at a time. PTY input and output queues are bounded, and resize and paint follow window events. An idle workspace updates its uptime once a minute. Linux uses advisory read-ahead on the running executable. Neither network access nor AI initialization is on the startup path.
+The desktop loads the SQLite catalog before it opens the window. Neither network access nor AI setup is on the startup path.
+
+### Look and shell
+
+Both front ends share one set of design tokens (`design/tokens.json`), written by `scripts/tokens.py` into `apps/web/src/lib/tokens.css` and `crates/runtime/ui/tokens.slint`. Do not edit the generated files.
+
+| Part | Web | Desktop |
+| --- | --- | --- |
+| Components | `apps/web/src/lib` | `crates/runtime/ui/kit` |
+| Shell: rail, tab strip, panes, status bar, command palette | `apps/web/src/shell`, shared state in `apps/web/src/state` | `crates/runtime/ui/shell.slint`, `areas.slint`, `command_palette.slint` |
+| Keyboard table | `apps/web/src/shell/keyboard.ts` | `crates/runtime/src/desktop/keys.rs` |
+
+### Terminals
+
+The browser uses xterm.js. The desktop terminal is `crates/runtime/src/desktop/term` around `crates/term`: a worker owns each terminal, and the window shows frames it draws. Everything a server sends is untrusted. The limits on memory, replies and effects are in `crates/term/src/guard.rs`. Titles, replies and terminal bytes are never logged. Both front ends connect through `terminal.rs`; the browser goes through `terminal_gateway.rs`.
+
+### Streams
+
+A browser cannot add the bearer token to a WebSocket or a download link. `streams.rs` serves output, statistics, jobs and transfers on `GET /api/stream/{id}`, and downloads on `GET /api/files/download/{ticket}`. Terminals use `GET /api/terminal/{id}`. All three take a ticket that an authorized request got first: single use, short lived and bound to one permission.
 
 ### Operation lifecycle
 
-1. Authenticate the actor and resolve the runtime, workspace and target ID.
-2. Validate typed inputs and resolve current permissions. Treat files, host metadata, command output, model replies and imported configuration as untrusted input.
-3. Produce a bounded preview for sensitive actions. Bind any approval to the exact actor, operation, target, normalized arguments, expiry and current target revision. Recheck them at execution.
-4. Execute once. Allocate a job ID for a long-running command, transfer or tunnel. Support status, bounded output, progress and cancellation.
-5. Record the outcome with secret-free audit metadata. If a connection drops during a write, report an unknown outcome and check the destination before retrying.
+1. Resolve the target and check that the endpoint the user sees still equals the saved host.
+2. Validate typed inputs. Treat files, host metadata, command output, model replies and imported configuration as untrusted.
+3. For a destructive or remote-changing action, build a bounded review. Its single-use ticket binds the operation, target and exact objects, and expires.
+4. Execute once. Long work is a job or transfer with progress, bounded output and cancellation.
+5. If a connection drops during a write, report an unknown outcome. Never repeat a write automatically.
 
-Keep control messages and high-volume byte streams separate. Use backpressure and bounded scrollback. Never write every keystroke into SQLite. The first prototype has explicit endpoints. Move these checks into a common operation layer before granting agents any write capability.
+Keep control messages and byte streams separate, with bounded buffers and scrollback. Never write keystrokes to SQLite. A shared authorization and audit layer for agents is **planned** (M1.2); add it before granting an agent any write.
+
+### Files
+
+`crates/runtime/src/files` serves both front ends. The browser uses `POST /api/files/v2`, `/api/files/transfers` and `/api/files/stream`.
+
+- **One operation set.** The `Remote` trait in `files/remote.rs` covers SFTP (over a channel of the built-in engine, or the pipes of a system OpenSSH process), FTP and explicit FTPS.
+- **FTPS certificates.** `files/tls.rs` accepts the bundled Mozilla roots, then a pin the user accepted for this address and port. A changed certificate is refused. There is no fallback to plain FTP. Plain FTP needs its own acceptance.
+- **Transfers.** `files/transfer.rs` queues them, plans uploads, asks about conflicts and streams. Nothing holds a whole file. A new or replaced file is written to a temporary name first where the server allows it. A web folder download is a streamed `.tar`.
+- **Delete and recursive permissions** are planned first and run only as reviewed. Items that changed since the review are kept. SFTP and FTP leave a small race between the check and the change.
+- **Editor.** `files/text.rs` opens UTF-8 text up to 1 MiB on the web and 256 KiB on the desktop. A save checks the revision that was opened. A draft is never stored or logged.
+- **Untrusted names.** `files/tree.rs` holds the rules for names and paths from servers and pages, including what may be written on this computer.
+
+### Server stats
+
+`crates/runtime/src/stats` runs two fixed read-only scripts, needs the built-in engine and serves `POST /api/stats` and the desktop dashboard. Sampling never asks a question. A host is contacted only when another tool holds a connection, **Monitor** is on for it (off by default) or the user asks for its load. The process list reads names, never arguments or environments. Samples stay in memory and reach no log, sync, AI or MCP.
 
 ### Docker operations
 
-Slint calls the Rust Docker manager directly. The browser loads its Docker view on demand and uses authenticated POST requests to `/api/docker` and `/api/docker/download`. Browser Docker access requires its own `--enable-docker` flag. The executable stores compressed browser assets and inflates only the requested asset up to its build-time length. Desktop startup launches no Docker process and loads no browser assets.
+Slint calls the Rust manager in `crates/runtime/src/docker` directly. The browser uses `POST /api/docker`, `/api/docker/download`, `/api/docker/streams` and `/api/docker/exec`. It covers engines, containers, images, volumes, networks, Compose projects, clean-up, archives, logs, statistics and container shells. Desktop startup launches no Docker process.
 
-The manager checks the SQLite profile against the submitted SSH endpoint. Typed operations select fixed CLI arguments on the default context, locally or on the saved host. The built-in engine runs the remote CLI over an exec channel on the pooled connection. A host set to system OpenSSH uses a noninteractive, host-key-checked client process. Both run the same reviewed commands. The manager issues a single-use 90-second review for a specific endpoint and action, including all destination choices. Up to four modifications can run in one runtime, one per selected endpoint. Job state is bounded and in memory. Cancellation and timeouts cannot undo work already accepted by an engine.
+- **Engine.** Each target uses what `docker` would use in that account, or a stored choice of a listed context or socket. Endpoints that use SSH are refused, so the Docker CLI cannot bypass host-key review. Podman works for daily actions; archives and the reviewed service update stay Docker only.
+- **Endpoint.** The manager checks the saved profile against the submitted endpoint. Arguments are fixed; validated values are quoted. Remote commands run over the pooled connection, or a noninteractive host-key-checked system client.
+- **Reviews.** Kill, removal, clean-up, Compose up and down, and the update, rollback and archive actions need a ticket valid for 10 minutes. It binds target, engine and the reviewed objects. `docker system prune` is never used.
+- **Jobs.** Changes run as jobs that lock the objects they touch and can be found again after a reload. Cancel and a lost connection stop the step on the server (`docker/guard.rs`), but cannot undo work an engine already accepted. Job state is in memory.
+- **Streams.** Log lines are cleaned and bounded, and a slow page skips lines instead of blocking. One `stats` process per engine is shared. A container shell is a terminal session that never reconnects by itself.
 
-Image transfers use streams separate from the interactive file manager. Temporary files, unique names and hard links avoid replacing an existing backup. Metadata and SHA-256 travel in the archive name. A dual backup copies the same archive from the server and compares checksums. The combined action checks the tag before saving and again before pulling. Independent Docker clients can still race the final pull. [Recovery and trust limits](DOCKER.md) apply.
-
-The AI draft is constructed from validated container state fields. Log text, environment variables, user and host identities, and arbitrary inspection JSON stay outside the draft. The user can edit the message before sending it. MCP exposes no Docker commands.
-
-Docker, Files and Projects turn recognized failures into fixed messages. Any quoted child or server text is short and redacted.
+The AI draft is built from validated container state fields. Log text, environment variables, identities and inspect output stay out of it. MCP exposes no Docker commands. Docker, Files and Projects turn recognized failures into fixed messages; any quoted child or server text is short and redacted.
 
 ### Compose updates and volume archives
 
-The Compose tab reads a bounded set of container fields and project labels on demand. Preparing a deployment checks the trusted file path against the selected container, verifies the service hash and file fingerprint, resolves a registry digest, and binds those values to the pending review. Confirmation checks them again. The manager saves the running image before pulling the selected digest and revalidates the service after the transfer. A separate recovery tag keeps the old image available on the selected engine.
+The single-service update checks the Compose file path against the selected container, verifies the service hash and file fingerprint, resolves a registry digest and binds those to the review. It saves the running image and revalidates the service before replacing it. A recovery tag keeps the old image on the engine. Replacement uses a generated override on stdin; labels carry the tracked tag, base service hash and previous image ID. Recovery never reads a command from a label. Replacement and recovery defer cancellation. No background agent retries a deployment.
 
-Replacement uses a generated Compose override on stdin and a single named service. Labels carry the tracked tag, base service hash and previous image ID across restarts. Recovery never reads an arbitrary command from a label. Docker health and a second state observation distinguish a healthy service from one with no application check. During replacement and recovery the manager defers cancellation to avoid abandoning a known failed update. A lost runtime or connection can still leave an unknown outcome. No background agent retries a deployment.
-
-Volume backups reuse the streaming archive paths and checksum verification. Their filenames have a separate type prefix. An isolated Linux helper reads one named volume or extracts a verified archive into a new one. A creation label guards against an existing volume being returned. External Docker operations can still race these checks. A backup is a file copy, with no guarantee of database transaction consistency. See the [operator guide](DOCKER.md) for prerequisites and recovery procedures.
+Image and volume archives stream through temporary files with unique names and hard links, so an existing backup is not replaced, and SHA-256 is compared. An isolated helper reads one named volume or extracts an archive into a new one. A volume backup is a file copy, with no database consistency guarantee. See the [Docker guide](DOCKER.md).
 
 ### Project sources and tool execution
 
-The [Projects workspace](PROJECTS.md) uses one Rust manager. Slint calls it directly. The browser imports the editor on demand and submits authenticated JSON to `POST /api/projects` with a separate `--enable-projects` launch permission. Git and the project CLIs start only on explicit requests. A GitHub source becomes a shallow local checkout with no automatic publication. SQLite keeps a bounded list of recent local paths, excluded from the profile sync schema.
+The [Projects workspace](PROJECTS.md) uses one Rust manager. Slint calls it directly and the browser uses `POST /api/projects`. Git and the project CLIs start only on explicit requests. A GitHub source becomes a shallow local checkout with no automatic publication. SQLite keeps recent local paths, outside profile sync.
 
-The file list belongs to a runtime-issued project ID. Reading a source returns a revision and a line-based projection. Each form control carries the original prefix, literal, suffix and line number. Both editors modify the draft only while that line still matches. Saving requires the original revision and a two-minute, single-use approval for the exact proposed bytes. A temporary sibling file is synced and renamed after another revision check. This is optimistic concurrency control. It cannot exclude an independent writer racing the last filesystem operation.
+- **Editing** is a line projection over the original source, not a rewrite of the document. Saving checks the original revision and a single-use approval for the exact proposed bytes, then renames a synced temporary file. This cannot exclude another writer racing the last step.
+- **Trust** is asked once per project path, stored on this device and can be revoked. No tool runs without it.
+- **Plan** is one click on a trusted project: init when needed, plan, then show (`projects/preview.rs`). `projects/plan.rs` passes on addresses, actions and attribute names, never values.
+- **Apply** and Ansible runs stay behind a review that binds the project, tool, options and a digest of the working tree and environment. A saved plan is usable for 30 minutes and its hash is rechecked. An Ansible run needs a matching check from the last 10 minutes.
+- **Runs** are one at a time, with fixed arguments and a controlled environment. Output is redacted, bounded and kept in memory only. Stopping a tool signals its process group on Linux and macOS; elsewhere only the direct child is killed. See [stopping a tool](PROJECTS.md#stopping-a-tool).
 
-The manager serializes operations and permits one active tool execution across views. Review binds the project, source, tool, selected options and a digest of the working tree and allowed environment. The selected machine's installed command runs with fixed arguments and a controlled environment after trust and approval. A run keeps a redacted result and a bounded, redacted copy of the tool output in memory for the local user. Neither is logged, persisted or passed to the assistant. The last successful Terraform plan or Ansible check is eligible for a separately reviewed apply or run for up to ten minutes. Terraform reads a private saved plan. Its hash is checked around inspection and again during both stages of apply. The engine can cancel a run and check which tools are installed. On Linux and macOS stopping a tool interrupts its process group before using stronger signals, with a much longer first wait during an apply. Elsewhere only the direct child is killed. See [stopping a tool](PROJECTS.md#stopping-a-tool). Both UIs show the output, offer cancel and report the installed tools. Remote runners, credential file identity, external dynamic inventories and durable recovery remain outside this first implementation.
-
-The AI handoff only constructs an editable chat draft from fixed terms, line references, counts and status. It cannot access tool approval tickets. No project execution or file operation is exposed to MCP.
-
-### Logs and diagnostics
-
-The runtime writes a bounded, rotating log and crash reports to `logs/` in the data directory. A lock file keeps rotation safe when several processes share it. Only rs-termix's own records are accepted, so dependency logs cannot add request bodies or SQL, and each record passes a best-effort redaction filter. `rs-termix diagnostics` and the authenticated `GET /api/diagnostics` assemble a text report without opening the catalog as a database. Nothing is transmitted. Release desktop builds on Windows use the GUI subsystem and attach to the invoking terminal for commands.
+The AI handoff only builds an editable draft from fixed terms, counts and status. Projects and files are not exposed to MCP. Remote runners and SSH project folders are **planned**.
 
 ### SSH and sessions
 
-**M1.5f and M2.5d · Tabs, panes and layouts** — Tab IDs, their order and the ordered set of visible panes are independent. Desktop Shift-click extends a selection immediately. The browser also supports a pending touch selection before creating the split. A third pane shares the secondary side and the fourth fills a 2 × 2 grid. A terminal’s session owns its PTY and buffer independently of its pane. Dragging, changing orientation and opening the assistant leave sessions running.
+**M1.5f and M2.5d · Tabs and panes** — Tab IDs, their order and the set of visible panes (one to four) are independent. A terminal session owns its connection and buffer independently of its pane, so dragging, splitting and opening the assistant leave sessions running. Ending a session and closing its tab are separate actions. A disconnected tab can start a fresh session without replaying input.
 
-Native Files and Scripts tabs are keyed by tool and saved host ID. Each has its own form, transfer or review state. Async completions route to the originating tab through `desktop/tools.rs`. A desktop file drop stages data in the identified Files pane. If the pointer is unavailable and several Files panes are visible, the destination picker opens. Svelte keeps separate keyed components mounted as users switch tabs. The expandable assistant lives outside the pane list in each UI. An assistant draft stays in memory until changed or the client exits.
+**M2.5e and M4.2g · Saved layouts** — The `local_layouts` table holds named arrangements: ordered tabs, visible panes, divider ratios, orientation and assistant visibility. The browser uses `/api/layouts`. A host reference pins the ID, username, address and port; restore skips absent or changed endpoints and never connects. Layouts omit commands, keys, approvals, file queues and chat content. The optional startup copy (`layout_state` on desktop, origin storage in a browser) uses the same restricted shape and stays out of sync.
 
-**M2.5e and M4.2g · Saved layouts** — The shared SQLite `local_layouts` table holds named arrangements. Desktop uses the store directly. Authenticated web clients list or change records through `GET /api/layouts` and `POST /api/layouts`. A save replaces one name. Import from the former browser storage is create-only and preserves a local backup. Desktop and web share a typed representation for ordered tabs, one to four visible indices, two divider ratios, orientation and assistant visibility. Each saved host reference pins the ID, username, address and port. Restore skips absent or changed endpoints and unsupported tabs. It preserves other open tabs and reuses matching sessions. New terminal placeholders are offline. A later Connect action rechecks the endpoint before SSH. Layouts omit commands, keys, approvals, file queues and chat content.
+**M1.3d · Termix import** — The importer links credential records by alias and ID, rejects ambiguous links and accepts supported inline keys. A key is attached only with explicit key import. Preview reports counts; apply encrypts each key for this device inside the import transaction. See [Termix import](TERMIX-IMPORT.md).
 
-The optional startup copy uses the same restricted representation. Desktop reads it after the host catalog loads and records it at normal shutdown. The SQLite `layout_state` row stores the preference, copy and a separate schema marker. The browser stores its preference and current copy at the local origin. Disabling restore clears that copy. The preference and copy are outside the sync snapshot and change counter. Missing or unreadable startup data leaves Dashboard available.
+**M1.3c · Per-host identities** — The host editor supplies the contents of one private key, a removal request or neither. A local path is never accepted through the host API. The runtime validates the key, then seals it with XChaCha20-Poly1305 and a fresh nonce, authenticated with the host ID, address, username and port. The API returns only `hasPrivateKey`.
 
-**M1.3d · Termix import** — The importer indexes the export’s credential records by alias and ID, rejects ambiguous links and accepts supported inline keys. A profile-only import never attaches a key. With explicit key import enabled, it can also repair an existing username, address and port lacking an attachment. Preview validates and reports counts. Apply encrypts each eligible attachment for the local device inside the import transaction. Existing attachments survive reimport. See [Termix import](TERMIX-IMPORT.md).
+`local_ssh_keys` sits outside all sync snapshots. A new destination cannot inherit a key. On Linux the device key is an owner-only file `rs-termix/device/ssh.key` under the XDG configuration directory; macOS and Windows use an OS credential entry. A missing device key requires reattachment. Anyone with both the database and the device key can read the attachments.
 
-**M1.3c · Per-host identities** — The profile editor supplies the contents of one private key, an explicit removal request or neither. The browser accepts file contents and pasted text. A local path is never accepted through the host API. The runtime validates a bounded UTF-8 PEM or OpenSSH envelope, itself for formats the built-in engine reads and with the system `ssh-keygen` for others, then seals it using XChaCha20-Poly1305 and a fresh 24-byte nonce. The authenticated data includes the final host ID, address, username and port. The SQLite transaction saves the profile and its encrypted attachment together. The API returns only `hasPrivateKey` alongside the ordinary host fields.
+Terminals, scripts, files, forwarding and remote Docker resolve the saved destination again for each connection. An explicit `--identity-file` takes precedence. The built-in engine decrypts an attached key into memory only. With system OpenSSH an attached key selects that identity: Linux passes an anonymous file descriptor, macOS and Windows a temporary file, which abnormal termination can leave behind.
 
-`local_ssh_keys` sits outside all sync snapshots. A host update, deletion or sync reconciles attachments against the final catalog inside the transaction. Metadata edits keep the ciphertext. A new destination cannot inherit it. The Linux runtime stores the 32-byte device key in an owner-only `rs-termix/device/ssh.key` under the absolute XDG configuration directory or `~/.config`. macOS and Windows use an OS credential entry. A missing device key requires reattachment. Anyone with both the database and access to that device key can read the attachments.
+The browser submits a saved host ID with the endpoint it shows. The runtime compares it with SQLite when it issues the one-use terminal ticket and again when it consumes it. Quick Connect sends a temporary destination and skips the database. A saved starting directory is opened by a fixed remote command after authentication; no keystrokes are injected.
 
-Each saved-host connection resolves the exact destination again. Terminals, saved scripts, SFTP, forwarding and remote Docker share this lookup. An explicit launch-time `--identity-file` takes precedence. The built-in engine decrypts an attached key into memory only and tries it in the order described under [SSH engine](#ssh-engine). With system OpenSSH an attached key selects that identity and disables agent fallback: Linux uses an anonymous file descriptor through `/proc`, macOS a temporary file with mode 0600 and Windows a temporary file in the user's local app data directory. The runtime holds the handle for the operation and cleans up on normal close. Abnormal termination may leave a temporary file on macOS or Windows.
-
-Both UIs keep the sidebar independent of the active tab. Hover reveals an overlay that preserves the workspace dimensions. Docking the host panel or pinning navigation labels changes the available width and refits the terminal grid. The drawer on narrow browser screens remains tap-driven. In the browser, changing views hides an existing terminal and preserves its WebSocket. Ending a session and closing its tab are separate actions. A disconnected tab can start a fresh session without replaying input.
-
-The dashboard puts host actions beside the destination. Native windows combine navigation and session tabs on one row. The compact browser layout stacks the name above the destination and keeps the actions beside both. The editor, host list and terminal headers adapt to their available width so a docked sidebar or a split pane can use the same narrow layout. Dashboard shortcuts reuse the existing Files and Scripts flows, including their target validation and review steps.
-
-The browser submits a saved host ID with the address, port and username it is showing. The runtime compares those fields with SQLite before issuing a connection ticket and again when consuming it. A changed destination is refused, and each UI asks the user to confirm a destination that differs from the one last used on that device. Quick Connect sends only a temporary destination and skips the database. Both paths validate the destination and use a short-lived, one-use ticket tied to the selected host. Saving a temporary destination goes through the ordinary profile editor.
-
-Saved-host tickets can include a starting directory when the caller supplies the reviewed endpoint. Desktop sessions pass the same optional directory to either engine. For directory launches the engine requests a PTY and sends a fixed remote command after authentication. The path is encoded as octal UTF-8 bytes and decoded by POSIX `printf` inside `/bin/sh`. A successful physical directory change starts the interactive shell. The client never injects keystrokes at a login prompt. The SSH shell must be able to see the SFTP path.
-
-Saved scripts use the same engines with a separate execution path. The local `host_scripts` table binds each revision to an ID and SSH destination. The authenticated `/api/scripts` route manages definitions and generates previews. Desktop uses the same Rust operations directly. The app detects up to four named inputs and emits quoted POSIX assignments plus an optional guarded working directory change before the saved body. The app never types a script into an authentication prompt.
-
-Execution requires the reviewed revision, destination, inputs and exact preview. The runtime rebuilds the body from SQLite and checks for an exact match at ticket issue and consumption. A one-use ticket expires after 30 seconds. The desktop performs the same check immediately before starting the session. A separate shell reports the exit status. Reconnects, split actions, file transfers and tab changes carry no execution request. Opening Scripts from Files supplies a default directory for new scripts only.
-
-The dashboard reads the runtime version, uptime and feature availability through the authenticated local API. Session counts describe open browser terminals. They provide no evidence of remote authentication or machine health. Recent activity stays in page memory and excludes terminal contents.
+Saved scripts have their own path. `host_scripts` binds each revision to an ID and destination. A run needs the reviewed revision, destination, inputs and exact preview, which the runtime rebuilds and compares before it starts. Reconnects, splits and tab changes never run a script again.
 
 #### SSH engine
 
-The built-in engine in `crates/runtime/src/ssh` serves terminals, scripts, SFTP, tunnels and Docker, on desktop and web. It depends on neither Slint nor Axum, apart from its one HTTP handler. A saved host may instead use the system OpenSSH client, and `--ssh-engine` overrides every host. There is no automatic fallback, which would hide failures and get around a refused key.
+The built-in engine in `crates/runtime/src/ssh` serves terminals, scripts, SFTP, tunnels, Docker and server stats, on desktop and web. russh types stay inside this module. It depends on neither Slint nor Axum, apart from its one HTTP handler. A saved host may instead use the system OpenSSH client, and `--ssh-engine` overrides every host. There is no automatic fallback, which would hide failures and get around a refused key.
 
-- **Connections.** Consumers lease a connection from a pool keyed by saved host and destination, so several tools share one sign-in. A connection holds up to eight session channels, with up to three more connections opened as needed, and closes 60 seconds after its last use. Changed credentials or preferences stop reuse. Keepalives drop a silent server after about 45 seconds.
+- **Connections.** Consumers lease a connection from a pool keyed by saved host and destination, so several tools share one sign-in. A connection holds up to eight session channels, with up to three more connections opened as needed, and closes 60 seconds after its last use. Changed credentials or preferences stop reuse. Stats can borrow a connection that is already open without dialing or keeping it alive. Keepalives drop a silent server after about 45 seconds.
 - **Authentication.** A `--identity-file`, else the attached key; a password held in memory or the keyring; the SSH agent; unencrypted default keys in `~/.ssh`; a password prompt; keyboard-interactive. The host's preference narrows the list. An identity file or attached key replaces the agent and default keys.
 - **Host keys.** Trust is stored per address and port in `local_host_keys`. First use asks, then redials and accepts only the key shown. A different key, or a new algorithm for a known server, is refused and never offered as a prompt. `~/.ssh/known_hosts` is read only to say whether it agrees. `--known-hosts` replaces the store with that file and allows no prompts.
 - **Prompts.** Host key, password, passphrase and keyboard-interactive questions go through one broker with single-use IDs and a two-minute limit. Slint shows them as a dialog. The browser polls `POST /api/ssh`. Server-provided text is stripped of control characters, bounded and rendered as plain text.
@@ -155,25 +159,23 @@ The system OpenSSH adapter passes separate arguments, keeps host-key checking en
 
 **Decision, 2026-12-25.** Use [russh](https://github.com/Eugeny/russh) in process as the default engine and keep system OpenSSH as a per-host fallback. The goal is the same password or key sign-in on Linux, Windows and macOS, one connection shared by all tools, and prompts and errors the application can present, without depending on an installed client.
 
-- **Choices.** russh 0.67.1 is pinned exactly and built with the `ring` backend, because its API changes between minor versions. SHA-1 `ssh-rsa` host keys are not accepted. The existing SFTP v3 client runs over a russh channel. [russh-sftp](https://github.com/AspectUnk/russh-sftp) is used only by the test server, since replacing reviewed transfer behavior would gain nothing.
-- **Tested on Linux x86-64.** Against Debian's OpenSSH server in a container: first-use trust, password, PAM keyboard-interactive, Ed25519, RSA PEM and passphrase keys, a changed host key, resize and exit status, SFTP and all three forwards. Against the same OpenSSH server: `MaxSessions 1` and recovery after a paused server. Against an embedded russh server: the SSH agent, disconnects, stalled servers and session limits. The identity, gateway, forwarding, Docker, Compose and volume loopback scripts pass with both engines.
+- **Choices.** russh 0.67.1 is pinned exactly and built with the `ring` backend, because its API changes between minor versions. SHA-1 `ssh-rsa` host keys are not accepted. SFTP uses the project's own v3 client. [russh-sftp](https://github.com/AspectUnk/russh-sftp) is used only by the test server.
+- **Tested on Linux x86-64 when the decision was made.** Against Debian's OpenSSH server in a container: first-use trust, password, PAM keyboard-interactive, Ed25519, RSA PEM and passphrase keys, a changed host key, resize and exit status, SFTP, all three forwards, `MaxSessions 1` and recovery after a paused server. Against an embedded russh server: the SSH agent, disconnects, stalled servers and session limits. [Verification](VERIFICATION.md) records later runs.
 - **Not tested.** Windows and macOS, including the Windows agent pipe, Pageant and both keyrings. Dropbear, network appliances and older servers. A real desktop keyring.
 - **Unsupported.** Jump hosts and ProxyJump, `ssh_config`, FIDO and smart-card keys, OpenSSH certificates, agent and X11 forwarding, GSSAPI, SHA-1 `ssh-rsa` and other legacy algorithms, legacy PEM with AES-256 or encrypted SEC1 keys, PuTTY `.ppk` files, "trust once" and SOCKS4.
-- **Costs.** russh adds about 2 MB to the release executable, which was already over the 30 MB budget. The `rsa` crate has a timing side channel advisory (RUSTSEC-2023-0071) that affects RSA client keys. russh takes passwords as ordinary strings, so its copies are not wiped.
+- **Costs.** russh adds to the size of the executable. The `rsa` crate has a timing side channel advisory (RUSTSEC-2023-0071) that affects RSA client keys. russh takes passwords as ordinary strings, so its copies are not wiped.
 
-Both UIs use SFTP v3 over the engine's connection, or over an OpenSSH subsystem with a previously trusted host key and noninteractive authentication for system hosts. The alternate FTP adapter supports passive data connections to the control peer. FTP sends content and credentials in plaintext and needs explicit permission on every write. Both adapters bound each file to 8 MiB. The preview stages a folder as individual entries, preserving the relative paths. Interrupted transfers can leave partial files on the remote host.
+Jump chains and SSH certificates remain to be designed. Local shells and system subprocesses use portable-pty. In the preview, closing the terminal WebSocket ends the session. Detach and reattach belong to the **planned** gateway.
 
-The first upload confirmation fixes the destination for the batch. SFTP Keep both checks numbered sibling names from 2 through 101 with LSTAT and opens the first missing candidate with exclusive creation. An ambiguous status, creation race or write failure stops that operation. The reply includes the chosen path. Browser paging and search operate on a single directory listing fetched by the runtime.
+### Logs and diagnostics
 
-Jump chains and SSH certificates remain to be designed. Use portable-pty for local shells and subprocesses.
-
-A live session has an owner, target, dimensions, subscribers, bounded output buffer, idle policy and close reason. In the preview, closing the WebSocket ends the session. In gateway mode, a short disconnect may detach a view and leave the session running under a timeout. Reattachment requires authorization. A gateway restart breaks SSH. Offer remote tmux integration for processes that need to survive that event.
+The runtime writes a bounded, rotating log and crash reports to `logs/` in the data directory. Only its own records are accepted, and each passes a best-effort redaction filter. `rs-termix diagnostics` and `GET /api/diagnostics` assemble a text report without opening the catalog as a database. Nothing is transmitted.
 
 ## 3. Storage, recovery and sync
 
-The target is one engine owner per data directory. A local MCP process will attach through an authenticated Unix socket or Windows named pipe. The read-only MCP tools can query the same SQLite file independently. Use versioned migrations, transactions, backups before upgrades, short writes and a local filesystem. [SQLite WAL](https://www.sqlite.org/wal.html) requires local coordination. Never place the live database in a Git checkout or a network share.
+One `desktop` or `serve` runtime owns a database: `instance.rs` takes a file lock before the store opens. A second desktop only raises the first window. Exclusive ownership of a whole data directory, and a local MCP attaching to the owner, are **planned**. MCP reads the same SQLite file on its own.
 
-The current store applies append-only numbered migrations and records the version in `PRAGMA user_version`. An existing database is copied and the copy checked before an upgrade, and pending steps commit together. A newer version is refused without changes. The database runs in WAL mode, writers take the lock up front and wait up to five seconds, and storage failures are typed. Read-only opens never migrate. `desktop` and `serve` take an exclusive lock per database. Exclusive ownership of a whole data directory, and attaching to the owner, are not implemented.
+The store applies numbered migrations and records the version in `PRAGMA user_version`. An existing database is copied and the copy checked before an upgrade, and pending steps commit together. A newer version is refused without changes. The database runs in WAL mode and read-only opens never migrate. Never place the live database in a Git checkout or a network share.
 
 | Data | Local storage | GitHub sync default |
 | --- | --- | --- |
@@ -191,18 +193,22 @@ The current store applies append-only numbered migrations and records the versio
 | Attached private keys | SQLite, encrypted with a device key | Excluded |
 | Provider and OAuth tokens | OS credential manager or encrypted vault | Excluded |
 | SSH authentication and engine preferences | SQLite on this device | Excluded |
-| Sessions, job state, transfer progress, audit events, AI chats | Owning runtime, with retention controls | Excluded |
+| Sessions, job state, transfer progress, AI chats | Memory of the owning runtime | Excluded |
 | Accepted host keys | SQLite on this device for the built-in engine, `known_hosts` for system OpenSSH | Excluded. A second device verifies each server itself |
+| FTP or FTPS choice per host, accepted plain FTP, certificate pins | SQLite on this device | Excluded |
+| FTP passwords | Memory of the running app | Excluded |
+| Docker engine choice, known Compose projects, Monitor switches, project trust | SQLite on this device | Excluded |
+| Server stats samples | Memory | Excluded |
 
-SQLite profile metadata is sensitive. The preview database is plaintext on disk. Protect its directory and backups. Desktop vault unlock should use the OS credential manager. Headless deployments require interactive unlock or an explicit deployment secret. Do not put vault keys in frontend state. Keep recovery material outside the sync repository and test device loss before claiming recovery support.
+SQLite profile metadata is sensitive and the database is plaintext on disk. Protect its directory and backups. Secrets never go into process arguments, errors, logs, AI or MCP. A vault unlock for headless deployments belongs to the **planned** gateway.
 
 Each `directory_bookmarks` row belongs to a stable host ID and its exact address, port and username. The store verifies the destination inside the transaction. Metadata edits preserve folders and scripts. Changing the destination or deleting a host removes the local definitions for that destination.
 
-Version 2 snapshots carry sorted remote paths by host ID. The merge compares the presence of each path on both devices with their common ancestor. Retargeting or deleting a host conflicts with concurrent bookmark edits. A v1 common ancestor starts with no synced paths, so upgrading two devices includes both sets of local folders. A known v2 base rejects a v1 downgrade. Before publishing, the runtime checks for local changes and uses the observed GitHub revision for conditional writes. The final SQLite transaction rechecks profiles, bookmarks and the encrypted base, applies merged profiles and paths, and removes scripts whose original targets disappeared.
+Since version 2, snapshots carry sorted remote paths by host ID. The merge compares the presence of each path on both devices with their common ancestor. Retargeting or deleting a host conflicts with concurrent bookmark edits. A v1 common ancestor starts with no synced paths, so upgrading two devices includes both sets of local folders. A known v2 base rejects a v1 downgrade. Before publishing, the runtime checks for local changes and uses the observed GitHub revision for conditional writes. The final SQLite transaction rechecks profiles, bookmarks and the encrypted base, applies merged profiles and paths, and removes scripts whose original targets disappeared.
 
 An unattended merge protects data on each device. A remote host deletion or new destination is held where this device has edited the host or has an attached key, scripts or saved folders for it. Other records still merge and publish, while the device keeps its own host and earlier ancestor, so the change stays pending until both sides agree or a reviewed `keep-mine` or `accept-theirs` decision settles it. Desktop and web offer them as **Keep mine** and **Accept theirs**, with a confirmation when something would be removed. The CLI has no option for them. Identical records created separately take the published ID, and differing duplicates block publication. See [held changes](GITHUB-SYNC.md#held-changes).
 
-### GitHub configuration contract
+### GitHub configuration
 
 Desktop and browser share two public client IDs. The default `login` action uses the restricted [rs-termix-sync GitHub App](https://github.com/apps/rs-termix-sync). The explicit `login-oauth` action uses **rs-termix Automatic Sync** and requests only the [OAuth `repo` scope](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps). A custom GitHub App client ID disables the built-in OAuth choice. Both use device authorization and support expiring grants. Neither needs a private key or client secret.
 
@@ -220,16 +226,16 @@ The version 3 snapshot adds scripts, network definitions and UI settings. Settin
 
 Version 4 adds a map keyed by exact layout name. Creating, changing or deleting a name advances the same SQLite counter as other synced records. Three-way merge compares each name with the encrypted base. Conflicting additions, divergent edits and delete/edit conflicts block the whole sync. A pre-v4 record has no knowledge of layouts. An empty v4 map can propagate deletions. The local marker remembers v4 after applying it, including an outgoing-only sync. A known v4 base rejects an older remote format. These changes share the transaction that validates the original catalog and updates the encrypted base.
 
-Use a dedicated, user-selected private repository such as `rs-termix-config`. Keep it separate from this source repository. Prefer a GitHub App scoped to one repository. GitHub sign-in, gateway sign-in and vault unlock are three independent checks. Provide recovery export and device revocation. Losing the only decryption secret makes that encrypted data unrecoverable.
+Use a dedicated, user-selected private repository such as `rs-termix-config`. Keep it separate from this source repository. Prefer a GitHub App scoped to one repository. GitHub sign-in, gateway sign-in and vault unlock are three independent checks. Recovery export and device revocation are **planned**. Losing the only decryption secret makes that encrypted data unrecoverable.
 
 1. Save each local edit with its stable ID and durable pending change in the same SQLite transaction.
 2. Fetch the remote revision, validate the envelope, decrypt on the runtime and compare the full common ancestor, local state and incoming state. Check version and bounds before accepting records.
 3. Merge independent edits and identical changes. Present divergent edits and edit/delete conflicts for resolution. The initial library works at record granularity. Future field-level merging must preserve coupled values such as endpoint and identity.
-4. Include explicit tombstones once records are synced incrementally. Until then a missing ID represents deletion only in a validated, complete snapshot with a known base.
+4. A missing ID represents deletion only in a validated, complete snapshot with a known base.
 5. Publish one encrypted snapshot or one atomic Git tree commit, conditional on the expected revision. If the reference moved, fetch and re-plan. Never force-push sync data. Record the new base only after verified publication or successful local application.
 6. Apply incoming changes transactionally, map device-specific key references and show what changed. Never auto-connect, start a tunnel, trust a new key or run an imported script. Recovery from an interrupted publication must reconcile both sides.
 
-Use a maintained implementation of [age](https://age-encryption.org/) for the initial snapshot. The remote service can still observe file sizes, commit history and timing. Encryption alone does not prevent replay of old snapshots. Store the last confirmed revision and surface unexpected history rewrites. Consult [GitHub repository contents](https://docs.github.com/en/rest/repos/contents) and [Git references](https://docs.github.com/en/rest/git/refs) when implementing revision checks.
+Snapshots are encrypted with [age](https://age-encryption.org/). The remote service can still observe file sizes, commit history and timing. Encryption alone does not prevent replay of old snapshots. Writes are conditional on the observed revision ([repository contents API](https://docs.github.com/en/rest/repos/contents)).
 
 ## 4. AI and MCP from the first release
 
@@ -244,24 +250,17 @@ The assistant is a user of the same operations as the UI. The first safe capabil
 | MCP server | Local stdio counts with optional host listing and search | Authenticated remote tools and scoped jobs |
 | MCP client | Curated external tools for built-in chat | Explicit per-server permissions, limits and disconnect controls |
 
-The [provider plan](AI-MCP.md) describes the current single-message design. Preview and MCP share the same SQL counts projection. CLI processes start only on send, and browser callers need an explicit runtime flag.
+The [AI and MCP guide](AI-MCP.md) describes the current single-message design. The `Further work` column and the MCP client row are **planned**. Preview and MCP share the same SQL counts projection. CLI processes start only on send, and browser callers need an explicit runtime flag.
 
 Do not extract subscription tokens from other apps. Keep provider keys and credentials out of the renderer. Official runners may have their own native tools and filesystem access. App-level MCP scopes do not constrain an unrestricted process. Isolate runners and show their effective capabilities.
 
-Use the [official Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk). Pin and test supported [transport revisions](https://modelcontextprotocol.io/specification/latest/basic/transports). Local stdio reserves stdout for protocol frames. Remote Streamable HTTP requires [MCP authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization), audience checks, scoped tokens, origin checks, revocation, rate limits and TLS.
+The MCP server uses the [official Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk) over local stdio, with stdout reserved for protocol frames. Remote Streamable HTTP is **planned** and requires [MCP authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization), scoped tokens, origin checks, revocation, rate limits and TLS.
 
-Start with `list_hosts`. Add typed host details, file listing, bounded reads, proposed edits, transfer plans, job status/output/cancel, approved snippets and tunnel controls. Long work returns a job ID. Treat unrestricted command execution as a privileged capability. Never classify arbitrary shell text as safe using a prefix list. A client cannot approve its own operation.
+Further tools (file listing, bounded reads, proposed edits, job status and cancel) are **planned**. Treat unrestricted command execution as a privileged capability. Never classify shell text as safe by a prefix list. A client cannot approve its own operation.
 
-## 5. Daily workflows and transfers
+## 5. Tunnels and VPN
 
-- **Workspace** — folders, tags, pins, fast search, a command palette, tabs and resizable splits. Show session origin and host identity even when two panes have the same display name.
-- **Shortcut** — host ID, remote working directory, optional snippet ID and explicit parameters. The same bookmark opens the shell or file manager. Preview scripts and their effects before execution.
-- **Drop a file or folder** — choose the runtime, host and path. Inspect destination metadata, estimate size and show conflicts before moving data.
-- **Resolve collisions** — for files offer skip, replace and keep both. For directories distinguish merge from replacing the entire tree, with a removal preview and separate confirmation.
-- **Transport** — default to recursive SFTP. Use archive streaming when both ends support it. Show the selected mode, preserve relative layout, and fall back without silently changing overwrite policy. Add SCP compatibility where needed.
-- **Extract safely** — stage under the chosen root, reject absolute paths, traversal and escaping symlinks, bound expanded size, verify contents and recheck destination changes. Rename atomically where possible. Report partial results for merges and retain rollback information when available.
-- **Tunnels** — the [Network manager](NETWORK.md) supervises each reviewed local, reverse or SOCKS forward, on a pooled engine connection with reconnect or, for system hosts, one foreground OpenSSH client. It checks the saved endpoint and revision, requests loopback binds, handles conflicts and reaps children on stop. API launches require terminal opt-in. Connections belong to the runtime independently of SSH terminal tabs.
-- **VPN** — OpenVPN and the OpenConnect family, as below. Browser access to VPN activation always needs `--enable-vpn`.
+The [Network manager](NETWORK.md) supervises each reviewed local, reverse or SOCKS forward, on a pooled engine connection with reconnect or, for system hosts, one foreground OpenSSH client. It checks the saved endpoint and revision and requests loopback binds. Forwards are independent of terminal tabs. Browser launches need `--enable-terminal`, and browser VPN activation needs `--enable-vpn`.
 
 ### VPN modules
 
@@ -285,6 +284,8 @@ Questions go through the SSH prompt broker. Automatic attempts are silent: they 
 
 ## 6. Delivery and performance
 
-The manual [package workflow](../.github/workflows/desktop.yml) publishes standalone executables for Windows x64, Linux x64 and both Mac architectures. The same executables ship in a Windows ZIP, Linux tarball, Debian/Ubuntu `.deb`, Fedora `.rpm` and macOS app bundles. A single `SHA256SUMS` covers all ten downloads. Preview builds are unsigned. The beta still needs installers, signing, notarization, updates, and gateway deployment. Mobile follows desktop and web, with a feasibility spike for keyboard input, file pickers, biometrics and suspend/resume.
+The manual [package workflow](../.github/workflows/desktop.yml) builds executables and packages for Windows x64, Linux x64 and both Mac architectures: a Windows ZIP, a Linux tarball, `.deb`, `.rpm` and macOS app bundles, with a `SHA256SUMS`. Its mode chooses build only, draft, prerelease or release. The builds are unsigned. Signing, notarization, updates and gateway deployment are **planned**. Mobile follows desktop and web.
 
-The release budgets for the local desktop are **under 500 ms to an interactive host list**, **under 50 MB idle RSS for the process tree**, **under 30 MB for the stripped executable including the browser UI**, and **near-zero idle CPU**. MB here means 1,000,000 bytes. Measure the launch through a host action and its visible response. Report median, p95, tail misses, catalog size, host OS, hardware, runtime duration and build revision. Record remote sessions and browser costs separately. See [verification](VERIFICATION.md) for the evidence and test limitations.
+The release budgets for the local desktop are **under 500 ms to an interactive host list**, **under 50 MB idle RSS for the process tree**, an executable of **at most 42 MB** including the browser UI, and **near-zero idle CPU**. MB means 1,000,000 bytes.
+
+The size target is missed: the Linux release executable measured **44,144,360 bytes**, before the last desktop screens were merged. Startup, memory and idle CPU were not measured for 0.4.0. [Verification](VERIFICATION.md) holds the evidence and its limits.

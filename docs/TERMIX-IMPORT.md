@@ -6,10 +6,14 @@ The importer reads a JSON file. It never connects to Termix, changes its databas
 
 1. In the Termix Hosts panel, open **Import / Export** and choose **Export**. Select the hosts to migrate. Choose a share or credential-free export for profiles only. To migrate keys, choose an export that includes credentials and handle the file as a secret. Include connection details, folders, tags, pin state and routing information so rs-termix can recognize unsupported routes.
 2. Save the export outside any source or sync repository. Check that the SSH usernames you need are present. Termix can include decrypted private keys and passwords when credentials are selected. See the [official export guide](https://docs.termix.site/guide/import-export/).
-3. Start the [local preview](../README.md#run-the-local-preview). Open **Import**, choose or drop the JSON file and review the eligible hosts, skipped count and warnings. Key import is off by default. Enable it explicitly to preview available keys for both new profiles and identical existing profiles missing a key. Only confirm if the addresses, usernames and ports look right.
-4. Check the resulting catalog and test one non-production connection. On first contact, compare the host key fingerprint with a trusted source before accepting it. Passwords are not imported: enter them when asked or in **Edit Host**, where you can choose to remember them on this device. Migrate the rest after this check passes.
+3. Start rs-termix ([README](../README.md)) and open the import:
+   - Desktop: in the hosts panel, open **More host actions**, choose **Import Termix**, then **Choose Termix JSON export**.
+   - Web: choose **Import from Termix** in the side rail, or **Import Termix** under **More host actions** in the hosts panel. Drop the file on the page or browse for it.
 
-The browser submits the selected file to the local Rust process for both preview and apply. The importer stores allowed profile fields and, only with explicit opt-in, validated private keys encrypted on this device. Neither the AI assistant nor GitHub sync receives the raw file. A credential-free export minimizes what passes through browser and process memory. Treat terminal output and preview reports as private because they include connection metadata.
+   Key import is off by default. To include keys, turn on **Include SSH keys** (desktop) or **Include supported SSH private keys from this export** (web) before you choose the file. Changing it drops the preview, so choose the file again. Review the eligible hosts, skipped count and warnings. Confirm with **Import** only if the addresses, usernames and ports look right. **Cancel preview** writes nothing.
+4. Check the resulting catalog and test one non-production connection. On first contact, compare the host key fingerprint with a trusted source before accepting it. Passwords are not imported: enter them when asked or in **Edit host**, where you can choose **Remember on this device**. Migrate the rest after this check passes.
+
+In the browser, the file is sent to the local rs-termix process for the preview and again for the import. The desktop app reads it itself. The importer stores allowed profile fields and, only with explicit opt-in, validated private keys encrypted on this device. Neither the AI assistant nor GitHub sync receives the raw file. A credential-free export minimizes what passes through browser and process memory. Treat terminal output and preview reports as private because they include connection metadata.
 
 ## Try it without real hosts
 
@@ -46,9 +50,9 @@ On a fresh database the first command reports one candidate. The second shows an
 
 ## Import keys or repair an earlier import
 
-A successful profile import does not prove that authentication is configured. If `ssh -i a.pem user@host` works but the imported profile is rejected (`The server rejected the sign-in`, or `Permission denied (publickey)` with system OpenSSH), open **Edit Host** and attach that same private key, then save. Check the server, SSH username and port against the working command. rs-termix does not search your filesystem or read paths contained in an export.
+A successful profile import does not prove that authentication is configured. If `ssh -i a.pem user@host` works but the imported profile is rejected (`The server rejected the sign-in`, or `Permission denied (publickey)` with system OpenSSH), open **Edit host**, choose **Private key**, attach that same key and save. Check the server, SSH username and port against the working command. rs-termix does not search your filesystem or read paths contained in an export.
 
-Alternatively, reimport a Termix JSON export containing the key with key import enabled. The preview counts keys for new profiles, keys for matching profiles missing a key, existing attached keys, and unavailable keys. Confirming can repair matching profiles without creating duplicate profiles or changing their metadata. Matching uses address (case insensitive), port and the exact username. Profile names are never used to select credentials or destinations. Existing keys are retained. To replace an existing key, use **Edit Host** explicitly.
+Alternatively, reimport a Termix JSON export containing the key with key import enabled. The preview counts keys for new profiles, keys for matching profiles missing a key, existing attached keys, and unavailable keys. Confirming can repair matching profiles without creating duplicate profiles or changing their metadata. Matching uses address (case insensitive), port and the exact username. Profile names are never used to select credentials or destinations. Existing keys are retained. To replace an existing key, use **Edit host**.
 
 For the CLI, add `--include-keys` to both preview and apply:
 
@@ -57,7 +61,7 @@ For the CLI, add `--include-keys` to both preview and apply:
 ./target/release/rs-termix --db /tmp/rs-termix-trial.sqlite3 import /tmp/export-with-keys.json --include-keys --apply
 ```
 
-Without `--apply`, preview does not save profiles, keys or a device encryption key. With `--apply` alone, only profiles are imported. An unavailable key may be missing, invalid, ambiguously linked, or unable to be saved on this device. Other eligible profiles can still import. Attach unavailable keys in **Edit Host**. Passwords, key passphrases and sudo passwords are never migrated. A protected key asks for its passphrase when connecting. Legacy PEM keys encrypted with AES-256 and encrypted `EC PRIVATE KEY` files need conversion with `ssh-keygen -p`, or system OpenSSH for that host. Keys stay out of reports, host listings and GitHub sync. Another machine needs its own key attachment. Keep the secret export outside source and sync repositories.
+Without `--apply`, preview does not save profiles, keys or a device encryption key. With `--apply` alone, only profiles are imported. An unavailable key may be missing, invalid, ambiguously linked, or unable to be saved on this device. Other eligible profiles can still import. Attach unavailable keys in **Edit host**. Passwords, key passphrases and sudo passwords are never migrated. A protected key asks for its passphrase when connecting. Legacy PEM keys encrypted with AES-256 and encrypted `EC PRIVATE KEY` files need conversion with `ssh-keygen -p`, or system OpenSSH for that host. Keys stay out of reports, host listings and GitHub sync. Another machine needs its own key attachment. Keep the secret export outside source and sync repositories.
 
 ## Compatibility contract
 
@@ -76,7 +80,7 @@ Without `--apply`, preview does not save profiles, keys or a device encryption k
 | Plugin data, account settings, notes, colors, icons, parent links, terminal preferences, scripts, tunnels and history | Outside this importer. Keep the original export until the remaining workflows have been checked |
 | Encrypted backups, raw SQLite, ZIP archives and OpenSSH config | Unsupported. Obtain a supported JSON export from the original application |
 
-Imports are bounded at 16 MiB. Each new profile gets a local UUID. Matching profiles retain their UUID. Applying a batch revalidates it against the current catalog and writes eligible records in one transaction. An invalid row can be skipped while other rows succeed. The report explains the first 20 profile skips by row number. A duplicate profile counts as skipped even when its missing key is imported; use the separate key counts to review authentication changes. An unexpected database failure rolls back the transaction. The UI currently has no batch undo. Rehearse on an isolated database or take a backup with the app closed.
+Imports are bounded at 16 MiB. Each new profile gets a local UUID. Matching profiles retain their UUID. Applying a batch revalidates it against the current catalog and writes eligible records in one transaction. An invalid row can be skipped while other rows succeed. The report explains the first 20 profile skips by row number. A duplicate profile counts as skipped even when its missing key is imported; use the separate key counts to review authentication changes. An unexpected database failure rolls back the transaction. There is no batch undo. Rehearse on an isolated database or take a backup with the app closed.
 
 ## Evidence and future changes
 

@@ -2,7 +2,13 @@
 
 The product target is an independent replacement for a personal Termix deployment. Keep Termix available during migration. Ship the first alpha only when the complete desktop and browser journey below passes. A local development preview is useful earlier.
 
-Use the task IDs in branches, commits and handoffs. Check an item only after its acceptance check passes. For cross-platform work, record the OS and architecture actually tested. The release gates are cumulative. An implementation in a later milestone can land early without advancing the release label.
+Use the task IDs in branches, commits and handoffs. Check an item only after its acceptance check passes. For cross-platform work, record the OS and architecture actually tested.
+
+| Mark | Meaning |
+| --- | --- |
+| `[x]` | Done and checked on Linux x86-64 with synthetic hosts, lab servers or mock transports. Not a claim about Windows, macOS or real services |
+| `[ ]` **Built.** | The code is in 0.4.0. It was not verified on real servers, on Windows and macOS, or both |
+| `[ ]` | Not done, or only the part named is done | The release gates are cumulative. An implementation in a later milestone can land early without advancing the release label.
 
 The [2026-12-24 audit](AUDIT-2026-12-24.md) of commit `90c27c7` is the reference backlog. Its findings describe that commit, and some have since been addressed.
 
@@ -16,6 +22,14 @@ The [2026-12-24 audit](AUDIT-2026-12-24.md) of commit `90c27c7` is the reference
 | M5 | Installable desktop and self-hosted web beta | M4 release gate |
 | M6 | iOS, iPadOS and Android | M5 gateway API and M0 mobile spike |
 | M7 | Optional server tools and VPN integration | M5 security boundary |
+
+## Left to do after 0.4.0
+
+- **Real engines and servers.** The new Files, Docker, server load and one-click plan code has not met a real Docker or Podman engine, FTP or FTPS server, Terraform, Ansible or VPN gateway.
+- **Windows and macOS.** Their code was linted from Linux at most, never run. See the [handoff checklists](HANDOFF-WINDOWS-MACOS.md).
+- **Real use.** The new screens have had no run on a real display, screen reader or touch device. The desktop Files, Docker, dashboard and Projects screens are the newest code and had no review round. Tests do not drive their editor, permissions dialog, Compose or Backups views, server cards or plan view. Windows and macOS code for them was linted only.
+- **Release size.** The first budget was 30 MB; the 0.4.0 work aimed for at most 42 MB with the built-in SSH engine and the terminal core. A Linux release build measured 44.1 MB, before the last screens were added, so both are missed. The finished tree was not measured.
+- **Audit.** Findings not named in the status note of the [audit](AUDIT-2026-12-24.md) are open.
 
 ## M0 · Foundation and feasibility
 
@@ -39,19 +53,16 @@ The [2026-12-24 audit](AUDIT-2026-12-24.md) of commit `90c27c7` is the reference
 - [x] **M1.1a · Schema lifecycle** — apply numbered migrations tracked by `PRAGMA user_version`, back up before an upgrade and refuse a newer schema. Tests on Linux restore a backup and upgrade synthetic preview schemas without losing IDs. Windows and macOS are unverified. [Checks](VERIFICATION.md#storage-diagnostics-sync-holds-and-errors)
 - [ ] **M1.1b · Data directory ownership** — give one running process exclusive ownership of each data directory and define how other processes attach or read. Done so far: `desktop` and `serve` lock their database, and a second desktop launch raises the first window. Other commands do not take the lock.
 - [ ] **M1.2 · Shared operations** — model actor, runtime, host, typed action, scope, decision, result and audit event. Route desktop calls, web, MCP and AI through the same policy. Test denial, expiry, replay and a target that changes after approval.
-- [x] **M1.3a · Desktop** — use in-process Rust services from Slint, without a web server. Show SQLite profiles offline, preview a Termix import, launch authenticated OpenSSH PTYs, and display AI and MCP setup.
+- [x] **M1.3a · Desktop** — use in-process Rust services from Slint, without a web server. Show SQLite profiles offline, preview a Termix import, open authenticated terminals and display AI and MCP setup.
 - [x] **M1.3b.1 · Remembered SSH secrets** — opt in per host to keep a password or key passphrase, bound to the destination and excluded from sync. Cancel a prompt, forget, retarget and delete. Verified on Linux with a test keyring. [Checks](VERIFICATION.md#built-in-ssh-engine)
 - [ ] **M1.3b.2 · OS credential stores** — verify SSH secrets against a real Secret Service, Windows Credential Manager and macOS Keychain, including a locked store, expired access and removal.
 - [x] **M1.3c · Local SSH keys** — add private key paste and file selection to Add Host and Edit Host. Validate and encrypt attachments, bind them to the reviewed destination, exclude them from sync, and verify save, restart, replacement, removal and wrong-key rejection on Linux.
 - [x] **M1.3d · Import SSH identities** — preview and explicitly attach supported keys on import or repair matching profiles. Preserve existing attachments and retry after editing a rejected identity.
 - [ ] **M1.4 · Gateway** — implement self-hosted HTTPS/WSS, login, session expiry, logout and per-user ownership. Reject cross-origin requests and cross-user host IDs. Test reconnect after a browser refresh and distinguish a restarted gateway.
-- [x] **M1.5a · Browser workspace** — build the Classic-style navigation rail, resizable Hosts sidebar, Dashboard and Homepage, Manage editor and command palette. Keep terminal tabs mounted while switching views. Check the local runtime state, keyboard path, import preview and mobile drawer in a browser.
-- [ ] **M1.5b · Desktop and web parity** — mirror workspace behavior across Slint and Svelte. Bring command search, collapsible folder navigation and runtime switching to native. Show the selected runtime and key location alongside connection progress, failure reason and disconnect controls.
-- [x] **M1.5c · Sidebar controls** — reveal navigation labels on hover, collapse and reopen the host panel, preview it without resizing live panes and pin labels on wide screens. Verify native pointer movement, browser keyboard access and touch layout.
-- [x] **M1.5d · Compact workspace** — put host actions in the dashboard rows, condense navigation and editor fields, and keep the active browser tab and its close control visible. Check the native dashboard at 760 × 520 and 1280 × 800, the browser at phone and desktop widths, and the SSH, file, script and tunnel flows on loopback. [Linux checks and measurements](VERIFICATION.md#compact-workspace)
-- [x] **M1.5e · Header and tabs** — expose AI and GitHub account shortcuts in both headers, open tools in closable tabs, retain running terminals while switching tools and show compact controls on narrow screens.
-- [x] **M1.5f · Shared assistant** — group close controls with tab titles and dock an expandable assistant to the right on desktop and web. Preserve the draft when switching tools.
-- [x] **M1.5g · Workspace controls** — align header actions, tab close targets and host shortcuts. Group layout and startup controls, simplify disconnected panes and keep both dividers usable across desktop and web.
+- [x] **M1.5a · Browser workspace** — navigation rail, resizable Hosts sidebar, Dashboard and Homepage, Manage editor and command palette. Terminal tabs stay mounted while switching views.
+- [ ] **M1.5b · Desktop and web parity** — desktop and web share the names and wording of their screens and have a command palette and a folder tree. Open: switch between runtimes from the desktop, and compare the two screen by screen on a real desktop.
+- [x] **M1.5c–g · Workspace controls** — rail labels on hover with pinning, a collapsible host panel, closable tool tabs beside running terminals, AI and GitHub shortcuts in the header and an assistant docked at the right on desktop and web.
+- [ ] **M1.5h · One design kit and app shell** — **Built.** Both front ends have a shared component kit and shell, new hosts panel and host editor, in-app Termix import preview, account, scripts and assistant screens, and questions before closing a session, discarding changes or quitting during work.
 - [x] **M1.6 · MCP discovery** — ship local stdio `list_hosts` over the official Rust SDK. Additional read-only discovery is tracked in M4.6a.
 - [ ] **M1.7 · Assistant** — send one explicitly selected piece of context to a configured provider, propose a read-only operation, approve it and show the result. Prove the denied path sends no extra context and runs no tool.
 - [x] **M1.8a · Manual sync** — implement a preview-first CLI against a private repository. Verify conditional writes, stale local state, conflict rejection and a two-device round trip with a mock transport.
@@ -65,7 +76,7 @@ The [2026-12-24 audit](AUDIT-2026-12-24.md) of commit `90c27c7` is the reference
 
 - [x] **M2.1 · Catalog** — create, edit, filter, pin, search and delete profiles. Support folders, tags and copying a quoted SSH command.
 - [x] **M2.2a · Migration report** — document the [compatibility matrix](TERMIX-IMPORT.md) and show bounded row-specific reasons. Prove importing the same fixture twice creates no duplicates.
-- [ ] **M2.2b · Conflict choices** — add rename and update choices, a dry-run diff and undo by import batch. Recheck the original catalog revision before overwriting anything.
+- [ ] **M2.2b · Conflict choices** — done: an in-app import preview on desktop and web. Add rename and update choices, a dry-run diff and undo by import batch. Recheck the original catalog revision before overwriting anything.
 - [ ] **M2.3 · Linked data** — resolve Termix credential aliases, parent links and jump chains after translating IDs. Flag cycles and missing links. Add opt-in vault migration from supported, unlocked exports only after the vault is tested. Preserve unsupported rows in a local report without raw secrets.
 - [x] **M2.4a · Saved folders** — save up to 64 local SFTP paths per host, reopen in Files or SSH, and preserve the starting folder across a browser reconnect. Verify persistence, endpoint changes, spaces, quotes and Unicode.
 - [x] **M2.4b · One-click scripts** — save local multiline scripts per SSH destination. Preview the exact command, optional directory, up to four inputs and a warning about remote changes. Run once in an independent SSH tab. Test missing inputs, cancellation, changed revisions and reconnect without replay. Termix scripts stay outside the importer.
@@ -75,6 +86,7 @@ The [2026-12-24 audit](AUDIT-2026-12-24.md) of commit `90c27c7` is the reference
 - [x] **M2.5c · Split selected tabs** — select an existing terminal or tool with Shift-click for a native pair or two to four browser panes. Support touch selection in the browser and verify orientation, resizing and live session retention. [Workspace and SSH key checks](VERIFICATION.md#workspace-tabs-and-ssh-keys)
 - [x] **M2.5d · Four-pane workspace** — support four native panes, independent Files and Scripts tabs per host, tab drag, keyboard reorder and named local layouts. Verify four authenticated terminals and offline restore. [Checks](VERIFICATION.md#four-pane-workspace-and-termix-key-repair)
 - [x] **M2.5e · Restore on startup** — opt in separately on desktop and web. Reopen panes offline, preserve assistant visibility and clear the local copy on opt-out. Check that drafts, commands and temporary destinations stay out.
+- [ ] **M2.5f · New terminals** — **Built.** A desktop terminal on its own terminal core ([crates/term](../crates/term/src/lib.rs)) and a web terminal with GPU drawing, both with find, links that ask before opening and 10,000 lines of history on the web. Not run on a real display, clipboard or input method.
 - [x] **M2.6a · Agent and server prompts** — sign in with an SSH agent or answer keyboard-interactive (MFA) questions on desktop and web. Verified on Linux: the agent with an embedded server, PAM prompts with OpenSSH.
 - [ ] **M2.6b · Connection options** — add vault identities, jump hosts, per-host keepalive and local shells. Parse a documented subset of OpenSSH config with an explicit report for unsupported directives. Never execute import-time shell directives.
 - [x] **M2.8 · Save & Connect** — enter a password or PEM key and open terminal, files, tunnels and Docker through the built-in engine on desktop and web. Saved hosts connect in one click, replacing the review in M2.5a except for a changed destination and Quick Connect. First use asks, a changed key is refused and lost connections reconnect without replaying input or scripts. Verified on Linux x86-64 only. [Checks](VERIFICATION.md#built-in-ssh-engine)
@@ -83,17 +95,17 @@ The [2026-12-24 audit](AUDIT-2026-12-24.md) of commit `90c27c7` is the reference
 **Exit check** — migrate a test catalog and use only rs-termix for a day of shell, shortcut and split-pane work. Verify the old installation is untouched and every missing feature is recorded.
 
 ## M3 · File manager, transfers and tunnels
-
-- [x] **M3.1a · File manager** — browse, create folders, upload and download from native and web. Use trusted SFTP by default, with a separate plaintext FTP choice. Test Unicode paths, byte preservation, changed profiles and exclusive creation.
-- [x] **M3.1b · Browser folder navigation** — show clickable path segments and filter the fetched directory before rendering 50 rows at a time. Check mobile sizing and preserve staged selections before upload.
-- [ ] **M3.1c · File operations** — add native paging, breadcrumbs and filtering. Add rename, copy, chmod and delete with confirmation on both surfaces. Test permission errors and broken links.
-- [x] **M3.2a · Drop review** — stage dropped files and folders without remote writes. Let the user choose a saved host, remote directory and protocol before upload.
-- [x] **M3.3a · Conflict actions** — support skip, explicit replacement and cancellation of remaining work. Require confirmation for every FTP write because FTP offers no exclusive create.
+- [x] **M3.1a · File manager** — browse, create folders and files, upload and download from desktop and web. SFTP is the default; FTP is a separate choice that asks before sending a password unencrypted. Test Unicode paths, byte preservation, changed profiles and exclusive creation.
+- [ ] **M3.1a.1 · FTPS and the new file manager** — **Built.** FTPS with certificate checks and pins, a transfer queue, reviews for delete and recursive permissions, and a text editor. No real FTP or FTPS server has been used.
+- [x] **M3.1b · Browser folder navigation** — clickable path segments, a filter and a list that draws only the visible rows.
+- [ ] **M3.1c · File operations** — done on the web: rename, move, permissions and delete with a review. Open: copy on the server, the same checks on a real desktop, and permission errors and broken links against real servers.
+- [x] **M3.2a · Drop upload** — drop files or folders into a folder. The transfer is planned first and conflicts are asked before anything is overwritten.
+- [x] **M3.3a · Conflict actions** — support skip, explicit replacement and cancellation of remaining work. FTP has no exclusive create.
 - [x] **M3.3b · Keep both** — choose a numbered sibling for SFTP file conflicts on desktop and web. Skip occupied names and symlinks, require exclusive creation and lock the destination of a paused batch.
-- [ ] **M3.3c · Full preview** — check available space and preflight the entire tree. Add merge choices. Show a separate deletion list for full directory replacement. Reject stale destinations.
-- [ ] **M3.4 · Transfer engine** — implement recursive SFTP and streamed tar or ZIP where supported. Probe remote capability, stage safely, reject traversal and escaping links, bound extraction, verify results and fall back to SFTP. Test a host with no archive tools.
-- [ ] **M3.5 · Jobs** — queue transfers with progress, cancellation and bounded concurrency. Resume verified partial transfers, report unknown outcomes and offer cleanup after interruptions. Add SCP compatibility for hosts that require it.
-- [x] **M3.6a · SSH tunnels** — save local, remote and dynamic SOCKS profiles, show the listening machine, require review, detect conflicts, supervise OpenSSH and release listeners on normal exit. Verify all three modes against an authenticated loopback echo fixture. See the [Network plan](NETWORK.md).
+- [ ] **M3.3c · Full preview** — check available space on the server and preflight the entire tree. Add merge choices. Show a separate deletion list for full directory replacement. Reject stale destinations.
+- [ ] **M3.4 · Transfer engine** — done: recursive SFTP transfers and folder download as a tar file. Open: unpack on the server where supported, probe remote capability, verify results and test a host with no archive tools.
+- [ ] **M3.5 · Jobs** — done: a queue with progress, cancellation and bounded concurrency. Open: resume of partial transfers, reporting of unknown outcomes after a restart and SCP compatibility.
+- [x] **M3.6a · SSH tunnels** — save local, remote and dynamic SOCKS profiles, show the listening machine, require review, detect conflicts and release listeners on normal exit. The built-in engine is the default and system OpenSSH a choice. Verify all three modes against an authenticated loopback echo fixture. See the [Network plan](NETWORK.md).
 - [x] **M3.6b.1 · Built-in forwarding on Linux** — all three kinds forward through OpenSSH. A changed key is refused, and a denied forward and reconnect are covered with an embedded server. [Checks](VERIFICATION.md#built-in-ssh-engine)
 - [ ] **M3.6b.2 · Platform coverage** — verify client readiness messages, changed keys, denied forwarding and server bind policy on Windows, macOS and Linux with both engines. Test abnormal process termination and handle orphaned workers.
 - [x] **M3.7a · Terminal at destination** — open an interactive SSH session from the SFTP destination or a saved path. Fail closed if changing to the requested directory fails.
@@ -133,7 +145,7 @@ The [2026-12-24 audit](AUDIT-2026-12-24.md) of commit `90c27c7` is the reference
 - [ ] **M5.3 · macOS** — build and test Intel and Apple Silicon targets. Validate entitlements, keychain prompts, signing, notarization and updates on each architecture.
 - [ ] **M5.4 · Gateway** — publish Linux x64 and ARM64 binaries with embedded UI and a container. Verify TLS, proxy headers, WebSocket upgrades, backup and restore, session limits and deployment without Node.
 - [ ] **M5.5 · Web** — validate current Chrome, Firefox, Edge and Safari, including touch layouts, slow networks, paste, large downloads and fresh login after expiry. Keep credentials and session output out of service-worker caches.
-- [ ] **M5.6 · Releases** — generate checksums, dependency notices, an SBOM, signed updates and rollback instructions. Measure performance against the [budgets](ARCHITECTURE.md#6-delivery-and-performance). Document any misses.
+- [ ] **M5.6 · Releases** — generate checksums, dependency notices, an SBOM, signed updates and rollback instructions. Measure performance and size against the [budgets](ARCHITECTURE.md#6-delivery-and-performance). Document any misses.
 
 **Beta gate** — publish a tested platform matrix. A clean machine on each supported target must install, migrate, connect, transfer, update and restore successfully.
 
@@ -148,28 +160,30 @@ The [2026-12-24 audit](AUDIT-2026-12-24.md) of commit `90c27c7` is the reference
 **Exit check** — move between Wi-Fi and cellular during a gateway session, recover it on resume and send a file from another app without losing the original.
 
 ## M7 · Optional extensions
-
-- [ ] **M7.1 · Monitoring** — add opt-in host health and resource views with bounded polling. Measure idle CPU and traffic before enabling any default.
+- [ ] **M7.1 · Monitoring** — **Built.** The dashboard shows a server's load on request, or keeps watching it after you turn **Monitor** on. Not tested against a real server; idle CPU and traffic are not measured.
 - [ ] **M7.2 · Containers and automation** — follow the [Docker and infrastructure plan](INFRASTRUCTURE.md) for local and SSH engines, backup, recovery and reviewed service updates. Treat access to the container socket as privileged.
   - [x] **M7.2a.1 · Docker inspection** — use the selected machine's default engine on desktop and web, list containers and images, read bounded logs and prepare an editable AI diagnosis. See the [operator guide](DOCKER.md).
   - [x] **M7.2b.1 · Image archives** — stream workstation, SSH server or dual copies with SHA-256 checks, review image loads, support cancellation and allow browser downloads on supported clients.
   - [x] **M7.2c.1 · Reviewed actions** — start, stop and restart by container ID, pull a reference or save a single tagged image before pulling. Reject changed targets, failed backups and moved tags during the combined action.
-  - [ ] **M7.2a.2 / b.3 · Recovery qualification** — add capacity and quota checks, test interruption and low disk space with disposable engines, exercise different operating systems, improve progress and add a durable history without secrets.
+  - [ ] **M7.2a.2 / b.3 · Recovery qualification** — done: a free-space warning before a backup. Open: quota checks, interruption and low disk space with disposable engines, different operating systems and a durable history without secrets.
   - [x] **M7.2b.2 · Named volume archives** — stream verified Docker volume copies to one or both destinations, require explicit consent for live writers and restore only to new volumes.
   - [x] **M7.2c.2 · Service updates** — discover single-file Compose services, resolve the tracked tag, pin the reviewed digest, save the running image, replace the selected service and verify health. Support automatic recovery and reviewed manual rollback.
-  - [ ] **M7.2c.3 · Broader recovery** — qualify replicated services and multi-file projects, manage retained images, validate application-specific backups and test reconnect and recovery when an engine goes offline during replacement.
+  - [ ] **M7.2c.3 · Broader recovery** — replicated services and multi-file projects are shown with the reason they cannot be updated. Open: qualify them, manage retained images, validate application-specific backups and test recovery when an engine goes offline during replacement.
+  - [ ] **M7.2d · Docker manager** — **Built.** Engine choice, containers, images, volumes, networks, Compose projects, clean-up, backups, logs, stats and container shells ([guide](DOCKER.md)). No real Docker or Podman engine has run the new code.
 - [x] **M7.3a · OpenConnect profiles and Linux adapter** — edit metadata on desktop and web. Delegate Linux activation to NetworkManager using a temporary per-user connection. Verify argument construction offline and exercise success, failure, cancel and cleanup using a simulated helper.
-- [ ] **M7.3b · Live VPN qualification** — verify authentication agents and supported protocols with a dedicated gateway, test DNS and route restoration on disconnect, handle crash recovery and confirm OS permission denials. Stage 3 rebuilt the VPN with OpenVPN and OpenConnect backends. On Linux, real tunnels to ocserv and OpenVPN servers passed in Debian 12 and 13 containers, apart from two unsteady bookworm cases ([results](VERIFICATION.md#vpn-stage-3)). Open: vendor gateways, desktop authentication agents, a real desktop session, systemd-resolved, IPv6 and SELinux enforcing.
+- [ ] **M7.3b · Live VPN qualification** — done on Linux: real tunnels to ocserv and OpenVPN servers in Debian 12 and 13 containers, apart from two unsteady bookworm cases ([results](VERIFICATION.md#vpn-stage-3)). Open: authentication agents, vendor gateways, a real desktop session, DNS and route restoration with systemd-resolved, IPv6, SELinux enforcing, crash recovery and OS permission denials.
+- [x] **M7.3b.1 · One-click connect** — OpenVPN and OpenConnect profiles, added as a server or an imported `.ovpn` file, connect with one switch on desktop and web. Linux containers only.
 - [x] **M7.3c.1 · Windows and macOS VPN preview** — use a per-session helper for the tunnel, native credential stores, verified peer fingerprints, reconnect and forget in desktop and web. Keep credentials and trust device-local. See [setup](NETWORK.md#connect-a-system-vpn). The stage 3 changes for these systems, including OpenVPN, are built but not verified: nothing there has been run.
 - [ ] **M7.3c.2 · Signed helper qualification** — sign and verify the Windows and macOS helpers, exercise real UAC and administrator approval and test live VPN routing, DNS and crash recovery on Windows and both Mac architectures.
 - [x] **M7.3c.3 · VPN setup preview** — [build installers](../packaging/README.md#vpn-setup-preview) with OpenConnect, register Windows and macOS on-demand services at install, and install Linux NetworkManager dependencies in the same package transaction. Probe setup without contacting a gateway. Preserve portable builds. The stage 3 OpenVPN bundling on Windows and macOS is built but not verified.
 - [ ] **M7.3c.4 · Distribution review** — verify source and notice coverage for every bundled component, including the Windows runtime DLLs. Test a signed installer upgrade and removal on each supported desktop before enabling distribution.
-- [x] **M7.3d · Simple Linux VPN sign-in** — add GlobalProtect by default, username and password entry, explicit certificate decisions and disconnect on desktop and web. Verify login with real OpenConnect against a loopback portal and isolate NetworkManager requests on a private test bus. Keep live routing qualification in M7.3b.
+- [x] **M7.3d · Simple Linux VPN sign-in** — GlobalProtect with username and password entry, explicit certificate decisions and disconnect on desktop and web. Verified with real OpenConnect against a loopback portal. Live routing qualification stays in M7.3b.
 - [x] **M7.3e · Remembered VPN login** — opt in to saving the password and verified fingerprints independently in the Linux OS keyring. Reconnect or forget on desktop and web. Test restart, certificate replacement, failed login and keyring availability with a private Secret Service. Keep credentials and trust out of sync.
 - [ ] **M7.4 · Parity review** — compare the current Termix core and selected plugins against the user's actual workflows. Track gaps, demand and operating cost independently before accepting each extension.
 - [ ] **M7.5 · Infrastructure projects** — follow the [Projects guide](PROJECTS.md) and [workflow plan](INFRASTRUCTURE.md#3--a-visual-workflow-across-tools).
   - [x] **M7.5a.1 · Folder and GitHub sources** — local checkouts, SQLite recent paths, inert discovery, visual fields and source, before/after review, guarded saves and AI drafts on desktop and web.
-  - [x] **M7.5b.1 · Local Terraform** — review init and validation, inspect redacted plan actions, recheck inputs and saved plan bytes before a separately approved apply.
+  - [x] **M7.5b.1 · Local Terraform** — review init and validation, inspect redacted plan actions, recheck inputs and saved plan bytes before a separately approved apply. Checked with stand-in tools.
+  - [ ] **M7.5b.3 · One-click plan** — **Built.** After you trust a project once, one click runs init when needed and plans; apply still needs its own approval. Not run with a real Terraform.
   - [x] **M7.5c.1 · Local Ansible controller** — review syntax and check runs with inventory, limit and tags, show numeric recap, require a matching check before a live run.
   - [x] **M7.5a.3 · Run output and control** — show redacted tool output, cancel a run and report installed tools on desktop and web. Verified on Linux with stand-in tools.
   - [ ] **M7.5a.4 · Cancellation on other platforms** — verify stopping a tool on Windows and macOS.

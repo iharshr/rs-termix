@@ -13,24 +13,15 @@ Conventions used here:
 
 1. Verified: everything so far was built and tested on Linux x86_64 only (the `AGENTS.md` verification list).
 2. Not verified: no Windows or macOS code in this work has been run, and none has been compiled on its own system (item 3 covers one cross-check from Linux). Every Windows and macOS command and expectation in this document comes from reading source, scripts and workflows.
-3. Cross-compile check from Linux (`cargo check`, logs in `~/.cache/rs-termix-agents/cross-check/` on the Linux machine): `x86_64-pc-windows-gnu` **passes** (`exit=0`) after the MinGW cross compiler was installed, with rustc 1.101.0. `x86_64-pc-windows-msvc` and `aarch64-apple-darwin` still end with `exit=101` in the C build scripts of `ring v0.17.14` and `libsqlite3-sys v0.30.1`, because the Linux host has no MSVC or Apple C toolchain; those failures are not product bugs. `x86_64-apple-darwin` was not attempted.
+3. Cross-compile check from Linux (`cargo check`): `x86_64-pc-windows-gnu` **passes** (`exit=0`) after the MinGW cross compiler was installed, with rustc 1.101.0. `x86_64-pc-windows-msvc` and `aarch64-apple-darwin` still end with `exit=101` in the C build scripts of `ring v0.17.14` and `libsqlite3-sys v0.30.1`, because the Linux host has no MSVC or Apple C toolchain; those failures are not product bugs. `x86_64-apple-darwin` was not attempted. On each test machine, build the checkout as the [README](../README.md) says.
 4. What that shows: the whole `rs-termix` runtime, including its `cfg(windows)` code, type-checks for Windows (GNU flavour) with two warnings, both `unused_mut` on a `DirBuilder` that only Unix configures (`crates/runtime/src/ai/runners.rs:117`, `crates/runtime/src/projects/files.rs:316`). `clippy -D warnings` on Windows would fail on those until they are fixed. It was a type check only: nothing was linked or run, and the MSVC flavour, which the real installer uses, was not checked. For macOS only `rs-termix-sync` was type-checked; there is no compile evidence for the macOS code.
 5. Unknown: whether the MSVC build links, whether macOS compiles at all, whether `clippy -D warnings` passes on code Linux never lints, and all runtime behaviour (console, keyring, ConPTY, agent, VPN helper and service, installers). Hosted CI has Windows and macOS jobs defined (`desktop.yml`, `vpn-platforms.yml`), but there are no run results for the current working tree.
 6. Stage 3 update (2026-12-25, after items 3 to 5 were written): the VPN was rebuilt with OpenVPN and OpenConnect backends. The Windows code got a compile-and-lint for the GNU target and the macOS code a type-check and lint with stand-in C tools. Nothing was linked or run on either system. Real tunnels ran only in Linux containers ([results](VERIFICATION.md#vpn-stage-3)). Do not treat any Windows or macOS VPN behaviour as verified until the steps here pass.
 
 ## 2. Getting the code onto the other machine
 
-All of the work is uncommitted on branch `m1-foundation-hardening` on the Linux machine (about 95 modified and about 33 untracked files on top of commit `90c27c7` at the time of writing, and still changing; the branch has no copy on `origin`). The newer packaging is in that working tree, partly as untracked files. Decide how to move it; the options are:
-
-- **Commit and push the branch** when you are ready, then clone on the other machine. This is also the only way to use the hosted-runner workflows in steps W30 and M30.
-- **Carry a patch.** On Linux, `git diff HEAD --binary > work.patch` covers modified tracked files only; untracked files are not included, so copy them separately or use an archive of the whole working tree instead. Apply with `git apply work.patch` on a checkout of `90c27c7`.
-- **Copy the working tree** (archive without `target/` and `apps/web/node_modules/`).
-
-Whichever you choose:
-
-- Make sure untracked files are included, among them `packaging/vpn_bundle.py`, `packaging/windows/drivers.ps1` and the new runtime sources. Steps W28 to W29b and M28 to M29b need them.
-- On Windows, check out with LF line endings (see section 3). A CRLF checkout fails `format:check` on every file.
-- Do not copy `target/`, any SQLite database, recordings, or anything from your real profile.
+The work is in the repository at 0.4.0; check it out on the test machine.
+The checklists below still wait to be run on real Windows and macOS machines.
 
 ## 3. Before you start
 
@@ -439,7 +430,7 @@ Docker tool > synthetic host over SSH, with each engine
 
 Expected: containers and images listed with no console flashes; with Docker Desktop stopped, a clear "engine not running" style message and no hang. With `docker.exe` off PATH but present under `%ProgramFiles%\Docker\Docker\resources\bin`, record whether it is found. There is no direct named-pipe client: everything goes through the docker CLI's default context.
 
-**W24. Projects and AI runners (optional, same pass).** With `terraform.exe` and Git for Windows installed, open the Projects tool. Expected: terraform and git show a version; ansible shows as not installed (there is no native Windows build). Open a folder holding a tiny config that uses only built-in resources (`terraform_data`), run plan and apply. Note whether the displayed path carries a `\\?\` prefix. Start a long apply and press Cancel: record how long it takes and whether terraform provider processes remain in Task Manager. **Expected weakness:** cancel kills only `terraform.exe` itself, and an apply may wait the full grace period first. AI runners are detected only as native `.exe` installs; npm `.cmd` shims are not run, by design.
+**W24. Projects and AI runners (optional, same pass).** With `terraform.exe` and Git for Windows installed, open the Projects tool. Expected: terraform and git show a version; ansible shows as not installed (there is no native Windows build). Open a folder holding a tiny config that uses only built-in resources (`terraform_data`), run plan and apply. Note whether the displayed path carries a `\\?\` prefix. Start a long apply and press **Cancel run**: record how long it takes and whether terraform provider processes remain in Task Manager. **Expected weakness:** cancel kills only `terraform.exe` itself, and an apply may wait the full grace period first. AI runners are detected only as native `.exe` installs; npm `.cmd` shims are not run, by design.
 
 **W25. VPN, portable build.** Needs OpenConnect-GUI, an administrator account, a local console session and your own test gateway. A portable copy starts a VPN only from a folder that only administrators can change, so copy the release executable into one first (from an administrator shell, for example `C:\Program Files\rst-portable\`).
 
@@ -492,12 +483,12 @@ cargo build --release --locked -p rs-termix --target x86_64-pc-windows-msvc
 python packaging/package.py --target x86_64-pc-windows-msvc --platform windows-x64
 ```
 
-Expected: `rs-termix-0.3.1-windows-x64.exe`, `rs-termix-0.3.1-windows-x64.zip` and `SHA256SUMS` in `target\packages`. Not verified: the script runs `rs-termix.exe --db <tmp> hosts` and needs `[]` on stdout from a GUI-subsystem build. Capture: the script's error text if the smoke check fails.
+Expected: `rs-termix-0.4.0-windows-x64.exe`, `rs-termix-0.4.0-windows-x64.zip` and `SHA256SUMS` in `target\packages`. Not verified: the script runs `rs-termix.exe --db <tmp> hosts` and needs `[]` on stdout from a GUI-subsystem build. Capture: the script's error text if the smoke check fails.
 
 **W28. Installer build.** Run it once before editing `dependencies.json`:
 
 ```powershell
-python packaging/vpn_windows.py --binary target\x86_64-pc-windows-msvc\release\rs-termix.exe --version 0.3.1 --output target\setup.exe
+python packaging/vpn_windows.py --binary target\x86_64-pc-windows-msvc\release\rs-termix.exe --version 0.4.0 --output target\setup.exe
 ```
 
 **EXPECTED TO FAIL today:** it stops with the list of 20 placeholders (section 3). After you have pinned every value, run the same command again. Expected then: `target\setup.exe`, `target\setup-sources.tar.gz` and `target\setup.redistribution-pending.json`. Never run end to end, so a failure in the 7-Zip extraction, `msiexec /a` unpack, driver ZIP layout or signer check is plausible. Capture: the full script output.
@@ -781,9 +772,9 @@ Expected: a response; nothing listening after stop. Repeat with each engine.
 cargo test --locked -p rs-termix --bin rs-termix projects::
 ```
 
-The automated run does not test process-group teardown on macOS: the cancel and timeout tests are Linux-only (`crates/runtime/src/projects.rs:686-773`). Only the manual Stop check below covers risk 10.
+The automated run does not test process-group teardown on macOS: the cancel and timeout tests are Linux-only (`crates/runtime/src/projects.rs:686-773`). Only the manual cancel check below covers risk 10.
 
-Then run a long Terraform command from the app and press Stop. Expected: tests pass; `pgrep -lf terraform` shows no survivors within about 10 seconds and the UI reports stopped. From a Finder launch note which tools are detected. **Expected gap:** `codex` and `claude` are found only on the Finder PATH or in `~/.local/bin`, so a Homebrew or npm-global install shows as missing; `gh` is found only in `/opt/homebrew/bin` or `/usr/local/bin`.
+Then run a long Terraform command from the app and press **Cancel run**. Expected: tests pass; `pgrep -lf terraform` shows no survivors within about 10 seconds and the UI reports stopped. From a Finder launch note which tools are detected. **Expected gap:** `codex` and `claude` are found only on the Finder PATH or in `~/.local/bin`, so a Homebrew or npm-global install shows as missing; `gh` is found only in `/opt/homebrew/bin` or `/usr/local/bin`.
 
 **M24. VPN, portable. Disposable Mac or VM, MacPorts OpenConnect, your own test gateway.**
 
@@ -843,14 +834,14 @@ MACOSX_DEPLOYMENT_TARGET=12.0 cargo build --release --locked -p rs-termix --targ
 python3 packaging/package.py --target aarch64-apple-darwin --platform macos-arm64
 ```
 
-Expected: `rs-termix-0.3.1-macos-arm64`, the matching `.tar.gz` holding `rs-termix.app`, and `SHA256SUMS` in `target/packages`.
+Expected: `rs-termix-0.4.0-macos-arm64`, the matching `.tar.gz` holding `rs-termix.app`, and `SHA256SUMS` in `target/packages`.
 
 **M28. VPN pkg build.**
 
 ```sh
 brew install openconnect openvpn
 brew info --json=v2 --formula openvpn
-python3 packaging/vpn_macos.py --binary target/aarch64-apple-darwin/release/rs-termix --version 0.3.1 --output target/setup.pkg
+python3 packaging/vpn_macos.py --binary target/aarch64-apple-darwin/release/rs-termix --version 0.4.0 --output target/setup.pkg
 ```
 
 Expected: `target/setup.pkg`, `target/setup-sources.tar.gz` and one JSON line with `minimum_macos` and `architecture`; record both values (the minimum may be well above 12.0 because of Homebrew bottles). **Fails by design** with "Homebrew has OpenVPN X; this package pins 2.7.10" if Homebrew's stable version differs. Never run, so a dylib relocation failure ("Unresolved dependency", "External dependency after relocation") is plausible.
@@ -953,7 +944,7 @@ Ranked by how likely the code is wrong and how much breaks if it is. Paths are r
 1. `vpn_windows.py` has never run end to end (the placeholder gate stops it), and the pinned artefacts carry layout assumptions that are documented only in code.
 2. Both check scripts are gated to hosted runners and destructive; there is no scripted installer check for a personal machine.
 3. The packaging bundles OpenVPN, `ovpn-dco` and `tap-windows6`, and the runtime now has OpenVPN code for Windows and macOS. That code has never run, so W29b and M29b are its first use.
-4. `packaging/windows/NOTICES.md:51` still shows `--version 0.1.0`; the crate is at 0.3.1.
+4. `packaging/windows/NOTICES.md:51` still shows `--version 0.1.0`; the crate is at 0.4.0.
 
 ## 7. What to bring back
 

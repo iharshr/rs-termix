@@ -8,7 +8,7 @@
 - Saving, import and sync never start a connection. The only automatic start is one VPN that you mark **Connect when rs-termix starts**.
 - A tunnel or VPN belongs to the running rs-termix process. It stops when that process exits.
 
-The VPN described here is in the source tree only. It is not in a published release.
+This guide describes version 0.4.0. v0.3.1 and earlier releases do not have the VPN screens described here.
 
 ## Using Network
 
@@ -63,7 +63,7 @@ Then choose **Save** or **Save & Connect**. On Linux, "all traffic" is preselect
 
 ### The switch and what the row says
 
-One switch per VPN turns it on and off. A click while it is busy cancels.
+One switch per VPN turns it on and off. A click while it is busy cancels. The row's **More** menu has **Edit**, **Connect on launch**, **Reconnect automatically**, **Forget sign-in…** and **Remove…**. Disconnect before you edit or remove.
 
 | Row text | Meaning |
 | --- | --- |
@@ -100,7 +100,7 @@ On Linux a silent server is noticed late. The design value is about 20 seconds. 
 
 **There is no kill switch.** Traffic can leave outside the VPN while it reconnects, and after it has dropped.
 
-**Connect when rs-termix starts** can be set for one VPN on each device. It runs after the window opens, or after `serve --enable-vpn` starts listening. It never asks. Without a saved sign-in the row says that it needs one. rs-termix does not start by itself when you log in.
+**Connect when rs-termix starts** (in the VPN form under **Advanced**, or **Connect on launch** in the row's **More** menu) can be set for one VPN on each device. It runs after the window opens, or after `serve --enable-vpn` starts listening. It never asks. Without a saved sign-in the row says that it needs one. rs-termix does not start by itself when you log in.
 
 ### Window, tray and second launch (desktop)
 
@@ -110,7 +110,7 @@ Under **On this device** on the Network page, **When I close the window** offers
 - **Always keep running**
 - **Quit**
 
-The tray icon shows the state. Its menu has the VPNs (up to eight), **Open rs-termix** and **Quit**, or **Quit and disconnect VPN** when one is active. Quit is also in the window's side menu and on Ctrl+Q (Ctrl+Shift+Q while a terminal has the focus, Cmd+Q on macOS). Without a tray, start rs-termix again to bring the window back. In the default setting and without a tray, a hidden rs-termix quits when the last connection ends.
+The tray icon shows the state. Its menu has the VPNs (up to eight), **Open rs-termix** and **Quit**, or **Quit and disconnect VPN** when one is active. **Quit rs-termix** is also in the window's side rail and on Ctrl+Q (Ctrl+Shift+Q while a terminal has the focus, Cmd+Q on macOS). Without a tray, start rs-termix again to bring the window back. In the default setting and without a tray, a hidden rs-termix quits when the last connection ends.
 
 Only one `desktop` or `serve` process can use a database. A second desktop launch shows the first window. A second `serve` stops with a message.
 

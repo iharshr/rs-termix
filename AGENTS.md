@@ -41,15 +41,22 @@ npm --prefix apps/web ci
 npm --prefix apps/web run format:check
 npm --prefix apps/web run check
 npm --prefix apps/web run build
+python3 -B scripts/tokens.py --check
+npm --prefix apps/web run check:bundle
 cargo fmt --all --check
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo build --locked -p rs-termix
 python3 -B scripts/test-ssh-engine.py target/debug/rs-termix
+CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:kit
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:smoke
+CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:hosts
+CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:import
+CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:dashboard
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:workspace
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:identity
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:terminal
+CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:ssh
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:files
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:scripts
 CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:network
@@ -62,16 +69,26 @@ CHROME_PATH=/usr/bin/google-chrome npm --prefix apps/web run test:ai
 python3 -B -m unittest discover -s packaging -p 'test_*.py'
 ```
 
-Set `CHROME_PATH` to a local Chromium-compatible browser. The terminal smoke test checks system OpenSSH against a loopback fixture that disconnects before authentication, then checks the built-in engine's routes and runs `tests/ssh.mjs`, which uses a mock API for prompts, Save & Connect and changed keys. Set `RS_TERMIX_BINARY` to a standalone copy of the release executable for the catalog and terminal tests. The file and script browser suites use mock transports. For the embedded script UI with authenticated OpenSSH, use `scripts/test-loopback.py BINARY --browser` with the isolated test environment described in verification.
+Set `CHROME_PATH` to a local Chromium-compatible browser. The terminal smoke test checks system OpenSSH against a loopback fixture that disconnects before authentication, then checks the built-in engine's routes and runs `tests/ssh.mjs` (also `test:ssh`), which uses a mock API for prompts, Save & Connect and changed keys. Set `RS_TERMIX_BINARY` to a standalone copy of the release executable for the catalog and terminal tests. The file, script and Docker browser suites use mock transports, the dashboard suite mocks `/api/stats`, and `test:kit` and `test:ssh` serve the UI through Vite and need no binary. For the embedded script UI with authenticated OpenSSH, use `scripts/test-loopback.py BINARY --browser` with the isolated test environment described in verification.
+
+The Rust tests read these variables:
+
+- `RS_TERMIX_SFTP_SERVER`: path of OpenSSH's `sftp-server` for the SFTP tests against the real server. Unset, they look in `/usr/lib/openssh/sftp-server` (Debian, Ubuntu), `/usr/libexec/openssh/sftp-server` (Fedora) and `/usr/lib/ssh/sftp-server`. With none found they print `skipped: no sftp-server is installed` and pass. A set path that cannot be started fails them.
+- `RS_TERMIX_TEST_SHOTS`: a folder for images painted by the desktop window and UI kit tests. Unset, no images are written.
+- `RS_TERMIX_TEST_SHELLS`: more shells, as paths separated by colons, for the tests of the Docker job guard script. Unset, they use `/bin/sh`, bash and dash where installed.
+- `UPDATE_GOLDEN` rewrites the golden files of `crates/term`, and `PIXELS_OUT` names a folder for its pixel images. `TERM_SPEED_FACTOR` relaxes the limits of the ignored speed and memory tests, and `TERM_EXTRAS_ONLY` picks cases of one memory test.
+- Ignored tests need their own setting and fail without it: `RS_TERMIX_TEST_OPENSSH` (`PORT USER PASSWORD KEYFILE` of a disposable OpenSSH server), `RS_TERMIX_TEST_VPN_CLIENT` (`scripts/test-vpn-client.rs` built as a program) and `RS_TERMIX_LIVE_TEST_REPO` (see [verification](docs/VERIFICATION.md#live-encrypted-sync-without-github-cli)).
+
+Some other tests also skip with a message when `dbus-daemon` or `openssl` is missing or they do not run as root.
 
 `scripts/verify-env/run.sh BINARY -- COMMAND` runs a test in a disposable Debian bookworm container with the checkout read-only and no network beyond loopback; build BINARY for bookworm. It needs podman or docker and exits 77 without either. The loopback scripts (`test-loopback.py`, `test-identity.py`, `test-network.py`, `test-docker.py`, `test-compose-ssh.py`, `test-volume-ssh.py`) and `test-ai.py` take `--ssh-engine builtin|system`; run both for SSH changes. [Verification](docs/VERIFICATION.md#reproduce-the-checked-in-linux-tests) has the commands.
 
 For VPN changes, run `python3 -B scripts/test-vpn.py target/debug/rs-termix` (simulated NetworkManager on a private bus) and `python3 -B scripts/test-vpn-lab.py target/debug/rs-termix --client bookworm` and `--client trixie` (real tunnels in rootless podman, needs `/dev/net/tun`; `--case NAME` runs one). Also lint platform code with `cargo clippy --locked -p rs-termix --target x86_64-pc-windows-gnu --all-targets -- -D warnings` and the same for `aarch64-apple-darwin`, which needs stand-in C tools on Linux and links nothing.
 
-`scripts/test-ssh-engine.py` drives the built-in engine against a real OpenSSH server in a container. It needs podman or docker (`RS_TERMIX_CONTAINER` chooses), builds and removes its own image, and exits 77 when neither is installed. It uses generated accounts and keys and a temporary home and database. It does not cover the SSH agent, `MaxSessions` limits or a stalled server; the Rust engine tests in `crates/runtime/src/ssh/tests.rs` cover those against an embedded server.
+`scripts/test-ssh-engine.py` drives the built-in engine against a real OpenSSH server in a container. It needs podman or docker (`RS_TERMIX_CONTAINER` chooses), builds and removes its own image, and exits 77 when neither is installed. It uses generated accounts and keys and a temporary home and database. It does not cover the SSH agent; the Rust engine tests in `crates/runtime/src/ssh/tests.rs` cover it against an embedded server.
 
-Use `python -B scripts/test-identity.py BINARY` on Linux for synthetic per-host Ed25519 and RSA PEM checks. Run `scripts/test-native-ssh.py BINARY OUTPUT --paste-key` with tkinter on a private Xvfb display to add a host, paste a synthetic key and reopen the saved profile. Use separate output directories for `--workspace` (four authenticated PTYs, tab drag, startup opt-in and opt-out, offline restore, one explicit reconnect and two-host drafts) and `--repair` (import a rejected test identity, replace it and retry). The default mode verifies the launch-time identity override.
+Use `python -B scripts/test-identity.py BINARY` on Linux for synthetic per-host Ed25519 and RSA PEM checks. Run `scripts/test-native-ssh.py BINARY OUTPUT --paste-key` with tkinter on a private Xvfb display to add a host, paste a synthetic key and reopen the saved profile. Use a separate output directory for `--repair` (import a rejected test identity, replace it and retry). `--workspace` is not updated for the 0.4.0 window and exits 77 (skipped). The default mode verifies the launch-time identity override.
 
 For Projects, run `python -B scripts/test-projects.py BINARY` in the isolated Linux test environment with Terraform and ansible-playbook on PATH. Run `npm --prefix apps/web run test:projects-live` with the same tool PATH, Chrome and `RS_TERMIX_BINARY` set to a build that embeds the current UI. Keep the real CLI fixtures limited to built-in local Terraform resources and a temporary localhost Ansible inventory. Never execute downloaded projects in CI.
 
-Follow [verification](docs/VERIFICATION.md) for authenticated SSH, native panes, SFTP and performance probes. In the same isolated environment run `python -B scripts/test-network.py BINARY --browser` for SSH forwarding and `python -B scripts/test-docker.py BINARY` for a synthetic local and SSH Docker CLI. Also run `python -B scripts/test-compose-ssh.py BINARY` and `python -B scripts/test-volume-ssh.py BINARY` for updates, health checks and recovery. The real engine fixtures in `scripts/test-docker-engine.py`, `scripts/test-docker-volumes.py` and `scripts/test-docker-compose.py` use disposable GitHub-hosted runners. Use only a fresh, private Xvfb display for the native UI tests. Run `cargo check --locked -p rs-termix --no-default-features` after changes to shared services. Record platform, failures and unverified integrations. Update README and task status together with user-facing behavior.
+Follow [verification](docs/VERIFICATION.md) for authenticated SSH, native panes, SFTP and the other loopback checks. In the same isolated environment run `python -B scripts/test-network.py BINARY --browser` for SSH forwarding and `python -B scripts/test-docker.py BINARY` for a synthetic local and SSH Docker CLI. Also run `python -B scripts/test-compose-ssh.py BINARY` and `python -B scripts/test-volume-ssh.py BINARY` for updates, health checks and recovery. The real engine fixtures in `scripts/test-docker-engine.py`, `scripts/test-docker-volumes.py` and `scripts/test-docker-compose.py` use disposable GitHub-hosted runners. Use only a fresh, private Xvfb display for the native UI tests. Run `cargo check --locked -p rs-termix --no-default-features` after changes to shared services. Record platform, failures and unverified integrations. Update README and task status together with user-facing behavior.

@@ -2,74 +2,74 @@
 
 The desktop and browser share the same Rust runtime. There are two independent ways to use AI.
 
-- **Inside rs-termix**, choose a provider, edit a question and send it. This works without configuring MCP.
-- **Inside an external assistant**, add rs-termix as a local MCP server. The client can then ask the server for inventory information within the scope you choose. This works without an AI key in rs-termix.
+- **Inside rs-termix**, open the assistant, choose a provider, edit a question and send it. This works without MCP.
+- **Inside an external assistant**, add rs-termix as a local MCP server. The client can then ask for inventory information within the scope you choose. This works without an AI key in rs-termix.
 
-## Use a subscription you already have
+## Set up a provider
 
-Sign in on the machine **running rs-termix**. If the official CLI is already signed in to the right account, skip that step. rs-termix starts the installed client on demand. It never asks you to paste a subscription token.
+The assistant is a drawer beside your work. **Provider setup** in it shows what each choice needs. Sign in on the machine **running rs-termix**. rs-termix starts an installed client only on request and never asks for a subscription token.
 
 | Choose | Setup | Usage |
 | --- | --- | --- |
-| Codex | Install the [native CLI](https://developers.openai.com/codex/cli/), run `codex login` and choose ChatGPT. Check with `codex login status`. | [Codex authentication](https://developers.openai.com/codex/auth/) determines plan access and billing. An API-key login may incur API charges. |
-| Claude Code | Install [Claude Code](https://code.claude.com/docs/en/setup), run `claude auth login` and select your Claude account. Check with `claude auth status`. | The [Claude plan rules for print mode](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) apply. Console or other billing arrangements can differ. |
-| DeepSeek | Use a [DeepSeek API key](https://api-docs.deepseek.com/) in the native session or supply `RS_TERMIX_DEEPSEEK_API_KEY` to the runtime. | Separate API billing. The fixed service is `https://api.deepseek.com`. The model defaults to `deepseek-flash`. Set `RS_TERMIX_DEEPSEEK_MODEL` to select another supported model. |
-| Compatible API | Supply `RS_TERMIX_AI_API_KEY` and set `RS_TERMIX_AI_BASE_URL` and `RS_TERMIX_AI_MODEL` to match the service. These existing settings retain their DeepSeek defaults. | Uses the selected provider's HTTPS chat-completions API. Verify the displayed destination before sending. |
+| Codex | Install the [native CLI](https://developers.openai.com/codex/cli/), run `codex login` and choose ChatGPT. Check with `codex login status`. | [Codex authentication](https://developers.openai.com/codex/auth/) sets plan access and billing. An API-key login may incur API charges. |
+| Claude Code | Install [Claude Code](https://code.claude.com/docs/en/setup), run `claude auth login` and select your account. Check with `claude auth status`. | The [plan rules for print mode](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) apply. Other billing arrangements can differ. |
+| DeepSeek | Supply `RS_TERMIX_DEEPSEEK_API_KEY` to the runtime, or enter a session key in the desktop setup. | Separate API billing. The fixed service is `https://api.deepseek.com`. The model defaults to `deepseek-flash`; set `RS_TERMIX_DEEPSEEK_MODEL` for another. |
+| Compatible API | Supply `RS_TERMIX_AI_API_KEY`, `RS_TERMIX_AI_BASE_URL` and `RS_TERMIX_AI_MODEL`, or set them in the desktop setup. The URL and model default to DeepSeek. | The provider's HTTPS chat-completions API. Check the destination before sending. |
 
-Use a secret manager to supply API keys. The native app clears session keys when you change providers or the custom endpoint. The web UI uses the runtime's configuration. A dedicated DeepSeek key never follows edits to a compatible endpoint. The app does not sync provider logins, keys or conversation history through GitHub.
+Use a secret manager for API keys. A dedicated DeepSeek key is never sent to a compatible endpoint. Provider logins, keys and conversations are not synced.
 
-The clients must be native binaries named `codex` and `claude` (with `.exe` on Windows). The runtime checks absolute PATH entries and the user's `.local/bin` directory. It ignores script wrappers. On Unix it rejects binaries with group- or world-writable files or parent directories. Use a trusted install location. Detection confirms a binary is present. It does not verify its publisher, account, plan or quota. Sign out or change accounts using the CLI itself.
+The clients must be native binaries named `codex` and `claude` (with `.exe` on Windows). The runtime searches absolute `PATH` entries and the user's `.local/bin`, ignores script wrappers, and on Unix rejects a binary that other users can write to. Finding a binary does not verify its publisher, account or quota.
 
-For the desktop, launch `rs-termix` and open **AI assistant**. For the browser, allow local clients explicitly.
+For the browser, local clients need their own switch.
 
 ```sh
 rs-termix serve --enable-ai-runners
 ```
 
-Open the private loopback URL printed at startup. Anyone with the authorized session can consume the enabled accounts' usage. Keep the URL private and use this mode on a trusted single-user machine. SSH, Docker, project execution and sync each have separate switches. You can use DeepSeek alone with its key and plain `rs-termix serve`.
+Open the private loopback URL printed at startup. Anyone with that session can use the signed-in accounts, so use it only on a trusted single-user machine. DeepSeek and compatible APIs need no switch.
 
-## A private troubleshooting workflow
+## Ask a question
 
-1. Open **Docker** and prepare a diagnosis, or open **Projects** and prepare a Terraform or Ansible review. You can also start with a blank prompt.
-2. Optional **Preview workspace counts** inserts five saved inventory totals into the editor. Nothing is sent when you preview them. The counts describe saved definitions and say nothing about live connectivity.
-3. Remove secrets and confidential details. Choose the destination and press **Send**. For example, ask “What could cause this container to keep restarting, and which check would you do first?”
-4. Review the reply. No script, tunnel, SSH command or project change is executed from the reply. Use the normal review screens for those actions.
+1. Choose a provider. The drawer shows **Send to** and the destination.
+2. Type a question, or start from **Diagnose with AI** on a [container](DOCKER.md) or **Prepare AI context** (**AI draft →** on desktop) on a [project](PROJECTS.md). **Preview workspace counts in prompt** adds saved inventory counts.
+3. Remove anything confidential, then **Send prompt**. Enter sends and Shift+Enter adds a line.
+4. Review the reply. Nothing in a reply is executed. Use the normal screens to act.
 
-Each message is independent. rs-termix passes the current prompt only, without automatic history, host records, terminal contents, keys or files. It keeps the conversation in memory. **Stop** cancels the local request. **Clear** also removes the transcript and draft. Neither action recalls data already transmitted or reverses charges. The provider's retention and account policies still apply.
+Each prompt is independent: rs-termix passes only the current prompt, not history, host records, terminal contents, keys or files. The browser keeps the last 20 entries in memory. **Stop** cancels the request and **Clear** removes the transcript and draft. Neither recalls data already sent or reverses charges. The provider's retention and account policies apply.
+
+A prompt is limited to 16,000 bytes (the browser box takes 8,000 characters), a reply to 1 MiB, and a local client to 120 seconds. The browser gateway takes one request at a time and never switches provider by itself.
 
 ### What runs
 
-- The [Codex non-interactive CLI](https://developers.openai.com/codex/noninteractive/) runs with a read-only sandbox, ephemeral mode, user configuration ignored, empty MCP configuration and command, app, search and plugin tools disabled. The app leaves the saved CLI sign-in with Codex.
-- The [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) runs in print mode with restricted and safe mode, an empty built-in tool list, strict empty MCP configuration, and session persistence disabled. Administratively managed settings and hooks can still apply.
-- Both receive the prompt over stdin from a private temporary working directory. The runtime limits inherited environment variables and filters out application keys and tokens. These clients can use their own authentication, internal context and network access. The flags are not an OS-level privacy boundary. Review [Anthropic's integration terms](https://code.claude.com/docs/en/legal-and-compliance) before distributing or hosting a product that runs Claude Code.
-- Prompts are capped at 16,000 UTF-8 bytes and raw replies at 1 MiB. The CLI deadline is 120 seconds. HTTPS requests have a 60-second deadline with redirects disabled. The web gateway accepts one assistant request at a time. Failure never silently switches provider.
+- The [Codex non-interactive CLI](https://developers.openai.com/codex/noninteractive/) runs with a read-only sandbox, ephemeral mode, user configuration ignored, empty MCP configuration and its command, app, search and plugin tools disabled.
+- The [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) runs in print mode with restricted and safe mode, no built-in tools, a strict empty MCP configuration and no session persistence. Managed settings and hooks can still apply.
+- Both receive the prompt on stdin from a private temporary folder with a limited environment. They use their own authentication and network access. These flags are not an OS-level privacy boundary. Read [Anthropic's integration terms](https://code.claude.com/docs/en/legal-and-compliance) before you distribute or host a product that runs Claude Code.
 
 ## Connect an MCP client
 
-On desktop open **MCP integration**. In the web app open **Assistant → MCP**. Select the client and leave **Summary only** checked for the smallest scope. Copy the configuration after reviewing both absolute paths.
+Open **MCP · connect your local assistant** in the assistant. The desktop also has **MCP setup** in the sidebar. Choose the client, keep **Summary only** ticked for the smallest scope, check both absolute paths and use **Copy configuration**.
 
-- For [Codex](https://developers.openai.com/codex/mcp/), merge the generated `[mcp_servers.rs-termix]` table into your private Codex `config.toml`. Run `codex mcp get rs-termix`.
-- For [Claude Code](https://code.claude.com/docs/en/mcp), merge the JSON into a private MCP configuration. One option is to store it outside any checkout and pass it with `claude --mcp-config /path/to/private.json`. If using a project's `.mcp.json`, avoid committing local paths. Approve the server in Claude Code only after review.
+- For [Codex](https://developers.openai.com/codex/mcp/), merge the `[mcp_servers.rs-termix]` table into your private Codex `config.toml`. Run `codex mcp get rs-termix`.
+- For [Claude Code](https://code.claude.com/docs/en/mcp), merge the JSON into a private MCP configuration, for example a file outside any checkout passed with `claude --mcp-config`. Do not commit a `.mcp.json` with local paths.
 
-The client starts a separate local stdio process. Paths must work on that machine. Copying a snippet neither installs it nor changes any existing client's permissions. To reduce an existing grant, replace the client configuration and restart its server. To revoke it, remove the entry and stop existing client sessions.
+The client starts its own local process. Copying neither installs anything nor changes an existing grant. To reduce a grant, replace the configuration and restart the server. To revoke it, remove the entry and stop the client's sessions.
 
-| Tool | Available with summary only | Result |
+| Tool | With summary only | Result |
 | --- | --- | --- |
 | `workspace_summary` | Yes | Counts of saved hosts, bookmarks, scripts, SSH tunnels and VPN profiles |
-| `search_hosts` | No | Search by literal name or address, ignoring ASCII case. A query has 1–128 characters. The default limit is 10 and maximum is 50. |
-| `list_hosts` | No | Saved profile metadata for up to 1,000 hosts. Larger results require a narrower search. |
+| `search_hosts` | No | Search by name or address, ignoring ASCII case. A query has 1 to 128 characters. The default limit is 10, the maximum 50. |
+| `list_hosts` | No | Saved profile metadata for up to 1,000 hosts |
 
-Direct `rs-termix mcp` keeps the original metadata access for existing clients. Use `rs-termix mcp --summary-only` for counts. Metadata can include usernames, addresses, ports, folders and tags. Treat profile values as untrusted data. Use a separate catalog to restrict which hosts are visible. Results over 512 KiB fail with a request to narrow the query. These tools cannot open SSH, read files, return script bodies or change state. Existing catalogs open read-only. A missing database is initialized when starting the command.
+`rs-termix mcp` without a flag keeps host metadata access for existing clients. `rs-termix mcp --summary-only` gives counts only. Metadata can include usernames, addresses, ports, folders and tags. Treat those values as untrusted data. Results over 512 KiB fail and ask for a narrower search. All three tools are read only: they cannot open SSH, read files, return script bodies or change anything. A tool that could change something needs its own scoped operation and separate approval.
 
-## Delivery plan
+## Milestones
 
 | Milestone | Deliverable | Acceptance check |
 | --- | --- | --- |
-| M4.4a / M4.5a | Provider choice, on-demand local clients, explicit counts, cancel and error handling | Use synthetic prompts with controlled providers. Verify destination, session cleanup and idle desktop budgets. |
-| M4.6a / M1.9 | Read-only counts and bounded discovery, two client formats and a restricted scope | Have both official clients look up a synthetic host. Reject discovery in summary-only mode. |
-| M4.4b / M4.5b | Streaming, clear account state, model selection, optional short-term conversation context | Explicitly choose what to carry to a new turn. Verify account changes, cancellation and cost visibility with approved test accounts. |
-| M1.7 / M1.2 | One approved diagnostic at a time | Preview a precise target and operation. Denial must send no context. Reject stale approvals and replay. |
-| M4.6 / M4.7 | Individually scoped external MCP tools and optional client connections | Pin the server and tool identity, bound output, separate tool data from instructions, and revoke access on disconnect. |
-| Later | Reviewed script drafts, Compose recovery advice and infrastructure change proposals | Require a fresh independent approval at the existing execution boundary, even after an AI recommendation. |
+| M4.4a / M4.5a | Provider choice, on-demand local clients, explicit counts, cancel and error handling | Synthetic prompts with controlled providers |
+| M4.6a / M1.9 | Read-only counts and bounded discovery, two client formats and a restricted scope | Both official clients look up a synthetic host; summary only refuses discovery |
+| M4.4b / M4.5b | Streaming, clear account state, model selection, optional short conversation context | Explicit choice of what carries over; checks with approved test accounts |
+| M1.7 / M1.2 | One approved diagnostic at a time | Preview a precise target; denial sends nothing; stale approvals are refused |
+| M4.6 / M4.7 | Individually scoped external MCP tools and optional client connections | Pin server and tool identity, bound output and revoke on disconnect |
 
-The next useful diagnostic is a read-only health check for one selected container. The user should be able to inspect the exact query, the resulting local output, and the redacted text before sharing it. See the [roadmap](ROADMAP.md) and [verification report](VERIFICATION.md) for completed checks and outstanding work.
+See the [roadmap](ROADMAP.md) and [verification report](VERIFICATION.md) for completed checks and open work.
