@@ -42,7 +42,9 @@ class Portal(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
-        body = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        # A POST without a body need not send a length.
+        length = int(self.headers.get("Content-Length") or 0)
+        body = parse_qs(self.rfile.read(length).decode())
         self.server.paths.append(path)
         if path.endswith("/prelogin.esp"):
             xml = ("<prelogin-response><status>Success</status>"

@@ -48,53 +48,84 @@ try {
   await page.goto(url);
   await page.getByRole('button', { name: 'Network', exact: true }).click();
   const view = page.locator('.network-view');
-  const button = (name) => view.getByRole('button', { name, exact: true });
-  const status = (name) =>
-    view.getByRole('status').filter({ hasText: name }).waitFor();
-  await button('New profile').click();
-  await view.getByLabel('Profile name').fill('Browser echo');
-  await view.getByLabel('Connection type').selectOption('local');
-  await view.getByLabel('Listening port').fill(String(listen));
-  await view.getByLabel('Target hostname or IP').fill('127.0.0.1');
-  await view.getByLabel('Target port').fill(String(target));
-  await button('Save profile').click();
-  await status('stopped');
-  await button('Review connection').click();
-  const review = await view
-    .getByRole('region', { name: 'Connection review' })
-    .locator('pre')
-    .innerText();
-  assert.ok(
-    review.includes('127.0.0.1:' + listen) &&
-      review.includes('127.0.0.1:' + target),
+  const button = (scope, name) =>
+    scope.getByRole('button', { name, exact: true });
+  const dialog = (name) => page.getByRole('dialog', { name, exact: true });
+  const row = (name) => view.getByRole('listitem', { name, exact: true });
+  const toggle = (name) => row(name).getByRole('switch');
+  // The visible state line; the switch repeats it for screen readers.
+  const shows = (item, text) =>
+    item.getByRole('paragraph').filter({ hasText: text }).waitFor();
+
+  await button(view, 'Add tunnel').click();
+  let form = dialog('Add tunnel');
+  await form.getByLabel('Name', { exact: true }).fill('Browser echo');
+  await form.getByLabel('Type').selectOption('local');
+  await form.getByLabel('Listening port').fill(String(listen));
+  await form.getByLabel('Target host').fill('127.0.0.1');
+  await form.getByLabel('Target port').fill(String(target));
+  await button(form, 'Save').click();
+  await form.waitFor({ state: 'detached' });
+  const echo = row('Browser echo');
+  await shows(echo, /^Stopped$/);
+
+  // The row names both ends of the forward.
+  await echo
+    .getByText(`127.0.0.1:${listen} → 127.0.0.1:${target} through`)
+    .waitFor();
+
+  // Saving on this device counts as the review, so one click starts it.
+  await toggle('Browser echo').click();
+  await shows(echo, /^Running( · |$)/);
+  assert.equal(await page.getByRole('dialog').count(), 0);
+  assert.equal(
+    await toggle('Browser echo').getAttribute('aria-checked'),
+    'true',
   );
   if (screens)
     await page.screenshot({ path: join(screens, 'web-network.png') });
-  await button('Confirm and start').click();
-  await status('running');
   await roundTrip();
-  await button('Stop connection').click();
-  await status('stopped');
-  await button('New profile').click();
-  await view.getByLabel('Profile name').fill('Office VPN');
-  await view.getByLabel('Connection type').selectOption('openconnect');
-  await view.getByLabel('VPN gateway').fill('https://vpn.example.invalid/team');
-  await button('Save profile').click();
+  await toggle('Browser echo').click();
+  await shows(echo, /^Stopped$/);
+  assert.equal(
+    await toggle('Browser echo').getAttribute('aria-checked'),
+    'false',
+  );
+
+  // This server runs without --enable-vpn: a VPN is saved but stays inactive.
+  await button(view, 'Add VPN').click();
+  form = dialog('Add VPN');
+  await form.getByLabel('Server').fill('https://vpn.example.invalid/team');
+  await form.getByLabel('Type').selectOption('anyconnect');
+  await form.getByText('Advanced', { exact: true }).click();
+  await form.getByLabel(/^Name/).fill('Office VPN');
+  assert.equal(
+    await button(form, 'Save & Connect').getAttribute('aria-disabled'),
+    'true',
+  );
+  await button(form, 'Save').click();
+  await form.waitFor({ state: 'detached' });
   await view
     .getByRole('heading', { name: 'Office VPN', exact: true })
     .waitFor();
   await view
-    .getByText(/VPN activation is disabled.*--enable-vpn/)
+    .getByText('VPN is off for this server. Start it with serve --enable-vpn.')
     .first()
     .waitFor();
-  for (const name of [
-    'Review connection',
-    'OS sign-in',
-    'Connect',
-    'Connect VPN',
-  ]) {
-    assert.equal(await button(name).count(), 0);
+  await shows(row('Office VPN'), /^Not connected$/);
+  const vpn = toggle('Office VPN');
+  assert.equal(await vpn.getAttribute('aria-disabled'), 'true');
+  assert.equal(await vpn.getAttribute('aria-checked'), 'false');
+  for (const name of ['Connect', 'Desktop sign-in']) {
+    assert.equal(await button(view, name).count(), 0);
   }
+  await button(view, 'More for Office VPN').click();
+  await page.getByRole('menuitem', { name: 'Edit' }).waitFor();
+  assert.equal(
+    await page.getByRole('menuitem', { name: 'Desktop sign-in' }).count(),
+    0,
+  );
+  await page.keyboard.press('Escape');
   assert.deepEqual(errors, []);
   console.log(
     'Embedded browser forwarded loopback echo and saved an inactive VPN.',
