@@ -3,7 +3,7 @@
   import type { Attachment } from 'svelte/attachments';
   import type { HTMLAttributes } from 'svelte/elements';
   import { TYPING } from './guard';
-  import { contextTarget } from './menu.svelte';
+  import { contextTarget } from './menu-state.svelte';
   import { focusables } from './overlays';
   import { typeahead } from './search';
   import {

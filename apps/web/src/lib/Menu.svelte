@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import MenuPanel from './MenuPanel.svelte';
-  import type { MenuItem } from './menu.svelte';
+  import type { MenuItem } from './menu-state.svelte';
 
   /** Spread these on the button that opens the menu. */
   type TriggerProps = {

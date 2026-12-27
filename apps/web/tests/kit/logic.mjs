@@ -196,6 +196,7 @@ export async function testLogic(server) {
   assert.equal(format.plain('x'.repeat(5000), 10), 'xxxxxxxxx…');
 
   await testClassNames();
+  await testFileNames();
   await testBundle();
 }
 
@@ -215,6 +216,20 @@ async function testClassNames() {
     const style = source.slice(source.indexOf('<style>'));
     assert.doesNotMatch(style, /#[0-9a-f]{3,8}\b/i, `${file}: a raw colour`);
     assert.doesNotMatch(style, /font-size:\s*[\d.]/, `${file}: a raw size`);
+  }
+}
+
+// Windows and macOS ignore letter case, so './menu.svelte' (menu.svelte.ts)
+// would load Menu.svelte there.
+async function testFileNames() {
+  const seen = new Map();
+  for (const file of await readdir('src', { recursive: true })) {
+    const key = file.replace(/(\.svelte)\.[tj]s$/i, '$1').toLowerCase();
+    assert(
+      !seen.has(key),
+      `src/${file} and src/${seen.get(key)} differ only in letter case`,
+    );
+    seen.set(key, file);
   }
 }
 

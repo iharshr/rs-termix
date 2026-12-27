@@ -15,7 +15,7 @@
   import StatusDot from '../lib/StatusDot.svelte';
   import TextInput from '../lib/TextInput.svelte';
   import { bytes, plain } from '../lib/format';
-  import type { MenuItem } from '../lib/menu.svelte';
+  import type { MenuItem } from '../lib/menu-state.svelte';
   import { validName, type Container } from './api';
   import Chart from './Chart.svelte';
   import ObjectList from './ObjectList.svelte';

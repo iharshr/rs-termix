@@ -18,7 +18,7 @@
   import QuickConnect from './hosts/QuickConnect.svelte';
   import Button from './lib/Button.svelte';
   import MenuPanel from './lib/MenuPanel.svelte';
-  import type { MenuItem, Point } from './lib/menu.svelte';
+  import type { MenuItem, Point } from './lib/menu-state.svelte';
   import { toast } from './lib/toast.svelte';
   import { ui } from './state/ui.svelte';
   import type { Host, NewHost, Session, SidebarMode } from './types';

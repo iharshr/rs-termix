@@ -20,7 +20,7 @@
   } from '@lucide/svelte';
   import Hidden from '../lib/Hidden.svelte';
   import { label, type ActionId } from '../lib/keys';
-  import { openMenu, type MenuItem } from '../lib/menu.svelte';
+  import { openMenu, type MenuItem } from '../lib/menu-state.svelte';
   import { searchIndex } from '../lib/search';
   import type { Icon } from '../lib/types';
   import { focusToast } from '../lib/toast.svelte';

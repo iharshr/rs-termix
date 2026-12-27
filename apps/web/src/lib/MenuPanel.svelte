@@ -3,7 +3,7 @@
   import { Check } from '@lucide/svelte';
   import Hidden from './Hidden.svelte';
   import { keyText } from './keys';
-  import type { MenuItem, Point } from './menu.svelte';
+  import type { MenuItem, Point } from './menu-state.svelte';
   import { place, pushOverlay, restoreFocus, type Placement } from './overlays';
   import { typeahead } from './search';
   import { ids } from './types';

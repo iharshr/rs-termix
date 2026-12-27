@@ -6,7 +6,7 @@
   import TextInput from '../lib/TextInput.svelte';
   import { toast } from '../lib/toast.svelte';
   import SshActions from '../SshActions.svelte';
-  import { KEPT, LogView, TAILS, type Line } from './logs.svelte';
+  import { KEPT, LogView, TAILS, type Line } from './log-view.svelte';
   import type { DockerPage } from './page.svelte';
 
   let { page, ids, name }: { page: DockerPage; ids: string[]; name: string } =

@@ -14,7 +14,7 @@ import {
   type Review,
   type Tab,
 } from './api';
-import { Stats } from './stats.svelte';
+import { Stats } from './stat-view.svelte';
 
 export type DetailTab = 'logs' | 'stats' | 'inspect' | 'terminal';
 /** What the shell of the app does for container shells. */

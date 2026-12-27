@@ -27,7 +27,7 @@ export {
   contextTarget,
   openMenu,
   type MenuItem,
-} from './menu.svelte';
+} from './menu-state.svelte';
 export { announce, focusToast, toast } from './toast.svelte';
 export { tip } from './Tooltip.svelte';
 export { slow } from './slow.svelte';

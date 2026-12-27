@@ -11,7 +11,7 @@
   } from '@lucide/svelte';
   import VirtualList from '../lib/VirtualList.svelte';
   import { bytes, dateTime } from '../lib/format';
-  import { contextTarget, type Point } from '../lib/menu.svelte';
+  import { contextTarget, type Point } from '../lib/menu-state.svelte';
   import { permissions, shown, type Row } from './api';
   import type { Column, Folder } from './folder.svelte';
 

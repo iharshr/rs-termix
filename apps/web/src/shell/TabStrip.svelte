@@ -2,7 +2,11 @@
   import { ChevronLeft, ChevronRight, X } from '@lucide/svelte';
   import { tick, untrack } from 'svelte';
   import { match } from '../lib/keys';
-  import { contextTarget, openMenu, type MenuItem } from '../lib/menu.svelte';
+  import {
+    contextTarget,
+    openMenu,
+    type MenuItem,
+  } from '../lib/menu-state.svelte';
   import { pushOverlay } from '../lib/overlays';
   import { tabMark } from '../state/marks';
   import {

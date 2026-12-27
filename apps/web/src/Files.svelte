@@ -29,7 +29,7 @@
   import Skeleton from './lib/Skeleton.svelte';
   import { slow } from './lib/slow.svelte';
   import TextInput from './lib/TextInput.svelte';
-  import { openMenu, type MenuItem, type Point } from './lib/menu.svelte';
+  import { openMenu, type MenuItem, type Point } from './lib/menu-state.svelte';
   import { toast } from './lib/toast.svelte';
   import { bytes, relativeTime } from './lib/format';
   import {
