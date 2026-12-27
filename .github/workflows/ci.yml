@@ -42,7 +42,14 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
+      # Without these the files and notification tests skip themselves and pass.
+      - name: Install the servers that the Rust tests run against
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openssh-sftp-server dbus
       - run: cargo test --locked --workspace
+        env:
+          RS_TERMIX_SFTP_SERVER: /usr/lib/openssh/sftp-server
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo build --locked -p rs-termix
       - name: Test the built-in SSH engine against a disposable OpenSSH server
@@ -116,6 +123,10 @@ jobs:
         working-directory: apps/web
         env:
           CHROME_PATH: /usr/bin/google-chrome
+      - run: npm run test:hosts && npm run test:import && npm run test:dashboard
+        working-directory: apps/web
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
   vpn:
     # Loopback, a private D-Bus and rootless containers only; no real VPN server.
     runs-on: ubuntu-24.04
@@ -126,8 +137,11 @@ jobs:
           persist-credentials: false
       - name: Install VPN test prerequisites
         run: |
+          # The sign-in test reads the plugin's .name file. Its package brings
+          # NetworkManager, which stays stopped: the test has its own on a private bus.
+          sudo systemctl mask NetworkManager.service
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends openconnect openssl dbus python3-dbus python3-gi gir1.2-nm-1.0
+          sudo apt-get install -y --no-install-recommends openconnect network-manager-openconnect openssl dbus python3-dbus python3-gi gir1.2-nm-1.0
       - uses: actions/setup-node@v7
         with:
           node-version: lts/*

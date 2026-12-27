@@ -585,7 +585,11 @@ class Suite:
         check(not prompts, "Docker asked a question")
         names = {(row["kind"], row["name"]) for row in reply["rows"]}
         check(("container", "interop-web") in names, f"rows were {names}")
-        calls = self.server.shell("cat /tmp/docker-calls")
+        self.docker_ran("ed25519")
+
+    def docker_ran(self, user):
+        """The stand-in CLI records its calls in the home of the account that ran it."""
+        calls = self.server.shell(f"cat /home/{user}/docker-calls")
         check("--context default container ls" in calls, "the CLI did not run on the server")
 
     def open_terminal(self, name):
@@ -622,27 +626,109 @@ class Suite:
         finally:
             socket_.close()
 
-    def files(self, name, action, path, data=b"", replace=False):
-        return self.rs.request("POST", "/api/files", {
-            "host_id": self.hosts[name], **self.expected(name), "protocol": "sftp",
-            "action": action, "path": path, "replace": replace,
-            "data": base64.b64encode(data).decode()})
+    def target(self, name):
+        return {"id": self.hosts[name], **self.expected(name)}
+
+    def files(self, name, action, **op):
+        return self.rs.request("POST", "/api/files/v2", {
+            "target": self.target(name), "op": {"action": action, **op}})
+
+    def act(self, row, action, **extra):
+        return self.rs.post(f"/api/files/transfers/{row['id']}", {"action": action, **extra})
+
+    def reached(self, name, row, state):
+        """Wait on the stream that the page follows for the transfer's state."""
+        issued = self.rs.post("/api/files/stream", {"target": self.target(name)})
+        socket_ = WebSocket(self.rs.port, f"/api/stream/{issued['id']}")
+
+        def found():
+            if not socket_.states:
+                return None
+            current = next(r for r in socket_.states[-1]["items"] if r["id"] == row["id"])
+            check(current["state"] == state
+                  or current["state"] not in ("done", "failed", "cancelled"),
+                  f"the transfer is {current}")
+            return current if current["state"] == state else None
+
+        try:
+            socket_.send(issued["ticket"])
+            socket_.until(f"the transfer to be {state}", found)
+        finally:
+            socket_.close()
+
+    def plan_upload(self, name, path, data):
+        folder, file = path.rsplit("/", 1)
+        return self.rs.post("/api/files/transfers", {
+            "target": self.target(name), "kind": "upload", "folder": folder,
+            "entries": [{"path": file, "kind": "file", "size": len(data)}]})
+
+    def send_file(self, row, data, wait=True):
+        """The body of a planned upload. Returns (status, reply).
+
+        `wait` asks again while the transfer waits for its turn; a row that
+        waits for a decision answers the same way and is asked once."""
+        def put():
+            connection = http.client.HTTPConnection("127.0.0.1", self.rs.port, timeout=90)
+            try:
+                connection.request(
+                    "PUT", f"/api/files/transfers/{row['id']}/0", data,
+                    {"Authorization": f"Bearer {self.rs.token}",
+                     "Content-Type": "application/octet-stream", "X-Rs-Termix-Request": "1"})
+                response = connection.getresponse()
+                text = response.read().decode(errors="replace")
+            finally:
+                connection.close()
+            reply = json.loads(text) if text else None
+            queued = wait and isinstance(reply, dict) and reply.get("code") == "transfer-queued"
+            return None if queued else (response.status, reply)
+
+        return wait_for("the upload's turn", put, 90)
+
+    def upload(self, name, path, data, replace=False):
+        row = self.plan_upload(name, path, data)
+        if replace:
+            file = path.rsplit("/", 1)[1]
+            check(row["state"] == "conflict", f"the existing file was not noticed: {row}")
+            self.act(row, "decide", files={file: "replace"})
+        else:
+            check(not row["conflicts"], f"unexpected conflict: {row}")
+        status, reply = self.send_file(row, data)
+        check(status == 204, f"upload returned {status}: {reply}")
+        self.reached(name, row, "done")
+
+    def download(self, name, path):
+        row = self.rs.post("/api/files/transfers", {
+            "target": self.target(name), "kind": "download", "paths": [path]})
+        url = self.act(row, "ticket")["url"]
+        connection = http.client.HTTPConnection("127.0.0.1", self.rs.port, timeout=90)
+        try:
+            connection.request("GET", url)
+            response = connection.getresponse()
+            data = response.read()
+        finally:
+            connection.close()
+        check(response.status == 200, f"download returned {response.status}")
+        self.reached(name, row, "done")
+        return data
 
     def sftp(self):
         path = "/home/ed25519/upload.bin"
         for replace, data in ((False, os.urandom(3 * 1024 * 1024)), (True, os.urandom(70_000))):
-            status, reply = self.files("ed25519", "upload", path, data, replace)
-            check(status == 200, f"upload returned {status}: {reply}")
+            self.upload("ed25519", path, data, replace)
             digest = hashlib.sha256(data).hexdigest()
             remote = self.server.shell(f"sha256sum {path}").split()[0]
             check(remote == digest, "the file on the server differs")
-            status, reply = self.files("ed25519", "download", path)
-            check(status == 200, f"download returned {status}: {reply}")
-            got = hashlib.sha256(base64.b64decode(reply["data"])).hexdigest()
+            got = hashlib.sha256(self.download("ed25519", path)).hexdigest()
             check(got == digest, "the download differs")
-        status, reply = self.files("ed25519", "upload", path, b"x")
+        # Without the decision to replace, nothing is taken.
+        row = self.plan_upload("ed25519", path, b"x")
+        check(row["state"] == "conflict", f"the existing file was not noticed: {row}")
+        status, reply = self.send_file(row, b"x", wait=False)
         check(status == 409, f"an upload without replace returned {status}: {reply}")
-        status, reply = self.files("ed25519", "list", "/home/ed25519")
+        self.act(row, "cancel")
+        remote = self.server.shell(f"sha256sum {path}").split()[0]
+        check(remote == digest, "a refused upload changed the file")
+        status, reply = self.files("ed25519", "list", path="/home/ed25519")
         check(status == 200, f"list returned {status}: {reply}")
         entry = next((e for e in reply["entries"] if e["name"] == "upload.bin"), None)
         check(entry and entry["size"] == 70_000, f"listing shows {entry}")
@@ -731,15 +817,13 @@ class Suite:
                     # Both terminals stay open, so each of these needs a third session.
                     data = os.urandom(200_000)
                     path = "/home/single/upload.bin"
-                    status, reply = self.files("single", "upload", path, data)
-                    check(status == 200, f"upload returned {status}: {reply}")
-                    status, reply = self.files("single", "download", path)
-                    check(status == 200, f"download returned {status}: {reply}")
-                    check(base64.b64decode(reply["data"]) == data, "the download differs")
+                    self.upload("single", path, data)
+                    check(self.download("single", path) == data, "the download differs")
                     host = {"id": self.hosts["single"], **self.expected("single")}
                     rows = self.rs.post(
                         "/api/docker", {"host": host, "op": {"action": "list"}})["rows"]
                     check(any(row["name"] == "interop-web" for row in rows), f"rows were {rows}")
+                    self.docker_ran("single")
                     self.echo(second, "single")
                     self.echo(terminal, "single")
                     self.forwarded(port)
@@ -819,7 +903,7 @@ class Suite:
         # Judged at the end, so that the rest of this case still runs.
         # "wrong" never signed in. A host with a live pooled connection would rightly
         # reuse that one, which was verified before the keys changed.
-        sftp_status, sftp_reply = self.files("wrong", "list", "/")
+        sftp_status, sftp_reply = self.files("wrong", "list", path="/")
 
         forget = {"action": "forgetHostKey", "address": "127.0.0.1", "port": self.server.port}
         self.rs.post("/api/ssh", {**forget, "fingerprint": key["offered"]["fingerprint"]},

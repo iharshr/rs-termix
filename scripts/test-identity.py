@@ -40,13 +40,28 @@ async def verify(binary, root, engine):
     known = root / 'known_hosts'
     known.write_bytes(b''.join(f'[127.0.0.1]:{l.get_port()} '.encode() + server_key.export_public_key('openssh') for l in listeners))
     database = root / 'synthetic.sqlite3'
-    proc = None
-    try:
+    proc = base = auth = trust = None
+
+    async def start():
+        nonlocal proc, base, auth
         proc = await asyncio.create_subprocess_exec(str(binary), '--db', str(database),
             *fixture.engine_flags(engine, known_hosts=known), 'serve', '--port', '0', '--enable-terminal', env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=True)
         base, token = await asyncio.wait_for(fixture.startup(proc), 15)
         auth = {'Authorization': f'Bearer {token}', 'Origin': base, 'X-Rs-Termix-Request': '1'}
+        return token
+
+    async def stop():
+        if proc and proc.returncode is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                await asyncio.wait_for(proc.wait(), 5)
+            except asyncio.TimeoutError:
+                os.killpg(proc.pid, signal.SIGKILL)
+                await proc.wait()
+
+    try:
+        token = await start()
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), trust_env=False) as session:
             async def request(method, path, body=None, expected=200):
                 async with session.request(method, base + path, json=body, headers=auth) as response:
@@ -62,10 +77,12 @@ async def verify(binary, root, engine):
                 return dict(name=f'Synthetic identity {index}', address='127.0.0.1', port=listeners[index].get_port(),
                             username='synthetic', folder='', tags=['synthetic'], pinned=False)
 
+            def list_root(host):
+                target = {key: host[key] for key in ('id', 'address', 'port', 'username')}
+                return {'target': target, 'op': {'action': 'list', 'path': '/'}}
+
             async def login(host, first=False):
-                fields = dict(host_id=host['id'], address=host['address'], port=host['port'], username=host['username'],
-                              protocol='sftp', password='', data='', replace=False, action='list', path='/')
-                listing = request('POST', '/api/files', fields)
+                listing = request('POST', '/api/files/v2', list_root(host))
                 await (trust.first_use(listing, 'files') if first else listing)
                 ticket = await request('POST', '/api/terminal-ticket', {'hostId': host['id'], 'expected': {
                     key: host[key] for key in ('address', 'port', 'username')}})
@@ -118,9 +135,7 @@ async def verify(binary, root, engine):
             # Assign the first identity to the second server: authentication must fail.
             wrong = await request('PUT', '/api/hosts/' + hosts[1]['id'], {**profile(1), 'privateKey': secrets[0]})
             before = counters[1]['key_validations']
-            fields = dict(host_id=wrong['id'], address=wrong['address'], port=wrong['port'], username=wrong['username'],
-                          protocol='sftp', password='', data='', replace=False, action='list', path='/')
-            async with session.post(base + '/api/files', json=fields, headers=auth) as response:
+            async with session.post(base + '/api/files/v2', json=list_root(wrong), headers=auth) as response:
                 assert response.status >= 400, 'Wrong identity authenticated'
                 reply = await response.json()
                 assert engine == 'system' or reply['code'] == 'auth-failed', reply
@@ -136,13 +151,7 @@ async def verify(binary, root, engine):
                 await trust.finish(host['id'])
         print(f'[{engine}] Synthetic Ed25519/RSA identities: terminal, SFTP, retention, replacement, isolation, removal and endpoint clearing passed')
     finally:
-        if proc and proc.returncode is None:
-            os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                await asyncio.wait_for(proc.wait(), 5)
-            except asyncio.TimeoutError:
-                os.killpg(proc.pid, signal.SIGKILL)
-                await proc.wait()
+        await stop()
         for listener in listeners:
             listener.close()
             await listener.wait_closed()

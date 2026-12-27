@@ -22,6 +22,10 @@ import tempfile
 import aiohttp
 import asyncssh
 
+# Also found by the fake CLI, which loads this file from another folder.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import docker_fixture as runtime
+
 _spec = importlib.util.spec_from_file_location('loopback_fixture', Path(__file__).with_name('test-loopback.py'))
 loopback = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(loopback)
@@ -32,16 +36,29 @@ CONTAINER = 'b' * 64
 CHUNK = b'synthetic-docker-archive\n' * 4096
 ARCHIVE = CHUNK * 100  # >8 MiB, deliberately beyond the SFTP transfer limit.
 NAME = re.compile(r'[a-f0-9]{64}\.[a-f0-9]{64}\.[a-f0-9]{32}\.tar')
-DOCKER_PREFIX = 'unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH; '
-REMOTE_DIR = '"$HOME/.local/share/rs-termix/docker-backups"'
+REMOTE_DIR = runtime.DIRECTORY
 
 
 def docker_result(args):
     """Closed fake Docker command vocabulary shared by local and SSH fixtures."""
+    if args == ['--version']:
+        return runtime.CLIENT_VERSION
+    if args[:3] == ['context', 'inspect', '--format'] and len(args) == 4:
+        return runtime.CONTEXT
     if args[:2] != ['--context', 'default']:
         raise ValueError('Docker context must be fixed')
     args = args[2:]
+    if args[:2] == ['version', '--format'] and len(args) == 3:
+        return runtime.VERSION
+    if args[:3] == ['image', 'inspect', '--format'] and len(args) == 5 and args[-1] == IMAGE:
+        if args[3] == '{{json .RepoTags}}':
+            return b'[]\n'
+        if args[3] == '{{.Size}}':
+            return f'{len(ARCHIVE)}\n'.encode()
     if args[:2] == ['container', 'ls'] and args[2:5] == ['--all', '--no-trunc', '--format'] and len(args) == 6:
+        if args[5].startswith('['):
+            return (json.dumps([CONTAINER, 'synthetic-container', 'synthetic:fixture', 'running', 'Up 2 minutes',
+                                '', '2026-01-02 03:04:05 +0000 UTC', '', '']) + '\n').encode()
         return f'{CONTAINER}\tsynthetic-container\tsynthetic:fixture\tUp 2 minutes\n'.encode()
     if args[:2] == ['image', 'ls'] and args[2:4] == ['--no-trunc', '--format'] and len(args) == 5:
         return f'{IMAGE}\tsynthetic:fixture\t10MB\n'.encode()
@@ -49,7 +66,7 @@ def docker_result(args):
         return b'running\t0\t0\tfalse\thealthy\n'
     if args == ['container', 'logs', '--tail', '100', CONTAINER]:
         return b'synthetic log line\n'
-    if len(args) == 3 and args[0] == 'container' and args[1] in ('start', 'stop', 'restart') and args[2] == CONTAINER:
+    if len(args) == 3 and args[0] == 'container' and args[1] in ('start', 'stop', 'restart', 'kill') and args[2] == CONTAINER:
         return (CONTAINER + '\n').encode()
     if args == ['image', 'save', IMAGE]:
         return ARCHIVE
@@ -68,7 +85,7 @@ async def verify(binary, root, engine, stream_probe):
     # The executable imports only this fixture's pure fake CLI, never invokes Docker.
     fixture = Path(__file__).resolve()
     executable = bindir / 'docker'
-    executable.write_text(f'#!{sys.executable}\nimport importlib.util,sys,json,hashlib\n'
+    executable.write_text(f'#!{sys.executable}\nimport importlib.util,sys,json,hashlib\nsys.dont_write_bytecode = True\n'
                           f's=importlib.util.spec_from_file_location("fixture", {str(fixture)!r}); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)\n'
                           f'with open({str(events)!r}, "a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\n'
                           'try:\n'
@@ -107,63 +124,52 @@ async def verify(binary, root, engine, stream_probe):
         """No subprocess/shell execution: recognize only exact fixture operations."""
         try:
             script = command_args(process.command or '')
-            direct = shlex.split(script.removeprefix(DOCKER_PREFIX))
-            if direct and direct[0] == 'exec':
-                direct = direct[1:]
-            if direct and direct[0] == 'docker':
+            job = script.startswith(runtime.GUARD)
+            direct = shlex.split(script) if script.startswith(('docker ', 'exec ')) else []
+            if runtime.first_paint(process.command or ''):
+                data = runtime.PAINT
+            elif direct and direct[0] == 'docker':
                 if direct[1:] == ['--context', 'default', 'image', 'load']:
                     assert await process.stdin.read() == ARCHIVE
                     counters['remote_loads'] += 1
                     data = b'synthetic image loaded\n'
-                elif direct[3:5] == ['image', 'inspect']:
+                elif direct[3:7] == ['image', 'inspect', '--format', '{{.Id}}']:
                     docker_result(direct[1:])
                     data = (remote_tag + '\n').encode()
                 else:
                     data = docker_result(direct[1:])
-                    if direct[3:5] == ['image', 'pull']:
-                        counters['pulls'] += 1
-            elif script.startswith('set -eu;'):
-                # Known generated backup commands only. Validate every dynamic
+            elif job and script == runtime.step_job(['image', 'pull', 'synthetic:fixture']):
+                counters['pulls'] += 1
+                data = b'synthetic image pulled\n'
+            elif job:
+                # Known generated backup jobs only. Validate every dynamic
                 # token and compare the entire request against its template.
-                save = re.search(r'p="\$d/\.([a-f0-9]{32})\.partial";', script)
-                file_match = NAME.search(script)
-                if save:
-                    token = save[1]
-                    docker = re.search(r"; (unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH; docker .+?) > \"\$p\"; test -s", script)[1]
-                    assert docker.startswith(DOCKER_PREFIX)
-                    args = shlex.split(docker.removeprefix(DOCKER_PREFIX))
-                    if args[:1] == ['exec']: args = args[1:]
-                    assert args == ['docker', '--context', 'default', 'image', 'save', IMAGE]
-                    expected = f'''set -eu; umask 077; d={REMOTE_DIR}; mkdir -p "$d"; test ! -L "$d"; chmod 700 "$d"; p="$d/.{token}.partial"; (set -C; : > "$p"); trap 'rm -f -- "$p"' EXIT HUP INT TERM; {docker} > "$p"; test -s "$p"; h=$(sha256sum "$p"); h=${{h%% *}}; n="{'a' * 64}.$h.{token}.tar"; ln "$p" "$d/$n"; printf '%s' "$n"'''
-                    assert script == expected
+                token = re.search(r"; t='([a-f0-9]{32})'; ", script)[1]
+                if "; i='" in script:
+                    assert script == runtime.save_job(['image', 'save', IMAGE], 'a' * 64, token)
                     remote_backups.mkdir(parents=True, exist_ok=True)
                     name = f"{'a' * 64}.{hashlib.sha256(ARCHIVE).hexdigest()}.{token}.tar"
                     with (remote_backups / name).open('xb') as output: output.write(ARCHIVE)
                     data = name.encode()
-                elif file_match:
-                    name = file_match[0]
-                    path = remote_backups / name
-                    prefix = f'set -eu; d={REMOTE_DIR}; test ! -L "$d"; '
-                    if script == prefix + f'test -f "$d/{name}"; test ! -L "$d/{name}"; cat "$d/{name}"':
-                        data = b'corrupt' if corrupt_download else path.read_bytes()
-                    else:
-                        digest = name.split('.')[1]
-                        docker = re.search(r'; (unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH; docker .+?) < "\$p" > /dev/null$', script)[1]
-                        assert docker.startswith(DOCKER_PREFIX)
-                        args = shlex.split(docker.removeprefix(DOCKER_PREFIX))
-                        if args[:1] == ['exec']: args = args[1:]
-                        assert args == ['docker', '--context', 'default', 'image', 'load']
-                        expected = prefix + f'''p="$d/{name}"; test -f "$p"; test ! -L "$p"; printf '%s  %s\\n' '{digest}' "$p" | sha256sum -c - >/dev/null; {docker} < "$p" > /dev/null'''
-                        assert script == expected
-                        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                            process.exit(1)
-                            return
-                        counters['remote_loads'] += 1
-                        data = b''
                 else:
-                    expected = f'''set -eu; d={REMOTE_DIR}; if test -d "$d"; then test ! -L "$d"; find "$d" -maxdepth 1 -type f -name '*.tar' -exec basename {{}} \\;; fi'''
-                    assert script == expected
-                    data = ''.join(p.name + '\n' for p in sorted(remote_backups.glob('*.tar'))).encode()
+                    name = NAME.search(script)[0]
+                    digest = name.split('.')[1]
+                    assert script == runtime.load_job(['image', 'load'], name, digest, token)
+                    if hashlib.sha256((remote_backups / name).read_bytes()).hexdigest() != digest:
+                        process.exit(1)
+                        return
+                    counters['remote_loads'] += 1
+                    data = b''
+            elif script == runtime.LIST_SCRIPT:
+                data = ''.join(f'{p.name}\t{p.stat().st_size} 0\t\n'
+                               for p in sorted(remote_backups.glob('*.tar'))).encode()
+            elif script == runtime.SPACE_SCRIPT:
+                data = runtime.SPACE
+            elif script.startswith('set -eu;'):
+                name = NAME.search(script)[0]
+                prefix = f'set -eu; d={REMOTE_DIR}; test ! -L "$d"; '
+                assert script == prefix + f'test -f "$d/{name}"; test ! -L "$d/{name}"; cat "$d/{name}"'
+                data = b'corrupt' if corrupt_download else (remote_backups / name).read_bytes()
             else:
                 raise ValueError('SSH fixture rejects unknown command')
             process.stdout.write(data)
@@ -209,19 +215,37 @@ async def verify(binary, root, engine, stream_probe):
                 assert started['detail'].startswith('Failed. ' if failure else 'Completed. '), started
                 return started
 
+            async def click(action, **fields):
+                """A one-click action: no review, and a job only if it is slow."""
+                done = await docker(action, **fields)
+                assert not done.get('ticket'), done
+                async with asyncio.timeout(40):
+                    while done.get('running'):
+                        await asyncio.sleep(0.05)
+                        done = await docker('status', job=done['job'])
+                assert done['detail'].startswith('Completed. '), done
+
+            async def download(file):
+                link = await post('/api/docker/download', {'file': file, 'link': True})
+                async with session.get(base + link['url']) as response:
+                    assert response.status == 200
+                    return await response.read()
+
             listing = await docker('list')
             assert any(r['id'] == CONTAINER for r in listing['rows']), listing
             assert any(r['id'] == IMAGE for r in listing['rows']), listing
             assert 'synthetic log line' in (await docker('logs', id=CONTAINER))['detail']
             assert 'running' in (await docker('diagnose', id=CONTAINER))['detail'].lower()
             for action in ('start', 'stop', 'restart'):
-                await run(action, id=CONTAINER)
-            await run('pull', image='synthetic:fixture')
+                await click(action, id=CONTAINER)
+            await click('pull', image='synthetic:fixture')
             invalid = {'host': None, 'op': {'action': 'start', 'id': CONTAINER}, 'ticket': 'invalid-ticket'}
             await post('/api/docker', invalid, reject=True)
-            reviewed = await docker('start', id=CONTAINER)
-            replay_job = await docker('start', id=CONTAINER, ticket=reviewed['ticket'])
-            await post('/api/docker', {'host': None, 'op': {'action': 'start', 'id': CONTAINER}, 'ticket': reviewed['ticket']}, reject=True)
+            invalid['op']['action'] = 'kill'
+            assert (await post('/api/docker', invalid, reject=True))['code'] == 'review-expired'
+            reviewed = await docker('kill', id=CONTAINER)
+            replay_job = await docker('kill', id=CONTAINER, ticket=reviewed['ticket'])
+            await post('/api/docker', {'host': None, 'op': {'action': 'kill', 'id': CONTAINER}, 'ticket': reviewed['ticket']}, reject=True)
             async with asyncio.timeout(10):
                 while replay_job.get('running'):
                     await asyncio.sleep(0.05)
@@ -237,7 +261,7 @@ async def verify(binary, root, engine, stream_probe):
                 second = await docker('backup', **blocked)
                 denied = await post('/api/docker', {'host': None, 'op': {'action': 'backup', **blocked},
                                    'ticket': second['ticket']}, reject=True)
-                assert 'already running' in denied['error']
+                assert denied['code'] == 'job-running' and 'still running' in denied['error'], denied
                 result = await docker('cancel', job=active['job'])
                 while result['running']:
                     await asyncio.sleep(.05)
@@ -247,9 +271,7 @@ async def verify(binary, root, engine, stream_probe):
             await run('backup', id=IMAGE, local=True, remote=False)
             backups = (await docker('backups'))['rows']
             local = next(r for r in backups if r['kind'] == 'local')
-            async with session.post(base + '/api/docker/download', json={'file': local['id']}, headers=auth) as response:
-                assert response.status == 200
-                assert await response.read() == ARCHIVE
+            assert await download(local['id']) == ARCHIVE
             await run('restore', file=local['id'], remote=False)
             local_path = root / 'docker-backups' / local['id']
             assert local_path.is_file(), 'Backups should live beside the isolated database'
@@ -258,8 +280,14 @@ async def verify(binary, root, engine, stream_probe):
             failed = await run('restore', file=local['id'], remote=False, failure=True)
             assert 'checksum' in failed['detail'].lower(), failed
             assert events.read_text().count('"load"') == calls_before
-            await post('/api/docker/download', {'file': local['id']}, reject=True)
-            await post('/api/docker/download', {'file': '../synthetic.sqlite3'}, reject=True)
+            # The digest is checked while sending, so a damaged archive breaks off.
+            try:
+                await download(local['id'])
+            except aiohttp.ClientError:
+                pass
+            else:
+                raise AssertionError('A corrupted archive was downloaded')
+            await post('/api/docker/download', {'file': '../synthetic.sqlite3', 'link': True}, reject=True)
             host = await post('/api/hosts', dict(name='Synthetic Docker SSH', address='127.0.0.1',
                     port=ssh.get_port(), username='synthetic', folder='', tags=[], pinned=False,
                     **loopback.host_key_login(engine, client)))

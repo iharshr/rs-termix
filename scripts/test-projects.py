@@ -170,7 +170,7 @@ output "hidden" {
             async def fields(action, file="main.tf", **options):
                 current = await read(file)
                 return dict(action=action, project=pid, file=file, revision=current["revision"],
-                            trusted=True, **options)
+                            **options)
 
             async def review(body):
                 result = await api(body)
@@ -194,10 +194,13 @@ output "hidden" {
             async def run(action, file="main.tf", **options):
                 return await finish(await review(await fields(action, file, **options)))
 
-            untrusted = await fields("init")
-            untrusted["trusted"] = False
-            await api(untrusted, reject=True)
-            await api(await fields("apply"), reject=True)
+            refused = await api(await fields("init"), reject=True)
+            assert refused["error"] == "Confirm project trust before running any tool", refused
+            trust = await api(dict(action="trust", project=pid, on=True))
+            assert trust["trusted"] is True and trust["project"] == pid, trust
+            # Trusted now, so this is refused for the missing plan.
+            refused = await api(await fields("apply"), reject=True)
+            assert refused["error"].startswith("Project, tool or options changed"), refused
             await run("init")
             await run("validate")
             planned = await run("plan")

@@ -1,60 +1,39 @@
 [
   {
-    "click": [
-      1132,
-      186
-    ],
-    "wait": 0.45,
+    "click": [1006, 20],
+    "wait": 0.6,
+    "screenshot": "palette"
+  },
+  {
+    "click": [640, 141],
+    "wait": 0.6,
     "expect_ssh": 1,
     "screenshot": "terminal"
   },
   {
-    "click": [
-      1226,
-      20
-    ],
-    "wait": 0.55,
+    "click": [1232, 20],
+    "wait": 0.6,
     "expect_ssh": 2,
     "screenshot": "split"
   },
   {
-    "click": [
-      1260,
-      20
-    ],
-    "wait": 0.35,
+    "click": [1262, 20],
+    "wait": 0.4,
     "screenshot": "rows"
   },
   {
-    "click": [
-      20,
-      135
-    ],
-    "wait": 0.3,
-    "screenshot": "files"
-  },
-  {
-    "click": [
-      20,
-      174
-    ],
-    "wait": 0.3,
+    "click": [20, 212],
+    "wait": 0.4,
     "screenshot": "scripts"
   },
   {
-    "click": [
-      20,
-      211
-    ],
-    "wait": 0.3,
+    "click": [20, 250],
+    "wait": 0.4,
     "screenshot": "ai"
   },
   {
-    "click": [
-      20,
-      249
-    ],
-    "wait": 0.3,
+    "click": [20, 288],
+    "wait": 0.4,
     "screenshot": "mcp"
   }
 ]

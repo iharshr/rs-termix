@@ -11,6 +11,7 @@ import tempfile
 
 import aiohttp
 import asyncssh
+import docker_fixture as runtime
 
 spec = importlib.util.spec_from_file_location('loopback', Path(__file__).with_name('test-loopback.py'))
 loopback = importlib.util.module_from_spec(spec)
@@ -51,15 +52,24 @@ class Engine:
     async def execute(self, process):
         try:
             script = process.command or ''
+            if runtime.first_paint(script):
+                process.stdout.write(runtime.PAINT)
+                process.exit(0)
+                return
             words = shlex.split(script)
             if words[:1] == ['exec']:
                 words = words[1:]
             if words[:2] in (['/bin/sh', '-c'], ['sh', '-c']):
                 assert len(words) == 3
                 script = words[2]
-            prefix = 'unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH; '
-            script = script.removeprefix('export COMPOSE_REMOVE_ORPHANS=0; ')
-            script = script.removeprefix(prefix)
+            if script.startswith(runtime.GUARD):
+                # The only job here is the pull of the reviewed digest.
+                pull = ['image', 'pull', 'synthetic@' + self.digest]
+                assert script == runtime.step_job(pull), script
+                self.events.append(['docker', *runtime.FLAGS, *pull])
+                process.stdout.write(b'pulled synthetic image\n')
+                process.exit(0)
+                return
             script = script.removeprefix('export COMPOSE_REMOVE_ORPHANS=0; ')
             args = shlex.split(script)
             if args[:1] == ['exec']:
@@ -78,6 +88,13 @@ class Engine:
                     data = self.inspect()
                 elif args == ['buildx', 'imagetools', 'inspect', TAG]:
                     data = ('Digest: ' + self.digest + '\n').encode()
+                elif args[:6] == ['container', 'ls', '--all', '--no-trunc', '--filter', 'label=com.docker.compose.project']:
+                    # Whole projects are listed beside the services. None here.
+                    assert args[6] == '--format' and len(args) == 8, args
+                    data = b''
+                elif args[:4] == ['image', 'inspect', '--format', '{{json .RepoTags}}']:
+                    assert len(args) == 5 and args[4] in (IMAGE, SECOND, BROKEN), args
+                    data = b'[]\n'
                 elif args[:3] == ['image', 'inspect', '--format']:
                     assert args[3] == '{{.Id}}' and len(args) == 5
                     ref = args[4]
@@ -87,9 +104,6 @@ class Engine:
                     assert len(args) == 4 and args[2] in (IMAGE, SECOND, BROKEN) and args[3].startswith('rs-termix-recovery:')
                     self.tags[args[3]] = args[2]
                     data = b''
-                elif args[:2] == ['image', 'pull']:
-                    assert args[2] == 'synthetic@' + self.digest and len(args) == 3, args
-                    data = b'pulled synthetic image\n'
                 elif args[:2] == ['image', 'save']:
                     assert len(args) == 3 and args[2] in (IMAGE, SECOND)
                     if self.fail_backup:

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import re
 import shlex
@@ -12,25 +13,21 @@ import tempfile
 
 import aiohttp
 import asyncssh
+import docker_fixture as runtime
 
 spec = importlib.util.spec_from_file_location('loopback', Path(__file__).with_name('test-loopback.py'))
 loopback = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(loopback)
-PREFIX = 'unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH; '
-DIRECTORY = '"$HOME/.local/share/rs-termix/docker-backups"'
+DIRECTORY = runtime.DIRECTORY
 SOURCE = 'fixture.data'
 ARCHIVE = b'synthetic volume bytes\x00\xff\n' * 10000
 VOLUME = 'vol-' + SOURCE.encode().hex()
 FILENAME = re.compile(r'vol-[a-f0-9]{2,128}\.[a-f0-9]{64}\.[a-f0-9]{32}\.tar')
 
 
-def command(args):
-    return PREFIX + 'docker --context default' + ''.join(" '" + arg.replace("'", "'\\''") + "'" for arg in args)
-
-
-def helper(name, restore=False):
+def helper(name, token, restore=False):
     mount = f'type=volume,src={name},dst=/volume,' + ('' if restore else 'readonly,') + 'volume-nocopy'
-    args = ['run', '--rm', '--pull=missing', '--network', 'none', '--read-only',
+    args = ['run', '--rm', '--name', 'rs-termix-' + token, '--pull=missing', '--network', 'none', '--read-only',
             '--security-opt', 'no-new-privileges', '--mount', mount]
     if restore:
         args += ['-i']
@@ -51,6 +48,18 @@ class Engine:
             return ''.join(f'{name}\tlocal\n' for name in self.volumes).encode()
         if args == ['volume', 'ls', '--format', '{{.Name}}']:
             return ''.join(name + '\n' for name in self.volumes).encode()
+        if args == ['volume', 'ls', '--format', '[{{json .Name}},{{json .Driver}}]']:
+            return ''.join(json.dumps([name, 'local']) + '\n' for name in self.volumes).encode()
+        if args[:4] == ['volume', 'inspect', '--format',
+                        '[{{json .Name}},{{json .CreatedAt}},{{json (index .Labels "rs-termix.restore")}}]']:
+            assert all(name in self.volumes for name in args[4:]), args
+            return ''.join(json.dumps([name, '2026-01-02T03:04:05Z', self.labels.get(name, '')]) + '\n'
+                           for name in args[4:]).encode()
+        # What a review reads to warn about space and a missing helper image.
+        if args == ['system', 'df', '-v', '--format', '{{json .Volumes}}']:
+            return (json.dumps([{'Name': SOURCE, 'Size': '230kB'}]) + '\n').encode()
+        if args == ['image', 'inspect', '--format', '{{.Id}}', 'alpine:3.22']:
+            return ('sha256:' + 'f' * 64 + '\n').encode()
         if args == ['volume', 'inspect', '--format', '{{.Name}}', SOURCE]:
             return (SOURCE + '\n').encode()
         if args == ['ps', '-q', '--filter', 'volume=' + SOURCE]:
@@ -66,12 +75,13 @@ class Engine:
         if args[:4] == ['volume', 'inspect', '--format', '{{index .Labels "rs-termix.restore"}}']:
             assert len(args) == 5
             return (self.labels[args[4]] + '\n').encode()
-        if args == helper(SOURCE):
-            return ARCHIVE
         if args[:1] == ['run']:
-            mount = args[9]
+            token = re.fullmatch('rs-termix-([a-f0-9]{32})', args[3])[1]
+            if args == helper(SOURCE, token):
+                return ARCHIVE
+            mount = args[11]
             name = re.fullmatch('type=volume,src=(restored-[a-z]+),dst=/volume,volume-nocopy', mount)[1]
-            assert args == helper(name, True), args
+            assert args == helper(name, token, True), args
             assert name in self.labels and self.volumes[name] == b''
             data = await process.stdin.read()
             assert data == ARCHIVE
@@ -83,54 +93,58 @@ class Engine:
     async def execute(self, process):
         try:
             script = process.command or ''
-            words = shlex.split(script)
-            if words[:1] == ['exec']:
-                words = words[1:]
-            if words[:2] in (['/bin/sh', '-c'], ['sh', '-c']):
-                assert len(words) == 3
-                script = words[2]
-            if script.startswith(PREFIX):
-                args = shlex.split(script[len(PREFIX):])
+            if runtime.first_paint(script):
+                process.stdout.write(runtime.PAINT)
+                process.exit(0)
+                return
+            words = shlex.split(script) if script.startswith('exec ') else []
+            if words[:3] == ['exec', '/bin/sh', '-c']:
+                assert len(words) == 4
+                script = words[3]
+            if script.startswith('docker '):
+                args = shlex.split(script)
                 assert args[:3] == ['docker', '--context', 'default']
                 args = args[3:]
-                assert script == command(args), script
+                assert script == runtime.remote_command(args), script
                 data = await self.direct(args, process)
-            elif script.startswith('set -eu;'):
-                save = re.search(r'p="\$d/\.([a-f0-9]{32})\.partial";', script)
-                match = FILENAME.search(script)
-                if save:
-                    token = save[1]
-                    docker = command(helper(SOURCE))
-                    expected = f'''set -eu; umask 077; d={DIRECTORY}; mkdir -p "$d"; test ! -L "$d"; chmod 700 "$d"; p="$d/.{token}.partial"; (set -C; : > "$p"); trap 'rm -f -- "$p"' EXIT HUP INT TERM; {docker} > "$p"; test -s "$p"; h=$(sha256sum "$p"); h=${{h%% *}}; n="{VOLUME}.$h.{token}.tar"; ln "$p" "$d/$n"; printf '%s' "$n"'''
-                    assert script == expected, script
+            elif script.startswith(runtime.GUARD):
+                token = re.search(r"; t='([a-f0-9]{32})'; ", script)[1]
+                remove = ['container', 'rm', '--force', 'rs-termix-' + token]
+                if "; i='" in script:
+                    assert script == runtime.save_job(helper(SOURCE, token), VOLUME, token, remove), script
                     name = f'{VOLUME}.{hashlib.sha256(ARCHIVE).hexdigest()}.{token}.tar'
                     assert name not in self.archives
                     self.archives[name] = ARCHIVE
                     data = name.encode()
-                elif match:
-                    name = match[0]
-                    prefix = f'set -eu; d={DIRECTORY}; test ! -L "$d"; '
-                    download = prefix + f'test -f "$d/{name}"; test ! -L "$d/{name}"; cat "$d/{name}"'
-                    if script == download:
-                        data = self.archives[name]
-                    else:
-                        digest = name.split('.')[1]
-                        verify = prefix + f'''p="$d/{name}"; test -f "$p"; test ! -L "$p"; printf '%s  %s\\n' '{digest}' "$p" | sha256sum -c - >/dev/null'''
-                        if script != verify:
-                            destination = re.search(r'type=volume,src=(restored-[a-z]+),dst=', script)[1]
-                            assert script == verify + '; ' + command(helper(destination, True)) + ' < "$p"', script
-                        if hashlib.sha256(self.archives[name]).hexdigest() != digest:
-                            process.exit(1)
-                            return
-                        if script != verify:
-                            assert destination in self.labels and self.volumes[destination] == b''
-                            self.volumes[destination] = self.archives[name]
-                            self.restores += 1
-                        data = b''
                 else:
-                    expected = f'''set -eu; d={DIRECTORY}; if test -d "$d"; then test ! -L "$d"; find "$d" -maxdepth 1 -type f -name '*.tar' -exec basename {{}} \\;; fi'''
-                    assert script == expected, script
-                    data = ''.join(name + '\n' for name in self.archives).encode()
+                    name = FILENAME.search(script)[0]
+                    digest = name.split('.')[1]
+                    destination = re.search(r'type=volume,src=(restored-[a-z]+),dst=', script)[1]
+                    assert script == runtime.load_job(helper(destination, token, True), name, digest, token, remove), script
+                    if hashlib.sha256(self.archives[name]).hexdigest() != digest:
+                        process.exit(1)
+                        return
+                    assert destination in self.labels and self.volumes[destination] == b''
+                    self.volumes[destination] = self.archives[name]
+                    self.restores += 1
+                    data = b''
+            elif script == runtime.LIST_SCRIPT:
+                data = ''.join(f'{name}\t{len(body)} 0\t\n' for name, body in self.archives.items()).encode()
+            elif script == runtime.SPACE_SCRIPT:
+                data = runtime.SPACE
+            elif script.startswith('set -eu;'):
+                name = FILENAME.search(script)[0]
+                prefix = f'set -eu; d={DIRECTORY}; test ! -L "$d"; '
+                if script == prefix + f'test -f "$d/{name}"; test ! -L "$d/{name}"; cat "$d/{name}"':
+                    data = self.archives[name]
+                else:
+                    digest = name.split('.')[1]
+                    verify = prefix + f'''p="$d/{name}"; test -f "$p"; test ! -L "$p"; printf '%s  %s\\n' '{digest}' "$p" | sha256sum -c - >/dev/null'''
+                    assert script == verify, script
+                    if hashlib.sha256(self.archives[name]).hexdigest() != digest:
+                        process.exit(1)
+                        return
+                    data = b''
             else:
                 raise AssertionError(script)
             process.stdout.write(data)

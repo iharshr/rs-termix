@@ -13,11 +13,11 @@ The standalone executable contains both the native desktop and browser workspace
 | Mac with Intel | `-macos-x64` | Run the file from Terminal |
 
 For a standalone Linux or Mac download, open a terminal in the download folder
-and use the actual filename in both commands. For example, on Linux with v0.3.1 run
+and use the actual filename in both commands. For example, on Linux with v0.4.0 run
 
 ```sh
-chmod +x rs-termix-0.3.1-linux-x64
-./rs-termix-0.3.1-linux-x64
+chmod +x rs-termix-0.4.0-linux-x64
+./rs-termix-0.4.0-linux-x64
 ```
 
 The optional archives bundle usage notes, the project licence and the font license. The Mac archive
@@ -51,7 +51,7 @@ Windows pins the release in `windows/dependencies.json`, macOS in `vpn_macos.py`
 
 - [CVE-2025-10680](https://nvd.nist.gov/vuln/detail/CVE-2025-10680), server DNS values reaching `--dns-updown`, affects 2.7 development releases before 2.7_beta2. Stable releases have the fix, and [2.7.10](https://community.openvpn.net/openvpn/wiki/Downloads) hardens the same path again.
 - [CVE-2021-3606](https://nvd.nist.gov/vuln/detail/CVE-2021-3606), an OpenSSL configuration file loaded on Windows from a user-writable folder, was fixed in 2.5.3. The Windows build also reads the folders compiled into the bundled `libcrypto` and fails unless they are under Program Files or Windows.
-- **Open on macOS.** Homebrew's OpenSSL, and GnuTLS for OpenConnect, have their configuration folders inside the Homebrew prefix, which the Homebrew user can write on a target that has Homebrew. The launchd job sets `OPENSSL_CONF=/dev/null`, but that reaches a VPN client only if the service passes it on. Both packages install an empty file for the service to name in `OPENSSL_CONF`: `vpn\openssl.cnf` in the Windows program folder and `Contents/Resources/vpn/openssl.cnf` in the macOS app. Review this before any release.
+- Homebrew's OpenSSL, and GnuTLS for OpenConnect, have their configuration folders inside the Homebrew prefix, which the Homebrew user can write on a Mac that has Homebrew. The macOS service therefore sets `OPENSSL_CONF` and `GNUTLS_SYSTEM_PRIORITY_FILE` for each VPN client to an empty file that the package installs, `Contents/Resources/vpn/openssl.cnf`. A portable copy uses `/dev/null`. This has not been tried on a real Mac. The Windows package installs `vpn\openssl.cnf` in the program folder, and the Windows service names it in `OPENSSL_CONF`.
 
 The Windows build stops with the list of missing values until the owner replaces every `OWNER_MUST_...` entry in `windows/dependencies.json` with values verified against the upstream signatures.
 
@@ -59,8 +59,8 @@ The Windows build stops with the list of missing values until the owner replaces
 
 Build the web workspace and run `cargo build --locked --release -p rs-termix` first. Use Python 3.11 or later and the version from `crates/runtime/Cargo.toml`. These examples use the current development version.
 
-- Windows builders need Inno Setup 6, 7-Zip, PowerShell and `openssl`. Run `python packaging/vpn_windows.py --binary target/release/rs-termix.exe --version 0.3.1 --output target/setup.exe`. The script checks the [pinned upstream artifact and individual files](windows/dependencies.json), validates the driver signatures, and checks on loopback that the bundled OpenConnect starts no browser. **Do not distribute the Windows installer.** The companion source archive is partial. [Dependency notices and source review](windows/NOTICES.md) remain open.
-- Mac builders need Xcode command line tools and a current `brew install openconnect openvpn`. Run `python3 packaging/vpn_macos.py --binary target/release/rs-termix --version 0.3.1 --output target/setup.pkg`. Homebrew must offer exactly the pinned OpenVPN release. The script relocates library references, runs the same loopback browser check, verifies the routing script, collects matching source archives and generates a companion archive. It applies ad-hoc signatures. Developer ID signing and notarization are pending.
+- Windows builders need Inno Setup 6, 7-Zip, PowerShell and `openssl`. Run `python packaging/vpn_windows.py --binary target/release/rs-termix.exe --version 0.4.0 --output target/setup.exe`. The script checks the [pinned upstream artifact and individual files](windows/dependencies.json), validates the driver signatures, and checks on loopback that the bundled OpenConnect starts no browser. **Do not distribute the Windows installer.** The companion source archive is partial. [Dependency notices and source review](windows/NOTICES.md) remain open.
+- Mac builders need Xcode command line tools and a current `brew install openconnect openvpn`. Run `python3 packaging/vpn_macos.py --binary target/release/rs-termix --version 0.4.0 --output target/setup.pkg`. Homebrew must offer exactly the pinned OpenVPN release. The script relocates library references, runs the same loopback browser check, verifies the routing script, collects matching source archives and generates a companion archive. It applies ad-hoc signatures. Developer ID signing and notarization are pending.
 - Linux builders run `python3 packaging/vpn_linux.py --binary target/release/rs-termix --output target/setup.run` on a matching distro with fresh signed repository metadata. Use dpkg-deb and APT on Ubuntu 24.04 or Debian 13, or rpmbuild and DNF5 with the download command and trusted RPM keys on Fedora. Pass `--package PATH_TO_DEB_OR_RPM` in place of `--binary` to use a [previously built native package](#build-a-linux-package-locally). Run `./target/setup.run --info` to see the target and versions. `--simulate` skips elevation. A DNF refusal can indicate either the preview declining a transaction or a dependency error.
 
 Check the installer against a trusted digest before running it. The embedded checksums verify package integrity. They cannot authenticate the installer itself. On Linux, Python 3.11+ and desktop polkit are needed by the `.run` launcher. Installing the normal DEB or RPM through the desktop package manager also pulls the recommended VPN clients, plugins and secret-tool automatically.
@@ -80,7 +80,7 @@ and pull requests still run CI tests.
 | `publish` | Publish a regular release immediately after all builds and checksum checks succeed. |
 
 The version comes from `crates/runtime/Cargo.toml`. Both `draft` and `publish`
-use `v<version>`, currently `v0.3.1`. Each run targets the exact commit selected
+use `v<version>`, currently `v0.4.0`. Each run targets the exact commit selected
 when the run starts. An existing tag, release or draft with the same name
 stops creation. To finish a draft, publish that draft in GitHub. For the
 next stable version, update the runtime version and commit the corresponding
@@ -110,8 +110,7 @@ the native desktop. For the browser workspace use `rs-termix serve
 --enable-terminal` and open the full startup URL locally. SSH uses the built-in
 engine and needs no SSH client. The system OpenSSH tools are needed only for
 hosts set to that fallback engine and to check private key formats the built-in
-engine cannot read. The v0.3.1 downloads predate the built-in engine and need
-OpenSSH for terminals and transfers. FTP is plaintext. Profiles are stored
+engine cannot read. Plain FTP is not encrypted. Profiles are stored
 in the normal per-user application data directory, outside the extracted app.
 Logs and crash reports go to `logs/` in the same directory. `rs-termix
 diagnostics` prints a report for bug reports. Read it before sharing.

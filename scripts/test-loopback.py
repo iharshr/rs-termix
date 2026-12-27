@@ -215,8 +215,7 @@ async def closed_without_output(ws):
 
 
 async def refused(ws, code, text):
-    """The reason on the screen, the same as a typed state, then a close."""
-    await receive_until(ws, text.encode())
+    """The reason as a typed state, without terminal output, then a close."""
     async with asyncio.timeout(3):
         msg = await ws.receive()
     assert msg.type == aiohttp.WSMsgType.TEXT, f"Expected a state message, got {msg.type}"
@@ -268,9 +267,9 @@ async def verify_trust_files(binary, root, home, port, server_key, identity):
                         name=name, folder="", tags=[], pinned=False, **endpoint)) as response:
                     assert response.status == 201
                     host = await response.json()
-                async with session.post(base + "/api/files", json=dict(
-                        host_id=host["id"], protocol="sftp", password="", data="", replace=False,
-                        action="list", path="/", **endpoint)) as response:
+                async with session.post(base + "/api/files/v2", json={
+                        "target": {"id": host["id"], **endpoint},
+                        "op": {"action": "list", "path": "/"}}) as response:
                     reply = await response.json()
                     assert (response.status, reply.get("code")) == ((400, code) if code else (200, None)), \
                         f"--known-hosts {name}: HTTP {response.status} {reply}"
@@ -328,49 +327,129 @@ async def verify(binary, root, engine, browser=False, screenshots=None):
                 username="synthetic", folder="", tags=["synthetic"], pinned=False,
                 **host_key_login(engine, client)))
             assert "privateKey" not in host
-            fields = dict(host_id=host["id"], address="127.0.0.1", port=ssh_port,
-                          username="synthetic", protocol="sftp", password="", data="", replace=False)
+            target = {"id": host["id"], "address": "127.0.0.1", "port": ssh_port, "username": "synthetic"}
 
-            async def files(action, path, expected=200, **extra):
-                return await request("POST", "/api/files", expected,
-                                     {**fields, "action": action, "path": path, **extra})
+            async def files(action, expected=200, on=target, **op):
+                return await request("POST", "/api/files/v2", expected,
+                                     {"target": on, "op": {"action": action, **op}})
+
+            async def transfer(kind, expected=200, **spec):
+                return await request("POST", "/api/files/transfers", expected,
+                                     {"target": target, "kind": kind, **spec})
+
+            async def act(row, action, expected=200, **extra):
+                return await request("POST", "/api/files/transfers/" + row["id"], expected,
+                                     {"action": action, **extra})
+
+            async def reached(row, state):
+                """The transfer's row, from the stream that the page follows."""
+                issued = await request("POST", "/api/files/stream", body={"target": target})
+                url = base.replace("http://", "ws://") + "/api/stream/" + issued["id"]
+                async with session.ws_connect(url, headers={"Origin": base}) as ws:
+                    await ws.send_str(issued["ticket"])
+                    async with asyncio.timeout(15):
+                        while True:
+                            frame = await ws.receive_json()
+                            assert frame["type"] == "transfers", frame["type"]
+                            found, = (r for r in frame["items"] if r["id"] == row["id"])
+                            if found["state"] == state:
+                                return found
+                            assert found["state"] not in ("done", "failed", "cancelled"), found
+
+            async def plan_upload(folder, name, data):
+                return await transfer("upload", folder=folder,
+                                      entries=[{"path": name, "kind": "file", "size": len(data)}])
+
+            async def send(row, data, expected=204):
+                headers = {**auth, "Content-Type": "application/octet-stream", "X-Rs-Termix-Request": "1"}
+                url = f"{base}/api/files/transfers/{row['id']}/0"
+                async with asyncio.timeout(10):
+                    while True:
+                        async with session.put(url, data=data, headers=headers) as response:
+                            if response.status == 204:
+                                assert expected == 204, "The upload was not refused"
+                                return
+                            result = await response.json()
+                            if expected != 204 or result.get("code") != "transfer-queued":
+                                assert response.status == expected, f"PUT: HTTP {response.status} {result}"
+                                return
+                        await asyncio.sleep(0.05)
+
+            async def download(remote):
+                row = await transfer("download", paths=[remote])
+                url = base + (await act(row, "ticket"))["url"]
+                async with session.get(url) as response:
+                    assert response.status == 200, f"download: HTTP {response.status}"
+                    data = await response.read()
+                async with session.get(url) as response:
+                    assert response.status >= 400, "A download ticket worked twice"
+                await reached(row, "done")
+                return data
 
             trust = Trust(engine, session, base, token, server_key)
             if engine == "builtin":
                 # A declined key is not stored, and nothing is offered to that server.
-                declined = await trust.first_use(files("list", "/", 400), "files", "cancel")
+                declined = await trust.first_use(files("list", 400, path="/"), "files", "cancel")
                 assert declined["code"] == "cancelled", declined
                 assert counters["key_validations"] == 0
-            await trust.first_use(files("list", "/"), "files")
-            await files("mkdir", "/folder with spaces")
-            await files("mkdir", "/folder with spaces")
+            await trust.first_use(files("list", path="/"), "files")
+            directory = "/folder with spaces"
+            await files("mkdir", path=directory)
+            assert (await files("mkdir", 409, path=directory))["code"] == "exists"
             payload = b"\x00\xffsynthetic authenticated encrypted transfer\r\n" + "café 界".encode()
-            path = "/folder with spaces/Unicode café.bin"
-            encoded = base64.b64encode(payload).decode()
-            await files("upload", path, data=encoded)
-            await files("upload", path, 409, data=base64.b64encode(b"must not replace").decode())
-            reply = await files("download", path)
-            assert base64.b64decode(reply["data"], validate=True) == payload
-            listing = await files("list", "/folder with spaces")
-            assert any(e["name"] == "Unicode café.bin" and e["size"] == len(payload)
-                       and not e["directory"] for e in listing["entries"])
+            name = "Unicode café.bin"
+            path = f"{directory}/{name}"
             parent = chroot / "folder with spaces"
+            row = await plan_upload(directory, name, payload)
+            assert row["conflicts"] == [], row
+            await send(row, payload[:-1], 400)  # Not the planned size.
+            await send(row, payload)
+            await reached(row, "done")
+            assert (parent / name).read_bytes() == payload
+            assert await download(path) == payload
+            listing = await files("list", path=directory)
+            assert any(e["name"] == name and e["size"] == len(payload)
+                       and e["kind"] == "file" for e in listing["entries"])
+            # An existing file is never replaced without an answer.
+            refused_data = b"must not replace"
+            row = await plan_upload(directory, name, refused_data)
+            assert row["state"] == "conflict" and [c["path"] for c in row["conflicts"]] == [name], row
+            assert (await act(row, "decide", 400))["code"] == "unsupported"
+            await send(row, refused_data, 409)
+            await act(row, "decide", all="skip")
+            await reached(row, "done")
+            assert (parent / name).read_bytes() == payload
             (parent / "Unicode café (2).bin").write_bytes(b"other upload")
             link = parent / "Unicode café (3).bin"
-            link.symlink_to("Unicode café.bin")
-            copy = base64.b64encode(b"kept separately").decode()
-            await files("upload_copy", path, 400, data=copy, replace=True)
-            await files("upload_copy", path, 400, data=copy, protocol="ftp")
-            saved = await files("upload_copy", path, data=copy)
-            assert saved["saved_path"] == "/folder with spaces/Unicode café (4).bin"
+            link.symlink_to(name)
+            row = await plan_upload(directory, name, b"kept separately")
+            await act(row, "decide", all="keepBoth")
+            await send(row, b"kept separately")
+            await reached(row, "done")
             assert (parent / "Unicode café (4).bin").read_bytes() == b"kept separately"
             assert (parent / "Unicode café (2).bin").read_bytes() == b"other upload"
             assert link.is_symlink() and link.read_bytes() == payload
             replacement = b"explicit replacement only"
-            await files("upload", path, replace=True, data=base64.b64encode(replacement).decode())
-            assert base64.b64decode((await files("download", path))["data"]) == replacement
-            assert (chroot / "folder with spaces/Unicode café.bin").read_bytes() == replacement
-            await files("list", "/", 400, address="192.0.2.123")
+            row = await plan_upload(directory, name, replacement)
+            await act(row, "decide", files={name: "replace"})
+            await send(row, replacement)
+            await reached(row, "done")
+            assert await download(path) == replacement
+            assert (parent / name).read_bytes() == replacement
+            taken = await files("rename", 409, **{"from": f"{directory}/Unicode café (2).bin", "to": path})
+            assert taken["code"] == "exists" and taken["size"] == len(replacement), taken
+            await files("list", 409, {**target, "address": "192.0.2.123"}, path="/")
+            await files("list", 422, path="/", replace=True)  # Unknown fields are refused.
+            # A delete runs only after its review is approved.
+            doomed = parent / "Unicode café (4).bin"
+            row = await transfer("delete", paths=[f"{directory}/{doomed.name}"])
+            row = await reached(row, "review")
+            assert row["review"]["files"] == 1, row["review"]
+            assert (await act(row, "approve", 409, ticket="not-the-ticket"))["code"] == "review-expired"
+            assert doomed.exists()
+            await act(row, "approve", ticket=row["review"]["ticket"])
+            await reached(row, "done")
+            assert not doomed.exists() and (parent / name).exists()
 
             ticket_body = {"hostId": host["id"], "expected": {
                 "address": "127.0.0.1", "port": ssh_port, "username": "synthetic"}}
@@ -411,7 +490,7 @@ async def verify(binary, root, engine, browser=False, screenshots=None):
             assert counters["key_validations"] > 0 and counters["shells"] == 1
             assert counters["commands"] == [None]
             folder = "/folder with spaces/owner's 雪"
-            await files("mkdir", folder)
+            await files("mkdir", path=folder)
             bookmark = {"host_id":host["id"], **ticket_body["expected"], "action":"save", "path":folder}
             paths = (await request("POST", "/api/bookmarks", body=bookmark))["paths"]
             assert paths == [folder]
@@ -479,8 +558,10 @@ async def verify(binary, root, engine, browser=False, screenshots=None):
                 await verify_trust_files(binary, root, home, ssh_port, server_key, identity)
             print(json.dumps({"result": "passed", "ssh_engine": engine, "transport": "authenticated encrypted loopback SSH/SFTP",
                               "embedded_browser":browser,
-                              "checks": ["API bearer", "Host and Origin", "SFTP list/mkdir/idempotence",
-                                         "binary Unicode-path upload/download", "409 no-clobber", "explicit replace",
+                              "checks": ["API bearer", "Host and Origin", "SFTP list, mkdir, refused second mkdir",
+                                         "binary Unicode-path upload/download", "one-use download ticket",
+                                         "conflict before any overwrite", "explicit replace", "wrong upload size",
+                                         "rename onto a file refused", "reviewed delete",
                                          "stale saved-host rejection", "PTY WebSocket echo", "resize control",
                                          "single-use host-bound ticket", "SFTP keep both with occupied file and link",
                                          "saved directory PTY", "reviewed SSH script command",
