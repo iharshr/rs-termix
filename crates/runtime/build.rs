@@ -7,9 +7,26 @@ fn main() {
     {
         // The window tests find elements by their names, which needs debug info.
         let debug = env::var("PROFILE").is_ok_and(|p| p == "debug");
-        let config = slint_build::CompilerConfiguration::new().with_debug_info(debug);
-        slint_build::compile_with_config("ui/app.slint", config)
-            .expect("compile the Slint desktop workspace");
+        // The Slint compiler recurses deeply, and Windows gives the main thread only 1 MiB of stack.
+        let compile = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let config = slint_build::CompilerConfiguration::new().with_debug_info(debug);
+                slint_build::compile_with_config("ui/app.slint", config)
+                    .expect("compile the Slint desktop workspace");
+            })
+            .expect("start the Slint compiler thread");
+        if let Err(panic) = compile.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+    // The window is built on the main thread, which has only 1 MiB of stack on Windows.
+    if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
+        match env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+            Ok("msvc") => println!("cargo:rustc-link-arg-bins=/STACK:8388608"),
+            Ok("gnu") => println!("cargo:rustc-link-arg-bins=-Wl,--stack,8388608"),
+            _ => {}
+        }
     }
     let dist = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../apps/web/dist");
     println!("cargo:rerun-if-changed={}", dist.display());
